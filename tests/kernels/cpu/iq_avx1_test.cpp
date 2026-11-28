@@ -15,8 +15,8 @@
 //
 // The kernels are compiled for SSE4.2 + AVX, so this runs on any CPU with AVX: on an AVX2 machine it checks the
 // older-CPU path exactly as an AVX-only machine runs it.
-// `--bench` one in-cache thread's rate per format and token count, and over a DRAM-sized arena the AVX1 table's
-// per-token vec_dot beside the multi-token kernel.
+// `--bench [--mb N] [--nt 1,2,4]` streams N MB of expert blobs (more than any L3, as in decode) and gives, per
+// format and token count, the AVX1 table's per-token vec_dot beside the multi-token kernel: ms per expert and GB/s.
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert.hpp"
@@ -383,10 +383,13 @@ void run_bench(int mb, const std::vector<int>& nts) {
                 cpu::iq128_down_rows(c.dn, b + f.down_off, f.d_row, FF, hp, nt, op, 0, H);
             }
             const double ms_iq = now_ms() - t1;
-            const double gb = (double) nexp * (double) f.bytes / 1e6;
-            std::printf("  %-16s nt=%d  per-token %8.3f ms/expert (%6.2f GB/s)   iq128 %8.3f ms/expert (%6.2f GB/s)   "
-                        "%.2fx\n",
-                        c.name, nt, ms_tok / nexp, gb / ms_tok, ms_iq / nexp, gb / ms_iq, ms_tok / ms_iq);
+            // the weights a path must stream: the multi-token kernel reads the blob once, a per-token dot reads it
+            // once per token
+            const double mb = (double) nexp * (double) f.bytes / 1e6;
+            std::printf("  %-16s nt=%d  per-token %8.3f ms/expert (%6.2f GB/s, %dx the weights)   iq128 %8.3f "
+                        "ms/expert (%6.2f GB/s, 1x)   %.2fx\n",
+                        c.name, nt, ms_tok / nexp, mb * (double) nt / ms_tok, nt, ms_iq / nexp, mb / ms_iq,
+                        ms_tok / ms_iq);
         }
     }
 }
