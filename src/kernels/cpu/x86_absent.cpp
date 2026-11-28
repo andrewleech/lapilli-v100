@@ -5,6 +5,7 @@
 // ever reached: the "supported" and "fits" questions answer false, and a kernel that is called anyway stops the engine
 // by name rather than computing something. This keeps the dispatch files the x86 build's text.
 #include "basalt/kernels/cpu/expert.hpp"
+#include "basalt/kernels/cpu/iq_avx1.hpp"
 #include "basalt/kernels/cpu/iq_avx2.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/kq_avx2.hpp"
@@ -33,10 +34,20 @@ bool iq4nl256_fits(int) noexcept { return false; }
 bool nvfp4_512_fits(int, int) noexcept { return false; }
 bool nvfp4_256_fits(int, int) noexcept { return false; }
 bool kq256_supported(int) noexcept { return false; }
+bool iq128_supported(int) noexcept { return false; }
+bool iq128_down_supported(int) noexcept { return false; }
 
 // ---- the kernels: never reached ----
 void quantize_q8_K_avx512(const float*, void*, int64_t) { absent("quantize_q8_K_avx512"); }
 void quantize_q8_K_avx2(const float*, void*, int64_t) { absent("quantize_q8_K_avx2"); }
+void q8k_quant_avx1(const float*, void*, int64_t) { absent("q8k_quant_avx1"); }
+void iq128_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("iq128_gu_rows");
+}
+void iq128_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { absent("iq128_rows"); }
+void iq128_down_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("iq128_down_rows");
+}
 
 void iq512_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("iq512_gu_rows");
