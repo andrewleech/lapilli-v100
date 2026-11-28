@@ -403,8 +403,8 @@ void q2_0_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* cons
 }  // namespace
 
 bool iq128_supported(int type) noexcept {
-    // IQ4_XS (23) is included: layer 47 of Qwen3.8-Flash-Next UD-IQ3_XXS is IQ4_XS, and the ggml AVX1 table
-    // has no generic dot for it, so the kernel must cover it here.
+    // IQ4_XS (23) is included: the i-quant packs use it for the deepest layer's gate/up rows, and the ggml AVX1
+    // table has no generic dot for it, so the kernel must cover it here.
     return type == 18 || type == 21 || type == 22 || type == 23;
 }
 
