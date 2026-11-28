@@ -11,7 +11,7 @@
 // rows do not depend on how many tokens share the call, bit for bit; (3) row ranges of any length and start give the
 // bits of the full range.  The Q8_K quantizer (`q8k_quant_avx1`) must equal ggml's `quantize_row_q8_K_ref` byte for
 // byte, over rows of random, scaled, sparse and degenerate values, and both activation quantizers through
-// `native_quant_act` / `native_quant_h`.
+// `native_quant_act` (Q8_K) and `native_quant_h` (Q8_0) must equal their references.
 //
 // The kernels are compiled for SSE4.2 + AVX, so this runs on any CPU with AVX: on an AVX2 machine it checks the
 // older-CPU path exactly as an AVX-only machine runs it.
@@ -40,6 +40,7 @@ namespace cpu = basalt::kernels::cpu;
 
 extern "C" const struct ggml_type_traits_cpu* ggml_get_type_traits_cpu_avx1(enum ggml_type type);
 extern "C" void quantize_row_q8_K_ref(const float* GGML_RESTRICT x, void* GGML_RESTRICT y, int64_t k);
+extern "C" void quantize_row_q8_0_ref(const float* GGML_RESTRICT x, void* GGML_RESTRICT y, int64_t k);
 
 namespace {
 
@@ -65,12 +66,17 @@ void fill(std::vector<uint8_t>& v, int type, uint64_t seed, int mode) {
 }
 
 struct Stats {
-    double max_abs = 0, max_rel = 0;
+    double max_abs = 0, max_rel = 0, sum_diff = 0, sum_ref = 0;
     void add(double got, double want) {
-        const double a = std::fabs(got - want);
-        max_abs = std::max(max_abs, a);
-        max_rel = std::max(max_rel, a / std::max(1e-3, std::fabs(want)));
+        const double d = std::fabs(got - want);
+        max_abs = std::max(max_abs, d);
+        max_rel = std::max(max_rel, d / std::max(1e-3, std::fabs(want)));
+        sum_diff += d;
+        sum_ref += std::fabs(want);
     }
+    // the aggregate error: a row whose reference value is near zero (cancelling terms) has no meaningful
+    // per-value relative error, so the bar is sum|diff| / sum|ref|, as in iq_avx1_parity
+    double rel() const { return sum_diff / (sum_ref + 1e-30); }
 };
 
 // block_q8_K: float d, int8 qs[256], int16 bsums[16]  (ggml has no to_float for Q8_K)
@@ -214,13 +220,15 @@ int check_rows() {
                 }
             }
         }
-        std::printf("  %-16s gu max abs %.3g rel %.3g | dot max abs %.3g rel %.3g | down max abs %.3g rel %.3g | "
-                    "token-count dependence %lld, row-range %lld\n",
-                    c.name, gu_st.max_abs, gu_st.max_rel, dr_st.max_abs, dr_st.max_rel, d_st.max_abs, d_st.max_rel,
-                    tok_diff, range_diff);
-        if (gu_st.max_rel > 1e-4) { std::printf("    REFERENCE ERROR too large for %s (gate/up rows)\n", c.name); ++bad; }
-        if (dr_st.max_rel > 1e-3) { std::printf("    REFERENCE ERROR too large for %s (dot rows)\n", c.name); ++bad; }
-        if (d_st.max_rel > 1e-3) { std::printf("    REFERENCE ERROR too large for %s (down rows)\n", c.name); ++bad; }
+        std::printf("  %-16s gu: agg rel %.3g max abs %.3g | dot rows: agg rel %.3g max abs %.3g | down: agg rel %.3g "
+                    "max abs %.3g | token-count dependence %lld, row-range %lld\n",
+                    c.name, gu_st.rel(), gu_st.max_abs, dr_st.rel(), dr_st.max_abs, d_st.rel(), d_st.max_abs, tok_diff,
+                    range_diff);
+        // the plain sums must match the double reference closely; the gate/up rows carry silu, which amplifies the
+        // accumulation's rounding, so they get a looser bar
+        if (gu_st.rel() > 1e-5) { std::printf("    REFERENCE ERROR too large for %s (gate/up rows)\n", c.name); ++bad; }
+        if (dr_st.rel() > 1e-5) { std::printf("    REFERENCE ERROR too large for %s (dot rows)\n", c.name); ++bad; }
+        if (d_st.rel() > 1e-5) { std::printf("    REFERENCE ERROR too large for %s (down rows)\n", c.name); ++bad; }
         bad += tok_diff != 0;
         bad += range_diff != 0;
     }
@@ -282,10 +290,10 @@ void via_act(const float* x, void* y, int64_t) { cpu::native_quant_act(*g_fmt, x
 void via_h(const float* x, void* y, int64_t) { cpu::native_quant_h(*g_fmt, x, y); }
 
 bool same_bytes(const char* tag, int n, const std::vector<float>& x, void (*fn)(const float*, void*, int64_t),
-                int type) {
+                int type, void (*ref)(const float*, void*, int64_t)) {
     const size_t bytes = ggml_row_size((ggml_type) type, n);
     std::vector<uint8_t> ya(bytes, 0xAB), yb(bytes, 0xAB);
-    quantize_row_q8_K_ref(x.data(), ya.data(), n);
+    ref(x.data(), ya.data(), n);
     fn(x.data(), yb.data(), n);
     if (std::memcmp(ya.data(), yb.data(), bytes) == 0) return true;
     std::printf("  %s n=%d: MISMATCH against the reference\n", tag, n);
@@ -303,8 +311,8 @@ int check_q8k() {
     std::string err;
     if (!cpu::native_fmt(21, 20, H, FF, f, err)) { std::printf("native_fmt: %s\n", err.c_str()); return 1; }
     g_fmt = &f;
-    for (const auto& x : q8k_cases(H)) bad += !same_bytes("native_quant_act", H, x, via_act, GGML_TYPE_Q8_K);
-    for (const auto& x : q8k_cases(FF)) bad += !same_bytes("native_quant_h", FF, x, via_h, GGML_TYPE_Q8_0);
+    for (const auto& x : q8k_cases(H)) bad += !same_bytes("native_quant_act", H, x, via_act, GGML_TYPE_Q8_K, quantize_row_q8_K_ref);
+    for (const auto& x : q8k_cases(FF)) bad += !same_bytes("native_quant_h", FF, x, via_h, GGML_TYPE_Q8_0, quantize_row_q8_0_ref);
     return bad;
 }
 
