@@ -11,7 +11,8 @@ start on this CPU, whatever the card.
 | GPU | 1 x Tesla V100-PCIE-32GB |
 | Power limit | 250 W, the card's VBIOS default, never raised |
 | CPU | 2 x Intel Xeon E5-2660 v2 (Ivy Bridge-EP, 20 physical cores), AVX and F16C, **no AVX2 and no FMA** |
-| System RAM | 108 GiB |
+| Memory | 112 GB in 7 x 16 GB DIMMs, **uneven across the sockets**: socket 0 (NUMA node 0) has 3 of its 4 channels filled (48 GB), socket 1 has all 4 (64 GB) |
+| Memory topology | 107.8 GiB usable: 46.9 GiB local to node 0, 61.0 GiB to node 1; node distance 10 local, 21 across |
 | System | Linux, CUDA 12.9, the engine built for `sm_70` |
 | Pack | `Qwen3.8-FN-UD-IQ3_XXS.basalt` (87.6 GB), int8 KV cache |
 | Build | commit `9108d18671` of `feat/avx1-cpu-kernels` |
@@ -31,8 +32,7 @@ Before this change the engine refused such a CPU at second zero, whatever the pa
 > F16C, which this engine's CPU expert kernels need
 
 and the extracted ggml table had no AVX1 entry either, so `native_fmt` would have refused the pack's layers a moment
-later: the CPU tier was AVX2 at the least, top to bottom. A second-hand V100 is often paired with exactly this class of
-CPU, which is why the port is not academic on a V100 board.
+later: the CPU tier was AVX2 at the least, top to bottom.
 
 ## The change
 
@@ -115,6 +115,13 @@ no AVX2 `vpgather` or `vpdpbusd` to lean on.
 The row is in [benchmarks.json](benchmarks.json), with the hardware the bench measured before the engine started:
 20 cores, RAM read 81.3 GB/s, PCIe 3.0 x16, 11.2 GB/s host-to-device.
 
+The memory side of that is lopsided, and it sits on the path this tier uses. The 112 GB are not spread evenly over the
+two sockets: node 0 has three of its four channels filled (48 GB) and node 1 all four (64 GB), so one node reads with
+three quarters of the other's channel count, and a read that crosses the boundary costs 21 against 10 locally. The
+pool's workers are not pinned to a socket, so which expert blobs are read locally and which cross the boundary is the
+scheduler's call, window by window. The 81.3 GB/s figure the bench records is the same kind of aggregate: one thread
+per physical core, all 20 streaming a 2 GiB buffer at once, both nodes in play.
+
 For scale, the other single-V100 report on this fork (a 32 GB PCIe card with an i9-10940X, an `IQ3_S` pack) reads
 about 100 tokens/s at a 128K context; this one reads 135.7 with a CPU that is slower on every axis. The difference is
 the pack and the prompt depths, not the CPU, and the two are not measured the same way.
@@ -134,11 +141,13 @@ the pack and the prompt depths, not the CPU, and the two are not measured the sa
 
 - **Only the i-quant packs.** The AVX1 table covers the gate/up rows of IQ3_XXS, IQ3_S, IQ2_S and IQ4_XS and the down
   rows of IQ4_NL and Q2_0, which is what the Flash-Next i-quant packs use. A pack of another format (IQ1_S, IQ1_M,
-  IQ2_XXS, IQ2_XS, the K-quants, NVFP4 or MXFP8) is refused at startup, by name, on such a CPU. That refusal is
-  narrower than a CPU with AVX2, and no attempt is made here to add scalar dots for the rest.
+  IQ2_XXS, IQ2_XS, the K-quants, NVFP4 or MXFP8) is refused at startup, by name, on such a CPU. That is a narrower set
+  of packs than a CPU with AVX2 takes, and no attempt is made here to add scalar dots for the rest.
 - **No A/B.** There is no "before" to compare with: the engine refused to start on this CPU, so no throughput existed.
   The comparable pair is inside the microbench above (the same AVX1 table, with and without the multi-token rung).
-- **One machine, one pack.** One card, one 87.6 GB pack, one power limit. Nothing here isolates how much of the
-  decode rate the CPU pool carries against the card's expert cache; both did work in every window.
+- **One machine, one pack.** One card, one 87.6 GB pack, one power limit, and memory that is uneven across the two
+  sockets (48 GB over three channels on one, 64 GB over four on the other) with the pool's workers unpinned, so the
+  tier's share of these numbers is a mixed local and cross-node one. Nothing here isolates how much of the decode rate
+  the CPU pool carries against the card's expert cache; both did work in every window.
 
 Back to the [README](../../README.md).
