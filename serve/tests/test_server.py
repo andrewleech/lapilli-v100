@@ -1276,16 +1276,15 @@ class GpuChoice(unittest.TestCase):
         self.assertEqual(gpu_text([0, 1]), "0,1")
         self.assertEqual(gpu_text(1), "1")
         self.assertEqual(gpu_text(None), "")
+        # (Lapilli) two or more cards without gpu-mode are the engine's --gpu-plan's to judge, by the model
         for good in ((None,), ("",), ("0",), ("1,0", "peer"), ([0, 1], "split"), ("all", "tensor"), ("all",), (0,), ("0,1", "peer", "3,1"),
-                     ([0, 1], "split", [3, 1]), ("all", "peer", "1,1,1")):
+                     ([0, 1], "split", [3, 1]), ("all", "peer", "1,1,1"), ("0,1",), ("0,1,2", None, "1,1,1")):
             check_gpu(*good)
         texts = {("auto",): 'gpu "auto": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md',
                  ("a,b",): 'gpu "a,b": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md',
                  ("0,0",): 'gpu "0,0": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md',
                  ("-1",): 'gpu "-1": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md',
                  ("0,",): 'gpu "0,": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md',
-                 ("0,1",): "gpu 0,1 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md",
-                 ("0,1,2", None, "1,1,1"): "gpu 0,1,2 names 3 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md",
                  ("0,1", "auto"): 'gpu-mode "auto": expected peer, split or tensor; see docs/configuration/gpus.md',
                  ("0", "peer"): 'gpu-mode peer: gpu names one card (gpu "0"); a mode needs two or more',
                  (None, "split"): 'gpu-mode split: gpu names one card (gpu "0"); a mode needs two or more',

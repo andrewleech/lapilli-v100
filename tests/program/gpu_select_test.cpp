@@ -174,6 +174,21 @@ int main() {
                                         card(2, "RTX 5060 Ti", 12, kOursMinor, 448, 16), card(3, "RTX 5060 Ti", 12, kOursMinor, 448, 16),
                                         card(4, "RTX 5060 Ti", 12, kOursMinor, 448, 16)};
         const GpuModes hy4{4, 0, 0}, dense{2, 2, 0}, flash{4, 8, 0};
+        {   // (Lapilli, as v0.7) two or more cards without gpu-mode: peer for a model whose peer cards hold its experts
+            const GpuModes tier{4, 0, 0, false, true}, flash_tier{4, 8, 0, true, true};
+            CHECK(default_gpu_mode(GpuMode::One, 2, tier) == GpuMode::Peer);
+            CHECK(default_gpu_mode(GpuMode::One, 4, flash_tier) == GpuMode::Peer);
+            CHECK(default_gpu_mode(GpuMode::One, 1, tier) == GpuMode::One);       // one card: no mode
+            CHECK(default_gpu_mode(GpuMode::One, 2, dense) == GpuMode::One);      // a dense model still asks for one
+            CHECK(default_gpu_mode(GpuMode::One, 2, hy4) == GpuMode::One);        // upstream's rows: no default
+            CHECK(default_gpu_mode(GpuMode::Split, 2, flash_tier) == GpuMode::Split);   // a mode given stays
+            CHECK_STR(check_gpu_modes(pick("0,1", v, "peer"), "Hy4-flash", tier), "");
+            // two cards alike: bandwidth and memory within 10 % (an unknown value matches)
+            CHECK(gpu_cards_alike(v[1], v[2]));
+            CHECK(!gpu_cards_alike(v[0], v[1]));
+            CHECK(gpu_cards_alike(card(0, "V100", 7, 0, 900, 32), card(1, "V100", 7, 0, 870, 32)));
+            CHECK(gpu_cards_alike(card(0, "A", 7, 0, 0, 32), card(1, "B", 7, 0, 900, 32)));
+        }
         CHECK_STR(check_gpu_modes(pick("0,1", v, "peer"), "Hy4-flash", hy4), "");
         CHECK_STR(check_gpu_modes(pick("0,1,2,3", v, "peer"), "Hy4-flash", hy4), "");
         CHECK_STR(check_gpu_modes(pick("0", v), "Hy4-flash", hy4), "");

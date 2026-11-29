@@ -78,7 +78,13 @@ bool gpu_cards_alike(const GpuCard& a, const GpuCard& b);
 struct GpuModes {
     int peer = 0, split = 0, tensor = 0;
     bool peer_ada = false;          ///< its peers' kernels are among those a -DPEER_ADA=ON build compiles for sm_89
+    bool peer_default = false;      ///< (Lapilli) its peer cards hold its experts: two or more cards without gpu-mode run peer
 };
+
+/// (Lapilli, as v0.7, whose two V100s held such a model's experts on the second card) The mode `named` cards take when
+/// gpu-mode is not set: peer for a model whose peer cards hold its experts (`modes.peer_default`), else `mode` (One: the
+/// choice then asks for a mode).
+GpuMode default_gpu_mode(GpuMode mode, size_t named, const GpuModes& modes);
 
 /// Empty when `model` runs the choice's mode on that many cards of `visible`; else the refusal naming the model and the
 /// modes it runs, or the peer card its peer kernels are not built for.

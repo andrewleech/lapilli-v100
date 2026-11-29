@@ -587,8 +587,8 @@ def check_gpu(value, mode=None, share=None) -> None:
     if mode_text and mode_text not in GPU_MODES:
         raise ValueError(f'gpu-mode "{mode_text}": expected peer, split or tensor; see docs/configuration/gpus.md')
     shown = text or "0"
-    if cards is not None and cards > 1 and not mode_text:
-        raise ValueError(f"gpu {text} names {cards} cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md")
+    # (Lapilli, as v0.7) two or more cards without gpu-mode: the engine's --gpu-plan decides, by the model (peer for one
+    # whose peer cards hold its experts, else its refusal asking for a mode)
     if cards == 1 and mode_text:
         raise ValueError(f'gpu-mode {mode_text}: gpu names one card (gpu "{shown}"); a mode needs two or more')
     if cards == 1 and share_text:

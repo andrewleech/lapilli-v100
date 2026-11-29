@@ -9,7 +9,7 @@ in `basalt` itself, in `basalt-bench` and in `basalt-probe`.
 | Setting | Values | Default |
 | --- | --- | --- |
 | `gpu` | a number (`0`), a list (`0,1`, `1,0,2`) or `all` | GPU 0 alone; one warning at start names the other visible cards (only when `gpu` is unset) |
-| `gpu-mode` | `peer`, `split`, `tensor` | none; required when `gpu` names two or more cards, an error with one |
+| `gpu-mode` | `peer`, `split`, `tensor` | `peer` with two or more cards for a model whose experts the other cards hold (Lapilli); otherwise none, required when `gpu` names two or more cards, an error with one |
 | `gpu-share` | one positive number per card, in the order of `gpu` (`3,1`) | by the mode ([shares](#shares)); an error with one card |
 
 - Cards are numbered as `nvidia-smi` numbers them. The first card listed is the main card; `all` is every visible card in order, so
@@ -20,8 +20,13 @@ in `basalt` itself, in `basalt-bench` and in `basalt-probe`.
 - **Idle cards:** with `gpu` unset and more cards visible, every model warns once at start (`GPU 1 (RTX 5060 Ti) unused; to use
   more cards set gpu (0,1 or all) and gpu-mode`), in the CLI, the server and the bench. It is a warning, not an error. Naming a
   card (`gpu 0`) is a choice and prints nothing.
-- **Refused values:** `gpu: auto`, a `gpu` list without a `gpu-mode`, and per-card tuning flags are errors, with the
-  valid forms in the message ([upgrading](../changelog/0.5.7.md#upgrading)).
+- **Refused values:** `gpu: auto`, a `gpu` list without a `gpu-mode` (for a model that has no default mode), and per-card
+  tuning flags are errors, with the valid forms in the message ([upgrading](../changelog/0.5.7.md#upgrading)).
+- **Lapilli's default mode:** for a model whose peer cards hold its experts (Qwen3.8-Flash-Next and its fine-tunes, Hy4-flash,
+  DeepSeek V4.1 Flash, ERNIE-5.5-Flash), a `gpu` list without `gpu-mode` runs `peer`, as Lapilli v0.7 did with two V100s, and
+  the start says so (`gpu-mode peer: the default with 2 cards for ...; gpu-mode sets it`). On two cards alike (bandwidth and
+  memory within 10 %), Flash-Next also takes v0.7's prompt share and hot pairs without `gpu-share`: the peer computes its
+  experts' rows of every routed-only prompt chunk, and 0.45 of the hottest pairs go to it.
 
 ```
 gpus: peer; RTX 5090 (nvidia-smi 0) main, share 0.80; RTX 5060 Ti (nvidia-smi 1) peer, share 0.20 (bandwidth)

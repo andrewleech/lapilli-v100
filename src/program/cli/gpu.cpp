@@ -34,8 +34,20 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     }
     bool known = false;
     const std::vector<bp::GpuCard> visible = bp::visible_gpus(known);
+    // (Lapilli, as v0.7) two or more cards without gpu-mode: peer for a model whose peer cards hold its experts
+    std::string default_note;
+    if (adapter != nullptr) {
+        const size_t named = spec.kind == bp::GpuSpec::Kind::List ? spec.list.size()
+                             : spec.kind == bp::GpuSpec::Kind::All ? visible.size() : 1;
+        const bp::GpuMode picked = bp::default_gpu_mode(mode, named, adapter->gpu_modes());
+        if (picked != mode)
+            default_note = "gpu-mode peer: the default with " + std::to_string(named) + " cards for " + o.model_name +
+                           " (its experts on the cards after the main one, as Lapilli v0.7); gpu-mode sets it";
+        mode = picked;
+    }
     bp::GpuChoice choice = bp::choose_gpus(spec, mode, o.gpu_share, visible, known);
     if (choice.error.empty() && adapter != nullptr) choice.error = bp::check_gpu_modes(choice, o.model_name, adapter->gpu_modes(), visible);
+    if (choice.error.empty() && !default_note.empty()) choice.notes.push_back(default_note);
     if (o.gpu_plan) {
         std::string lossy;
         for (const auto& f : o.lossy) lossy += (lossy.empty() ? "" : ",") + f.flag;

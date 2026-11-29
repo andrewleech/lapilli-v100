@@ -185,6 +185,10 @@ bool gpu_peer_supported(const GpuCard& c) {
 #endif
 }
 
+GpuMode default_gpu_mode(GpuMode mode, size_t named, const GpuModes& modes) {
+    return mode == GpuMode::One && named >= 2 && modes.peer_default ? GpuMode::Peer : mode;
+}
+
 bool gpu_cards_alike(const GpuCard& a, const GpuCard& b) {
     const auto near = [](double x, double y) { return x <= 0 || y <= 0 || std::fabs(x - y) <= 0.10 * std::max(x, y); };
     return near(a.mem_gbps, b.mem_gbps) && near((double) a.vram, (double) b.vram);
