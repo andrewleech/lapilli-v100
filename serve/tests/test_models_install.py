@@ -400,6 +400,31 @@ class InstallTest(unittest.TestCase):
         fetched = [k for k, _ in Files.seen]
         self.assertNotIn(f"r/ck/{'1' * 40}/config.json", fetched)   # a finished source is not downloaded again
 
+    def test_stop_keeps_the_part_of_a_pack(self):
+        """A pack of 159 GB stopped at 140 must not start again from nothing: Stop keeps its part, the resume asks the rest."""
+        Files.slow = 0.003
+        self.folder_obj.install("ready", True)
+        t = time.time() + 10
+        while time.time() < t and (self.folder_obj.installer.view() or {}).get("done", 0) < 100_000:
+            time.sleep(0.01)
+        self.folder_obj.cancel()
+        j = self.wait()
+        self.assertEqual(j["state"], "cancelled")
+        part = self.folder / ".install" / "Ready.basalt.part"
+        self.assertTrue(part.is_file() and part.stat().st_size > 0)
+        kept = self.folder_obj.installer.kept()
+        self.assertEqual([(k["model"], k["bytes"]) for k in kept], [("ready", part.stat().st_size)])
+        plan = self.folder_obj.installer.plan("ready")
+        self.assertEqual(plan["kept"], part.stat().st_size)          # the card's "Already here"
+        n = part.stat().st_size
+        Files.slow, Files.seen = 0.0, []
+        self.folder_obj.install("ready", True)
+        j = self.wait()
+        self.assertEqual((j["state"], j["error"]), ("done", None), j)
+        self.assertIn((f"j/ready/{'1' * 40}/Ready.basalt", f"bytes={n}-"), Files.seen)     # the rest, not the whole
+        self.assertEqual(hashlib.sha256((self.folder / "Ready.basalt").read_bytes()).hexdigest(), self.catalog["ready"]["pack"]["sha256"])
+        self.assertEqual(self.folder_obj.installer.kept(), [])
+
     def test_machine_fit(self):
         two_cards = {"gpus": [{"index": 0, "name": "Tesla V100-SXM2-32GB", "mib": 32768},
                               {"index": 1, "name": "Tesla V100-SXM2-32GB", "mib": 32768}], "ram_total": 96 << 30}

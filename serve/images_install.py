@@ -58,6 +58,10 @@ def _gb(n: int) -> str:
 
 
 class Installer:
+    # (Lapilli v0.8) whether Cancel keeps the part being downloaded, for a resume (About > Models: packs of up to 190 GB); the
+    # Images tab's files are small, its Cancel removes it (as before)
+    KEEP_PART_ON_CANCEL = False
+
     def __init__(self, models: str, sd_cli: str | None = None, cap=None, opener=None):
         self.models = Path(models)
         self.parts = self.models / ".install"
@@ -242,7 +246,8 @@ class Installer:
                 if have > e["size"]:
                     break
         except Cancelled:
-            part.unlink(missing_ok=True)                   # closed by now: the part being downloaded goes
+            if not self.KEEP_PART_ON_CANCEL:
+                part.unlink(missing_ok=True)               # closed by now: the part being downloaded goes
             raise
         if have != e["size"] or h.hexdigest() != e["sha256"]:
             part.unlink(missing_ok=True)

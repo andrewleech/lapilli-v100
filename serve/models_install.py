@@ -14,8 +14,8 @@ a time, in its own thread; the page follows it through GET /api/models.
   under RAM_FLOOR the build is stopped. The pack built must be the one measured (size and SHA-256), else it is removed; then
   the sources go (all at the end: the peak is the end of the first step either way, and a resume finds them).
 * The disk must hold the peak (what is still to download, the pack being made) and a margin before anything starts.
-* Cancel stops the install; the part being downloaded and a pack half made go; the sources already downloaded stay for a
-  resume ("kept"), and the page offers to remove them.
+* Cancel stops the install; a pack half made goes; what was downloaded (the part being downloaded too) stays for a resume
+  ("kept"), and the page offers to remove it.
 * The licenses come with the request (accept: true), as for the images."""
 from __future__ import annotations
 
@@ -175,7 +175,9 @@ class _Job:
 
 
 class PackInstaller(Installer):
-    """The Images tab's installer (its downloads, resume, hashes, cancel) for the packs of the models catalog."""
+    """The Images tab's installer (its downloads, resume, hashes, cancel) for the packs of the models catalog. Its Cancel keeps
+    the part being downloaded: a pack of 159 GB stopped at 140 must not start again from nothing."""
+    KEEP_PART_ON_CANCEL = True
 
     def __init__(self, folder: str, root: Path, python: str | None = None, opener=None):
         super().__init__(folder, sd_cli=None, cap=None, opener=opener)
@@ -214,7 +216,14 @@ class PackInstaller(Installer):
         else:
             files.append((model, spec["source"], self.pack_path(model)))
         download = sum(e["size"] for _, e, _ in files)
-        have = sum(dest.stat().st_size for _, e, dest in files if dest.is_file() and dest.stat().st_size == e["size"])
+        have = 0                               # what is here already: whole files, and the part a stop kept
+        for _, e, dest in files:
+            if dest.is_file() and dest.stat().st_size == e["size"]:
+                have += e["size"]
+            else:
+                part = (self.models / ".install" if dest.parent == self.models else dest.parent) / (file_name(e) + ".part")
+                if part.is_file() and part.stat().st_size <= e["size"]:
+                    have += part.stat().st_size
         need = download - have + (spec["pack"]["size"] if build else 0)
         free = shutil.disk_usage(self._existing(self.models)).free
         target = self.pack_path(model)

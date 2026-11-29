@@ -19,9 +19,12 @@ import zipfile
 from pathlib import Path
 
 EXECUTABLES = ("basalt", "basalt-bench", "basalt-probe", "basalt-vision")
-TOOLS = ("tools/tokenizer.py", "tools/model_file.py", "tools/migrations/config_v1_to_v2.py")
+TOOLS = ("tools/tokenizer.py", "tools/model_file.py", "tools/migrations/config_v1_to_v2.py",
+         # (Lapilli v0.8) what the converter reads besides its own folder: About > Models builds DaisyRose, the DeepSeek Coder
+         # and Tinfield with it (serve/models_install.py)
+         "tools/gguf_reader.py", "tools/gguf_writer.py", "tools/ggufq.py")
 FILES = ("requirements.txt", "LICENSE", "THIRD_PARTY_LICENSES", "README.md")
-TREES = ("serve", "data/profiles", "data/bench", "docs")
+TREES = ("serve", "data/profiles", "data/bench", "docs", "tools/convert")
 SKIP_DIRS = {"__pycache__", "tests", "img", "community", "assets"}   # docs/img, docs/community, docs/assets are web-only
 SKIP_SUFFIXES = (".pyc",)
 
@@ -45,6 +48,8 @@ def members(root: Path, windows: bool) -> list[tuple[Path, str, bool]]:
         for p in sorted(base.rglob("*")):
             rel_parts = p.relative_to(root).parts
             if not p.is_file() or p.suffix in SKIP_SUFFIXES:
+                continue
+            if tree == "tools/convert" and p.name.startswith("test_"):     # (Lapilli v0.8) its tests stay in the repository
                 continue
             # the skip list applies below the tree's own directory, not to the tree itself
             if any(part in SKIP_DIRS for part in p.relative_to(base).parts[:-1]):

@@ -105,6 +105,8 @@ The context length and the image input are set in the page (About, **Engine sett
 without a choice, 65,536 tokens and images on when the pack carries a vision encoder. The commands below leave them to the
 page; `--max-context N` or `--vision` on the command line override it. Several packs can share one server: list them in a config
 file and switch between them in the page (About, **Models**), as in [docs/configuration/models.md](docs/configuration/models.md#on-two-v100s).
+About, **Models**, also downloads the packs below that the server does not have, builds those that have no ready pack, and adds
+them to its list without a restart: see [Downloading models from the page](docs/configuration/models.md#downloading-models-from-the-page).
 
 ### Qwen3.8-27B, on one V100
 
