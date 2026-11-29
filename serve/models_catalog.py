@@ -5,7 +5,12 @@ of this list, never an address.
 
 * A model Basalt publishes as a ready pack ("source") is that one file. The others ("build") are made here by
   tools/convert/convert.py from their published files, with the very command that made the pack measured; the pack built
-  must be that one, byte for byte (its SHA-256), else it is removed.
+  must be the one this converter makes, byte for byte (its SHA-256), else it is removed. For DaisyRose and Tinfield it is
+  the pack measured. The DeepSeek Coder's measured pack was made before upstream's b5984918 (#740), which writes the same
+  meta in another key order (the engine reads it by name): its SHA-256 here is the pack this converter makes, the measured
+  one with that meta.
+* CONVERTER: the converter those SHA-256 were proven with (the files the release ships as tools/convert). A test fails
+  when it changes: the built packs are then proven again with the new one.
 * In "args": {src:DIR} is the folder of the sources of that "dir" (a checkpoint's folder name goes into the pack's meta:
   the name the measured pack was built from), {src:DIR/NAME} one of them, {pack} the pack being made,
   {pack:MODEL} the installed pack of another model of this list ("uses": installed first when it is missing), {undo} a new
@@ -451,7 +456,7 @@ MODELS = {
         "pack": {
             "name": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS.basalt",
             "size": 192059655012,
-            "sha256": "2f3a4b6dc5552e3b902bc4d613427559e212db7acc20432d2dac788c477277ea"
+            "sha256": "d6dd6521bf19756a80f50e5c41dd5d5b0ed0d2a7f7b78d0f31fd8134539d8037"
         },
         "build": {
             "sources": [
@@ -604,4 +609,11 @@ LICENSES = {
     'qwen-community-fn': ('Qwen Community License 1.0', 'https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt/blob/main/LICENSE'),
     'qwen-community-tinfield': ('Qwen Community License 1.0', 'https://huggingface.co/badtheorylabs/Tinfield-1/blob/main/LICENSE'),
     'tencent-hy': ('Tencent Hy License 1.0', 'https://huggingface.co/jesdga/Hy4-flash-Basalt/blob/main/LICENSE'),
+}
+
+# the converter the built packs' SHA-256 were proven with (serve/tests/test_models_install.py: converter_fingerprint)
+CONVERTER = {
+    "sha256": "54c29231dbfde6830dfadb5234571ba0458d7b0df231fe6084ed0222ff7b937c",
+    "files": 29,
+    "proven": "29/11/2026: DaisyRose and Tinfield built by About > Models, byte for byte; the DeepSeek Coder's SHA-256 computed from its measured pack, its build to come"
 }

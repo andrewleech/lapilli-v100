@@ -4,8 +4,10 @@
 converter is a stand-in script with the real one's command line."""
 from __future__ import annotations
 
+import ast
 import hashlib
 import http.server
+import importlib.util
 import json
 import os
 import shutil
@@ -24,6 +26,38 @@ from serve import models_install as M
 from serve.config import build_parser, catalog_settings, config_from_raw, server_words
 
 Usage = namedtuple("Usage", "total used free")
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def converter_files(root: Path = ROOT) -> list[Path]:
+    """The converter as the release ships it (tools/package_release.py): every file of tools/convert but its tests, and the
+    modules of tools/ they import."""
+    files = {p for p in (root / "tools" / "convert").rglob("*")
+             if p.is_file() and "__pycache__" not in p.parts and not p.name.startswith("test_")}
+    todo = [p for p in files if p.suffix == ".py"]
+    while todo:
+        for n in ast.walk(ast.parse(todo.pop().read_bytes())):
+            if isinstance(n, ast.Import):
+                names = [a.name for a in n.names]
+            elif isinstance(n, ast.ImportFrom) and n.module and not n.level:
+                names = [n.module]
+            else:
+                continue
+            for m in names:
+                f = root / "tools" / (m.split(".")[0] + ".py")
+                if f.is_file() and f not in files:
+                    files.add(f)
+                    todo.append(f)
+    return sorted(files, key=lambda p: p.relative_to(root).as_posix())
+
+
+def converter_fingerprint(root: Path = ROOT) -> str:
+    """SHA-256 of converter_files, their line ends read as LF (a Windows checkout gives the same)."""
+    h = hashlib.sha256()
+    for p in converter_files(root):
+        h.update(p.relative_to(root).as_posix().encode() + b"\0"
+                 + hashlib.sha256(p.read_bytes().replace(b"\r\n", b"\n")).digest())
+    return h.hexdigest()
 
 
 def blob(n: int, seed: int) -> bytes:
@@ -183,6 +217,26 @@ class CatalogTest(unittest.TestCase):
         self.assertIn("--compat-bf16", tf)
         self.assertEqual(tf[tf.index("--sections-from") + 1], "{pack:flash-next}")
         self.assertEqual(C.MODELS["tinfield-1"]["build"]["uses"], ["flash-next"])
+
+    def test_built_packs_were_proven_with_this_converter(self):
+        """A built pack's SHA-256 holds for the converter that made it: upstream's b5984918 (#740) writes the same meta in
+        another key order, and the DeepSeek Coder built here then missed the SHA-256 of its pack measured before. A converter
+        changed since CONVERTER builds the packs again, and their SHA-256 and its own are written here."""
+        self.assertEqual(converter_fingerprint(), C.CONVERTER["sha256"],
+                         "the converter changed since the built packs' SHA-256 were proven (CONVERTER in "
+                         "serve/models_catalog.py): build DaisyRose, Tinfield and the DeepSeek Coder with it, then write "
+                         "their SHA-256 and this fingerprint there")
+        self.assertEqual(len(converter_files()), C.CONVERTER["files"])
+
+    def test_the_release_ships_what_the_converter_imports(self):
+        spec = importlib.util.spec_from_file_location("package_release", ROOT / "tools" / "package_release.py")
+        rel = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rel)
+        outside = [p.relative_to(ROOT).as_posix() for p in converter_files() if "convert" not in p.relative_to(ROOT).parts]
+        self.assertTrue(outside)
+        for f in outside:
+            self.assertIn(f, rel.TOOLS)
+        self.assertIn("tools/convert", rel.TREES)
 
     def test_hf_endpoint(self):
         e = C.MODELS["qwen3.8-27b"]["source"]
