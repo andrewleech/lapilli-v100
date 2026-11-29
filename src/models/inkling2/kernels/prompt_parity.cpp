@@ -46,6 +46,24 @@ constexpr int E = kWidth;
 std::mt19937 rng(29);
 int failures = 0;
 bool g_no_bench = false;
+// (Lapilli) the NVFP4 cache's kernels are Blackwell's (FP4 conversions; v0.7 had no NVFP4 cache): below compute capability
+// 10.0 its cases stop the process ("attention_prompt full nvfp4" on a V100), and every check after them would
+// go unrun. Skipped there, as the FP4 experts are.
+bool nvfp4_kv_card() {
+    static const int major = [] {
+        int m = 0;
+        if (cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess) (void) cudaGetLastError();
+        return m;
+    }();
+    return major >= 10;
+}
+bool skip_kv(bool kv_is_nvfp4) {
+    if (!kv_is_nvfp4 || nvfp4_kv_card()) return false;
+    static bool said = false;
+    if (!said) std::printf("%-44s skipped (FP4: compute capability 10.0 or later)\n", "nvfp4 cache cases");
+    said = true;
+    return true;
+}
 cudaStream_t S = nullptr;   // every launch's stream (a blocking one: the copies back wait for it)
 
 std::vector<float> randn(size_t n, float s = 1.f, float mean = 0.f) {
@@ -225,6 +243,7 @@ struct KeyBank {
 void test_attention_prompt() {
     for (const Kv kv : {kF16, kE4M3, kI8, kNvfp4})
         for (const bool window : {true, false}) {
+            if (skip_kv(kv == kNvfp4)) continue;
             const int R = 300;
             const int64_t pos0 = window ? 2500 : 3000;
             KeyBank kb;
@@ -379,6 +398,7 @@ void test_attention_prompt() {
     // with non-wrapping cache capacities against CPU FP64, attention_decode (all 2,048 rows), and sub-chunk invariance
     for (const Kv kv : {kF16, kE4M3, kI8, kNvfp4})
         for (const bool window : {true, false}) {
+            if (skip_kv(kv == kNvfp4)) continue;
             const int R = 2048;
             const int sub = 137;
             const int64_t pos0 = window ? 8192 : 16384;
@@ -520,6 +540,7 @@ void test_attention_prompt() {
     // timing: a 2,048-row chunk of a window layer, and of a full layer after 8K, 32K and 128K positions, in each format
     for (const Kv kv : {kF16, kE4M3, kI8, kNvfp4})
         for (const int64_t ctx : {(int64_t) 0, (int64_t) 8192, (int64_t) 32768, (int64_t) 131072}) {
+            if (skip_kv(kv == kNvfp4)) continue;
             const int R = 2048;
             const bool window = ctx == 0;
             const int64_t pos0 = window ? 8192 : ctx, cap = window ? kExtent + 8 : ctx + R;
@@ -569,6 +590,7 @@ void test_attention_prompt() {
 // format, past the ring's wrap; the ring's other cells untouched.
 void test_stage_to_ring() {
     for (const Kv kv : {kF16, kE4M3, kI8, kNvfp4}) {
+        if (skip_kv(kv == kNvfp4)) continue;
         const int R = 3000, keep = kExtent;
         const int64_t pos0 = 5000, stage_cap = 4096, ring_cap = kExtent + 8;
         KeyBank kb;
