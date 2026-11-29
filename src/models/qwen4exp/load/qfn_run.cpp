@@ -73,6 +73,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         o.peer_devices = o.gpus.peers();
         o.peer_device = o.peer_devices.front();
     }
+    engine_local::prompt_peer_rule(o);   // (Lapilli, as v0.7) the prompt path's share of a peer as fast as the main card
     // the prompt-time layer split over the expert tier cards (PromptStage), every card a stage; with --batch a read splits
     // only while no slot decodes
     bool split_want = o.serve && o.peer_device >= 1;

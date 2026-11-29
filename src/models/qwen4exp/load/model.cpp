@@ -120,14 +120,21 @@ int model(Context& context) {
         if (o.expert_cache == 0) o.expert_cache = -1;
         // Multi-GPU: the main card keeps the hottest pairs and one peer takes the pairs after its own.  With gpu-share given
         // on two cards the hottest are interleaved main/peer by the peer's share (peer_hot_share_order), so both cards
-        // compute routed experts every layer.
-        if (o.peer_device >= 1 && o.peer_devices.size() == 1 && o.gpus.given.size() == 2) {
+        // compute routed experts every layer.  (Lapilli, as v0.7) Without gpu-share a peer as fast as the main card (its
+        // memory bandwidth at least 0.9 of the main card's, or unknown) takes v0.7's 0.45 of them; a slower one none.
+        const auto& cards = o.gpus.cards;
+        const bool slow_peer = cards.size() == 2 && cards[0].info.mem_gbps > 0 && cards[1].info.mem_gbps > 0 &&
+                               cards[1].info.mem_gbps < 0.9 * cards[0].info.mem_gbps;
+        const bool given = o.gpus.given.size() == 2;
+        if (o.peer_device >= 1 && o.peer_devices.size() == 1 && (given || (cards.size() == 2 && !slow_peer))) {
             size_t at = 0, fill = 0;
-            peer_hot_share = o.gpus.given[1];
+            peer_hot_share = given ? o.gpus.given[1] : 0.45;
             const size_t n_moved = peer_hot_share_order(profile, peer_hot_share, at, fill);
             if (at > 0)
-                basalt::log::info("basalt generate", "peer hot share %.2f (gpu-share): %zu of the first %zu ranked pairs moved "
-                                     "behind rank %zu (the peer's)", peer_hot_share, n_moved, at, fill);
+                basalt::log::info("basalt generate", "peer hot share %.2f (%s): %zu of the first %zu ranked pairs moved "
+                                     "behind rank %zu (the peer's)", peer_hot_share,
+                                  given ? "gpu-share" : "a peer as fast as the main card, as Lapilli v0.7; gpu-share sets it",
+                                  n_moved, at, fill);
         }
         basalt::log::info("basalt generate", "profile %s: %zu ranked pairs, built for %lld slots",
                      o.expert_profile.c_str(), profile.size(), (long long) pslots);

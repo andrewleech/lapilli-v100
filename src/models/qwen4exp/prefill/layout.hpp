@@ -61,7 +61,7 @@ struct MmqPlan {
 // A chunk shorter than this leaves most expert tiles nearly empty and the per-expert launches dominate: MMQ is faster.
 constexpr int64_t FP4_MIN_TOKENS = 1024;
 // The peer card takes the rows of routed-only chunks up to this size, no more: past it a slower peer's share binds the
-// chunk.
+// chunk.  (Lapilli, as v0.7) A peer as fast as the main one takes every routed-only chunk (Prefill::set_peer_alike).
 constexpr int64_t kPeerSlowRows = 2559;
 constexpr size_t al256(size_t v) { return (v + 255) & ~(size_t) 255; }
 

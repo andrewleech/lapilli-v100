@@ -3,6 +3,7 @@
 #pragma once
 
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/options.hpp"   // (Lapilli) prompt_peer_rule
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -209,5 +210,12 @@ void drive_pool_split(void* user, const float* x_f, const int32_t* ids, int64_t 
 
 // Shares the hottest profile pairs between the main and peer expert tiers.
 size_t peer_hot_share_order(std::vector<std::pair<int32_t, int32_t>>& profile, double f, size_t& at, size_t& fill);
+
+// (Lapilli, as v0.7) The prompt path's share of a peer card as fast as the main one (two cards alike, gpu_cards_alike): it
+// computes its experts' rows of every routed-only chunk, and every expert streams from 4096 tokens on with --peer-exclusive
+// (the peer-only experts cross the main card's link when streamed), from 2560 without; otherwise upstream's kPeerSlowRows
+// and kStreamAllMinDefault.  Set before the start sizes the prompt buffers, again once it has settled --peer-exclusive.
+// (2x V100: without it Flash-Next read 3,000 to 8,000-token prompts 13 to 21 % slower than v0.7.)
+void prompt_peer_rule(const Options& o);
 
 }  // namespace basalt::models::qwen4exp::engine_local

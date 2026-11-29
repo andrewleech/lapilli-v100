@@ -90,8 +90,11 @@ static PeerShare::Dims share_dims(int64_t Tp, int64_t G, const MmqPlan& mp) {
     return d;
 }
 
-// The longest routed-only chunk the peer takes for chunks of up to `chunk` tokens.
-static int64_t peer_tokens(int64_t chunk) { return std::min<int64_t>({chunk, kPeerSlowRows, stream_all_min() - 1}); }
+// The longest routed-only chunk the peer takes for chunks of up to `chunk` tokens: every one (below stream_all_min()) on two
+// cards alike (Lapilli, as v0.7), else those up to kPeerSlowRows.
+static int64_t peer_tokens(int64_t chunk) {
+    return std::min<int64_t>({chunk, peer_alike() ? chunk : kPeerSlowRows, stream_all_min() - 1});
+}
 
 uint64_t Prefill::peer_bytes(int64_t chunk) {
     if (!mmq_plan().any) return 0;

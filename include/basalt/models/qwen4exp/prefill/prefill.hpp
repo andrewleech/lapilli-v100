@@ -90,6 +90,10 @@ public:
     /// computes the rows of its own); before init, which sizes the buffers by it.
     static constexpr int64_t kStreamAllMinDefault = 6144;
     static void set_stream_all_min(int64_t tokens);
+    /// (Lapilli, as v0.7) the peer card is as fast as the main one (two cards alike): it computes its experts' rows of
+    /// every routed-only chunk (below stream_all_min()), not only of those up to kPeerSlowRows tokens; before set_peer
+    /// and peer_bytes, which size its buffers by it.
+    static void set_peer_alike(bool alike);
 
     /// The streamed ring's depth for the layouts made from now on (`relayout`, `bytes_needed`, `ring_slots_for`); at
     /// most the one `init` laid out.  A shallower ring takes fewer of the lent cache slots.

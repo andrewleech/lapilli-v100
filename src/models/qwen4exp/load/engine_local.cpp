@@ -2,6 +2,8 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine_local.hpp"
 #include "basalt/log.hpp"
+#include "basalt/models/qwen4exp/prefill/prefill.hpp"   // (Lapilli) prompt_peer_rule
+#include "basalt/program/gpu_select.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -93,6 +95,14 @@ size_t peer_hot_share_order(std::vector<std::pair<int32_t, int32_t>>& profile, d
     out.insert(out.end(), profile.begin() + (long) fill, profile.end());
     profile.swap(out);
     return n_moved;
+}
+
+void prompt_peer_rule(const Options& o) {
+    const bool alike = o.serve && o.peer_device >= 1 && o.gpus.cards.size() >= 2 &&
+                       basalt::program::gpu_cards_alike(o.gpus.cards[0].info, o.gpus.cards[1].info);
+    basalt::prefill::Prefill::set_peer_alike(alike);
+    basalt::prefill::Prefill::set_stream_all_min(alike ? (o.peer_exclusive ? 4096 : 2560)
+                                                       : basalt::prefill::Prefill::kStreamAllMinDefault);
 }
 
 }  // namespace basalt::models::qwen4exp::engine_local

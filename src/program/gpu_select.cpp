@@ -185,6 +185,11 @@ bool gpu_peer_supported(const GpuCard& c) {
 #endif
 }
 
+bool gpu_cards_alike(const GpuCard& a, const GpuCard& b) {
+    const auto near = [](double x, double y) { return x <= 0 || y <= 0 || std::fabs(x - y) <= 0.10 * std::max(x, y); };
+    return near(a.mem_gbps, b.mem_gbps) && near((double) a.vram, (double) b.vram);
+}
+
 std::string gpu_label(const std::vector<GpuCard>& visible, int index) {
     std::string s = "GPU " + std::to_string(index);
     if (index >= 0 && (size_t) index < visible.size() && !visible[(size_t) index].name.empty())

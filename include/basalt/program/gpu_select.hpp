@@ -71,6 +71,10 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
                       bool known = true);
 
 /// What a model runs: the most cards each mode takes, 0 = the model does not run it.
+/// (Lapilli, as v0.7's multi-GPU plan compared them) two cards alike: peak memory bandwidth and memory within 10 % of each
+/// other (an unknown value matches).
+bool gpu_cards_alike(const GpuCard& a, const GpuCard& b);
+
 struct GpuModes {
     int peer = 0, split = 0, tensor = 0;
     bool peer_ada = false;          ///< its peers' kernels are among those a -DPEER_ADA=ON build compiles for sm_89

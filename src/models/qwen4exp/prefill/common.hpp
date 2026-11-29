@@ -34,6 +34,9 @@ constexpr int RING_MAX = 384;           // the arrays; the ring itself is ring_s
 // non-resident expert costs the same whatever the chunk, so it pays only once most of them are routed anyway.
 extern int64_t g_stream_all_min;
 inline int64_t stream_all_min() { return g_stream_all_min; }
+// (Lapilli, as v0.7) a peer card as fast as the main one takes every routed-only chunk (Prefill::set_peer_alike)
+extern bool g_peer_alike;
+inline bool peer_alike() { return g_peer_alike; }
 // The streamed ring's slots (one whole expert blob each, the same for every pack).  g_ring_depth caps the depth the
 // next layout is laid out with (a prompt read beside decoding slots lends fewer cache slots with a shallower ring).
 constexpr int kPrefillRing = 256;
