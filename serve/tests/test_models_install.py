@@ -70,7 +70,7 @@ class Threads(socketserver.ThreadingMixIn, http.server.HTTPServer):
 # the stand-in converter: the real one's command line; its "pack" is a digest of what it read, so a wrong source or a
 # wrong argument gives another pack. --into appends the drafter's digest; FAIL in a source's name: exit 3 with a message
 CONVERTER = r'''
-import hashlib, sys
+import hashlib, os, sys, time
 from pathlib import Path
 a = sys.argv[1:]
 def val(flag):
@@ -95,8 +95,18 @@ for flag in ("--gguf", "--mmproj", "--sections-from"):
 if any("FAIL" in Path(s).name for s in srcs):
     print("error: a source the stand-in refuses", flush=True)
     sys.exit(3)
-with open(val("--out"), "wb") as f:
-    f.write(b"pack:" + (val("--name") or "").encode() + b":" + digest(srcs) * 64)
+# as convert.py: the new pack under <out>.partial, renamed at its end; SLOW in the name: half of it, a pause, the rest
+data = b"pack:" + (val("--name") or "").encode() + b":" + digest(srcs) * 64
+part = val("--out") + ".partial"
+with open(part, "wb") as f:
+    if "SLOW" in (val("--name") or ""):
+        f.write(data[:len(data) // 2])
+        f.flush()
+        time.sleep(1.5)
+        f.write(data[len(data) // 2:])
+    else:
+        f.write(data)
+os.replace(part, val("--out"))
 '''
 
 
@@ -162,6 +172,8 @@ class CatalogTest(unittest.TestCase):
         """The commands that made the packs measured (DaisyRose's, the DeepSeek Coder's, Tinfield's)."""
         dr = C.MODELS["daisyrose-27b"]["build"]["steps"][0]["args"]
         self.assertEqual(dr[dr.index("--name") + 1], "DaisyRose-27B NVFP4")
+        # the converter writes the checkpoint's and the drafter's folder names into the pack's meta: those of the measured pack
+        self.assertEqual((dr[dr.index("--checkpoint") + 1], dr[dr.index("--drafter") + 1]), ("{src:nvfp4}", "{src:dflash2}"))
         self.assertEqual(dr[dr.index("--workers") + 1], "8")
         ds = C.MODELS["deepseek-coder"]["build"]
         self.assertEqual([s["what"] for s in ds["steps"]], ["pack", "drafter"])
@@ -424,6 +436,45 @@ class InstallTest(unittest.TestCase):
         self.assertIn((f"j/ready/{'1' * 40}/Ready.basalt", f"bytes={n}-"), Files.seen)     # the rest, not the whole
         self.assertEqual(hashlib.sha256((self.folder / "Ready.basalt").read_bytes()).hexdigest(), self.catalog["ready"]["pack"]["sha256"])
         self.assertEqual(self.folder_obj.installer.kept(), [])
+
+    def slow_build(self):
+        """The built model, its converter slow (half its pack, a pause, the rest), its expected pack rewritten to match."""
+        b = self.catalog["built"]["build"]["steps"][0]["args"]
+        b[b.index("--name") + 1] = "Built SLOW"
+        ck = {e["path"]: Files.data[f"r/ck/{'1' * 40}/{e['path']}"] for e in self.catalog["built"]["build"]["sources"] if e["dir"] == "checkpoint"}
+        dr = {e["path"]: Files.data[f"z/dr/{'1' * 40}/{e['path']}"] for e in self.catalog["built"]["build"]["sources"] if e["dir"] == "drafter"}
+        pack = converter_pack([(n, ck[n]) for n in sorted(ck)] + [(n, dr[n]) for n in sorted(dr)], "Built SLOW")
+        self.catalog["built"]["pack"] = {"name": "Built.basalt", "size": len(pack), "sha256": hashlib.sha256(pack).hexdigest()}
+
+    def test_build_progress_reads_the_partial_pack(self):
+        """convert.py writes a new pack under <out>.partial: the card's bar reads that file's size while it grows."""
+        self.slow_build()
+        self.folder_obj.install("built", True)
+        seen, t = [], time.time() + 20
+        while time.time() < t and self.folder_obj.installer.running():
+            j = self.folder_obj.installer.view() or {}
+            if j.get("state") == "building" and j.get("build"):
+                seen.append(j["build"]["done"])
+            time.sleep(0.05)
+        j = self.wait()
+        self.assertEqual((j["state"], j["error"]), ("done", None), j)
+        total = self.catalog["built"]["pack"]["size"]
+        self.assertTrue(any(0 < n < total for n in seen), seen[-5:])   # a size between nothing and the whole pack
+
+    def test_stop_during_the_build_removes_the_partial_pack(self):
+        self.slow_build()
+        self.folder_obj.install("built", True)
+        t = time.time() + 20
+        part = self.folder / ".install" / "built" / "Built.basalt.partial"
+        while time.time() < t and not part.exists():
+            time.sleep(0.02)
+        self.assertTrue(part.exists(), "the converter never wrote its partial pack")
+        self.folder_obj.cancel()
+        j = self.wait()
+        self.assertEqual(j["state"], "cancelled")
+        self.assertFalse(part.exists())                              # as big as the pack: never left behind
+        self.assertFalse((self.folder / ".install" / "built" / "Built.basalt").exists())
+        self.assertTrue((self.folder / ".install" / "built" / "checkpoint").is_dir())   # its sources stay for a resume
 
     def test_machine_fit(self):
         two_cards = {"gpus": [{"index": 0, "name": "Tesla V100-SXM2-32GB", "mib": 32768},

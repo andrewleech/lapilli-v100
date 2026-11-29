@@ -334,12 +334,22 @@ class PackInstaller(Installer):
         self.parts.mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------------------------------------------- the build
+    @staticmethod
+    def _partial(pack: Path) -> Path:
+        """Where the converter writes a new pack until it is whole (convert.py: <out>.partial, renamed at its end)."""
+        return pack.with_name(pack.name + ".partial")
+
+    def _drop(self, pack: Path) -> None:
+        """A pack half made goes, and the converter's partial file (as big as the pack) with it."""
+        pack.unlink(missing_ok=True)
+        self._partial(pack).unlink(missing_ok=True)
+
     def _build(self, model: str, spec: dict, build: dict) -> None:
         work = self.work(model)
         pack = work / spec["pack"]["name"]
         undo = work / "undo"
         log = work / "build.log"
-        pack.unlink(missing_ok=True)                       # a pack half made by an earlier try
+        self._drop(pack)                                   # a pack half made by an earlier try
         if undo.exists():
             shutil.rmtree(undo)
         for i, s in enumerate(build["steps"], 1):
@@ -351,7 +361,7 @@ class PackInstaller(Installer):
             self._convert_step(args, log, pack, spec["pack"]["size"])
         self._set(state="verifying", stage="check", build=None)
         if not pack.is_file() or pack.stat().st_size != spec["pack"]["size"] or self._hash(pack, state="verifying") != spec["pack"]["sha256"]:
-            pack.unlink(missing_ok=True)
+            self._drop(pack)
             raise InstallError(f"The pack built here is not the one measured (another converter?): it was removed; see {log}.")
         os.replace(pack, self.pack_path(model))
         shutil.rmtree(work, ignore_errors=True)            # its sources, the log, what --undo-dir kept
@@ -397,10 +407,10 @@ class PackInstaller(Installer):
                 self.job_object = None
         self.proc = None
         if self.cancel_flag.is_set():
-            pack.unlink(missing_ok=True)
+            self._drop(pack)
             raise Cancelled()
         if code != 0:
-            pack.unlink(missing_ok=True)
+            self._drop(pack)
             raise InstallError(f"The converter stopped (exit code {code}): {self._last_line(log)}")
 
     def _watch(self, pack: Path, total: int) -> int:
@@ -421,13 +431,19 @@ class PackInstaller(Installer):
                     self.cancel_flag.set()
                     self.cancel()
                     self.proc.wait()
-                    pack.unlink(missing_ok=True)
+                    self._drop(pack)
                     raise InstallError(f"The machine ran short of memory ({_gb(avail)} available): the build was stopped.")
-            if pack.exists():
+            part = self._partial(pack)                     # a new pack grows there; a drafter step adds to the pack itself
+            for f in (part, pack):
+                try:
+                    n = f.stat().st_size
+                except OSError:
+                    continue
                 with self.lock:
                     b = self.job.get("build")
                     if b:
-                        b["done"] = pack.stat().st_size
+                        b["done"] = n
+                break
             time.sleep(BEAT)
 
     @staticmethod

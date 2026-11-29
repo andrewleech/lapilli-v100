@@ -6,7 +6,8 @@ of this list, never an address.
 * A model Basalt publishes as a ready pack ("source") is that one file. The others ("build") are made here by
   tools/convert/convert.py from their published files, with the very command that made the pack measured; the pack built
   must be that one, byte for byte (its SHA-256), else it is removed.
-* In "args": {src:DIR} is the folder of the sources of that "dir", {src:DIR/NAME} one of them, {pack} the pack being made,
+* In "args": {src:DIR} is the folder of the sources of that "dir" (a checkpoint's folder name goes into the pack's meta:
+  the name the measured pack was built from), {src:DIR/NAME} one of them, {pack} the pack being made,
   {pack:MODEL} the installed pack of another model of this list ("uses": installed first when it is missing), {undo} a new
   folder for what the step could undo.
 * "settings": the measured command line as a config entry (the v0.7 session of seven models); "needs": the cards and the
@@ -113,7 +114,7 @@ MODELS = {
                     "path": "LICENSE",
                     "size": 11544,
                     "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a",
-                    "dir": "checkpoint"
+                    "dir": "nvfp4"
                 },
                 {
                     "repo": "RadixArk/DaisyRose-27B-NVFP4",
@@ -121,7 +122,7 @@ MODELS = {
                     "path": "README.md",
                     "size": 14629,
                     "sha256": "99982116042911f05dde0cd181285b062fddd5dd11d9bc4764bd4993b4b03404",
-                    "dir": "checkpoint"
+                    "dir": "nvfp4"
                 },
                 {
                     "repo": "RadixArk/DaisyRose-27B-NVFP4",
@@ -129,7 +130,7 @@ MODELS = {
                     "path": "chat_template.jinja",
                     "size": 8952,
                     "sha256": "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041",
-                    "dir": "checkpoint"
+                    "dir": "nvfp4"
                 },
                 {
                     "repo": "RadixArk/DaisyRose-27B-NVFP4",
@@ -137,7 +138,7 @@ MODELS = {
                     "path": "config.json",
                     "size": 81834,
                     "sha256": "36f53bd9dad0963c2800c934f920998357f467f3e6795f7d03146faf221ee865",
-                    "dir": "checkpoint"
+                    "dir": "nvfp4"
                 },
                 {
                     "repo": "RadixArk/DaisyRose-27B-NVFP4",
@@ -145,7 +146,7 @@ MODELS = {
                     "path": "generation_config.json",
                     "size": 214,
                     "sha256": "d0d6dc40794a570ed9a66a005146ea5dc537ce11c42eb00c676bd220f6c01cf2",
-                    "dir": "checkpoint"
+                    "dir": "nvfp4"
                 },
                 {
                     "repo": "RadixArk/DaisyRose-27B-NVFP4",
@@ -153,7 +154,7 @@ MODELS = {
                     "path": "hf_quant_config.json",
                     "size": 52968,
                     "sha256": "f599595eb5dde0eb7204a6abc7454161fbc472b234437c8a3f45813f33c712e2",
-                    "dir": "checkpoint"
+                    "dir": "nvfp4"
                 },
                 {
                     "repo": "RadixArk/DaisyRose-27B-NVFP4",
@@ -161,7 +162,7 @@ MODELS = {
                     "path": "merges.txt",
                     "size": 3353259,
                     "sha256": "a9d356d7bdf1ef4949e3e748e95b8e10ad9d4e2e838eddc38a0a7b6b94d1db8d",
-                    "dir": "checkpoint"
+                    "dir": "nvfp4"
                 },
                 {
                     "repo": "RadixArk/DaisyRose-27B-NVFP4",
@@ -169,7 +170,7 @@ MODELS = {
                     "path": "model-00001-of-00006.safetensors",
                     "size": 3033102744,
                     "sha256": "ce75a78ba1c49ee849ac043e8744b2adbe23968c66e36d8682947763318e5cdc",
-                    "dir": "checkpoint"
+                    "dir": "nvfp4"
                 },
                 {
                     "repo": "RadixArk/DaisyRose-27B-NVFP4",
@@ -177,7 +178,7 @@ MODELS = {
                     "path": "model-00002-of-00006.safetensors",
                     "size": 3965729704,
                     "sha256": "cb46114c3c5ce503b211874c1d91037e65c875907b3d4d37c4ec7f293f2015a7",
-                    "dir": "checkpoint"
+                    "dir": "nvfp4"
                 },
                 {
                     "repo": "RadixArk/DaisyRose-27B-NVFP4",
@@ -185,7 +186,7 @@ MODELS = {
                     "path": "model-00003-of-00006.safetensors",
                     "size": 3972501312,
                     "sha256": "67a01bde0b6e5e59e7580060f0c7557c217ae1602eca0d363bf24fa71688890c",
-                    "dir": "checkpoint"
+                    "dir": "nvfp4"
                 },
                 {
                     "repo": "RadixArk/DaisyRose-27B-NVFP4",
@@ -193,7 +194,7 @@ MODELS = {
                     "path": "model-00004-of-00006.safetensors",
                     "size": 3951782744,
                     "sha256": "8e4f0c3e643e0c9ea9ee13b03a34ddb805322ff49fbeb10778005ec5cc406c86",
-                    "dir": "checkpoint"
+                    "dir": "nvfp4"
                 },
                 {
                     "repo": "RadixArk/DaisyRose-27B-NVFP4",
@@ -201,7 +202,7 @@ MODELS = {
                     "path": "model-00005-of-00006.safetensors",
                     "size": 3972511736,
                     "sha256": "47aaf5edfe09df796656afad5a88459900a5f4a6d59769f3497d70af57fab7c1",
-                    "dir": "checkpoint"
+                    "dir": "nvfp4"
                 },
                 {
                     "repo": "RadixArk/DaisyRose-27B-NVFP4",
@@ -209,7 +210,7 @@ MODELS = {
                     "path": "model-00006-of-00006.safetensors",
                     "size": 3026080344,
                     "sha256": "1d25ec9530b97641a62b0a0ce68f1fa7f96b4998cb4a35d2d2464bcd0ca3b4ec",
-                    "dir": "checkpoint"
+                    "dir": "nvfp4"
                 },
                 {
                     "repo": "RadixArk/DaisyRose-27B-NVFP4",
@@ -217,7 +218,7 @@ MODELS = {
                     "path": "model.safetensors.index.json",
                     "size": 214866,
                     "sha256": "7833ddbee2e0f15a340d5c318aeeabdd42d1fc4f33dff91c1e3477382eec8999",
-                    "dir": "checkpoint"
+                    "dir": "nvfp4"
                 },
                 {
                     "repo": "RadixArk/DaisyRose-27B-NVFP4",
@@ -225,7 +226,7 @@ MODELS = {
                     "path": "preprocessor_config.json",
                     "size": 390,
                     "sha256": "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516",
-                    "dir": "checkpoint"
+                    "dir": "nvfp4"
                 },
                 {
                     "repo": "RadixArk/DaisyRose-27B-NVFP4",
@@ -233,7 +234,7 @@ MODELS = {
                     "path": "tokenizer.json",
                     "size": 12809320,
                     "sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
-                    "dir": "checkpoint"
+                    "dir": "nvfp4"
                 },
                 {
                     "repo": "RadixArk/DaisyRose-27B-NVFP4",
@@ -241,7 +242,7 @@ MODELS = {
                     "path": "tokenizer_config.json",
                     "size": 17928,
                     "sha256": "b11349aafa7cdc6a320767cf7ceb29ed82f7eda5d65e8e0819e76f0ce947bf27",
-                    "dir": "checkpoint"
+                    "dir": "nvfp4"
                 },
                 {
                     "repo": "RadixArk/DaisyRose-27B-NVFP4",
@@ -249,7 +250,7 @@ MODELS = {
                     "path": "video_preprocessor_config.json",
                     "size": 385,
                     "sha256": "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13",
-                    "dir": "checkpoint"
+                    "dir": "nvfp4"
                 },
                 {
                     "repo": "RadixArk/DaisyRose-27B-NVFP4",
@@ -257,7 +258,7 @@ MODELS = {
                     "path": "vocab.json",
                     "size": 6722759,
                     "sha256": "ce99b4cb2983d118806ce0a8b777a35b093e2000a503ebde25853284c9dfa003",
-                    "dir": "checkpoint"
+                    "dir": "nvfp4"
                 },
                 {
                     "repo": "z-lab/Qwen3.8-27B-DFlash2",
@@ -265,7 +266,7 @@ MODELS = {
                     "path": "README.md",
                     "size": 5397,
                     "sha256": "0c06405ffff835f4da26115114a6dd7bb4a8b8a6881c17edd3a1086a99281269",
-                    "dir": "drafter"
+                    "dir": "dflash2"
                 },
                 {
                     "repo": "z-lab/Qwen3.8-27B-DFlash2",
@@ -273,7 +274,7 @@ MODELS = {
                     "path": "config.json",
                     "size": 1239,
                     "sha256": "873e3556509b0da06e29654ba00d4944888d4b5e8a33afde25f7eb27d321e980",
-                    "dir": "drafter"
+                    "dir": "dflash2"
                 },
                 {
                     "repo": "z-lab/Qwen3.8-27B-DFlash2",
@@ -281,7 +282,7 @@ MODELS = {
                     "path": "model.safetensors",
                     "size": 3848817896,
                     "sha256": "67fc76d68dc5a9415511a4f394ef744d67510cd20e93b37cc2cc7d28e4bab65c",
-                    "dir": "drafter"
+                    "dir": "dflash2"
                 }
             ],
             "steps": [
@@ -290,9 +291,9 @@ MODELS = {
                     "minutes": 2,
                     "args": [
                         "--checkpoint",
-                        "{src:checkpoint}",
+                        "{src:nvfp4}",
                         "--drafter",
-                        "{src:drafter}",
+                        "{src:dflash2}",
                         "--out",
                         "{pack}",
                         "--name",
