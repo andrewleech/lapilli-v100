@@ -633,6 +633,26 @@ void test_router() {
     failures += differ > R / 100;
     const double us = time_us([&] { bk::f32_rows_dot(dx, dg, lg_b, R, NE, E, S); });
     std::printf("  f32_rows_dot %d x %d x %d: %.1f us (%.1f TFLOP/s)\n", R, NE, E, us, 2.0 * R * NE * E / us / 1e6);
+    {   // (Lapilli) the plain kernel (a V100's) and the cp.async ones give the same bits, at each of their row bands
+        for (const int T : {R, 2048, 4096}) {
+            const std::vector<float> xt = randn((size_t) T * E, 1.0f);
+            float *dxt = dev(xt), *y_async = zeros<float>((size_t) T * NE), *y_plain = zeros<float>((size_t) T * NE);
+            bk::f32_rows_dot_mode(1);
+            bk::f32_rows_dot(dxt, dg, y_async, T, NE, E, S);
+            const double us_async = time_us([&] { bk::f32_rows_dot(dxt, dg, y_async, T, NE, E, S); });
+            bk::f32_rows_dot_mode(2);
+            bk::f32_rows_dot(dxt, dg, y_plain, T, NE, E, S);
+            const double us_plain = time_us([&] { bk::f32_rows_dot(dxt, dg, y_plain, T, NE, E, S); });
+            bk::f32_rows_dot_mode(0);
+            cudaDeviceSynchronize();
+            char tag[96];
+            std::snprintf(tag, sizeof tag, "f32_rows_dot %d rows: plain = cp.async", T);
+            const std::vector<float> ya = host(y_async, (size_t) T * NE), yp = host(y_plain, (size_t) T * NE);
+            same_bits(tag, ya.data(), yp.data(), ya.size() * 4);
+            std::printf("  plain %.1f us, cp.async %.1f us\n", us_plain, us_async);
+            cudaFree(dxt); cudaFree(y_async); cudaFree(y_plain);
+        }
+    }
 }
 
 // ---- the experts' sort -----------------------------------------------------------------------------------------------------
@@ -1467,6 +1487,21 @@ void test_dense() {
                 ctrl_up_blend_prompt(d_dest, d_msg, d_h_new, dup, Rc, rank, d_o_new, S);
             });
             std::printf("  controller fused at %d rows: %.1f us vs unfused %.1f us (%.2fx)\n", Rc, t_new, t_old, t_old / t_new);
+            {   // (Lapilli) the V100 kernel (v0.7's tiling) against upstream's: the same bits, and each one's time
+                float* d_o_up = zeros<float>((size_t) Rc * E);
+                ctrl_up_blend_prompt_mode(1);
+                ctrl_up_blend_prompt(d_dest, d_msg, d_h_new, dup, Rc, rank, d_o_up, S);
+                const double t_up = time_us([&] { ctrl_up_blend_prompt(d_dest, d_msg, d_h_new, dup, Rc, rank, d_o_up, S); });
+                ctrl_up_blend_prompt_mode(2);
+                ctrl_up_blend_prompt(d_dest, d_msg, d_h_new, dup, Rc, rank, d_o_new, S);
+                const double t_70 = time_us([&] { ctrl_up_blend_prompt(d_dest, d_msg, d_h_new, dup, Rc, rank, d_o_new, S); });
+                ctrl_up_blend_prompt_mode(0);
+                cudaDeviceSynchronize();
+                const std::vector<float> a = host(d_o_up, (size_t) Rc * E), b = host(d_o_new, (size_t) Rc * E);
+                same_bits("ctrl_up_blend_prompt: V100 kernel = upstream's", a.data(), b.data(), a.size() * 4);
+                std::printf("  ctrl_up_blend_prompt at %d rows: V100 kernel %.1f us, upstream's %.1f us\n", Rc, t_70, t_up);
+                cudaFree(d_o_up);
+            }
             cudaFree(d_dest); cudaFree(d_msg); cudaFree(d_pair);
             cudaFree(d_h_ref); cudaFree(d_h_new); cudaFree(d_o_ref); cudaFree(d_o_new);
             cudaFree(d_h_sub); cudaFree(d_o_sub);

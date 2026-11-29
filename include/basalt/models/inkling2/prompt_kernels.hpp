@@ -58,6 +58,9 @@ void ctrl_down_prompt(const float* dest, const float* msg, const uint16_t* w_dow
 /// out[r][c] = (1 - tanh(w_forget[c] . hid[r])) * dest[r][c] + tanh(w_gain[c] . hid[r]) * msg[r][c].
 void ctrl_up_blend_prompt(const float* dest, const float* msg, const float* hid, const uint16_t* w_gf, int rows, int rank,
                           float* out, void* stream);
+/// (Lapilli, for the parity test) the kernel ctrl_up_blend_prompt runs: 1 = upstream's, 2 = the V100 one (v0.7's tiling, the
+/// same bits), 0 = by the card (the V100 one on a V100).
+void ctrl_up_blend_prompt_mode(int mode);
 
 /// Fused RMSNorm + Q8 planes quantization of [rows][kWidth] directly into prefill::q8's codes + coalesced scales.
 void rms_norm_q8_planes_prompt(const float* x, const float* w, int rows, float eps, void* act, void* stream);

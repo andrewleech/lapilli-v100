@@ -12,6 +12,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <atomic>   // (Lapilli) volta_card, f32_rows_dot_mode
 #include <cmath>
 #include <cstdlib>
 #include "basalt/log.hpp"
@@ -27,6 +28,27 @@ void check(const char* what) {
 }
 
 unsigned blocks_for(int64_t n, int t = 256) { return (unsigned) ((n + t - 1) / t); }
+
+// (Lapilli) compute capability below 8.0 (the V100): no cp.async (volta_compat emulates it); read once per device
+bool volta_card() {
+    static std::atomic<int> major_of[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        cudaGetLastError();
+        return false;
+    }
+    int m = major_of[dev].load(std::memory_order_acquire);
+    if (m == 0) {
+        if (cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || m <= 0) {
+            cudaGetLastError();
+            return false;
+        }
+        major_of[dev].store(m, std::memory_order_release);
+    }
+    return m < 8;
+}
+
+std::atomic<int> g_f32_rows_dot_mode{0};   // f32_rows_dot_mode
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -827,7 +849,11 @@ void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64
 void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N, int64_t K, void* stream) {
     if (T <= 0) return;
     if (K % FD_K != 0) { basalt::log::error("basalt", "f32_rows_dot: K %lld", (long long) K); std::exit(1); }
-    if (K % 32 == 0 && (((uintptr_t) x | (uintptr_t) w) & 15) == 0) {
+    // (Lapilli) a V100 keeps the plain kernel (Lapilli v0.7's): the cp.async ones run emulated there, 2.4x slower (Inkling 2
+    // Mini's prompt router: 129 against 53 ms for 15,806 tokens); both sum each output in k order, the same bits
+    const int mode = g_f32_rows_dot_mode.load(std::memory_order_relaxed);
+    const bool plain = mode == 2 || (mode == 0 && volta_card());
+    if (!plain && K % 32 == 0 && (((uintptr_t) x | (uintptr_t) w) & 15) == 0) {
         if (T < 1024) {
             f32_rows_dot_cpasync_kernel<16, 32, 32, 3, 8, 8, 6>
                 <<<dim3((unsigned) ((T + 15) / 16), (unsigned) ((N + 31) / 32)), 64, 0, (cudaStream_t) stream>>>(x, w, y, T, N, K);
@@ -844,6 +870,8 @@ void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N
     }
     check("f32_rows_dot");
 }
+
+void f32_rows_dot_mode(int mode) { g_f32_rows_dot_mode.store(mode, std::memory_order_relaxed); }
 
 void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {

@@ -34,6 +34,9 @@ void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64
 /// y[t][n] = x[t] . w[n]  for fp32 rows w [N][K] (a router's gate over a prompt chunk), in fp32, each output summed in k order
 /// (K a multiple of 16).
 void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N, int64_t K, void* stream);
+/// (Lapilli, for the parity test) the kernel f32_rows_dot runs: 1 = the cp.async ones where they apply, 2 = the plain one
+/// (the same bits), 0 = by the card (the plain one on a V100).
+void f32_rows_dot_mode(int mode);
 /// The GDN a/b projections of a prompt chunk with the gates fused: w_ab BF16 [2 HV][K] (the a rows, then the b rows),
 /// gate[t][h] = softplus(a + dt[h]) * ssm_a[h], beta[t][h] = sigmoid(b).  Replaces bf16_rows_dot + gdn_gates (HV = 48, K % 512 == 0).
 void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,

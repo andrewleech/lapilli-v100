@@ -153,6 +153,9 @@ struct AttnArgs {
 /// into their flags, below kOptInDevices.
 constexpr int kOptInDevices = 64;
 int opt_in_device();
+/// (Lapilli) the current device is a V100 (compute capability 7.x), read once per device: Lapilli's kernels in place of
+/// upstream's tensor-core ones where they only run emulated.
+bool volta_device();
 
 constexpr int kMmaDeepMinKeys = 32 * 1024;  ///< first key count using the full-cache INT8 MMA arithmetic
 

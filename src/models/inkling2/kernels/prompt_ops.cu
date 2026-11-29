@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>   // (Lapilli) ctrl_up_blend_prompt_mode
 #include <stdexcept>
 #include <string>
 
@@ -304,7 +305,93 @@ ctrl_up_blend_prompt_kernel(const float* __restrict__ dest, const float* __restr
     }
 }
 
+// (Lapilli, V100) Lapilli v0.7's tiling of the same products: 64 rows x 32 channels a block (4 warps, each 16 rows x 32
+// channels gain+forget), the tiles loaded straight into shared memory and the blend stored straight from the registers.
+// Upstream's 64 x 64 tile at 8 warps (3 blocks an SM, cp.async loads, the blend staged through shared memory) runs 1.6x
+// slower on a V100: 1124 against 692 ms for Inkling 2 Mini's 15,806-token prompt (nvprof). Each output sums
+// its products in the order upstream's kernel does and blends as it does, fmaf(1 - tanh f, dest, tanh g * msg): its bits.
+constexpr int kCuC70 = 32, kCuW70 = 4;
+static_assert(kWidth % kCuC70 == 0, "kWidth must be a multiple of kCuC70");
+
+__global__ void __launch_bounds__(32 * kCuW70) ctrl_up_blend_prompt_v70_kernel(const float* __restrict__ dest,
+                                                                             const float* __restrict__ msg,
+                                                                             const float* __restrict__ hid,
+                                                                             const uint16_t* __restrict__ w_gf,
+                                                                             float* __restrict__ out, int rows, int rank) {
+    __shared__ __align__(16) float hs[kCuT][kCuHS];
+    __shared__ __align__(16) uint16_t wg[kCuC70][kCuWS];
+    __shared__ __align__(16) uint16_t wf[kCuC70][kCuWS];
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
+    const int t0 = (int) blockIdx.x * kCuT, c0 = (int) blockIdx.y * kCuC70;
+
+    float acc_g[4][4] = {}, acc_f[4][4] = {};
+    for (int k0 = 0; k0 < rank; k0 += kCuK) {
+        const int kend = min(kCuK, rank - k0);
+        for (int q = tid; q < kCuT * (kCuK / 4); q += 32 * kCuW70) {
+            const int r = q / (kCuK / 4), k4 = (q % (kCuK / 4)) * 4;
+            *reinterpret_cast<float4*>(&hs[r][k4]) =
+                k4 < kend ? *reinterpret_cast<const float4*>(hid + (size_t) min(t0 + r, rows - 1) * rank + k0 + k4)
+                          : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        for (int q = tid; q < kCuC70 * (kCuK / 8); q += 32 * kCuW70) {
+            const int r = q / (kCuK / 8), k8 = (q % (kCuK / 8)) * 8;
+            *reinterpret_cast<uint4*>(&wg[r][k8]) =
+                k8 < kend ? *reinterpret_cast<const uint4*>(w_gf + (size_t) (c0 + r) * rank + k0 + k8)
+                          : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&wf[r][k8]) =
+                k8 < kend ? *reinterpret_cast<const uint4*>(w_gf + (size_t) (kWidth + c0 + r) * rank + k0 + k8)
+                          : make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncthreads();
+        const float* ha = &hs[wid * 16 + g][2 * c];
+        const float* hb = &hs[wid * 16 + 8 + g][2 * c];
+#pragma unroll
+        for (int k = 0; k < kCuK; k += 8) {
+            if (k >= kend) break;
+            const float2 fa = *reinterpret_cast<const float2*>(ha + k);
+            const float2 fb = *reinterpret_cast<const float2*>(hb + k);
+            const unsigned a0 = tf32_of(fa.x), a1 = tf32_of(fb.x), a2 = tf32_of(fa.y), a3 = tf32_of(fb.y);
+            const unsigned l0 = tf32_of(fa.x - __uint_as_float(a0)), l1 = tf32_of(fb.x - __uint_as_float(a1));
+            const unsigned l2 = tf32_of(fa.y - __uint_as_float(a2)), l3 = tf32_of(fb.y - __uint_as_float(a3));
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const unsigned vg = *reinterpret_cast<const unsigned*>(&wg[j * 8 + g][k + 2 * c]);
+                const unsigned vf = *reinterpret_cast<const unsigned*>(&wf[j * 8 + g][k + 2 * c]);
+                mma_tf32_2(acc_g[j], a0, a1, a2, a3, l0, l1, l2, l3, vg);
+                mma_tf32_2(acc_f[j], a0, a1, a2, a3, l0, l1, l2, l3, vf);
+            }
+        }
+        __syncthreads();
+    }
+
+    const int ta = t0 + wid * 16 + g, tb = ta + 8;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int col = c0 + j * 8 + 2 * c;
+        if (ta < rows) {
+            const size_t off = (size_t) ta * kWidth + col;
+            const float2 d = *reinterpret_cast<const float2*>(dest + off);
+            const float2 m = *reinterpret_cast<const float2*>(msg + off);
+            *reinterpret_cast<float2*>(out + off) =
+                make_float2(fmaf(1.f - tanhf(acc_f[j][0]), d.x, __fmul_rn(tanhf(acc_g[j][0]), m.x)),
+                            fmaf(1.f - tanhf(acc_f[j][1]), d.y, __fmul_rn(tanhf(acc_g[j][1]), m.y)));
+        }
+        if (tb < rows) {
+            const size_t off = (size_t) tb * kWidth + col;
+            const float2 d = *reinterpret_cast<const float2*>(dest + off);
+            const float2 m = *reinterpret_cast<const float2*>(msg + off);
+            *reinterpret_cast<float2*>(out + off) =
+                make_float2(fmaf(1.f - tanhf(acc_f[j][2]), d.x, __fmul_rn(tanhf(acc_g[j][2]), m.x)),
+                            fmaf(1.f - tanhf(acc_f[j][3]), d.y, __fmul_rn(tanhf(acc_g[j][3]), m.y)));
+        }
+    }
+}
+
+std::atomic<int> g_ctrl_up_mode{0};   // ctrl_up_blend_prompt_mode
+
 }  // namespace
+
+void ctrl_up_blend_prompt_mode(int mode) { g_ctrl_up_mode.store(mode, std::memory_order_relaxed); }
 
 void ctrl_down_prompt(const float* dest, const float* msg, const uint16_t* w_down, int rows, int rank, float* hid, void* stream) {
     if (rows <= 0) return;
@@ -318,8 +405,14 @@ void ctrl_up_blend_prompt(const float* dest, const float* msg, const float* hid,
                           float* out, void* stream) {
     if (rows <= 0) return;
     if (rank <= 0 || rank % 8 != 0) throw std::runtime_error("inkling2 ctrl_up_blend_prompt: rank");
-    const dim3 grid((unsigned) ((rows + kCuT - 1) / kCuT), (unsigned) (kWidth / kCuC));
-    ctrl_up_blend_prompt_kernel<<<grid, 32 * kCuW, 0, (cudaStream_t) stream>>>(dest, msg, hid, w_gf, out, rows, rank);
+    const int mode = g_ctrl_up_mode.load(std::memory_order_relaxed);
+    if (mode == 2 || (mode == 0 && volta_device())) {   // (Lapilli) a V100: v0.7's tiling, the same bits
+        const dim3 grid((unsigned) ((rows + kCuT - 1) / kCuT), (unsigned) (kWidth / kCuC70));
+        ctrl_up_blend_prompt_v70_kernel<<<grid, 32 * kCuW70, 0, (cudaStream_t) stream>>>(dest, msg, hid, w_gf, out, rows, rank);
+    } else {
+        const dim3 grid((unsigned) ((rows + kCuT - 1) / kCuT), (unsigned) (kWidth / kCuC));
+        ctrl_up_blend_prompt_kernel<<<grid, 32 * kCuW, 0, (cudaStream_t) stream>>>(dest, msg, hid, w_gf, out, rows, rank);
+    }
     check("ctrl_up_blend_prompt");
 }
 

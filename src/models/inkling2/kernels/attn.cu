@@ -2056,8 +2056,20 @@ bool rows_on() {
     return m == 0 ? on : m == 2;
 }
 
+// (Lapilli) the split count of v0.7 on a V100 (attn_split, attn_rows): one per kUnit keys, at most kMaxSplits
+int volta_splits(int64_t max_keys) {
+    return (int) std::min<int64_t>(kMaxSplits, std::max<int64_t>(1, (max_keys + kUnit - 1) / kUnit));
+}
+
+int launch_splits(int64_t max_keys, int slices) {
+    return (int) std::min<int64_t>(slices, std::max<int64_t>(kWindowMmaSplits, (max_keys + 63) / 64));
+}
+
+}  // namespace
+
 // (Lapilli) a V100 (compute capability 7.x) keeps Lapilli's decode kernels (attn_rows, attn_split) in place of upstream's
-// tensor-core ones (attn_mma_kernel and the INT8 plans: Ampere's mma.sync, which a V100 only emulates)
+// tensor-core ones (attn_mma_kernel and the INT8 plans: Ampere's mma.sync, which a V100 only emulates), and the prompt's
+// controller its v0.7 tiling (prompt_ops.cu)
 bool volta_device() {
     static std::atomic<int> cc[64];
     int dev = 0;
@@ -2077,17 +2089,6 @@ bool volta_device() {
     }
     return c > 0;
 }
-
-// (Lapilli) the split count of v0.7 on a V100 (attn_split, attn_rows): one per kUnit keys, at most kMaxSplits
-int volta_splits(int64_t max_keys) {
-    return (int) std::min<int64_t>(kMaxSplits, std::max<int64_t>(1, (max_keys + kUnit - 1) / kUnit));
-}
-
-int launch_splits(int64_t max_keys, int slices) {
-    return (int) std::min<int64_t>(slices, std::max<int64_t>(kWindowMmaSplits, (max_keys + 63) / 64));
-}
-
-}  // namespace
 
 int opt_in_device() {
     int dev = 0;
