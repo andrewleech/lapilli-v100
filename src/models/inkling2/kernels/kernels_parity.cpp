@@ -1061,7 +1061,7 @@ void test_experts_minb() {
             float *dx = dev(xs), *rows0 = zeros<float>((size_t) R * K * H), *rows1 = zeros<float>((size_t) R * K * H);
             void* xq = zeros<uint8_t>(bk::native_q8_1_bytes(H, R));
             void* scr = zeros<uint8_t>(bk::native_expert_scratch_bytes(R * K, FF));
-            moe_plan(dids, R, K, NE, dtable, ptr, start, ng, dst, tok, st);
+            bk::moe_plan(dids, R, K, NE, dtable, ptr, start, ng, dst, tok, st);   // (Lapilli) basalt::kernels' now
             bk::native_quantize_q8_1(dx, xq, H, R, st);
             const auto run = [&](float* rows) { bk::native_expert_grouped(L, ptr, start, ng, dst, tok, NE, R * K, xq, scr, rows, st); };
             bk::native_grouped_set_minb(1, 0);   // the original bounds of both
