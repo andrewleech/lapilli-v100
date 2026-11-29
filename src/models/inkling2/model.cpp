@@ -213,6 +213,12 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     std::string err;
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "inkling2: " + err};
+    // (Lapilli, V100) The NVFP4 cache (upstream's; v0.7 had none) reads its windows of two or more rows through upstream's
+    // tensor-core attention, which a V100 only emulates: inkling2_kv_nvfp4_parity's two-row full window comes out non-finite
+    // there. One row reads right, but the drafter's windows decode several, so a V100 refuses the cache.
+    if (req.kv == "nvfp4" && volta_device())
+        return {model::Status::Error, "inkling2: --kv nvfp4 needs a card newer than a V100 (its windows' attention); use --kv "
+                                      "fp8, int8 or fp16 (the default)"};
     flags_ = req;
     flags_.kv_pool = kv_pool_on(req);   // (Lapilli, V100) sessions read it (session.cpp)
     if (req.kv_pool && !flags_.kv_pool)

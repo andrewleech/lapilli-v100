@@ -412,6 +412,14 @@ int main(int argc, char** argv) {
     }
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;   // no CUDA device: skip
+    {   // (Lapilli) a V100 refuses --kv nvfp4 (model.cpp: its two-row windows below come out non-finite there)
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess) (void) cudaGetLastError();
+        if (major == 7) {
+            std::printf("inkling2_kv_nvfp4_parity: skipped on a V100 (compute capability 7.x): the engine refuses --kv nvfp4 there\n");
+            return 77;
+        }
+    }
 
     constexpr int rows = 257;
     constexpr size_t row_bytes = ink::kKvNvfp4RowBytes;
