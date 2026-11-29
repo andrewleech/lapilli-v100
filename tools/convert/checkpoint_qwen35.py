@@ -741,7 +741,9 @@ class Drafter:
             c0, width = self.slices[name]
             jobs = (("slice", str(f), off, width, c0, ne0, r, min(step, ne1 - r)) for r in range(0, ne1, step))
         else:
-            jobs = (("q8", str(f), off, "BF16", None, ne0, ne1, r, min(step, ne1 - r), None, 0) for r in range(0, ne1, step))
+            # (Lapilli v0.8) the twelfth field, the value heads of a Gated DeltaNet reorder, that _job reads since the 35B-A3B
+            # (fa73f3ff, which left this drafter's jobs at eleven: "expected 12, got 11"); its rows are kept as they are
+            jobs = (("q8", str(f), off, "BF16", None, ne0, ne1, r, min(step, ne1 - r), None, 0, None) for r in range(0, ne1, step))
         for b in S.bounded_imap(pool, _job, jobs, depth):
             if isinstance(b, str):
                 raise S.ConvertError(f"{name}: {b}")

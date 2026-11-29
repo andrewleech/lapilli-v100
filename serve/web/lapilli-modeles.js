@@ -359,9 +359,11 @@ const Catalogue = (() => {
     const j = etat && etat.install_job;
     const r = choisi && ligne(choisi);
     if (choisi && (!r || r.state !== "absent" || !r.install)) choisi = null;
-    if (choisi && !enCours()) { carte.hidden = false; plan(r); return; }
-    if (j && (EN_COURS.includes(j.state) || j.started !== ferme)) { carte.hidden = false; suivi(j, ligne(j.model)); return; }
+    // (its state as an attribute, whatever the page's language: the bench reads it)
+    if (choisi && !enCours()) { carte.hidden = false; carte.dataset.etat = "plan"; plan(r); return; }
+    if (j && (EN_COURS.includes(j.state) || j.started !== ferme)) { carte.hidden = false; carte.dataset.etat = j.state; suivi(j, ligne(j.model)); return; }
     carte.hidden = true;
+    delete carte.dataset.etat;
   }
 
   // ------------------------------------------------------------------ the card's head, folded or not

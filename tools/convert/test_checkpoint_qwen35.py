@@ -757,5 +757,31 @@ class Qwen35RefusalTest(unittest.TestCase):
             self.assertEqual(got, Q.bf16_round(orig("blk.0.ssm_alpha.weight", reorder=True)).tobytes())
 
 
+class DFlashDrafterJobsTest(unittest.TestCase):
+    """(Lapilli v0.8) A DFlash 2 drafter's BF16 projection becomes Q8_0 rows through the converter's pool (_job). Its jobs
+    had eleven fields once _job took twelve (fa73f3ff): DaisyRose's pack (--drafter) stopped on "expected 12, got 11"."""
+
+    def test_projection_rows(self):
+        rng = np.random.default_rng(3)
+        ne0, ne1 = 64, 6
+        x = rng.standard_normal((ne1, ne0)).astype(np.float32)
+        raw = (x.view(np.uint32) >> 16).astype("<u2")
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "model.safetensors"
+            f.write_bytes(b"\0" * 8 + raw.tobytes())
+            dr = Q.Drafter.__new__(Q.Drafter)          # the tensors a real drafter's header gives, without its checkpoint
+            dr.slices = {}
+            dr.t = {"layers.0.mlp.up_proj.weight": (f, 8, "BF16", [ne1, ne0], raw.nbytes)}
+            dr.tensors = {"dflash.blk.0.ffn_up.weight": Q.Tensor("dflash.blk.0.ffn_up.weight", "Q8", "layers.0.mlp.up_proj.weight",
+                                                                 "id", [ne0, ne1])}
+
+            class Pool:                                   # the converter's pool, run here: the same jobs, the same _job
+                def apply_async(self, fn, args):
+                    r = fn(*args)
+                    return type("Done", (), {"get": lambda self_: r})()
+            got = b"".join(dr.chunks("dflash.blk.0.ffn_up.weight", Pool()))
+        self.assertEqual(got, S.q8_0(S._bf16_to_f32(raw.reshape(-1))))
+
+
 if __name__ == "__main__":
     unittest.main()
