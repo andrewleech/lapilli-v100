@@ -735,6 +735,21 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(inst.plan("built")["kept"], 1000)
         self.assertEqual(inst.plan("built")["_files"][0][2].parent, self.folder / ".install" / "built" / "checkpoint")
 
+    def test_a_part_renamed_while_the_page_reads(self):
+        """The page reads GET /api/models every second while a download goes, and each file's part is renamed once whole.
+        Its plan asked is_file() then stat(): in a real test the rename fell in between, FileNotFoundError,
+        and the server dropped the connection without an answer. Here the part is there when asked, gone when read."""
+        real = Path.is_file
+
+        def is_file(p):
+            return True if p.name.endswith((".part", ".basalt")) else real(p)
+        with mock.patch.object(Path, "is_file", is_file):
+            self.assertEqual(self.folder_obj.installer.plan("built")["kept"], 0)
+            self.assertFalse(self.folder_obj.installer.installed("ready"))
+            st = self.folder_obj.state()                             # what GET /api/models answers
+        self.assertEqual({r["id"]: r["state"] for r in st["models"]}, {k: "absent" for k in self.catalog})
+        self.assertEqual(st["kept"], [])
+
     def test_a_pack_that_cannot_be_served_never_stops_the_start(self):
         """(server.catalog_models) each pack of the folder that cannot be served here is left out with its reason, which its
         row shows; the start goes on and the others are offered to the router."""

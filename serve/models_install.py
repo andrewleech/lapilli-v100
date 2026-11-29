@@ -24,6 +24,7 @@ from __future__ import annotations
 import collections
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -52,6 +53,17 @@ def hf_url(e: dict) -> str:
 def file_name(e: dict) -> str:
     """The name a source is kept under (the DeepSeek's Engram table is its sixth part)."""
     return e.get("name") or e["path"].rsplit("/", 1)[-1]
+
+
+def size_of(p: Path) -> int | None:
+    """A file's size, None when it is not there: read in one go. The page reads the plans every second while a download
+    goes, and each file's part is renamed once whole: is_file() then stat() raced that rename in a real
+    test, and GET /api/models dropped its connection."""
+    try:
+        st = os.stat(p)
+    except OSError:
+        return None
+    return st.st_size if stat.S_ISREG(st.st_mode) else None
 
 
 class Pace:
@@ -256,8 +268,7 @@ class PackInstaller(Installer):
         return self.models / C.MODELS[model]["pack"]["name"]
 
     def installed(self, model: str) -> bool:
-        p, pack = self.pack_path(model), C.MODELS[model]["pack"]
-        return p.is_file() and p.stat().st_size == pack["size"]
+        return size_of(self.pack_path(model)) == C.MODELS[model]["pack"]["size"]
 
     def work(self, model: str) -> Path:
         """A model's own folder under .install/ (its sources, its build): fixed, whatever folder the part being downloaded
@@ -283,12 +294,12 @@ class PackInstaller(Installer):
         download = sum(e["size"] for _, e, _ in files)
         have = 0                               # what is here already: whole files, and the part a stop kept
         for _, e, dest in files:
-            if dest.is_file() and dest.stat().st_size == e["size"]:
+            if size_of(dest) == e["size"]:
                 have += e["size"]
             else:
-                part = (self.models / ".install" if dest.parent == self.models else dest.parent) / (file_name(e) + ".part")
-                if part.is_file() and part.stat().st_size <= e["size"]:
-                    have += part.stat().st_size
+                n = size_of((self.models / ".install" if dest.parent == self.models else dest.parent) / (file_name(e) + ".part"))
+                if n is not None and n <= e["size"]:
+                    have += n
         need = download - have + (spec["pack"]["size"] if build else 0)
         free = shutil.disk_usage(self._existing(self.models)).free
         target = self.pack_path(model)
@@ -577,14 +588,16 @@ class PackInstaller(Installer):
         for model in C.MODELS:
             d = base / model
             if d.is_dir():
-                n = sum(p.stat().st_size for p in d.rglob("*") if p.is_file())
+                try:
+                    n = sum(size_of(p) or 0 for p in d.rglob("*"))
+                except OSError:                            # removed meanwhile (Remove, from another request)
+                    continue
                 out.append({"model": model, "label": C.MODELS[model]["label"], "bytes": n})
-        parts = [p for p in base.glob("*.part") if p.is_file()] if base.is_dir() else []
         for model, spec in C.MODELS.items():
             src = spec.get("source")
-            p = base / (src["path"] + ".part") if src else None
-            if p is not None and p in parts:
-                out.append({"model": model, "label": spec["label"], "bytes": p.stat().st_size})
+            n = size_of(base / (src["path"] + ".part")) if src else None
+            if n is not None:
+                out.append({"model": model, "label": spec["label"], "bytes": n})
         return out
 
     def clear(self, model: str) -> list[dict]:
