@@ -609,6 +609,7 @@ __global__ void __launch_bounds__(SR_WC * 8) gdn_serial_kernel(float* __restrict
                                                                const float* __restrict__ gate, const float* __restrict__ beta,
                                                                float eps, float* __restrict__ y, int64_t T) {
     constexpr int SR_VPK = HV / HK;   // value heads per key head (3 for 48 value heads, 2 for 32)
+    constexpr int C = conv_channels<HV>();   // the conv's channels (upstream's C, now a function of HV)
     constexpr int TB = SR_TB, NT = SR_WC * 8, VP = SR_WC / 4;
     __shared__ __align__(16) float sq[TB][S];
     __shared__ __align__(16) float sk[TB][S];

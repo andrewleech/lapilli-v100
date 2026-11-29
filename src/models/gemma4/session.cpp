@@ -98,6 +98,17 @@ struct Shared {
         blog = f(R * g.n_vocab);
         io = (int32_t*) a(2 * R * 4);
         mlp_workspace(g, F, m.mlp_nvfp4(), ws.partial_floats, ws.tickets_n);
+        if (m.q8_blocks()) {   // (Lapilli, V100) the Q8_0 products' activations and rows (wgemm::Format::Q8Blocks): a window's
+            // widest input and two of its widest outputs, with room for the drafter's (its pre-projection reads 2 E values;
+            // a product past these sizes is refused by wgemm, never written past them)
+            const int64_t kmax = 4 * std::max({E, qmax, F}), rmax = 2 * std::max({E, qmax, F});
+            ws.v70_x_floats = (size_t) R * (size_t) kmax;
+            ws.v70_x = f((int64_t) ws.v70_x_floats);
+            ws.v70_q_bytes = (size_t) R * (size_t) (kmax / 32) * 36;
+            ws.v70_q = a(ws.v70_q_bytes);
+            ws.v70_y_floats = 2 * (size_t) R * (size_t) rmax;
+            ws.v70_y = f((int64_t) ws.v70_y_floats);
+        }
         if (ws.tickets_n) {
             ws.partial = f((int64_t) ws.partial_floats);
             ws.tickets = (int32_t*) a(ws.tickets_n * 4);
@@ -307,7 +318,11 @@ public:
         hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
         stale_ = true;   // until the rows are in (an error or an exception leaves it set)
         std::string err;
-        if (r.n_tokens > kRows) {   // the prompt path, chunk by chunk
+        // (Lapilli, V100) a model with experts reads its prompt by decode windows on a V100 for now: the prompt path's
+        // expert products are Blackwell's FP4 / MXFP8 ones (their MMQ form, over the tier's table of blobs, is still to
+        // write); the dense models' projections there already run on MMQ (PromptPath::v70_product)
+        const bool windows_only = m_.q8_blocks() && m_.geo().moe();
+        if (r.n_tokens > kRows && !windows_only) {   // the prompt path, chunk by chunk
             if (!sh_->prompt.begin(stream_, err)) return {model::Status::Error, "gemma4: " + err};
             struct End {
                 PromptPath& p;
@@ -366,6 +381,8 @@ public:
         if (stale_ && pos > 0) return stale();
         if (n_rows < 1 || n_rows > kChunk) return {model::Status::Error, "gemma4: a picture of more rows than a prompt chunk"};
         if (pos + n_rows > m_.context()) return {model::Status::Refused, "gemma4: the prompt runs past the context"};
+        if (m_.q8_blocks() && m_.geo().moe())   // (Lapilli, V100) a picture is one prompt chunk: its experts' MMQ form first
+            return {model::Status::NotImplemented, "gemma4: pictures on this card wait for the prompt path's expert products"};
         hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
         stale_ = true;   // until the rows are in
         std::string berr;
@@ -744,7 +761,7 @@ private:
             const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd;
             {
                 wg::Call c;
-                c.fmt = wg::Format::F8;
+                c.fmt = w.q.fmt;   // (Lapilli) Q8 planes on a V100 (Gemma4Model::to_q8)
                 c.K = E;
                 c.m[0] = {w.q.w, w.q.rows, w.q.scale, x.q, qd};
                 c.m[1] = {w.k.w, w.k.rows, w.k.scale, x.k, kd};
@@ -818,7 +835,7 @@ private:
         {
             const Mat& hm = m_.head();
             wg::Call c;
-            c.fmt = wg::Format::F8;
+            c.fmt = hm.fmt;   // (Lapilli) Q8 planes on a V100 (Gemma4Model::to_q8)
             c.K = hm.K;
             c.m[0] = {hm.w, hm.rows, nullptr, logits, (int64_t) g_.n_vocab};
             c.m[0].row_scales = hm.scale;
@@ -831,7 +848,7 @@ private:
     void dproduct(const Mat& m, const float* x, int64_t ld_x, float* y, bool row_scales = false) {
         wg::pack(x, ld_x, m.K, 1, ds_.act, stream_);
         wg::Call c;
-        c.fmt = wg::Format::F8;
+        c.fmt = m.fmt;   // (Lapilli) Q8 planes on a V100 (Gemma4Model::to_q8)
         c.K = m.K;
         c.m[0] = {m.w, m.rows, row_scales ? nullptr : m.scale, y, m.rows};
         if (row_scales) c.m[0].row_scales = m.scale;
@@ -857,7 +874,7 @@ private:
                 const int64_t qd = (int64_t) w.sh.n_head * w.sh.hd;
                 wg::norm_pack(ds_.hs, w.attn_norm, g_.rms_eps, DE, 1, ds_.act, nullptr, stream_);
                 wg::Call c;
-                c.fmt = wg::Format::F8;
+                c.fmt = w.q.fmt;   // (Lapilli) Q8 planes on a V100 (Gemma4Model::to_q8)
                 c.K = DE;
                 c.m[0] = {w.q.w, w.q.rows, w.q.scale, ds_.q, qd};
                 c.n = 1;
@@ -876,7 +893,7 @@ private:
                 add_norm(ds_.hs, ds_.tmp, w.post_attn, g_.rms_eps, 1, DE, stream_);
                 wg::norm_pack(ds_.hs, w.ffn_norm, g_.rms_eps, DE, 1, ds_.act, nullptr, stream_);
                 wg::Call gu;
-                gu.fmt = wg::Format::F8;
+                gu.fmt = w.gate.fmt;   // (Lapilli) Q8 planes on a V100 (Gemma4Model::to_q8)
                 gu.K = DE;
                 gu.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, ds_.gt, dw.n_ff_pad};
                 gu.m[1] = {w.up.w, w.up.rows, w.up.scale, ds_.up, dw.n_ff_pad};

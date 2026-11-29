@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "basalt/log.hpp"
+#include "basalt/kernels/iq_kernels.hpp"   // (Lapilli, V100) quantize_q8_1_rows, iq_mmvq: Format::Q8Blocks
 
 namespace basalt::kernels::wgemm {
 namespace {
@@ -238,6 +239,44 @@ __global__ void q8_planes_kernel(const uint8_t* __restrict__ src, int64_t rows, 
     sc[1] = blk[1];
 }
 
+
+// ---------------------------------------------------------------- (Lapilli, V100) Format::Q8Blocks
+// A card without bf16 multiplies (the V100) runs a window's products on iq_mmvq: the window's bf16 rows widened, rounded to
+// q8_1 rows, each matrix's Q8_0 blocks against them (dp4a, every column its own sums), then the call's epilogue here.
+__global__ void v70_widen_kernel(const uint16_t* __restrict__ act, float* __restrict__ x, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = __uint_as_float((uint32_t) act[i] << 16);
+}
+__device__ __forceinline__ float v70_scale_of(const float* scale, const float* row_scales, int64_t r) {
+    return row_scales ? row_scales[r] : scale ? *scale : 1.0f;
+}
+__device__ __forceinline__ uint16_t v70_bf16(float v) {
+    return __bfloat16_as_ushort(__float2bfloat16_rn(v));
+}
+// y [T][rows] as iq_mmvq leaves it (ld rows) into the matrix's output: Store (in place when it is the output), Add, AddBf16
+__global__ void v70_epilogue_kernel(const float* __restrict__ yt, int64_t rows, const float* scale, const float* row_scales,
+                                    float* y, uint16_t* y16, int64_t ld, int epi) {
+    const int64_t r = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = (int) blockIdx.y;
+    if (r >= rows) return;
+    const float v = v70_scale_of(scale, row_scales, r) * yt[(size_t) t * rows + r];
+    const size_t o = (size_t) t * (size_t) ld + (size_t) r;
+    if (epi == (int) Epilogue::Store) y[o] = v;
+    else if (epi == (int) Epilogue::Add) y[o] += v;
+    else y16[o] = v70_bf16(__uint_as_float((uint32_t) y16[o] << 16) + v);   // AddBf16: the add in fp32, rounded once
+}
+// SwiGLU of the two matrices' rows (gate g, up u, the same rows): h = silu(s_g g) * (s_u u), as the window gemm writes it
+__global__ void v70_swiglu_kernel(const float* __restrict__ g, const float* __restrict__ u, int64_t rows, const float* sg,
+                                  const float* rsg, const float* su, const float* rsu, float* y, int64_t ld, uint16_t* act_out) {
+    const int64_t r = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = (int) blockIdx.y;
+    if (r >= rows) return;
+    const size_t i = (size_t) t * (size_t) rows + (size_t) r;
+    const float gv = v70_scale_of(sg, rsg, r) * g[i], uv = v70_scale_of(su, rsu, r) * u[i];
+    const float hv = gv / (1.0f + expf(-gv)) * uv;
+    if (y) y[(size_t) t * (size_t) ld + (size_t) r] = hv;
+    if (act_out) act_out[i] = v70_bf16(hv);
+}
 }  // namespace
 
 void q8_planes(const void* blocks, int64_t rows, int64_t K, void* planes, void* stream) {
@@ -276,8 +315,52 @@ void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tic
     tickets = p.ks > 1 ? (size_t) p.tiles : 0;
 }
 
+// (Lapilli, V100) gemm() of a Format::Q8Blocks call (see the kernels above): one quantization of the window, one iq_mmvq a
+// matrix; a plain Store into an output of the matrix's own width needs no copy, the scale then applied in place
+static void gemm_q8_blocks(const Call& c, const void* act, int T, const Workspace& ws, void* stream) {
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (c.n < 1 || c.n > kMaxMatrices || (c.epi == Epilogue::SwiGLU && (c.n != 2 || c.m[1].rows != c.m[0].rows)))
+        refuse("matrices", c);
+    if (c.K % 32 != 0) refuse("Q8_0 blocks need K a multiple of 32", c);
+    if (c.act_out && c.epi != Epilogue::SwiGLU) refuse("bf16 rows out of a product other than SwiGLU", c);
+    const size_t xn = (size_t) T * (size_t) c.K, qb = (size_t) T * (size_t) (c.K / 32) * 36;
+    if (!ws.v70_x || !ws.v70_q || xn > ws.v70_x_floats || qb > ws.v70_q_bytes) refuse("no V100 scratch for the activations", c);
+    v70_widen_kernel<<<(unsigned) ((xn + 255) / 256), 256, 0, s>>>((const uint16_t*) act, ws.v70_x, (int64_t) xn);
+    basalt::kernels::quantize_q8_1_rows(ws.v70_x, T, c.K, ws.v70_q, stream);
+    constexpr int kTy = 8;   // ggml's Q8_0
+    if (c.epi == Epilogue::SwiGLU) {
+        const int64_t rows = c.m[0].rows;
+        if ((size_t) 2 * T * rows > ws.v70_y_floats || !ws.v70_y) refuse("no V100 scratch for the SwiGLU rows", c);
+        float* g = ws.v70_y;
+        float* u = ws.v70_y + (size_t) T * rows;
+        basalt::kernels::iq_mmvq(kTy, c.m[0].w, ws.v70_q, g, (int) c.K, (int) rows, T, stream);
+        basalt::kernels::iq_mmvq(kTy, c.m[1].w, ws.v70_q, u, (int) c.K, (int) rows, T, stream);
+        const dim3 grid((unsigned) ((rows + 255) / 256), (unsigned) T);
+        v70_swiglu_kernel<<<grid, 256, 0, s>>>(g, u, rows, c.m[0].scale, c.m[0].row_scales, c.m[1].scale, c.m[1].row_scales,
+                                              c.m[0].y, c.m[0].ld_y, (uint16_t*) c.act_out);
+        return;
+    }
+    for (int i = 0; i < c.n; ++i) {
+        const Matrix& m = c.m[i];
+        if (m.scales) refuse("a separate scale plane on Q8_0 blocks", c);
+        const int64_t rows = m.rows;
+        const bool direct = c.epi == Epilogue::Store && m.y && m.ld_y == rows;
+        float* yt = direct ? m.y : ws.v70_y;
+        if (!direct && (!ws.v70_y || (size_t) T * rows > ws.v70_y_floats)) refuse("no V100 scratch for the product's rows", c);
+        if (c.epi == Epilogue::AddBf16 ? !m.y16 : !m.y) refuse("no output", c);
+        basalt::kernels::iq_mmvq(kTy, m.w, ws.v70_q, yt, (int) c.K, (int) rows, T, stream);
+        if (direct && !m.scale && !m.row_scales) continue;
+        const dim3 grid((unsigned) ((rows + 255) / 256), (unsigned) T);
+        v70_epilogue_kernel<<<grid, 256, 0, s>>>(yt, rows, m.scale, m.row_scales, m.y, m.y16, m.ld_y, (int) c.epi);
+    }
+}
+
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream) {
     if (T <= 0) return;
+    if (c.fmt == Format::Q8Blocks) {   // (Lapilli, V100)
+        gemm_q8_blocks(c, act, T, ws, stream);
+        return;
+    }
     const int groups = (T + kRows - 1) / kRows;
     if (groups > 1 && c.fmt == Format::F8) refuse("an FP8 product of more rows than a window holds", c);
     const Plan p = plan_for(c, groups);

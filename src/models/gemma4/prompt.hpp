@@ -9,6 +9,8 @@
 // of the token embeddings and are read as one chunk whose window layers attend both ways among its rows.
 #pragma once
 
+#include "basalt/prefill/moe_mmq.hpp"   // (Lapilli, V100) mmq::Context
+#include <memory>
 #include "basalt/models/gemma4/kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -66,6 +68,13 @@ private:
     float *q_ = nullptr, *k_ = nullptr, *v_ = nullptr, *qp_ = nullptr, *att_ = nullptr;
     float *g_ = nullptr, *u_ = nullptr;                                       // [C][n_ff_pad]
     void* act_ = nullptr;                                                     // FP8 activations
+    // (Lapilli, V100) the F8 matrices as Q8_0 blocks (Gemma4Model::q8_blocks): their products on MMQ, the activations as q8_1
+    // rows, one expert of the chunk's rows (bounds {0, rows}, staged with the positions; ids the identity)
+    std::unique_ptr<basalt::prefill::mmq::Context> mmq_;
+    void* v70_xq_ = nullptr;
+    int32_t *v70_bounds_ = nullptr, *v70_ids_ = nullptr;
+    void v70_quantize(const float* x, int64_t K, int rows, cudaStream_t st);
+    void v70_product(const Mat& w, int64_t K, int rows, float* y, cudaStream_t st);
     void* a4m_ = nullptr;                                                     // an NVFP4 MLP's FP4 activations
     float* gsm_ = nullptr;                                                    // and their token scales [C]
     float *rlog_ = nullptr, *rw_ = nullptr;

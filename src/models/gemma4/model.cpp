@@ -10,8 +10,10 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/prefill/moe_mmq.hpp"   // (Lapilli, V100) read_past_bytes
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 
@@ -37,6 +39,16 @@ constexpr int kTypeNvfp4Planes = 45;
 // modules and the driver
 constexpr uint64_t kSessionFixed = 96 * kMiB;
 constexpr uint64_t kCardSpare = 1024 * kMiB;
+// (Lapilli, V100) whether the card has the FP8 / FP4 tensor cores upstream's products use (Blackwell); a V100 has not:
+// its F8 matrices become Q8 planes (Gemma4Model::to_q8)
+bool fp8_cores() {
+    int dev = 0, major = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;   // unknown: upstream's formats as they are
+    }
+    return major >= 10;
+}
 
 uint64_t layer_cache_bytes(const Geometry& g, int l, int64_t context, KvType kv) {
     const LayerShape s = g.shape(l);
@@ -207,7 +219,17 @@ bool Gemma4Model::mat(const std::string& name, int64_t rows, int64_t K, core::Lo
                                     : " is missing");
         return false;
     }
-    void* p = device_buf(t->bytes);
+    // (Lapilli, V100) without FP8 tensor cores the F8 codes land at the start of their Q8 region (to_q8 at attach)
+    const bool q8 = !nvfp4 && !fp8_cores();
+    if (q8 && K % 32 != 0) {
+        err = name + ".weight has " + std::to_string((long long) K) + " columns, not a multiple of 32 (Q8 on this card)";
+        return false;
+    }
+    // the Q8_0 blocks and, zeroed, the bytes MMQ may read past a matrix it reads in place (the prompt's products)
+    const uint64_t region = q8 ? (((uint64_t) rows * (uint64_t) (K / 32) * 34 +
+                                   (uint64_t) basalt::prefill::mmq::read_past_bytes(8, K)) + 255) & ~(uint64_t) 255
+                               : t->bytes;
+    void* p = device_buf(region);
     if (!p) {
         err = "out of device memory loading " + name;
         return false;
@@ -222,8 +244,13 @@ bool Gemma4Model::mat(const std::string& name, int64_t rows, int64_t K, core::Lo
     m.w = static_cast<uint8_t*>(p);
     m.rows = rows;
     m.K = K;
-    m.fmt = nvfp4 ? basalt::kernels::wgemm::Format::Nvfp4 : basalt::kernels::wgemm::Format::F8;
-    weight_bytes_ += t->bytes;
+    m.fmt = nvfp4 ? basalt::kernels::wgemm::Format::Nvfp4
+                  : q8 ? basalt::kernels::wgemm::Format::Q8Blocks : basalt::kernels::wgemm::Format::F8;
+    if (q8) {
+        q8_steps_.push_back({name, p, rows, K, region});
+        q8_ = true;
+    }
+    weight_bytes_ += region;
     m.scale = small(name + ".scale", per_row ? (uint64_t) rows : 1, reads, file, err);
     return m.scale != nullptr;
 }
@@ -442,13 +469,45 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
                       (double) tier_->ram_bytes() / (double) kGiB);
     basalt::log::info("basalt gemma4", "weights: projections and head %.2f GiB (%s)%s, embedding %.2f GiB in RAM; context "
                       "%lld x %llu sessions, %s KV",
-                      (double) weight_bytes_ / (double) kGiB, mlp_nvfp4_ ? "FP8, the MLP NVFP4" : "FP8", ex,
+                      (double) weight_bytes_ / (double) kGiB,
+                      fp8_cores() ? (mlp_nvfp4_ ? "FP8, the MLP NVFP4" : "FP8")
+                                  : (mlp_nvfp4_ ? "Q8_0 from FP8, the MLP NVFP4" : "Q8_0 from FP8"), ex,
                       (double) V * E * 2 / (double) kGiB,
                       (long long) ctx_, (unsigned long long) n_sess, kv_ == KvType::F8 ? "fp8" : "fp16");
     return {};
 }
 
+// (Lapilli, V100) the F8 matrices mat() placed in their Q8 regions, once their codes have landed: out of the region, then
+// rounded to Q8_0 blocks into it (nvfp4p::e4m3_to_q8, no scale: the Mat keeps its own, which the products apply)
+bool Gemma4Model::to_q8(std::string& err) {
+    if (q8_steps_.empty()) return true;
+    const core::OnDevice od(device_);
+    uint64_t bytes = 0;
+    for (const Q8Step& s : q8_steps_) {
+        const size_t n8 = (size_t) s.rows * (size_t) s.K, nq = (size_t) s.rows * (size_t) (s.K / 32) * 34;
+        void* codes = nullptr;
+        bool ok = cudaMalloc(&codes, n8) == cudaSuccess;
+        ok = ok && cudaMemcpy(codes, s.w, n8, cudaMemcpyDeviceToDevice) == cudaSuccess;
+        if (ok) {
+            basalt::kernels::nvfp4p::e4m3_to_q8(codes, nullptr, nullptr, s.rows, s.K, s.w, nullptr);
+            ok = cudaMemset((uint8_t*) s.w + nq, 0, s.region - nq) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
+        }
+        if (codes) cudaFree(codes);
+        if (!ok) {
+            (void) cudaGetLastError();
+            err = "turning " + s.name + " into Q8_0 failed (out of device memory?)";
+            return false;
+        }
+        bytes += nq;
+    }
+    basalt::log::info("basalt", "gemma4: %zu F8 matrices in Q8_0 for this card (no FP8 tensor cores): %.2f GiB",
+                      q8_steps_.size(), (double) bytes / (double) kGiB);
+    q8_steps_.clear();
+    return true;
+}
+
 model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+    if (std::string err; !to_q8(err)) return {model::Status::Error, "gemma4: " + err};
     if (tier_) {
         std::string err;
         if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))

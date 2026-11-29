@@ -47,6 +47,9 @@ void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, 
         kmax = std::max(kmax, (size_t) s.n_kv * s.hd);
     }
     io_ = c.take<int32_t>(2 * C);
+    // (Lapilli, V100) MMQ's q8_1 rows of the widest product input, its bounds and identity rows (carved on every card: small)
+    v70_xq_ = c.take<uint8_t>(basalt::prefill::mmq::q8_bytes((int64_t) C, (int64_t) std::max({E, qmax, (size_t) F})));
+    v70_bounds_ = c.take<int32_t>(2), v70_ids_ = c.take<int32_t>(C);
     x_ = c.take<float>(C * E), tmp_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E), xn_ = c.take<float>(C * E);
     q_ = c.take<float>(C * qmax), qp_ = c.take<float>(C * qmax), k_ = c.take<float>(C * kmax), v_ = c.take<float>(C * kmax);
     g_ = c.take<float>(C * (size_t) F), u_ = c.take<float>(C * (size_t) F);
@@ -94,7 +97,7 @@ PromptPath::~PromptPath() {
 
 bool PromptPath::init(const Gemma4Model& m, std::string& err) {
     m_ = &m;
-    if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
+    if (cudaMallocHost((void**) &io_h_, (2 * (size_t) kChunk + 2) * 4) != cudaSuccess ||   // (Lapilli) + the V100 bounds
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
         cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess ||
         cudaEventCreateWithFlags(&copied_[0], cudaEventDisableTiming) != cudaSuccess ||
@@ -128,7 +131,44 @@ bool PromptPath::unpark(std::string& err) {
     c = Carve{static_cast<uint8_t*>(base_)};
     layout(c, m.geo(), m.n_ff_pad(), m.mlp_nvfp4(), m.context(), m.kv_type(), m.mxfp8_experts());
     if (h16_) cudaMemset(h16_, 0, (size_t) kChunk * m.geo().n_used * ((m.geo().n_ff_exp + 127) / 128 * 128) * 2);   // the pad columns stay zero
+    if (m.q8_blocks()) {   // (Lapilli, V100) MMQ for the Q8_0 products, its identity rows written again on every unpark
+        if (!mmq_) mmq_ = std::make_unique<basalt::prefill::mmq::Context>();
+        std::vector<int32_t> iota((size_t) kChunk);
+        for (int i = 0; i < kChunk; ++i) iota[(size_t) i] = i;
+        if (cudaMemcpy(v70_ids_, iota.data(), iota.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaGetLastError();
+            err = "the prompt path\x27s V100 rows could not be written";
+            return false;
+        }
+    }
     return true;
+}
+
+// (Lapilli, V100) a chunk's rows (K values each, fp32) as MMQ's q8_1 rows for Q8_0 weights, read by v70_product
+void PromptPath::v70_quantize(const float* x, int64_t K, int rows, cudaStream_t st) {
+    basalt::prefill::mmq::quantize(x, nullptr, v70_xq_, 8, K, K, rows, st);
+}
+// (Lapilli, V100) y [rows][w.rows] = scale W x on MMQ: the Q8_0 blocks Gemma4Model::to_q8 made of an F8 matrix, the rows
+// v70_quantize left, the matrix's tensor scale after (F8's per-matrix scale; no prompt product has a scale per row)
+void PromptPath::v70_product(const Mat& w, int64_t K, int rows, float* y, cudaStream_t st) {
+    namespace mmq = basalt::prefill::mmq;
+    mmq::Product p;
+    p.w = w.w;
+    p.type = 8;
+    p.w_rows = w.rows;
+    p.w_cols = K;
+    p.expert_bytes = mmq::matrix_bytes(8, w.rows, K);
+    p.n = 1;
+    p.xq = v70_xq_;
+    p.bounds = v70_bounds_;
+    p.ids = v70_ids_;
+    p.total_rows = rows;
+    p.max_rows = rows;
+    p.opt_rows = rows;
+    p.dst = y;
+    p.ld_dst = w.rows;
+    mmq_->run(p, st);
+    if (w.scale) bk::scale_values(y, w.scale, (int64_t) rows * w.rows, st);
 }
 
 bool PromptPath::begin(cudaStream_t st, std::string& err) {
@@ -218,6 +258,11 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
     }
     if (tokens) cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    if (mmq_) {   // (Lapilli, V100) the MMQ products' one expert: rows [0, rows), staged as the positions are
+        io_h_[2 * kChunk] = 0;
+        io_h_[2 * kChunk + 1] = rows;
+        cudaMemcpyAsync(v70_bounds_, io_h_ + 2 * kChunk, 2 * 4, cudaMemcpyHostToDevice, st);
+    }
     cudaEventRecord(staged_, st);
 }
 
@@ -248,10 +293,18 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         const LayerShape& s = w.sh;
         const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd;
         // attention
-        fp8::rms_norm_quantize(x_, w.attn_norm, eps, rows, E, act_, nullptr, st);
-        const fp8::Segment qkv[3] = {{w.q.w, w.q.rows, w.q.scale, q_, qd}, {w.k.w, w.k.rows, w.k.scale, k_, kd},
-                                     {w.v.w, w.v.rows, w.v.scale, v_, kd}};
-        fp8::gemm_segmented(qkv, s.one ? 2 : 3, E, act_, rows, fp8::Epilogue::Store, st);
+        if (mmq_) {   // (Lapilli, V100) the Q8_0 projections on MMQ
+            bk::rms_norm_rows(x_, w.attn_norm, rows, E, eps, xn_, st);
+            v70_quantize(xn_, E, rows, st);
+            v70_product(w.q, E, rows, q_, st);
+            v70_product(w.k, E, rows, k_, st);
+            if (!s.one) v70_product(w.v, E, rows, v_, st);
+        } else {
+            fp8::rms_norm_quantize(x_, w.attn_norm, eps, rows, E, act_, nullptr, st);
+            const fp8::Segment qkv[3] = {{w.q.w, w.q.rows, w.q.scale, q_, qd}, {w.k.w, w.k.rows, w.k.scale, k_, kd},
+                                         {w.v.w, w.v.rows, w.v.scale, v_, kd}};
+            fp8::gemm_segmented(qkv, s.one ? 2 : 3, E, act_, rows, fp8::Epilogue::Store, st);
+        }
         Prep p;
         p.q = q_, p.k = k_, p.v = v_, p.ldq = qd, p.ldk = kd, p.ldv = kd, p.pos = pos;
         p.q_norm = w.q_norm, p.k_norm = w.k_norm, p.rope = w.rope, p.eps = eps, p.sh = s, p.kv_type = m.kv_type();
@@ -270,8 +323,13 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         }
         a.out = q_;   // the projections are spent
         attn_prompt(a, rows, st);
-        fp8::quantize(q_, rows, qd, qd, act_, st);
-        fp8::gemm(w.o.w, E, qd, w.o.scale, act_, rows, tmp_, E, fp8::Epilogue::Store, st);
+        if (mmq_) {   // (Lapilli, V100)
+            v70_quantize(q_, qd, rows, st);
+            v70_product(w.o, qd, rows, tmp_, st);
+        } else {
+            fp8::quantize(q_, rows, qd, qd, act_, st);
+            fp8::gemm(w.o.w, E, qd, w.o.scale, act_, rows, tmp_, E, fp8::Epilogue::Store, st);
+        }
         add_norm(x_, tmp_, w.post_attn, eps, rows, E, st);
         // the MLP
         if (m.mlp_nvfp4()) {
@@ -281,6 +339,14 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
             gelu_mul(g_, u_, rows, g.n_ff, F, F, g_, st);
             fp4d::quantize(g_, rows, F, F, a4m_, gsm_, st);
             fp4d::product(w.down.w, w.down.scale, E, F, a4m_, gsm_, rows, mlp_, E, false, st);
+        } else if (mmq_) {   // (Lapilli, V100) the MLP's Q8_0 products on MMQ, GELU between them as for FP8
+            bk::rms_norm_rows(x_, w.ffn_norm, rows, E, eps, xn_, st);
+            v70_quantize(xn_, E, rows, st);
+            v70_product(w.gate, E, rows, g_, st);
+            v70_product(w.up, E, rows, u_, st);
+            gelu_mul(g_, u_, rows, g.n_ff, F, F, g_, st);
+            v70_quantize(g_, F, rows, st);
+            v70_product(w.down, F, rows, mlp_, st);
         } else {
             fp8::rms_norm_quantize(x_, w.ffn_norm, eps, rows, E, act_, nullptr, st);
             const fp8::Segment gu[2] = {{w.gate.w, w.gate.rows, w.gate.scale, g_, F}, {w.up.w, w.up.rows, w.up.scale, u_, F}};

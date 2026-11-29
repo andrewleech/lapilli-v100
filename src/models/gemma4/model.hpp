@@ -93,6 +93,7 @@ public:
     const float* ones() const { return ones_; }               ///< [n_embd] of 1: the router input's unweighted norm
     int64_t n_ff_pad() const { return n_ff_pad_; }            ///< the MLP's inner width as the products read it
     bool mlp_nvfp4() const { return mlp_nvfp4_; }             ///< the MLP's projections are NVFP4 planes (else FP8)
+    bool q8_blocks() const { return q8_; }                    ///< (Lapilli, V100) the F8 matrices became Q8_0 blocks
     KvType kv_type() const { return kv_; }
     int device() const { return device_; }
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
@@ -134,6 +135,18 @@ private:
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err,
              bool per_row = false, bool nvfp4 = false);
     void* device_buf(uint64_t bytes);
+    // (Lapilli, V100) A card without FP8 tensor cores: an F8 matrix lands at the start of a region of its Q8_0 size (mat())
+    // and becomes Q8_0 blocks at attach (to_q8), the codes rounded per 32 values (d = amax / 127); its Mat then says
+    // Q8Blocks and keeps its tensor or row scale, which the products apply as for F8. A step names the device memory only.
+    struct Q8Step {
+        std::string name;
+        void* w = nullptr;
+        int64_t rows = 0, K = 0;
+        uint64_t region = 0;   ///< the Q8_0 bytes and MMQ's read-past room, zeroed at attach
+    };
+    std::vector<Q8Step> q8_steps_;
+    bool q8_ = false;   ///< (Lapilli, V100) the F8 matrices are Q8_0 blocks: the products' workspace needs its v70 buffers
+    bool to_q8(std::string& err);
 
     Pack pack_;
     model::ModelDesc desc_;
