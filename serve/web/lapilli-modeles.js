@@ -17,6 +17,8 @@ const Catalogue = (() => {
 
   const enCours = () => !!(etat && etat.install_job && EN_COURS.includes(etat.install_job.state));
   const ligne = (id) => (etat && etat.models || []).find((m) => m.id === id) || null;
+  // a server's sentence as one: its capital, its full stop (as the Images tab's phrase)
+  const phrase = (t) => { const x = String(t || "").trim(); return x ? x[0].toUpperCase() + x.slice(1) + (/[.!?…]$/.test(x) ? "" : ".") : ""; };
   const gbT = (o) => tr(`${go(o)} GB`, `${go(o)}\u00a0Go`);
   const pct = (a, b) => (b ? Math.max(0, Math.min(100, (100 * a) / b)) : 0);
   function duree(s) {
