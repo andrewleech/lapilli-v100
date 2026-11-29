@@ -397,7 +397,13 @@ bool select_gpus(const std::string& text, const std::string& mode_text, const st
     if (!parse_gpu_spec(text, spec, err) || !parse_gpu_mode(mode_text, mode, err)) return false;
     bool known = false;
     const std::vector<GpuCard> visible = visible_gpus(known);
-    const GpuChoice c = choose_gpus(spec, mode, share_text, visible, known);
+    // (Lapilli, as v0.7) two or more cards without gpu-mode: the mode is the engine's to choose, by the model (peer for one
+    // whose peer cards hold its experts, else its refusal asking for a mode); the cards are checked here as a peer set, and
+    // the engine gets no gpu-mode
+    const size_t named = spec.kind == GpuSpec::Kind::List ? spec.list.size()
+                         : spec.kind == GpuSpec::Kind::All ? visible.size() : 1;
+    const bool engine_picks = mode == GpuMode::One && named >= 2;
+    const GpuChoice c = choose_gpus(spec, engine_picks ? GpuMode::Peer : mode, share_text, visible, known);
     if (!c.error.empty()) { err = c.error; return false; }
     for (const std::string& s : c.notes) basalt::log::info(label, "%s", s.c_str());
     if (!c.warning.empty()) basalt::log::warn(label, "%s", c.warning.c_str());

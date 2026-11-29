@@ -111,7 +111,8 @@ std::string gpu_plan_json(const std::vector<GpuCard>& visible, const GpuChoice& 
 
 /// For a launcher (basalt-bench, basalt-probe): resolves the three settings ("" = unset), prints its lines under `label`,
 /// narrows the environment the engine inherits, and returns the engine's `gpu` value in `engine_value` and the chosen cards
-/// in `used`. False with `err` set when the settings cannot run. The model's own limits are the engine's to check.
+/// in `used`. False with `err` set when the settings cannot run. The model's own limits are the engine's to check, and so
+/// (Lapilli) is the mode of two or more cards without gpu-mode (default_gpu_mode: by the model).
 bool select_gpus(const std::string& text, const std::string& mode_text, const std::string& share_text, const char* label,
                  std::string& engine_value, std::vector<GpuCard>& used, std::string& err);
 
