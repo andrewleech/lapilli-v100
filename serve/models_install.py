@@ -305,10 +305,12 @@ class PackInstaller(Installer):
             build = spec.get("build")
             if build:
                 self._build(model, spec, build)
-            self._set(state="done", stage="done", finished=time.time(), file=None, speed=None, left_s=0)
+            # the model into the router's list before the job says done: the page's next reading finds it there, with its name
+            self._set(state="adding", stage="ready", file=None, speed=None, left_s=0, check=None, build=None)
             print(f"[models] installed: {self.job['label']}", flush=True)
             if done:
                 done(model)
+            self._set(state="done", stage="done", finished=time.time())
         except Cancelled:
             self._set(state="cancelled", finished=time.time(), speed=None, left_s=None)
             print(f"[models] download stopped: {self.job['label']}", flush=True)

@@ -7,7 +7,7 @@
 "use strict";
 
 const Catalogue = (() => {
-  const EN_COURS = ["starting", "checking", "downloading", "retrying", "building", "verifying"];
+  const EN_COURS = ["starting", "checking", "downloading", "retrying", "building", "verifying", "adding"];
   const delai = (ms) => (typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(ms) : undefined);
   let etat = null;                 // GET api/models
   let choisi = null;               // the model whose plan the card shows (its Download clicked), until it starts or is cancelled
@@ -45,6 +45,9 @@ const Catalogue = (() => {
       const job = etat && etat.install_job;
       vu = job ? job.state : null;
       if (job && avant && EN_COURS.includes(avant) && !EN_COURS.includes(job.state)) fin(job);
+    // (a server before the "adding" step said done, then added the model: its row comes a moment later) the end is read again
+    const fini = job && ligne(job.model);
+    if (job && job.state === "done" && fini && fini.state !== "served" && !fini.unavailable && (job.now || 0) - (job.finished || 0) < 30) setTimeout(lire, 1000);
     } catch (e) { /* the card keeps what it showed; the next reading tries again */ }
     enVol = false;
     dessiner();
@@ -235,7 +238,7 @@ const Catalogue = (() => {
       return {pct: pct(j.check.done, j.check.total), fait: j.check.done, tout: j.check.total, mot: j.state === "verifying" ? tr("Checking", "Vérification") : tr("Checking", "Contrôle")};
     }
     if (j.stage === "build" && j.build) return {pct: pct(j.build.done, j.build.total), fait: j.build.done, tout: j.build.total, mot: tr("Building", "Construction")};
-    if (j.state === "done") return {pct: 100, fait: j.total, tout: j.total, mot: tr("Ready", "Prêt")};
+    if (j.state === "done" || j.state === "adding") return {pct: 100, fait: j.total, tout: j.total, mot: j.state === "adding" ? tr("Adding", "Ajout") : tr("Ready", "Prêt")};
     return {pct: pct(j.done, j.total), fait: j.done, tout: j.total, mot: tr("Downloading", "Téléchargement")};
   }
   function etapes(stages, courant, echec) {
@@ -292,7 +295,7 @@ const Catalogue = (() => {
   function suivi(j, r) {
     const fini = !EN_COURS.includes(j.state);
     const titres = {download: tr(`Downloading ${j.label}`, `Téléchargement de ${j.label}`), build: tr(`Building ${j.label}`, `Construction de ${j.label}`),
-                    check: tr(`Checking ${j.label}`, `Vérification de ${j.label}`)};
+                    check: tr(`Checking ${j.label}`, `Vérification de ${j.label}`), ready: tr(`Adding ${j.label}`, `Ajout de ${j.label}`)};
     $("tl-titre").textContent = j.state === "done" ? tr(`${j.label} is ready`, `${j.label} est prêt`) : j.state === "failed" ? tr(`${j.label} was not downloaded`, `${j.label} n'a pas été téléchargé`)
       : j.state === "cancelled" ? tr(`Download of ${j.label} stopped`, `Téléchargement de ${j.label} arrêté`) : titres[j.stage] || titres.download;
     $("tl-sous-titre").textContent = r ? trServeur(r.description) : "";
@@ -302,7 +305,11 @@ const Catalogue = (() => {
     $("tl-progres").hidden = fini && j.state !== "done";
     $("tl-plein").style.width = `${p.pct.toFixed(2)}%`;
     if (fini) $("tl-barre").removeAttribute("data-anime"); else $("tl-barre").dataset.anime = "";
-    if (j.stage === "build" && j.build && !fini) {
+    if (j.state === "adding") {
+      $("tl-chiffres").textContent = tr("Joining the server's list of models…", "Ajout à la liste des modèles du serveur…");
+      $("tl-reste").textContent = "";
+      $("tl-fichier").textContent = "";
+    } else if (j.stage === "build" && j.build && !fini) {
       $("tl-chiffres").textContent = tr(`${go(p.fait)} of ${go(p.tout)} GB built`, `${go(p.fait)} sur ${go(p.tout)}\u00a0Go construits`);
       const ecoule = Math.max(0, (j.now || Date.now() / 1000) - j.build.started);
       $("tl-reste").innerHTML = morceaux([tr(`${duree(ecoule)} so far`, `${duree(ecoule)} écoulées`), tr(`about ${duree(60 * j.build.minutes)} in all`, `${duree(60 * j.build.minutes)} environ en tout`)]);
@@ -345,6 +352,8 @@ const Catalogue = (() => {
     $("tl-go").title = "";
     $("tl-go").textContent = j.state === "cancelled" ? tr("Resume", "Reprendre") : tr("Try again", "Réessayer");
     $("tl-stop").hidden = fini;
+    $("tl-stop").textContent = j.stage === "build" ? tr("Stop the build", "Arrêter la construction")
+      : j.stage === "check" ? tr("Stop the check", "Arrêter la vérification") : tr("Stop the download", "Arrêter le téléchargement");
     const nom = r && r.name;
     $("tl-utiliser").hidden = !(j.state === "done" && nom);
     if (nom) $("tl-utiliser").textContent = tr(`Use ${nom}`, `Utiliser ${nom}`);

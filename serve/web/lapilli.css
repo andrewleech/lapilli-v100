@@ -90,6 +90,11 @@ a:hover { text-decoration: underline; }
 .morceau { white-space: nowrap; }
 .morceau + .morceau::before { content: "·"; margin: 0 7px; opacity: .7; }
 .morceau--long { white-space: normal; overflow-wrap: anywhere; min-width: 0; }   /* (v0.8) a folder's path: it may go to the line anywhere */
+/* (v0.8) a line of pieces that never starts a line with its dot: each piece carries its dot before it, and the line is drawn
+   14 px to the left with those 14 px masked, so the dot of the first piece of every line falls in the mask */
+.morceaux--propres { display: flex; flex-wrap: wrap; margin-left: -14px; clip-path: inset(0 0 0 14px); min-width: 0; }
+.morceaux--propres > .morceau::before, .morceaux--propres > .morceau + .morceau::before { content: "·"; display: inline-block; width: 14px; margin: 0;
+                                                                                          text-align: center; opacity: .7; }
 .petit { font-size: 13px; }
 .sans-js { padding: 24px; }
 button { font-family: inherit; }

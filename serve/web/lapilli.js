@@ -484,7 +484,7 @@ function ligneModele(l, enService) {
   const nom = document.createElement("span");
   nom.className = "modele__nom"; nom.textContent = l.row.id;
   const infos = document.createElement("span");
-  infos.className = "modele__infos doux petit";
+  infos.className = "modele__infos morceaux--propres doux petit";
   const n = (l.row.meta || {}).n_ctx;
   infos.innerHTML = morceaux([l.e.texte, n ? tr(`${nf(n)} tokens`, `${nf(n)}\u00a0jetons`) : null, modalites(l.row)]);
   texte.append(nom, infos);
@@ -506,7 +506,8 @@ function ligneModele(l, enService) {
     const q = document.createElement("span");
     q.className = "petit";
     const id = l.row.id;
-    const charge = enService && enService !== id;
+    // (v0.8) "unloads" only when the model in service holds the cards (a lazy server's model is in service, unloaded)
+    const charge = enService && enService !== id && l.serviceCharge;
     q.textContent = l.conf === "unload"
       ? tr(`Unload ${id}? Its memory on the GPUs is freed; the next message loads it again.`, `Décharger ${id}\u00a0? Sa mémoire sur les cartes est libérée\u00a0; le prochain message le recharge.`)
       : charge ? tr(`Switch to ${id}? The server unloads ${enService}, then loads ${id}; requests wait meanwhile.`, `Passer à ${id}\u00a0? Le serveur décharge ${enService}, puis charge ${id}\u00a0; les demandes attendent pendant ce temps.`)
@@ -550,6 +551,9 @@ function dessinerModeles(m) {
     }
     return {row, e, actuel, b, conf: confirmation && confirmation.modele === row.id ? confirmation.quoi : ""};
   });
+  const enPlace = lignes.find((l) => l.actuel);
+  const serviceCharge = !enPlace || ["loaded", "asleep", "loading"].includes(enPlace.e.cle);
+  for (const l of lignes) l.serviceCharge = serviceCharge;
   const boite = $("modeles-liste");
   const cle = LANGUE + JSON.stringify([enService, lignes.map((l) => [l.row.id, l.e.cle, l.e.texte, l.e.erreur || "", l.actuel, l.conf,
     l.b && [l.b.quoi, l.b.interdit, l.b.titre], (l.row.meta || {}).n_ctx, modalites(l.row)])]);

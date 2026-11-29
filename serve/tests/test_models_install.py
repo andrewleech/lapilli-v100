@@ -303,8 +303,12 @@ class InstallTest(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.folder_obj = M.ModelsFolder(str(self.folder), self.root, python=sys.executable)
-        self.added = []
-        self.folder_obj.on_installed = self.added.append
+        self.added, self.states_when_added = [], []
+
+        def added(model):                 # the router's add: the job says "adding" then, "done" only once it returns
+            self.states_when_added.append((self.folder_obj.installer.view() or {}).get("state"))
+            self.added.append(model)
+        self.folder_obj.on_installed = added
 
     def wait(self, timeout: float = 30.0) -> dict:
         t = time.time() + timeout
@@ -323,6 +327,7 @@ class InstallTest(unittest.TestCase):
         p = self.folder / "Ready.basalt"
         self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(), self.catalog["ready"]["pack"]["sha256"])
         self.assertEqual(self.added, ["ready"])
+        self.assertEqual(self.states_when_added, ["adding"])
         self.assertFalse((self.folder / ".install").exists())
         self.assertEqual(self.folder_obj.present(), ["ready"])
         row = next(r for r in self.folder_obj.state()["models"] if r["id"] == "ready")
