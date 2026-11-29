@@ -323,6 +323,7 @@ if(BUILD_TESTING)
   target_include_directories(inkling2_experts_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(inkling2_experts_parity PRIVATE inkling2_kernels kernels ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME inkling2_experts_parity COMMAND inkling2_experts_parity)
+  set_tests_properties(inkling2_experts_parity PROPERTIES SKIP_RETURN_CODE 77)   # (Lapilli) skipped below cc 10.0
   add_executable(inkling2_kv_int8_parity src/models/inkling2/kernels/kv_int8_parity.cu)
   target_include_directories(inkling2_kv_int8_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
   target_link_libraries(inkling2_kv_int8_parity PRIVATE inkling2_kernels ${_gpu_runtime_target})

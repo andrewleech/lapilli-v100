@@ -499,6 +499,16 @@ int main(int argc, char** argv) {
         std::printf("no CUDA device: skipped\n");
         return 77;
     }
+    {   // (Lapilli) these are the tensor-core experts (block-scaled FP4 / MXFP8 products, compute capability 10.0 and up): a V100
+        // runs every format through native_expert_grouped instead (session.cpp, tc_experts_card), checked by
+        // native_expert_parity_nvfp4; here they stopped the process (0xc0000409)
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess) (void) cudaGetLastError();
+        if (major < 10) {
+            std::printf("inkling2_experts_parity: skipped below compute capability 10.0 (%d.x here): the tensor-core experts\n", major);
+            return 77;
+        }
+    }
     const bool do_bench = argc > 1 && std::string(argv[1]) == "--bench";
     if (do_bench) {
         bench(40, false);
