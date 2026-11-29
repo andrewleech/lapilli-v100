@@ -294,21 +294,25 @@ class Telemetry:
         return self._stopped.is_set()
 
     def _disk(self):
-        """Disk read and write MB/s since the last call; (None, None) without psutil or on the first call."""
+        """Disk read MB/s since the last call; None without psutil or on the first call.  (Lapilli) The write rate of the same
+        interval goes to self._disk_write (None likewise): the Monitor shows both, and this keeps upstream's form of _disk."""
+        self._disk_write = None
         if not self.ps:
-            return None, None
+            return None
         try:
             c = self.ps.disk_io_counters()
         except (OSError, RuntimeError):
-            return None, None
+            return None
         if c is None:                                   # no disk the OS counts
-            return None, None
+            return None
         t = time.monotonic()
-        prev, self._disk_prev = self._disk_prev, (t, c.read_bytes, c.write_bytes)
+        w = getattr(c, "write_bytes", None)
+        prev, self._disk_prev = self._disk_prev, (t, c.read_bytes, w)
         if prev is None or t <= prev[0]:
-            return None, None
-        return (max(0.0, (c.read_bytes - prev[1]) / (t - prev[0]) / 2**20),
-                max(0.0, (c.write_bytes - prev[2]) / (t - prev[0]) / 2**20))
+            return None
+        if w is not None and prev[2] is not None:
+            self._disk_write = max(0.0, (w - prev[2]) / (t - prev[0]) / 2**20)
+        return max(0.0, (c.read_bytes - prev[1]) / (t - prev[0]) / 2**20)
 
     def sample(self):
         s = {"gpus": []}
@@ -332,7 +336,8 @@ class Telemetry:
         else:
             s["cpu"] = self.fallback.cpu()
             s["ram_used"], s["ram_total"] = self.fallback.ram()
-        s["disk_read_mb"], s["disk_write_mb"] = self._disk()
+        s["disk_read_mb"] = self._disk()
+        s["disk_write_mb"] = getattr(self, "_disk_write", None)   # (Lapilli) set by _disk
         if self.extra:
             try:
                 s.update(self.extra())
