@@ -28,6 +28,10 @@ const Catalogue = (() => {
     const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60);
     return tr(`${h} h ${String(m).padStart(2, "0")} min`, `${h}\u00a0h ${String(m).padStart(2, "0")}\u00a0min`);
   }
+  // a speed the server measured and the time left at it: the download's over its last second, a build's or a check's
+  // over its last minute (a hard disk keeps its pace for an hour); nothing until it is measured
+  const allure = (x) => morceaux([x && x.speed ? tr(`${nf(x.speed / 1e6)} MB/s`, `${nf(x.speed / 1e6)}\u00a0Mo/s`) : "",
+    x && x.speed && x.left_s != null ? tr(`about ${duree(x.left_s)} left`, `il reste ${duree(x.left_s)} environ`) : ""]);
   const besoins = (n) => (n.gpus === 2
     ? tr("2 × V100 32 GB", "2 × V100 32\u00a0Go") : tr("1 × V100 32 GB", "1 × V100 32\u00a0Go"));
   const motEtape = {download: () => tr("Download", "Télécharger"), build: () => tr("Build", "Construire"),
@@ -167,7 +171,7 @@ const Catalogue = (() => {
     };
     puces.append(puce(besoins(r.needs), "carte"));
     if (r.needs.ram_gib) puces.append(puce(tr("96 GB of RAM", "96\u00a0Go de RAM"), "memoire"));
-    if (r.build) puces.append(puce(r.install && r.install.minutes ? tr(`Built here · about ${duree(60 * r.install.minutes)}`, `Construit ici · ${duree(60 * r.install.minutes)} environ`) : tr("Built here", "Construit ici"), "outil"));
+    if (r.build) puces.append(puce(tr("Built here", "Construit ici"), "outil"));
     d.append(haut, desc, puces);
     const note = (texte, alerte) => {
       const p = document.createElement("p");
@@ -277,8 +281,8 @@ const Catalogue = (() => {
     notes([
       p.uses && p.uses.length ? ["info", tr(`First the ${p.uses[0].label} pack (${go(p.uses[0].size)} GB): this model is built from it, and it joins the list too.`,
                                             `D'abord le paquet ${p.uses[0].label} (${go(p.uses[0].size)}\u00a0Go)\u00a0: ce modèle est construit à partir de lui, et il rejoint la liste lui aussi.`)] : null,
-      p.build ? ["info", tr(`Its pack is built here from its published files (about ${duree(60 * p.minutes)}), then compared, byte for byte, with the pack measured.`,
-                            `Son paquet est construit ici à partir de ses fichiers publiés (${duree(60 * p.minutes)} environ), puis comparé, octet par octet, au paquet mesuré.`)] : null,
+      p.build ? ["info", tr("Its pack is built here from its published files, then compared, byte for byte, with the pack measured.",
+                            "Son paquet est construit ici à partir de ses fichiers publiés, puis comparé, octet par octet, au paquet mesuré.")] : null,
       r.fits ? ["alerte", trServeur(r.fits)] : null,
       p.blocked ? ["danger", trServeur(p.blocked)] : null,
     ]);
@@ -315,20 +319,17 @@ const Catalogue = (() => {
       $("tl-fichier").textContent = "";
     } else if (j.stage === "build" && j.build && !fini) {
       $("tl-chiffres").textContent = tr(`${go(p.fait)} of ${go(p.tout)} GB built`, `${go(p.fait)} sur ${go(p.tout)}\u00a0Go construits`);
-      const ecoule = Math.max(0, (j.now || Date.now() / 1000) - j.build.started);
-      $("tl-reste").innerHTML = morceaux([tr(`${duree(ecoule)} so far`, `${duree(ecoule)} écoulées`), tr(`about ${duree(60 * j.build.minutes)} in all`, `${duree(60 * j.build.minutes)} environ en tout`)]);
+      $("tl-reste").innerHTML = allure(j.build);
       $("tl-fichier").innerHTML = morceaux([tr(`Step ${j.build.index} of ${j.build.count}`, `Étape ${j.build.index} sur ${j.build.count}`),
         j.build.what === "drafter" ? tr("adding its drafter", "ajout de son brouillon") : tr("writing the pack", "écriture du paquet")]);
     } else if (j.check && !fini) {
       $("tl-chiffres").textContent = tr(`${go(p.fait)} of ${go(p.tout)} GB checked`, `${go(p.fait)} sur ${go(p.tout)}\u00a0Go vérifiés`);
-      $("tl-reste").textContent = "";
+      $("tl-reste").innerHTML = allure(j.check);
       $("tl-fichier").textContent = j.state === "verifying" ? tr("Its SHA-256, against the pack measured", "Son SHA-256, contre celui du paquet mesuré")
         : tr("What an earlier download left, before it goes on", "Ce qu'a laissé un téléchargement précédent, avant de continuer");
     } else {
       $("tl-chiffres").textContent = tr(`${go(p.fait)} of ${go(p.tout)} GB`, `${go(p.fait)} sur ${go(p.tout)}\u00a0Go`);
-      const vite = j.state === "downloading" && j.speed;
-      $("tl-reste").innerHTML = fini ? "" : morceaux([vite ? tr(`${nf(j.speed / 1e6)} MB/s`, `${nf(j.speed / 1e6)}\u00a0Mo/s`) : "",
-        vite && j.left_s != null ? tr(`about ${duree(j.left_s)} left`, `il reste ${duree(j.left_s)} environ`) : ""]);
+      $("tl-reste").innerHTML = fini ? "" : allure(j.state === "downloading" ? j : null);
       const quoi = {starting: tr("Starting", "Démarrage"), retrying: tr("The connection was cut: trying again", "La connexion a été coupée\u00a0: nouvel essai")}[j.state];
       $("tl-fichier").innerHTML = fini ? "" : morceaux([j.step ? tr(`File ${nf(j.step)} of ${nf(j.steps)}`, `Fichier ${nf(j.step)} sur ${nf(j.steps)}`) : "", quoi || j.file || ""]);
     }

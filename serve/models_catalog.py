@@ -293,7 +293,6 @@ MODELS = {
             "steps": [
                 {
                     "what": "pack",
-                    "minutes": 2,
                     "args": [
                         "--checkpoint",
                         "{src:nvfp4}",
@@ -418,7 +417,6 @@ MODELS = {
             "steps": [
                 {
                     "what": "pack",
-                    "minutes": 25,
                     "args": [
                         "--gguf",
                         "{src:gguf/tinfield-1-Q4_K_XL-00001-of-00006.gguf}",
@@ -534,7 +532,6 @@ MODELS = {
             "steps": [
                 {
                     "what": "pack",
-                    "minutes": 11,
                     "args": [
                         "--gguf",
                         "{src:gguf/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00001-of-00006.gguf}",
@@ -546,7 +543,6 @@ MODELS = {
                 },
                 {
                     "what": "drafter",
-                    "minutes": 1,
                     "args": [
                         "--dspark",
                         "{src:drafter/dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf}",
@@ -615,5 +611,5 @@ LICENSES = {
 CONVERTER = {
     "sha256": "54c29231dbfde6830dfadb5234571ba0458d7b0df231fe6084ed0222ff7b937c",
     "files": 29,
-    "proven": "29/11/2026: DaisyRose and Tinfield built by About > Models, byte for byte; the DeepSeek Coder's SHA-256 computed from its measured pack, its build to come"
+    "proven": "29/11/2026: DaisyRose, Tinfield and the DeepSeek Coder built by About > Models, byte for byte"
 }

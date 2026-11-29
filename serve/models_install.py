@@ -14,11 +14,14 @@ a time, in its own thread; the page follows it through GET /api/models.
   under RAM_FLOOR the build is stopped. The pack built must be the one the catalog names (size and SHA-256: the pack this
   converter makes), else it is removed; then the sources go (all at the end: the peak is the end of the first step either way, and a resume finds them).
 * The disk must hold the peak (what is still to download, the pack being made) and a margin before anything starts.
+* Each step says its speed and the time it still needs, measured as it goes (the download's over its last second, as the
+  Images tab's; a build's and a check's over their last minute, Pace): a hard disk builds several times slower than an SSD.
 * Cancel stops the install; a pack half made goes; what was downloaded (the part being downloaded too) stays for a resume
   ("kept"), and the page offers to remove it.
 * The licenses come with the request (accept: true), as for the images."""
 from __future__ import annotations
 
+import collections
 import os
 import shutil
 import subprocess
@@ -34,6 +37,8 @@ MARGIN = 8 << 30               # room kept free on the disk beyond the peak
 RAM_FLOOR = 4 << 30            # a build is stopped when the machine's available RAM drops under this
 CAP = 6 << 30                  # Windows: each converter process's working set, at most (what the measured builds ran with)
 BEAT = 0.25                    # the build's watch: the processes capped, the RAM, the cancel, the pack's size
+PACE = 60.0                    # a build's or a check's speed: over its last minute (Pace)
+PACE_FIRST = 5.0               # ... said once it has been measured that long
 WINDOWS = os.name == "nt"
 PROCESS_SET_QUOTA, PROCESS_QUERY_INFORMATION = 0x0100, 0x0400
 
@@ -47,6 +52,29 @@ def hf_url(e: dict) -> str:
 def file_name(e: dict) -> str:
     """The name a source is kept under (the DeepSeek's Engram table is its sixth part)."""
     return e.get("name") or e["path"].rsplit("/", 1)[-1]
+
+
+class Pace:
+    """The speed of a long disk job (a pack being built, files being hashed) over its last minute, and the time still left
+    at that speed. Measured, never guessed: the catalog once gave a build its minutes, measured on an NVMe SSD; on a
+    hard disk the DeepSeek Coder's build took 77 min where it said 12, and its check 29."""
+
+    def __init__(self, done: int = 0, now: float | None = None):
+        self.seen = collections.deque([(time.time() if now is None else now, done)])
+
+    def note(self, done: int, total: int, now: float | None = None) -> tuple[float | None, float | None]:
+        """(bytes per second, seconds left); (None, None) while nothing is measured yet: its first seconds, a pause."""
+        now = time.time() if now is None else now
+        seen = self.seen
+        if now - seen[-1][0] >= BEAT:
+            seen.append((now, done))
+        while len(seen) > 2 and now - seen[1][0] >= PACE:   # the oldest kept: the last one a minute old or more
+            seen.popleft()
+        t0, n0 = seen[0]
+        if now - t0 < PACE_FIRST or now <= t0 or done <= n0:
+            return None, None
+        speed = (done - n0) / (now - t0)
+        return speed, max(0.0, (total - done) / speed)
 
 
 _machine: dict | None = None
@@ -272,8 +300,7 @@ class PackInstaller(Installer):
         return {"files": len(files), "steps": steps, "download": download, "kept": have, "disk": need, "margin": MARGIN, "free": free,
                 "licenses": [{"name": C.LICENSES[k][0], "url": C.LICENSES[k][1]} for k in spec["licenses"]],
                 "uses": [{"model": u, "label": C.MODELS[u]["label"], "size": C.MODELS[u]["pack"]["size"]} for u in uses],
-                "build": bool(build), "minutes": sum(s["minutes"] for s in build["steps"]) if build else 0,
-                "blocked": why, "_files": files}
+                "build": bool(build), "blocked": why, "_files": files}
 
     # ----------------------------------------------------------------------------------------------- the install
     def start(self, model: str, label: str, plan: dict, accept: bool, done=None) -> dict:
@@ -291,9 +318,12 @@ class PackInstaller(Installer):
             raise InstallError(f"{label} is already in the model folder.")
         self.cancel_flag.clear()
         stages = ["download", "build", "check"] if plan["build"] else ["download"]
+        # _kept: the bytes an earlier install left, all hashed before the download goes on (one bar and one time left over
+        # them all, _checked so far: a resume of the DeepSeek Coder read 191.7 GB, 27 min on a hard disk, in 8 files)
         self.job = {"model": model, "label": label, "state": "starting", "stage": "download", "stages": stages,
                     "file": None, "step": 0, "steps": plan["files"], "done": 0, "total": plan["download"], "speed": None,
-                    "left_s": None, "build": None, "check": None, "error": None, "started": time.time(), "finished": None}
+                    "left_s": None, "build": None, "check": None, "error": None, "started": time.time(), "finished": None,
+                    "_kept": plan["kept"], "_checked": 0, "_pace": None}
         self.thread = threading.Thread(target=self._run, args=(plan, done), name="models-install", daemon=True)
         self.thread.start()
         return self.view()
@@ -320,7 +350,9 @@ class PackInstaller(Installer):
         with self.lock:
             if not self.job:
                 return None
-            return {**{k: v for k, v in self.job.items() if not k.startswith("_")}, "now": time.time()}
+            # its parts copied under the lock: a build's size, speed and time left read together
+            return {**{k: dict(v) if isinstance(v, dict) else v for k, v in self.job.items() if not k.startswith("_")},
+                    "now": time.time()}
 
     def _run(self, plan: dict, done) -> None:
         model = self.job["model"]
@@ -388,13 +420,16 @@ class PackInstaller(Installer):
         self._drop(pack)                                   # a pack half made by an earlier try
         if undo.exists():
             shutil.rmtree(undo)
+        total = spec["pack"]["size"]
+        pace = Pace()                                      # one for all the steps: the same file grows, step after step
         for i, s in enumerate(build["steps"], 1):
             args = [self._arg(a, model, work, pack, undo) for a in s["args"]]
+            done = pack.stat().st_size if pack.exists() else 0
+            speed, left = pace.note(done, total)
             self._set(state="building", stage="build", file=None, speed=None, left_s=None,
-                      build={"what": s["what"], "index": i, "count": len(build["steps"]), "minutes": s["minutes"],
-                             "done": pack.stat().st_size if pack.exists() else 0, "total": spec["pack"]["size"],
-                             "started": time.time()})
-            self._convert_step(args, log, pack, spec["pack"]["size"])
+                      build={"what": s["what"], "index": i, "count": len(build["steps"]), "done": done, "total": total,
+                             "speed": speed, "left_s": left, "started": time.time()})
+            self._convert_step(args, log, pack, total, pace)
         self._set(state="verifying", stage="check", build=None)
         if not pack.is_file() or pack.stat().st_size != spec["pack"]["size"] or self._hash(pack, state="verifying") != spec["pack"]["sha256"]:
             self._drop(pack)
@@ -413,7 +448,7 @@ class PackInstaller(Installer):
             return str(work / a[5:-1])
         return a
 
-    def _convert_step(self, args: list[str], log: Path, pack: Path, total: int) -> None:
+    def _convert_step(self, args: list[str], log: Path, pack: Path, total: int, pace: Pace) -> None:
         cmd = [self.python, "-B", str(self.converter()), *args]
         env = dict(os.environ, PYTHONUNBUFFERED="1")
         with open(log, "ab") as f:
@@ -436,7 +471,7 @@ class PackInstaller(Installer):
                 except (OSError, AttributeError):
                     pass
         try:
-            code = self._watch(pack, total)
+            code = self._watch(pack, total, pace)
         finally:
             if self.job_object is not None:
                 self.job_object.close()
@@ -449,8 +484,9 @@ class PackInstaller(Installer):
             self._drop(pack)
             raise InstallError(f"The converter stopped (exit code {code}): {self._last_line(log)}")
 
-    def _watch(self, pack: Path, total: int) -> int:
-        """Until the converter ends: its processes capped, the RAM watched, the pack's size as the progress."""
+    def _watch(self, pack: Path, total: int, pace: Pace) -> int:
+        """Until the converter ends: its processes capped, the RAM watched, the pack's size as the progress, its speed and
+        the time left measured on it."""
         try:
             import psutil
         except ImportError:
@@ -475,10 +511,11 @@ class PackInstaller(Installer):
                     n = f.stat().st_size
                 except OSError:
                     continue
+                speed, left = pace.note(n, total)
                 with self.lock:
                     b = self.job.get("build")
                     if b:
-                        b["done"] = n
+                        b["done"], b["speed"], b["left_s"] = n, speed, left
                 break
             time.sleep(BEAT)
 
@@ -491,20 +528,39 @@ class PackInstaller(Installer):
             return f"see {log}"
 
     def _hash(self, path: Path, keep: bool = False, state: str = "checking"):
-        """The Images installer's hash, with its progress (a 190 GB pack takes minutes)."""
+        """The Images installer's hash, with its progress, its speed and the time left (a 190 GB pack takes half an hour
+        on a hard disk). "checking", what an earlier install left: one bar over all of it (_kept), file after file;
+        "verifying", the pack just built: that file."""
         import hashlib
         from serve.images_install import CHUNK
-        self._set(state=state, check={"done": 0, "total": path.stat().st_size})
+        size = path.stat().st_size
+        with self.lock:
+            j = self.job
+            if state == "checking":
+                base = j["_checked"]
+                total = max(j["_kept"], base + size)
+                if j["_pace"] is None:
+                    j["_pace"] = Pace(base)
+                pace = j["_pace"]
+            else:
+                base, total, pace = 0, size, Pace()
+        speed, left = pace.note(base, total)
+        self._set(state=state, check={"done": base, "total": total, "speed": speed, "left_s": left})
         h = hashlib.sha256()
         n = 0
         with open(path, "rb") as f:
             while b := f.read(CHUNK):
                 h.update(b)
                 n += len(b)
+                speed, left = pace.note(base + n, total)
                 with self.lock:
-                    self.job["check"]["done"] = n
+                    c = self.job["check"]
+                    c["done"], c["speed"], c["left_s"] = base + n, speed, left
                 if self.cancel_flag.is_set():
                     raise Cancelled()
+        if state == "checking":
+            with self.lock:
+                self.job["_checked"] = base + n
         self._set(check=None)
         return h if keep else h.hexdigest()
 

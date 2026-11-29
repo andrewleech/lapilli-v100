@@ -289,6 +289,51 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(a.skipped, ["--conversation-cache-disk-mib"])
 
 
+class PaceTest(unittest.TestCase):
+    """A build's or a check's speed and the time left: over its last minute, measured, never guessed."""
+
+    @staticmethod
+    def feed(pace, rates, total, t=0.0, done=0):
+        """rates: [(seconds, bytes per second)], a reading each second; the last (speed, left), the time, the bytes."""
+        out = (None, None)
+        for secs, rate in rates:
+            for _ in range(secs):
+                t, done = t + 1.0, done + rate
+                out = pace.note(done, total, now=t)
+        return out, t, done
+
+    def test_nothing_before_it_is_measured(self):
+        self.assertEqual(M.Pace(0, now=0.0).note(10_000_000, 10**9, now=M.PACE_FIRST - 1), (None, None))   # its first seconds
+        self.assertEqual(M.Pace(0, now=0.0).note(0, 10**9, now=30.0), (None, None))                        # nothing written
+        with mock.patch.object(M, "PACE_FIRST", 0.0):
+            self.assertEqual(M.Pace(0, now=10.0).note(5, 10, now=10.0), (None, None))                      # no time between
+
+    def test_a_steady_speed(self):
+        (speed, left), t, done = self.feed(M.Pace(0, now=0.0), [(30, 10_000_000)], 10**9)
+        self.assertEqual((t, done), (30.0, 300_000_000))
+        self.assertAlmostEqual(speed, 10_000_000)
+        self.assertAlmostEqual(left, 70.0)
+
+    def test_the_last_minute_counts(self):
+        """The DeepSeek Coder's build on a hard disk went at 30 MB/s, then 50: the time left follows the speed of now."""
+        (speed, left), t, done = self.feed(M.Pace(0, now=0.0), [(120, 10_000_000), (70, 50_000_000)], 6 * 10**9)
+        self.assertEqual(done, 4_700_000_000)
+        self.assertAlmostEqual(speed, 50_000_000)
+        self.assertAlmostEqual(left, 26.0)
+
+    def test_a_pause_of_a_minute_says_nothing(self):
+        (speed, _), t, done = self.feed(M.Pace(0, now=0.0), [(30, 10_000_000), (61, 0)], 10**9)
+        self.assertIsNone(speed)
+        (speed, _), _, _ = self.feed(M.Pace(0, now=0.0), [(30, 10_000_000), (59, 0)], 10**9)
+        self.assertAlmostEqual(speed, 10_000_000 / 60)                 # a pause shorter than the minute: its last second of writing
+
+    def test_one_reading_a_beat(self):
+        pace = M.Pace(0, now=0.0)
+        for i in range(1, 1001):                                     # a hash reads its chunks faster than that
+            pace.note(i * 1000, 10**9, now=i * 0.001)
+        self.assertLessEqual(len(pace.seen), 1 + int(1.0 / M.BEAT))
+
+
 class InstallTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -335,8 +380,8 @@ class InstallTest(unittest.TestCase):
                                                          "sha256": hashlib.sha256(pack).hexdigest()},
             "build": {"sources": [{**serve("r/ck", n, b), "dir": "checkpoint"} for n, b in ck.items()]
                                  + [{**serve("z/dr", n, b), "dir": "drafter"} for n, b in dr.items()],
-                      "steps": [{"what": "pack", "minutes": 1, "args": ["--checkpoint", "{src:checkpoint}", "--drafter",
-                                                                        "{src:drafter}", "--out", "{pack}", "--name", "Built NVFP4"]}]},
+                      "steps": [{"what": "pack", "args": ["--checkpoint", "{src:checkpoint}", "--drafter", "{src:drafter}",
+                                                          "--out", "{pack}", "--name", "Built NVFP4"]}]},
             "needs": {"gpus": 1, "ram_gib": 0}, "settings": {"gpu": "0"}, "licenses": ["apache-2.0"]}
         # built in two steps from GGUF parts (one renamed) and a pack of another model it uses
         two = converter_pack([("p-00001.gguf", gg["p-00001.gguf"]), ("Base.basalt", base)], "Two", drafter=dspark)
@@ -346,10 +391,10 @@ class InstallTest(unittest.TestCase):
                                   {**serve("i/gg", "p-00002.gguf", gg["p-00002.gguf"]), "dir": "gguf"},
                                   {**serve("u/ds", "dspark.gguf", dspark), "dir": "drafter"}],
                       "uses": ["base"],
-                      "steps": [{"what": "pack", "minutes": 1, "args": ["--gguf", "{src:gguf/p-00001.gguf}", "--sections-from",
-                                                                        "{pack:base}", "--out", "{pack}", "--name", "Two"]},
-                                {"what": "drafter", "minutes": 1, "args": ["--dspark", "{src:drafter/dspark.gguf}", "--into",
-                                                                           "{pack}", "--undo-dir", "{undo}"]}]},
+                      "steps": [{"what": "pack", "args": ["--gguf", "{src:gguf/p-00001.gguf}", "--sections-from", "{pack:base}",
+                                                          "--out", "{pack}", "--name", "Two"]},
+                                {"what": "drafter", "args": ["--dspark", "{src:drafter/dspark.gguf}", "--into", "{pack}",
+                                                             "--undo-dir", "{undo}"]}]},
             "needs": {"gpus": 2, "ram_gib": 90}, "settings": {"gpu": "0,1"}, "licenses": ["mit"]}
         self.patches = [mock.patch.object(C, "MODELS", self.catalog), mock.patch.object(C, "HF", self.base + "/{repo}/{rev}/{path}"),
                         mock.patch("serve.images_install.CHUNK", 16384)]
@@ -468,6 +513,7 @@ class InstallTest(unittest.TestCase):
         self.folder_obj.install("built", True)
         j = self.wait()
         self.assertEqual((j["state"], j["error"]), ("done", None), j)
+        self.assertEqual(self.folder_obj.installer.job["_checked"], plan["kept"])   # the check of what was kept: one bar, to its end
         fetched = [k for k, _ in Files.seen]
         self.assertNotIn(f"r/ck/{'1' * 40}/config.json", fetched)   # a finished source is not downloaded again
 
@@ -519,6 +565,60 @@ class InstallTest(unittest.TestCase):
         self.assertEqual((j["state"], j["error"]), ("done", None), j)
         total = self.catalog["built"]["pack"]["size"]
         self.assertTrue(any(0 < n < total for n in seen), seen[-5:])   # a size between nothing and the whole pack
+
+    def test_the_build_says_its_speed_and_time_left(self):
+        """Under the bar during a build: its speed and the time left, measured on the pack as it grows. The catalog's fixed
+        minutes said "about 11 min in all" while the DeepSeek Coder's build took 77 on a hard disk."""
+        self.slow_build()
+        self.assertNotIn("minutes", self.folder_obj.installer.plan("built"))
+        with mock.patch.object(M, "PACE_FIRST", 0.2):
+            self.folder_obj.install("built", True)
+            seen, t = [], time.time() + 20
+            while time.time() < t and self.folder_obj.installer.running():
+                j = self.folder_obj.installer.view() or {}
+                if j.get("state") == "building" and j.get("build"):
+                    seen.append(j["build"])
+                time.sleep(0.05)
+            j = self.wait()
+        self.assertEqual((j["state"], j["error"]), ("done", None), j)
+        self.assertTrue(seen and all("minutes" not in b for b in seen), seen[-3:])
+        measured = [b for b in seen if b["speed"]]
+        self.assertTrue(measured, seen[-3:])                         # the stand-in writes half its pack, then waits 1.5 s
+        total = self.catalog["built"]["pack"]["size"]
+        for b in measured:                                           # one reading: its size, its speed, its time left
+            self.assertAlmostEqual(b["left_s"], (total - b["done"]) / b["speed"], places=6)
+
+    def test_what_an_earlier_install_left_is_checked_as_one(self):
+        """A resume hashes what an earlier install left, file after file: one bar over all of it, one speed and one time
+        left (the DeepSeek Coder's kept sources: 191.7 GB in 8 files, 27 min on a hard disk); the pack just built, alone."""
+        inst = self.folder_obj.installer
+        a, b = self.tmp / "a.bin", self.tmp / "b.bin"
+        a.write_bytes(blob(300_000, 11))
+        b.write_bytes(blob(200_000, 12))
+        inst.job = {"state": "downloading", "check": None, "_kept": 500_000, "_checked": 0, "_pace": None}
+        calls, ends = [], []
+
+        def note(pace, done, total, now=None):                       # what Pace measures, fixed: the plumbing alone
+            calls.append((done, total))
+            return 2e6, (total - done) / 2e6
+        real_set = inst._set
+
+        def spy(**kw):                                               # the check as it stands when it ends
+            if "check" in kw and kw["check"] is None:
+                ends.append({**inst.job["check"], "state": inst.job["state"]})
+            real_set(**kw)
+        with mock.patch.object(M.Pace, "note", note), mock.patch.object(inst, "_set", spy):
+            self.assertEqual(inst._hash(a), hashlib.sha256(a.read_bytes()).hexdigest())
+            inst._hash(b)
+            inst._hash(a, state="verifying")
+        self.assertEqual(ends, [
+            {"state": "checking", "done": 300_000, "total": 500_000, "speed": 2e6, "left_s": 0.1},
+            {"state": "checking", "done": 500_000, "total": 500_000, "speed": 2e6, "left_s": 0.0},
+            {"state": "verifying", "done": 300_000, "total": 300_000, "speed": 2e6, "left_s": 0.0}])
+        checking = [d for d, t in calls if t == 500_000]
+        self.assertEqual(checking, sorted(checking))                 # the second file goes on from the first
+        self.assertIn(300_000, checking)
+        self.assertEqual(inst.job["_checked"], 500_000)
 
     def test_stop_during_the_build_removes_the_partial_pack(self):
         self.slow_build()
