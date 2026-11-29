@@ -41,7 +41,6 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/cpu/cpu_quota.hpp"
 #include "basalt/program/image_loan.hpp"
-#include "basalt/program/multi_gpu_plan.hpp"
 #include "basalt/program/tokenizer.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
@@ -150,7 +149,7 @@ void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_
 class QfnRequest;
 class QfnRuntime;
 
-// A batch slot as a session of the shared batch driver (docs/design/batching.md): its windows run on the runtime's
+// A batch slot as a session of the shared batch driver (docs/architecture/batching.md): its windows run on the runtime's
 // verifier over the slot's own state (Verifier::run_slot_segs), a window's kept rows are committed at once (decode_kept),
 // and its drafts come from the drafter's store of the slot, by the drafter's own length rule.
 class QfnSlotSession final : public basalt::model::BatchSession {
@@ -209,6 +208,7 @@ class QfnRuntime final : public Runtime, private Context {
 public:
     explicit QfnRuntime(Context& context)
         : Runtime(context.o, context.model_file, context.err, context.n_vocab, context.grammar_vocab), Context(context) {}
+    ~QfnRuntime() override;
     int init_before_input() override;
     int init_after_input() override;
     void after_input_start() override;
@@ -303,6 +303,10 @@ private:
     int hist_dev{};
     basalt::core::Verifier ver{};
     basalt::core::VerifyHits vh{};
+    // --diag-fixed-experts: the windows' residency tables, no expert in VRAM (the host's, and one per card), so the CPU
+    // pool computes every row of a window whatever the cards hold
+    std::vector<int32_t> fixed_res{};
+    std::vector<std::pair<int, int32_t*>> fixed_res_d{};
     // Layer split: `ver` runs layers [0, K1) and hands its residual to the next stage's verifier, and so on; the
     // last runs the head.  The hand-offs are mapped pinned memory, portable: a stage on another GPU reads it.
     basalt::core::Verifier ver_same{};
@@ -310,6 +314,8 @@ private:
     SplitDrive split_drive_b{};
     basalt::core::Verifier ver_b{};   // pipelined windows: the second chain over the same sessions (stage 0)
     void* pair_snap{};
+    std::vector<float*> hand_hosts{};
+    float* hb_host{};
     int n_stages{};
     bool pipe_on{};
     basalt::core::PoolMultiFn win_pool_fn{};
@@ -373,6 +379,9 @@ private:
     cudaEvent_t p2p_ev{};
     bool xq_unsettled{};
     std::vector<std::pair<int32_t, int32_t>> xq_released{};
+    std::vector<std::pair<int32_t, int32_t>> xq_spare_released{};
+    std::vector<uint8_t> xq_copy_ok{};
+    bool xq_word_failed{};
     int S{};
     int S_mtp{};
     std::vector<int32_t> res_at_start{};
@@ -453,7 +462,7 @@ private:
     basalt::core::Verifier& stage_ver(int st);
     int pcie_num_of(double f);
     basalt::core::Verifier& stage_verb(int st);
-    bool capture_admit(uint64_t need, uint64_t floor) override;
+    bool fixed_experts(basalt::core::VerifyHits& h, int dev);
     bool park_current(size_t held, int64_t kept) override;
     bool gpu_sync_ok();
     bool checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool defer = false,

@@ -1,13 +1,17 @@
 // src/models/qwen35/adapter.cpp - the Qwen3.5-family dense hybrid (Qwen3.8-27B): registers the architecture, reads its
 // pack into the shared dense stack and hands out its sessions.
+#include "basalt/core/gpu_mem_info.hpp"
 #include "models/qwen35/adapter.hpp"
 
 #include "basalt/core/diag.hpp"
+#include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/prompt_stage.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/model/peer_hooks.hpp"
+#include "basalt/model/split_hooks.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/program/options.hpp"
 #include "basalt/log.hpp"
@@ -27,7 +31,7 @@ namespace basalt::models::qwen35 {
 namespace {
 
 // the pack's DFlash 2 block drafter's shape (qwen35.dflash.* metadata)
-bool block_meta(const GgufFile& gg, dense::BlockDrafter& d, int H, std::string& err) {
+bool block_meta(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers, std::string& err) {
     const auto u = [&](const char* k) { const MetaValue* v = gg.get(std::string("qwen35.dflash.") + k); return v ? (int) v->u : 0; };
     const auto f = [&](const char* k) { const MetaValue* v = gg.get(std::string("qwen35.dflash.") + k); return v ? (float) v->num() : 0.0f; };
     d.block = u("block_size");
@@ -41,14 +45,21 @@ bool block_meta(const GgufFile& gg, dense::BlockDrafter& d, int H, std::string& 
     d.head_dim = u("attention.key_length");
     d.theta = f("rope.freq_base");
     d.eps = f("attention.layer_norm_rms_epsilon");
+    const int n_blocks = u("block_count");
+    d.target_layers.clear();
     if (const MetaValue* t = gg.get("qwen35.dflash.target_layers"))
         for (const MetaValue& x : t->items) d.target_layers.push_back((int) x.u);
-    if (d.block < 2 || d.block > 8 || d.target_layers.empty() || u("conv_kernel") != 2 || d.n_kv <= 0 ||
-        (d.head_dim != 128 && d.head_dim != 256) || d.top_k > 20 || H % d.conv_group) {
+    bool targets_ok = !d.target_layers.empty();
+    for (int tl : d.target_layers) targets_ok = targets_ok && tl >= 0 && tl < n_layers;
+    if (d.block < 2 || d.block > 8 || !targets_ok || u("conv_kernel") != 2 || n_blocks <= 0 ||
+        d.n_kv <= 0 || d.n_head <= 0 || d.n_head % d.n_kv != 0 || d.n_head / d.n_kv > 8 ||
+        (d.head_dim != 128 && d.head_dim != 256) || d.top_k <= 0 || d.top_k > 20 || d.rank <= 0 ||
+        d.window <= 0 || d.conv_group <= 0 || H % d.conv_group != 0) {
         err = "qwen35: the pack's block drafter has a shape the engine does not run";
         return false;
     }
-    for (int l = 0; l < u("block_count"); ++l) d.layers.emplace_back();
+    d.layers.clear();
+    for (int l = 0; l < n_blocks; ++l) d.layers.emplace_back();
     d.present = true;
     return true;
 }
@@ -88,17 +99,17 @@ dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions
     o.draft = draft;
     o.drafter = block ? dense::Drafter::Block : mtp ? dense::Drafter::Mtp : dense::Drafter::None;
     o.vision = vision;
-    o.kv_int8 = kv == "int8";
+    o.kv_int8 = kv == "int8" || kv == "nvfp4";
+    o.kv_fp4 = kv == "nvfp4";
     o.kv_resident = kv_resident;
-    o.arch = "qwen35";
+    o.arch = is_moe(gg) ? "qwen35moe" : "qwen35";
     return o;
 }
 
-// Where the layers go with a second card: all on the main card when the model, its cells and scratch fit there (the second card
-// then reads long prompts), else split across the two (dense::plan_split), from the pack's bytes per layer and both cards'
-// free memory (CUDA device 0 and `peer`).  `forced`: a cut taken as given.
-dense::SplitPlan plan_pack(const GgufFile& gg, const dense::Geometry& g, const dense::Options& o, const dense::BlockDrafter& bd, int peer,
-                           double main_gbps, double peer_gbps, int reserve_mib, int forced) {
+// What a two-card split divides (dense::split_spec) from the pack's bytes per layer, with each card's room: what CUDA device 0
+// and `peer` have free now, less the reserve and a margin.
+model::SplitSpec plan_pack(const GgufFile& gg, const dense::Geometry& g, const dense::Options& o, const dense::BlockDrafter& bd, int peer,
+                           int reserve_mib) {
     std::vector<uint64_t> layer((size_t) g.n_layers, 0);
     uint64_t main_weights = 0;
     for (const TensorInfo& t : gg.tensors()) {
@@ -112,30 +123,39 @@ dense::SplitPlan plan_pack(const GgufFile& gg, const dense::Geometry& g, const d
     size_t main_free = 0, peer_free = 0, total = 0;
     {
         const core::OnDevice on(0);
-        cudaMemGetInfo(&main_free, &total);
+        basalt::core::gpu_mem_info(&main_free, &total);
     }
     {
         const core::OnDevice on(peer);
-        cudaMemGetInfo(&peer_free, &total);
+        basalt::core::gpu_mem_info(&peer_free, &total);
     }
     constexpr uint64_t kMargin = 512ull << 20;
     const uint64_t reserve = ((uint64_t) std::max(reserve_mib, 0) << 20) + kMargin;
-    const dense::SplitCard mc{main_free > reserve ? main_free - reserve : 0, main_gbps};
-    const dense::SplitCard pc{peer_free > kMargin ? peer_free - kMargin : 0, peer_gbps};
-    dense::SplitInputs in = dense::split_inputs(g, o, bd, layer, main_weights, mc, pc);
-    in.forced = forced;
-    return dense::plan_split(in);
+    model::SplitSpec s = dense::split_spec(g, o, bd, layer, main_weights);
+    s.room = {main_free > reserve ? main_free - reserve : 0, peer_free > kMargin ? peer_free - kMargin : 0};
+    return s;
 }
 
-class Loaded final : public model::LoadedModel {
+class Loaded final : public model::LoadedModel, private model::PeerHooks, private model::SplitHooks {
 public:
     ~Loaded() override {
         model_.reset();
-        for (auto& [dev, b] : blocks_) cudaFree(b.base);
+        for (auto& [dev, b] : blocks_) {
+            const core::OnDevice on(dev);
+            cudaFree(b.base);
+        }
         if (embd_) cudaFreeHost(embd_);
+        if (experts_dev_) cudaFree(experts_dev_);
     }
 
     const model::ModelDesc& desc() const override { return desc_; }
+
+    std::string gpu_report(int card) const override {
+        if (card < 0) return {};
+        if (split_at_ > 0) return split_report((size_t) card);
+        if (card == 0) return peer_main();
+        return peer_report((size_t) card);
+    }
 
     // The weights and the model are planned, the sessions made in attach(): the prompt split times its cards on the landed
     // weights before them, as it is measured.
@@ -149,7 +169,11 @@ public:
     model::Result attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override {
         if (std::string err; !run_mmq(err)) return {model::Status::Error, err};   // (Lapilli, V100) before anything reads them
         if (std::string err; !dense::attach_drafter(*model_, err)) return {model::Status::Error, err};
-        if (stage_.device >= 0) attach_stage();
+        if (stage_.device >= 0) {
+            std::string err;
+            if (!dense::warm_prompt_split(*model_, err)) return {model::Status::Error, err};
+            core::log_prompt_split("basalt qwen35", {stage_});
+        }
         for (int i = 0; i < std::max(req.sessions, 1); ++i) {
             std::string err;
             std::unique_ptr<model::ModelSession> s = dense::make_session(*model_, err);
@@ -169,7 +193,7 @@ private:
         // the rope scaling of the run (rope_flags.hpp): the model's own base and trained context, the pack's keys, the flags
         g.rope.scaling.freq_base = g.rope.theta;
         g.rope.scaling.orig_ctx = (double) (g.context_length > 0 ? g.context_length : 262144);
-        if (!model::resolve_rope_scaling(req.rope, model::rope_keys(gg, "qwen35"), req.max_context, "basalt qwen35", g.rope.scaling,
+        if (!model::resolve_rope_scaling(req.rope, model::rope_keys(gg, is_moe(gg) ? "qwen35moe" : "qwen35"), req.max_context, "basalt qwen35", g.rope.scaling,
                                          err)) {
             err = "qwen35: " + err;
             return false;
@@ -187,23 +211,29 @@ private:
             return false;
         }
         for (const TensorInfo& t : gg.tensors()) tensors_[t.name] = t;
+        moe_ = is_moe(gg);
         dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident);
         const bool want_block = o.drafter == dense::Drafter::Block, want_mtp = o.drafter == dense::Drafter::Mtp;
+        if (moe_ && (req.gpus.cards.size() > 1 || want_block)) {
+            err = "qwen35moe: one card and the pack's MTP drafter only";
+            return false;
+        }
+        if (moe_ && !plan_experts(path, g, want_mtp, err)) return false;
         dense::BlockDrafter bd_meta;
-        if (want_block && !block_meta(gg, bd_meta, g.n_embd, err)) return false;
-        if (!req.peer_devices.empty() && !plan_cards(gg, g, o, bd_meta, req, err)) return false;
+        if (want_block && !block_meta(gg, bd_meta, g.n_embd, g.n_layers, err)) return false;
+        if (req.gpus.cards.size() > 1 && !plan_cards(gg, g, o, bd_meta, req, err)) return false;
         plan_file_ = plan_.file(path);
         stage_file_ = stage_plan_.file(path);
         {   // each card's weights in one block: the main card's, and a split's later layers on the second card
             const int end = split_at_ > 0 ? split_at_ : g.n_layers;
             if (!reserve_block(gg, o, 0, end, err)) return false;
             if (split_at_ > 0) {
-                const core::OnDevice on(req.peer_devices.front());
+                const core::OnDevice on(req.gpus.cards[1].device);
                 if (!reserve_block(gg, o, split_at_, g.n_layers, err)) return false;
             }
         }
         // the prompt split's copy of the last layers: its card's block reserved now, its weights read in the start's pass
-        if (split_at_ == 0 && !req.peer_devices.empty()) plan_stage(gg, g, req.peer_devices.front(), o.max_context, o.kv_resident);
+        if (split_at_ == 0 && req.gpus.cards.size() > 1 && !plan_stage(gg, g, req.gpus, err)) return false;
         dense::Weights w;
         const int H = g.n_embd;
         // the token embedding stays in page-locked host memory; the kernels read the rows they need
@@ -222,7 +252,11 @@ private:
             plan_.add(it);   // (the token embedding is host memory: never the stage's)
         }
         void* dev_embd = nullptr;
-        cudaHostGetDevicePointer(&dev_embd, embd_, 0);
+        if (cudaHostGetDevicePointer(&dev_embd, embd_, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "cannot map page-locked memory for the token embedding";
+            return false;
+        }
         w.embd = (const uint16_t*) dev_embd;
         w.out_norm = floats(gg, "output_norm.weight", H, err);
         if (!w.out_norm || !linear(gg, "output", g.n_vocab, H, w.head, err)) return false;
@@ -234,7 +268,7 @@ private:
             L.kind = P.kind = g.kinds[(size_t) il];
             if (split_at_ > 0 && il >= split_at_) {
                 const uint64_t before = dev_bytes_;
-                const core::OnDevice on(req.peer_devices.front());
+                const core::OnDevice on(req.gpus.cards[1].device);
                 if (!layer(gg, g, il, P, err)) return false;
                 peer_bytes_ += dev_bytes_ - before;
                 dev_bytes_ = before;
@@ -258,7 +292,7 @@ private:
             queue_to_ = &plan_;
             dev_bytes_ = before;
         }
-        if (want_block && !block_drafter(gg, w.dflash, H, err)) return false;
+        if (want_block && !block_drafter(gg, w.dflash, H, g.n_layers, err)) return false;
         if (want_mtp) {   // the pack's drafter layer, for --spec
             dense::Mtp& d = w.mtp;
             dense::Layer& L = d.layer;
@@ -273,19 +307,22 @@ private:
             if (!d.norm_e || !d.norm_h || !d.norm || !L.attn_norm || !L.ffn_norm || !L.q_norm || !L.k_norm ||
                 !linear(gg, "mtp.fc", H, 2 * H, d.fc, err) || !linear(gg, "mtp.attn_q", 2 * AQ, H, L.q, err) ||
                 !linear(gg, "mtp.attn_k", KV, H, L.k, err) || !linear(gg, "mtp.attn_v", KV, H, L.v, err) ||
-                !linear(gg, "mtp.attn_output", H, AQ, L.o, err) || !linear(gg, "mtp.ffn_gate", g.n_ff, H, L.gate, err) ||
-                !linear(gg, "mtp.ffn_up", g.n_ff, H, L.up, err) || !linear(gg, "mtp.ffn_down", H, g.n_ff, L.down, err))
+                !linear(gg, "mtp.attn_output", H, AQ, L.o, err))
+                return false;
+            if (moe_ ? !moe_ffn(gg, g, "mtp.", g.n_layers, L, err)
+                     : (!linear(gg, "mtp.ffn_gate", g.n_ff, H, L.gate, err) || !linear(gg, "mtp.ffn_up", g.n_ff, H, L.up, err) ||
+                        !linear(gg, "mtp.ffn_down", H, g.n_ff, L.down, err)))
                 return false;
             d.present = true;
         }
         size_t free_b = 0, total_b = 0;
-        cudaMemGetInfo(&free_b, &total_b);
+        basalt::core::gpu_mem_info(&free_b, &total_b);
         basalt::log::info("basalt qwen35", "%zu tensors, %.2f GiB on the GPU, %.2f GiB of embedding in page-locked RAM; "
                           "%.2f GiB free", n_tensors_, (double) dev_bytes_ / 1073741824.0, (double) tensor_payload_bytes(*te) / 1073741824.0,
                           (double) free_b / 1073741824.0);
         if (split_at_ > 0)
             basalt::log::info("basalt qwen35", "layer split: %.2f GiB of layers %d-%d on CUDA%d", (double) peer_bytes_ / 1073741824.0, split_at_,
-                              g.n_layers - 1, req.peer_devices.front());
+                              g.n_layers - 1, req.gpus.cards[1].device);
         o.host_embedding_bytes = tensor_payload_bytes(*te);
         o.gpu_weight_bytes = dev_bytes_ + peer_bytes_;
         o.layer_end = split_at_;
@@ -296,13 +333,13 @@ private:
             core::model_sources(file, srcs);
             o.mmproj = srcs.vision;
         }
-        const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.kv_int8, o.kv_resident) +
-                                (uint64_t) o.sessions * dense::session_bytes(g, o.max_context, o.drafter == dense::Drafter::Mtp, o.kv_int8,
+        const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.kv_format(), o.kv_resident) +
+                                (uint64_t) o.sessions * dense::session_bytes(g, o.max_context, o.drafter == dense::Drafter::Mtp, o.kv_format(),
                                                                              o.kv_resident, 0, split_at_) +
-                                (req.peer_devices.empty() ? 0
+                                (req.gpus.cards.size() < 2 ? 0
                                  : split_at_ > 0           ? dense::stage_main_bytes(g, w.dflash)
                                                            : dense::prompt_split_main_bytes(g, w.dflash, o.max_context));
-        if (const uint64_t host_b = dense::session_host_bytes(g, o.max_context, o.kv_int8, o.kv_resident))
+        if (const uint64_t host_b = dense::session_host_bytes(g, o.max_context, o.kv_format(), o.kv_resident))
             basalt::log::info("basalt qwen35", "K/V streaming: %lld of %lld cells per attention layer in VRAM, %.2f GiB in page-locked "
                               "RAM per slot", (long long) dense::resident_cells(o.max_context, o.kv_resident), (long long) o.max_context,
                               (double) host_b / 1073741824.0);
@@ -315,87 +352,110 @@ private:
         }
         model_ = dense::make_model(g, w, o, err);
         if (!model_) return false;
-        if (split_at_ > 0 && !dense::attach_split(*model_, req.peer_devices.front(), split_at_, peer_w, err)) return false;
-        if (stage_.device >= 0) plan_stage_memory(stage_w);
+        if (split_at_ > 0 && !dense::attach_split(*model_, req.gpus.cards[1].device, split_at_, peer_w, err)) return false;
+        if (stage_.device >= 0 && !plan_stage_memory(stage_w, err)) return false;
         reads.append(plan_);
         if (stage_.device >= 0) reads.append(stage_plan_);
         return true;
     }
 
-    // Where the layers go with a second card (plan_pack); --diag-split-at takes its cut as given.
+    // Where the layers go with a second card: split mode cuts them by the shares (SplitHooks); peer mode keeps every layer on the
+    // main card, refused when they do not fit there, and gives the second card the last layers of a long prompt (PeerHooks).
     bool plan_cards(const GgufFile& gg, const dense::Geometry& g, const dense::Options& o, const dense::BlockDrafter& bd,
                     const model::LoadRequest& req, std::string& err) {
-        const int peer = req.peer_devices.front();
-        const dense::SplitPlan p = plan_pack(gg, g, o, bd, peer, req.card_gbps.size() > 0 ? req.card_gbps[0] : 0,
-                                             req.card_gbps.size() > 1 ? req.card_gbps[1] : 0, req.vram_reserve_mib, req.diag_split_at);
-        if (!p.error.empty()) {
-            err = "qwen35: " + p.error + "; lower --max-context or --parallel";
+        gg_ = &gg;
+        geo_ = &g;
+        opt_ = &o;
+        bd_ = &bd;
+        req_ = &req;
+        if (o.kv_fp4) {   // neither the layer cut nor the stage copies NVFP4 cells between the cards
+            err = std::string("gpu-mode ") + (req.gpus.mode == program::GpuMode::Split ? "split" : "peer") +
+                  ": --kv nvfp4 keeps every cell on the main card, and the stage and the layer cut move fp16 and int8 cells; "
+                  "use one card (gpu 0) or --kv int8";
             return false;
         }
-        split_at_ = p.cut;
-        if (p.cut > 0)
-            basalt::log::info("basalt qwen35", "layer split: layers 0-%d (%.2f GiB) on CUDA0, %d-%d (%.2f GiB) on CUDA%d", p.cut - 1,
-                              (double) p.main_bytes / 1073741824.0, p.cut, g.n_layers - 1, (double) p.peer_bytes / 1073741824.0, peer);
+        if (req.gpus.mode == program::GpuMode::Split) return split_open(req.gpus, err);
+        const model::SplitSpec s = split_spec(req.gpus);
+        uint64_t all = s.fixed[0];
+        for (uint64_t b : s.layer) all += b;
+        if (all > s.room[0]) {
+            err = "gpu-mode peer: Qwen3.8-27B and its cells need " + model::gib(all) + " on " + req.gpus.cards[0].label + ", " +
+                  model::gib(s.room[0]) + " free; use gpu-mode split or lower --max-context or --parallel";
+            return false;
+        }
+        if (dense::resident_cells(o.max_context, o.kv_resident) < o.max_context) {   // the stage copies cells between the cards' caches
+            err = "gpu-mode peer: " + req.gpus.cards[1].label + " would read nothing: K/V streaming (--kv-resident) keeps part of the cache in RAM";
+            return false;
+        }
+        if (dense::prompt_split_main_bytes(g, dense::BlockDrafter{}, o.max_context) == 0) {
+            err = "gpu-mode peer: " + req.gpus.cards[1].label + " would read nothing: a context of " + std::to_string((long long) o.max_context) +
+                  " holds no prompt that a second card would read; raise --max-context";
+            return false;
+        }
+        return peer_open(req.gpus, err);
+    }
+
+    // ---- gpu-mode split (SplitHooks): the layers cut by the shares, each layer's cells and state on its card
+    model::SplitSpec split_spec(const model::GpuCards& c) const override {
+        return plan_pack(*gg_, *geo_, *opt_, *bd_, c.cards[1].device, req_->vram_reserve_mib);
+    }
+    bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override {
+        if (devices.size() != 2 || devices[1] == devices[0]) {
+            err = "Qwen3.8-27B does not run a layer split with both parts on one GPU (--diag-gpu-same)";
+            return false;
+        }
+        split_at_ = cut.first[1];
+        split_need_ = cut.need;
+        basalt::log::info("basalt qwen35", "layer split: layers 0-%d (%.2f GiB) on CUDA0, %d-%d (%.2f GiB) on CUDA%d", split_at_ - 1,
+                          (double) cut.need[0] / 1073741824.0, split_at_, geo_->n_layers - 1, (double) cut.need[1] / 1073741824.0,
+                          devices[1]);
+        return true;
+    }
+    std::string split_part(size_t card) const override {
+        return std::string(card == 0 ? "head, drafter, " : "") + "their cells and state (" + model::gib(split_need_[card]) + ")";
+    }
+
+    // ---- gpu-mode peer (PeerHooks): the second card reads the last layers of a long prompt (the prompt split's one stage)
+    bool peer_card(size_t, int, std::string&) override { return true; }   // its stage's buffers are made with its weights (plan_stage)
+    uint64_t peer_room(size_t card) const override {
+        constexpr uint64_t kMargin = 512ull << 20;
+        const uint64_t free = req_->gpus.cards[card].free;
+        return free > kMargin ? free - kMargin : 0;
+    }
+    model::PeerSpec peer_spec() const override {
+        model::PeerSpec s;
+        s.stage_layers = geo_->n_layers;
+        s.stage_lo = std::max(0, geo_->n_layers - dense::kPromptSplitLayers);
+        return s;
+    }
+    bool peer_place(const model::PeerPlacement& p, std::string&) override {
+        stage_lo_ = p.stage_first[1];
+        return true;
+    }
+    std::string peer_main() const override { return "every layer and its cells"; }
+
+    // The stage's one block on the second card, from the cut the share gave (stage_lo_): reserved here, before the rest is
+    // sized; without room on that card the mode is refused.
+    bool plan_stage(const GgufFile& gg, const dense::Geometry& g, const model::GpuCards& gpus, std::string& err) {
+        const int dev = gpus.cards[1].device;
+        {
+            const core::OnDevice on(dev);
+            if (!reserve_block(gg, dense::Options{}, stage_lo_, g.n_layers, err)) {
+                err = "gpu-mode peer: " + gpus.cards[1].label + " has no room for the prompt layers: " + err;
+                return false;
+            }
+        }
+        stage_ = core::PromptStage{dev, stage_lo_, g.n_layers, core::StageHome::Card, 0};
+        for (const TensorInfo& t : gg.tensors())
+            if (t.name.starts_with("blk.") && std::atoi(t.name.c_str() + 4) >= stage_lo_) stage_.bytes += tensor_payload_bytes(t);
         return true;
     }
 
-    // The prompt split's one stage: a second card reads long prompts' last layers (dense::plan_prompt_split), their weights
-    // resident there.  Its block is reserved here, before the rest is sized; without room on that card the prompts stay on
-    // the main card.
-    void plan_stage(const GgufFile& gg, const dense::Geometry& g, int dev, int64_t max_context, int64_t kv_resident) {
-        if (dense::resident_cells(max_context, kv_resident) < max_context) {   // the stage copies cells between the cards' caches
-            core::log_prompt_split_off("basalt qwen35", "K/V streaming (--kv-resident) keeps part of the cache in RAM");
-            return;
-        }
-        if (dense::prompt_split_main_bytes(g, dense::BlockDrafter{}, max_context) == 0) {
-            core::log_prompt_split_off("basalt qwen35", "a context of " + std::to_string((long long) max_context) +
-                                                               " holds no prompt that a second card would read");
-            return;
-        }
-        const int l_min = std::max(0, g.n_layers - dense::kPromptSplitLayers);
-        std::string err;
-        bool ok = false;
-        {
-            const core::OnDevice on(dev);
-            ok = reserve_block(gg, dense::Options{}, l_min, g.n_layers, err);
-        }
-        if (!ok) {
-            core::log_prompt_split_off("basalt qwen35", err, true);
-            return;
-        }
-        stage_ = core::PromptStage{dev, l_min, g.n_layers, core::StageHome::Card, 0};
-        for (const TensorInfo& t : gg.tensors())
-            if (t.name.starts_with("blk.") && std::atoi(t.name.c_str() + 4) >= l_min) stage_.bytes += tensor_payload_bytes(t);
-    }
-
-    // The stage's memory beside its weights' block, before the sessions; when it does not fit, the split is off and its
-    // weights are not read.
-    void plan_stage_memory(const dense::Weights& sw) {
-        std::string err;
-        if (dense::plan_prompt_split(*model_, stage_.device, stage_.lo, sw, err)) return;
-        core::log_prompt_split_off("basalt qwen35", err, true);
-        drop_stage();
-    }
-
-    // Once its weights have landed the stage times both cards; the split is on, or off and its block freed.
-    void attach_stage() {
-        std::string err;
-        if (dense::attach_prompt_split(*model_, err)) {
-            core::log_prompt_split("basalt qwen35", {stage_});
-            return;
-        }
-        core::log_prompt_split_off("basalt qwen35", err, true);
-        drop_stage();
-    }
-
-    void drop_stage() {
-        if (auto it = blocks_.find(stage_.device); it != blocks_.end()) {
-            cudaFree(it->second.base);
-            blocks_.erase(it);
-        }
-        (void) cudaGetLastError();
-        stage_ = core::PromptStage{};
-        stage_plan_ = core::LoadPlan();
+    // The stage's memory beside its weights' block, before the sessions; when it does not fit, the mode is refused.
+    bool plan_stage_memory(const dense::Weights& sw, std::string& err) {
+        if (dense::plan_prompt_split(*model_, stage_.device, stage_.lo, sw, err)) return true;
+        err = "gpu-mode peer: " + err;
+        return false;
     }
 
     // layer il's weights (on the current device)
@@ -426,19 +486,72 @@ private:
             L.k_norm = floats(gg, p + "attn_k_norm.weight", g.head_dim, err);
             if (!L.q_norm || !L.k_norm) return false;
         }
+        if (moe_) return moe_ffn(gg, g, p, il, L, err);
         if (!linear(gg, p + "ffn_gate", g.n_ff, H, L.gate, err) || !linear(gg, p + "ffn_up", g.n_ff, H, L.up, err) ||
             !linear(gg, p + "ffn_down", H, g.n_ff, L.down, err))
             return false;
         return true;
     }
 
+    // a routed-expert layer's FFN (`p` the tensor prefix: "blk.N." or "mtp."): the shared expert's three projections (the
+    // dense stack's gate, up and down), the router with the shared expert's gate as its last row, the layer's experts
+    bool moe_ffn(const GgufFile& gg, const dense::Geometry& g, const std::string& p, int il, dense::Layer& L, std::string& err) {
+        const int H = g.n_embd;
+        if (!linear(gg, p + "ffn_gate_shexp", g.n_ff, H, L.gate, err) || !linear(gg, p + "ffn_up_shexp", g.n_ff, H, L.up, err) ||
+            !linear(gg, p + "ffn_down_shexp", H, g.n_ff, L.down, err))
+            return false;
+        L.router = bf16_concat(gg, p + "ffn_gate_inp.weight", (int64_t) g.moe_experts * H, p + "ffn_gate_inp_shexp.weight", H, err);
+        L.experts = experts_dev_ + (uint64_t) il * layer_bytes_;
+        return L.router != nullptr;
+    }
+
+    // every layer's routed experts (then the drafter layer's, when it runs) in one device allocation, read from the pack's
+    // `experts` and `mtp/experts` sections in the start's pass
+    bool plan_experts(const std::string& path, const dense::Geometry& g, bool mtp, std::string& err) {
+        core::ModelFile file;
+        core::ModelSources srcs;
+        if (!file.open(path, err)) return false;
+        core::model_sources(file, srcs);
+        layer_bytes_ = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
+        const uint64_t main_bytes = layer_bytes_ * (uint64_t) g.n_layers, mtp_bytes = mtp ? layer_bytes_ : 0;
+        if (srcs.experts.bytes != main_bytes || (mtp && srcs.mtp_experts.bytes != layer_bytes_)) {
+            err = "qwen35moe: the pack's experts are " + std::to_string((unsigned long long) srcs.experts.bytes) + " bytes (" +
+                  std::to_string((unsigned long long) srcs.mtp_experts.bytes) + " for the drafter's), the model needs " +
+                  std::to_string((unsigned long long) main_bytes) + " (" + std::to_string((unsigned long long) layer_bytes_) + ")";
+            return false;
+        }
+        if (cudaMalloc((void**) &experts_dev_, main_bytes + mtp_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "qwen35moe: out of device memory for " + std::to_string((unsigned long long) ((main_bytes + mtp_bytes) >> 20)) +
+                  " MiB of experts";
+            return false;
+        }
+        const auto add = [&](const core::FileRange& r, uint64_t at) {
+            core::LoadItem it;
+            it.file = plan_file_;
+            it.off = r.offset;
+            it.bytes = r.bytes;
+            it.dev = experts_dev_ + at;
+            cudaGetDevice(&it.device);
+            plan_.add(it);
+        };
+        add(srcs.experts, 0);
+        if (mtp) add(srcs.mtp_experts, main_bytes);
+        dev_bytes_ += main_bytes + mtp_bytes;
+        return true;
+    }
+
     // the pack's DFlash 2 block drafter (dflash.* tensors, qwen35.dflash.* metadata)
-    bool block_drafter(const GgufFile& gg, dense::BlockDrafter& d, int H, std::string& err) {
-        if (!block_meta(gg, d, H, err)) return false;
+    bool block_drafter(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers, std::string& err) {
+        if (!block_meta(gg, d, H, n_layers, err)) return false;
         d.layers.clear();
         d.present = false;
         const auto u = [&](const char* k) { const MetaValue* v = gg.get(std::string("qwen35.dflash.") + k); return v ? (int) v->u : 0; };
         const int layers = u("block_count"), ff = u("feed_forward_length");
+        if (ff <= 0) {
+            err = "qwen35: the pack's block drafter has an invalid feed_forward_length";
+            return false;
+        }
         const int AQ = d.n_head * d.head_dim, KV = d.n_kv * d.head_dim, conv = 2 * 2 * (H / d.conv_group);
         for (size_t j = 0; j < d.target_layers.size(); ++j) {
             d.fc.emplace_back();
@@ -471,6 +584,23 @@ private:
         if (!d.sel_h || !d.pred || !d.succ) return false;
         d.present = true;
         return true;
+    }
+
+    // two BF16 tensors of different sizes in one buffer, the first then the second (a router's rows, then one more row)
+    const uint16_t* bf16_concat(const GgufFile& gg, const std::string& a, int64_t ea, const std::string& b, int64_t eb,
+                                std::string& err) {
+        const TensorInfo* ta = need(gg, a, kTypeBf16, ea, err);
+        const TensorInfo* tb = ta ? need(gg, b, kTypeBf16, eb, err) : nullptr;
+        if (!tb) return nullptr;
+        void* d = take(tensor_payload_bytes(*ta) + tensor_payload_bytes(*tb), a, err);
+        if (!d) return nullptr;
+        uint64_t at = 0;
+        for (const TensorInfo* t : {ta, tb}) {
+            queue(gg, *t, (char*) d + at);
+            at += tensor_payload_bytes(*t);
+        }
+        dev_bytes_ += at;
+        return (const uint16_t*) d;
     }
 
     const uint16_t* bf16(const GgufFile& gg, const std::string& name, int64_t elems, std::string& err) {
@@ -704,18 +834,30 @@ private:
     size_t n_tensors_ = 0;
     uint64_t dev_bytes_ = 0;
     void* embd_ = nullptr;
+    bool moe_ = false;                   // the pack is qwen35moe: routed-expert layers
+    uint8_t* experts_dev_ = nullptr;     // every layer's routed experts (the drafter layer's after them)
+    uint64_t layer_bytes_ = 0;           // one layer's
     core::LoadPlan plan_;                // the model's reads, for the start's one pass
     core::LoadPlan stage_plan_;          // the prompt split's, joined once its stage's memory is held
     core::LoadPlan* queue_to_ = &plan_;
     int plan_file_ = 0, stage_file_ = 0;
     int split_at_ = 0;                   // the first layer on the second card (0: no split)
+    std::vector<uint64_t> split_need_;   // the split's bytes on each card, as the cut counted them
     uint64_t peer_bytes_ = 0;            // the weights there
     core::PromptStage stage_;         // the prompt split's stage (device -1: none)
+    int stage_lo_ = 0;                // its first layer, as the share cut it
+    // what the hooks read while a start plans its cards
+    const GgufFile* gg_ = nullptr;
+    const dense::Geometry* geo_ = nullptr;
+    const dense::Options* opt_ = nullptr;
+    const dense::BlockDrafter* bd_ = nullptr;
+    const model::LoadRequest* req_ = nullptr;
 };
 
 class Adapter final : public model::ModelAdapter {
 public:
-    const char* arch() const override { return "qwen35"; }
+    explicit Adapter(bool moe) : moe_(moe) {}
+    const char* arch() const override { return moe_ ? "qwen35moe" : "qwen35"; }
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
 
@@ -725,24 +867,8 @@ public:
     PreTokenizer pretokenizer() const override { return {"qwen35", program::tokenizer::pretok_qwen35}; }
     model::TokenNames token_names() const override { return program::qwen_token_names(); }
     program::grammar::ToolForm tool_form() const override { return program::qwen_tool_form(); }
-    int max_expert_cards() const override { return 0; }
-    bool second_card_reads_prompts() const override { return true; }
-    // the load's own plan (plan_pack) on the flags and both cards' free memory before it
-    bool second_card_runs_layers(const program::CommonOptions& o, double main_gbps, double peer_gbps) const override {
-        if (o.diag_split_at > 0) return true;
-        core::ModelFile file;   // the pack's tensor table, read in place (as the load reads it)
-        std::string err;
-        if (!file.open(o.model, err) || !file.load_meta(err) || !file.register_gguf_view(err)) return false;
-        const GgufFile gg(o.model);
-        const dense::Geometry g = geometry(gg, err);
-        if (!err.empty()) return false;
-        const bool draft = o.spec >= 2 && o.spec_oracle.empty();
-        const dense::Options opt = run_options(gg, o.max_context, std::max(o.batch, 1), o.spec, draft, o.vision, o.kv, o.kv_resident);
-        dense::BlockDrafter bd;
-        if (opt.drafter == dense::Drafter::Block && !block_meta(gg, bd, g.n_embd, err)) return false;
-        const dense::SplitPlan p = plan_pack(gg, g, opt, bd, 1, main_gbps, peer_gbps, o.vram_reserve_given ? o.vram_reserve_mib : 0, 0);
-        return p.error.empty() && p.cut > 0;
-    }
+    int max_slots() const override { return dense::kBatch; }   // rows of a batch window
+    program::GpuModes gpu_modes() const override { return {2, 2, 0}; }   // peer: one prompt stage; split: the layer stage
 
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
         (void) code;
@@ -750,7 +876,6 @@ public:
         else if (a == "--spec") { o.spec = std::atoi(args.next("--spec")); o.spec_given = true; }
         else if (a == "--kv") o.kv = args.next("--kv");
         else if (a == "--kv-resident") o.kv_resident = std::atoll(args.next("--kv-resident"));
-        else if (a == "--diag-split-at") o.diag_split_at = std::atoi(args.next("--diag-split-at"));
         else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
         else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
         else return false;
@@ -760,12 +885,16 @@ public:
     // the pack's drafter runs in windows of up to 16 unless --spec says otherwise (0 or 1: plain decode)
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 ? o.spec : 0;
-        return has_drafter(o.model) ? kDefaultSpec : 0;
+        return has_drafter(o.model) ? default_spec() : 0;
     }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (!o.kv.empty() && o.kv != "fp16" && o.kv != "int8") {
-            basalt::log::error("basalt qwen35", "--kv %s: fp16 (the default) or int8", o.kv.c_str());
+        if (!o.kv.empty() && o.kv != "fp16" && o.kv != "int8" && o.kv != "nvfp4") {
+            basalt::log::error("basalt qwen35", "--kv %s: fp16 (the default), int8 or nvfp4", o.kv.c_str());
+            return 2;
+        }
+        if (o.kv == "nvfp4" && o.kv_resident > 0) {
+            basalt::log::error("basalt qwen35", "--kv nvfp4 keeps every cell on the card: leave --kv-resident off");
             return 2;
         }
         if (const auto code = model::check_rope_flags(o.rope, "basalt qwen35")) return code;
@@ -778,7 +907,7 @@ public:
             basalt::log::error("basalt qwen35", "--spec %d: 0 (off) to 16", o.spec);
             return 2;
         }
-        if (!o.spec_given) o.spec = has_drafter(o.model) ? kDefaultSpec : 0;
+        if (!o.spec_given) o.spec = has_drafter(o.model) ? default_spec() : 0;
         if (o.spec >= 2 && !has_drafter(o.model)) {
             basalt::log::warn("basalt qwen35", "--spec %d off: the pack has no drafter layer", o.spec);
             o.spec = 0;
@@ -787,7 +916,8 @@ public:
     }
 
 private:
-    static constexpr int kDefaultSpec = 16;
+    // a routed-expert layer reads a different expert set for each row of a window, so its best window is shorter
+    int default_spec() const { return moe_ ? 8 : 16; }
     static bool has_drafter(const std::string& path) {
         core::ModelFile file;
         std::string err;
@@ -795,11 +925,19 @@ private:
         const core::Json* t = file.meta().get("tensors");
         return t != nullptr && (t->get("mtp.fc.weight") != nullptr || t->get("dflash.fc.0.weight") != nullptr);
     }
-    const char* model_name() const override { return "Qwen3.8-27B"; }
+    const char* model_name(const core::Json&) const override { return moe_ ? "Qwen3.8-35B-A3B" : "Qwen3.8-27B"; }
+    bool moe_;
 };
 
 }  // namespace
 
-std::unique_ptr<model::ModelAdapter> make_adapter() { return std::make_unique<Adapter>(); }
+std::unique_ptr<model::ModelAdapter> make_adapter() { return std::make_unique<Adapter>(false); }
+std::unique_ptr<model::ModelAdapter> make_moe_adapter() { return std::make_unique<Adapter>(true); }
 
 }  // namespace basalt::models::qwen35
+
+// The routed-expert variant is the same adapter and layers with a routed-expert FFN, so it is registered from this library
+// as its own architecture id; the composition root finds it as basalt::models::qwen35moe::make_adapter().
+namespace basalt::models::qwen35moe {
+std::unique_ptr<model::ModelAdapter> make_adapter() { return qwen35::make_moe_adapter(); }
+}  // namespace basalt::models::qwen35moe

@@ -10,7 +10,7 @@
 #pragma once
 
 #include "basalt/core/model_file.hpp"
-#include "basalt/dense/split_plan.hpp"
+#include "basalt/model/multi_gpu.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/model/adapter.hpp"
@@ -21,6 +21,8 @@
 #include <vector>
 
 namespace basalt::dense {
+
+constexpr int kBatch = 32;   // rows a batch window (several sessions' windows) holds
 
 enum class Mixer { Gdn, Attention };
 
@@ -52,8 +54,12 @@ struct Layer {
     // attention: q gives [query | gate] per head
     Linear q, k, v, o;
     const float *q_norm = nullptr, *k_norm = nullptr;
-    // FFN
+    // FFN (for a routed-expert layer, Geometry::moe_experts > 0, the shared expert: n_ff wide)
     Linear gate, up, down;
+    // routed experts: the router's rows then the shared expert's gate row (bf16 [moe_experts + 1][n_embd]), and the experts'
+    // blobs (kernels/moe_ffn.hpp)
+    const uint16_t* router = nullptr;
+    const uint8_t* experts = nullptr;
 };
 
 /// The drafter layer a pack may carry (multi-token prediction): fc(concat(norm_e(embed(next)), norm_h(hidden))),
@@ -87,6 +93,7 @@ struct BlockDrafter {
 
 struct Geometry {
     int n_layers = 0, n_embd = 0, n_ff = 0, n_vocab = 0;
+    int moe_experts = 0, moe_used = 0, moe_ff = 0;   ///< routed experts a layer holds, those a token uses, their width (0: dense FFN)
     int n_head = 0, n_kv = 0, head_dim = 0;
     kernels::RopeSpec rope;
     int gdn_state = 0, gdn_k_heads = 0, gdn_v_heads = 0, gdn_conv = 0;
@@ -124,6 +131,9 @@ struct Options {
     uint64_t gpu_weight_bytes = 0;      ///< the weights the adapter put on the main card (its "GiB on the GPU" load figure, no KV cache)
     bool vision = false;                ///< requests may carry images
     bool kv_int8 = false;               ///< the attention layers' K/V as int8 codes with a scale per 64 values
+    bool kv_fp4 = false;                ///< with kv_int8: NVFP4 codes in those buffers instead (kernels::KvInt8::fp4)
+    /// The cache format the size helpers take: 0 fp16, 1 int8, 2 NVFP4.
+    int kv_format() const { return kv_fp4 ? 2 : kv_int8 ? 1 : 0; }
     /// K/V streaming: each attention layer keeps its first kv_resident cells on the card and the rest in page-locked RAM,
     /// read over the bus by every decode window and staged to the card for each prompt chunk (0, or at least max_context:
     /// all on the card)
@@ -150,16 +160,16 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
 /// (the block drafter's planes and copies).
 bool attach_drafter(Model& m, std::string& err);
 std::unique_ptr<model::ModelSession> make_session(Model& m, std::string& err);
-/// Layers a prompt split's card holds (the last ones): the most any prompt's split puts there.
+/// Layers a prompt split's card may hold (the last ones): the most its share's cut puts there.
 constexpr int kPromptSplitLayers = 20;
-/// The prompt split: CUDA device `dev` reads the last layers of long prompts' chunks while the main card reads the next
-/// chunk's first layers.  `w` holds the weights of layers [l_min, n_layers) on `dev` (the others empty), still to be read.
+/// The prompt split: CUDA device `dev` reads layers [l_min, n_layers) of long prompts' chunks while the main card reads the
+/// next chunk's first layers.  `w` holds the weights of those layers on `dev` (the others empty), still to be read.
 /// Allocates the stage (its session, buffers and hand-off memory); called with the main card current, before any session
 /// is made.  True with no stage when the context is too short for one.
 bool plan_prompt_split(Model& m, int dev, int l_min, const Weights& w, std::string& err);
-/// Once the weights have landed: the stage times both cards' layers, which prices each read.  False (the stage is dropped
-/// and prompts stay on the main card) when that fails.
-bool attach_prompt_split(Model& m, std::string& err);
+/// Once the stage's weights have landed: one chunk of zero rows through its layers, so that its kernels are loaded before the first
+/// prompt reads them (a lazily loaded kernel stalls the main card's queue).  Its state is left empty.  True with no stage.
+bool warm_prompt_split(Model& m, std::string& err);
 /// The layer split: CUDA device `dev` holds layers [cut, n) of `w` (their weights already on `dev`, the others empty) with
 /// their cells and recurrent state, and runs them in every decode window and prompt chunk of `m`, which holds layers
 /// [0, cut).  The second card plans its products as the main card, so the output is the main card's alone to the bit.
@@ -174,19 +184,21 @@ uint64_t prompt_split_main_bytes(const Geometry& g, const BlockDrafter& drafter,
 int64_t resident_cells(int64_t max_context, int64_t kv_resident);
 /// Device bytes one session takes (its KV cells on the card, recurrent states and window rows) on a card that holds layers
 /// [lb, le) (le 0: to the last); the logits and the drafter's state on the card that holds layer 0.
-uint64_t session_bytes(const Geometry& g, int64_t max_context, bool mtp, bool kv_int8 = false, int64_t kv_resident = 0, int lb = 0,
+uint64_t session_bytes(const Geometry& g, int64_t max_context, bool mtp, int kv = 0, int64_t kv_resident = 0, int lb = 0,
                        int le = 0);
 /// Device bytes one session's cells and recurrent state take in layer `il`.
-uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, bool kv_int8, int64_t kv_resident);
+uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int kv, int64_t kv_resident);
 /// Page-locked host bytes one session's streamed K/V takes (0 without streaming).
-uint64_t session_host_bytes(const Geometry& g, int64_t max_context, bool kv_int8, int64_t kv_resident);
+uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident);
 /// Device bytes the model's shared scratch takes (with streaming, the VRAM copy a prompt chunk reads one layer's far cells from).
-uint64_t shared_bytes(const Geometry& g, int64_t max_context, bool kv_int8 = false, int64_t kv_resident = 0);
+uint64_t shared_bytes(const Geometry& g, int64_t max_context, int kv = 0, int64_t kv_resident = 0);
 /// Device bytes a session's block drafter keeps (its context ring and its window rows); 0 without one.
 uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd);
-/// The layer split's inputs for `o` (its sessions, context and drafter) on a main card with `main_free` bytes free and a second
-/// card with `peer_free`: `layer_weights` per layer, `main_weights` the rest the main card holds (head, norms, drafter).
-SplitInputs split_inputs(const Geometry& g, const Options& o, const BlockDrafter& bd, const std::vector<uint64_t>& layer_weights,
-                         uint64_t main_weights, SplitCard main_card, SplitCard peer_card);
+/// What a two-card layer split divides for `o` (its sessions, context and drafter): per layer its weights (`layer_weights`)
+/// and every slot's cells and state there; per card what it holds whatever its layers: the main card `main_weights` (head,
+/// norms, drafter), the shared scratch, each slot's rest and the hand-off buffers, the second card its scratch and landing
+/// residuals. The rooms are the caller's.
+model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDrafter& bd, const std::vector<uint64_t>& layer_weights,
+                            uint64_t main_weights);
 
 }  // namespace basalt::dense
