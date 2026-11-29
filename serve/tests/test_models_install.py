@@ -504,6 +504,40 @@ class InstallTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already on this server"):
             self.folder_obj.install("ready", True)
 
+    def test_a_pack_that_cannot_be_served_never_stops_the_start(self):
+        """(server.catalog_models) each pack of the folder that cannot be served here is left out with its reason, which its
+        row shows; the start goes on and the others are offered to the router."""
+        from serve import server as S
+        self.folder.mkdir(parents=True)
+        for m in self.catalog.values():
+            (self.folder / m["pack"]["name"]).write_bytes(b"x" * m["pack"]["size"])
+        listed = (mock.Mock(model=str(self.tmp / "Mine.basalt")),)
+        cfg = {"model_name": "ready"}                      # the user's own model goes by the name of the "ready" pack
+
+        def settings(ap, argv, entry, config, refused):
+            if Path(entry["model"]).name == "Built.basalt":
+                raise SystemExit(2)                        # argparse refused one of its values
+            return mock.Mock(model=entry["model"], alias=entry["alias"]), [], [], []
+
+        def check(a, *rest):
+            if Path(a.model).name == "Base.basalt":
+                raise S.StartError("Base.basalt: the engine sees one card; this model needs two")
+            return {"model_name": a.alias}
+        with mock.patch.object(S, "catalog_settings", side_effect=settings), mock.patch.object(S, "check_model", side_effect=check), \
+                mock.patch.object(sys, "argv", ["basalt", "serve"]):
+            out = S.catalog_models(None, self.folder_obj, [listed], [cfg], set(), None, None)
+        self.assertEqual([k for k, *_ in out], ["two"])
+        self.assertEqual(self.folder_obj.unavailable, {
+            "ready": "a model of this server is already named ready",
+            "base": "Base.basalt: the engine sees one card; this model needs two",
+            "built": "its settings were refused"})
+        rows = {r["id"]: r for r in self.folder_obj.state()["models"]}
+        self.assertEqual({k: (r["state"], r["unavailable"]) for k, r in rows.items()}, {
+            "ready": ("installed", "a model of this server is already named ready"),
+            "base": ("installed", "Base.basalt: the engine sees one card; this model needs two"),
+            "built": ("installed", "its settings were refused"),
+            "two": ("installed", None)})
+
 
 class RouterTest(unittest.TestCase):
     """A model joins the router at run time; a server started for one model keeps answering names it does not know."""
