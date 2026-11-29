@@ -75,6 +75,10 @@ struct DecSegs {
     Range r[kMaxSegs];
 };
 static_assert(sizeof(DecSegs) <= 32764, "the segments fit a launch's parameters");
+#if defined(BASALT_SMALL_KERNEL_ARGS)
+// (Lapilli, V100: CMakeLists.txt) with the kernels' other arguments (at most 40 bytes) under 4 KB
+static_assert(sizeof(DecSegs) + 40 <= 4096, "(Lapilli, V100) the decode kernels' arguments under 4 KB");
+#endif
 __device__ __forceinline__ int seg_of(const int* first, int n, int i) {
     int k = 0;
     while (k + 1 < n && i >= first[k + 1]) ++k;

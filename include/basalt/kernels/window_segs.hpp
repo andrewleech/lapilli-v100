@@ -13,7 +13,14 @@
 
 namespace basalt::kernels {
 
+#if defined(BASALT_SMALL_KERNEL_ARGS)
+// (Lapilli, V100: CMakeLists.txt) 16 segments a call, as before upstream's 64: the kernels that take a call's segments by value
+// (gqa_attn's DecSegs, 3,152 bytes here against 12,560) keep their arguments under the 4 KB the V100's driver needs in a
+// captured stream
+constexpr int kWindowSegsMax = 16;   ///< segments one call holds at most
+#else
 constexpr int kWindowSegsMax = 64;   ///< segments one call holds at most
+#endif
 
 /// Segment i is rows row0[i] .. row0[i + 1] - 1 of the call, at consecutive positions of one conversation. n = 0: the call
 /// is one conversation's (row0 unused), as before batching.

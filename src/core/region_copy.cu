@@ -6,7 +6,11 @@
 namespace basalt::core {
 namespace {
 
+#if defined(BASALT_SMALL_KERNEL_ARGS)
+constexpr int kLaunchRegions = 128;   // (Lapilli, V100: CMakeLists.txt) its arguments under 4 KB, as the V100's driver needs
+#else
 constexpr int kLaunchRegions = 256;   // regions one launch takes (its arguments by value)
+#endif
 constexpr int kThreads = 256;
 constexpr int kBlocksPerRegion = 32;
 
@@ -16,6 +20,9 @@ struct Batch {
     uint64_t at[kLaunchRegions] = {};      // each region's offset in the packed buffer
     uint64_t bytes[kLaunchRegions] = {};
 };
+#if defined(BASALT_SMALL_KERNEL_ARGS)
+static_assert(sizeof(Batch) + sizeof(uint8_t*) <= 4096, "(Lapilli, V100) the copy's arguments under 4 KB");
+#endif
 
 // Block (x, region): the region's bytes in 16-byte words when the region, its packed place and its size allow, else
 // bytes; blocks x stride over the region.

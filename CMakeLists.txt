@@ -53,6 +53,13 @@ endif()
 if(NOT BASALT_CUDA_CC STREQUAL "70" AND CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.0)
   message(FATAL_ERROR "CUDA ${CMAKE_CUDA_COMPILER_VERSION}: basalt needs CUDA 13.0 or newer")
 endif()
+# (Lapilli, V100) a V100 build keeps the kernels' arguments under 4 KB: the V100's driver (561, CUDA 12.6) stops a process that
+# launches a kernel of larger arguments in a captured stream (a read from 0x0 in nvcuda64.dll; the same launch outside a capture
+# passes, measured with a test program). window_segs.hpp then holds 16 segments a call (as
+# before upstream's 64) and region_copy.cu 128 regions a launch. Every target sees it: host and device share these structs.
+if(BASALT_CUDA_CC STREQUAL "70")
+  add_compile_definitions(BASALT_SMALL_KERNEL_ARGS=1)
+endif()
 # (Lapilli) the Blackwell-only targets build for BASALT_CUDA_ARCH_A (cmake/target_arch.cmake: sm_70 under CUDA 12.6 and 12.7)
 function(basalt_arch_120a t)
   set_target_properties(${t} PROPERTIES CUDA_ARCHITECTURES "${BASALT_CUDA_ARCH_A}")
