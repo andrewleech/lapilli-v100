@@ -813,8 +813,11 @@ void test_attention_rows() {
 }
 
 // (Lapilli, V100) the drafter's V100 products (native_q8_0_mmvq over Q8_0 blocks, 8 columns) against the same weights in
-// planes (native_q8_planes_mmvq: int8 codes [rows][K], then fp16 scales [rows][K/32]): bitwise for 1 to 8 columns at the
-// drafter's shapes, then each one's time at 8 columns.
+// planes (native_q8_planes_mmvq: int8 codes [rows][K], then fp16 scales [rows][K/32]) at the drafter's shapes, then each
+// one's time at 8 columns.  Since the merge of Basalt 0.6 the planes sum each column in upstream's chain order (the bits of
+// its one-column kernel at every width), no longer the blocks' order: the two are compared within a relative 1e-5 of the
+// row's largest output (a few float roundings apart), and the planes' bits of a column must not depend on the columns
+// beside it (1 to 16 columns in one call against one column a call: a V100 takes 8 columns a launch).
 void test_q8_blocks_vs_planes() {
     cudaStream_t st = nullptr;   // the native products want a stream of their own
     cudaStreamCreate(&st);
@@ -843,17 +846,50 @@ void test_q8_blocks_vs_planes() {
         bk::native_quantize_q8_1(dx, xq, sh.K, 8, st);
         float *y0 = zeros<float>((size_t) 8 * sh.M), *y1 = zeros<float>((size_t) 8 * sh.M);
         bool ok = true;
+        double worst = 0;
         for (int T = 1; T <= 8; ++T) {
             bk::native_q8_0_mmvq(dbl, xq, y0, sh.K, sh.M, T, st);
             bk::native_q8_planes_mmvq(dpl, xq, y1, sh.K, sh.M, T, st);
             cudaStreamSynchronize(st);
             const std::vector<float> a = host(y0, (size_t) T * sh.M), b = host(y1, (size_t) T * sh.M);
-            ok = ok && std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
+            for (int t = 0; t < T; ++t) {   // within each column: relative to its largest output
+                double big = 0, diff = 0;
+                for (int m = 0; m < sh.M; ++m) {
+                    big = std::max(big, (double) std::fabs(a[(size_t) t * sh.M + m]));
+                    diff = std::max(diff, (double) std::fabs(a[(size_t) t * sh.M + m] - b[(size_t) t * sh.M + m]));
+                }
+                worst = std::max(worst, big > 0 ? diff / big : diff);
+            }
         }
+        ok = worst <= 1e-5;
         char tag[96];
-        std::snprintf(tag, sizeof tag, "q8 blocks = planes %s", sh.name);
-        std::printf("%-34s %s\n", tag, ok ? "bitwise" : "FAIL");
+        std::snprintf(tag, sizeof tag, "q8 blocks ~ planes %s", sh.name);
+        std::printf("%-34s max rel %.2e  %s\n", tag, worst, ok ? "ok" : "FAIL");
         failures += !ok;
+        {   // the planes' bits of a column whatever the columns beside it: 1 to 16 columns against one column a call
+            constexpr int kCols = 16;
+            const std::vector<float> xw = randn((size_t) kCols * sh.K, 1.0f);
+            float* dxw = dev(xw);
+            void* xqw = zeros<uint8_t>(bk::native_q8_1_bytes(sh.K, kCols));
+            bk::native_quantize_q8_1(dxw, xqw, sh.K, kCols, st);
+            float *yw = zeros<float>((size_t) kCols * sh.M), *y_one = zeros<float>((size_t) kCols * sh.M);
+            const size_t col_bytes = bk::native_q8_1_bytes(sh.K, 1);
+            for (int t = 0; t < kCols; ++t)
+                bk::native_q8_planes_mmvq(dpl, (const uint8_t*) xqw + (size_t) t * col_bytes, y_one + (size_t) t * sh.M, sh.K, sh.M, 1, st);
+            cudaStreamSynchronize(st);
+            const std::vector<float> one = host(y_one, (size_t) kCols * sh.M);
+            bool same = true;
+            for (int T = 1; T <= kCols; ++T) {
+                bk::native_q8_planes_mmvq(dpl, xqw, yw, sh.K, sh.M, T, st);
+                cudaStreamSynchronize(st);
+                const std::vector<float> w = host(yw, (size_t) T * sh.M);
+                same = same && std::memcmp(w.data(), one.data(), w.size() * 4) == 0;
+            }
+            std::snprintf(tag, sizeof tag, "q8 planes, 1-16 columns %s", sh.name);
+            std::printf("%-34s %s\n", tag, same ? "bitwise" : "FAIL");
+            failures += !same;
+            cudaFree(dxw); cudaFree(xqw); cudaFree(yw); cudaFree(y_one);
+        }
         const double mb = (double) (nb * 34) / 1e6;
         const double u0 = time_us([&] { bk::native_q8_0_mmvq(dbl, xq, y0, sh.K, sh.M, 8, st); });
         const double u1 = time_us([&] { bk::native_q8_planes_mmvq(dpl, xq, y1, sh.K, sh.M, 8, st); });

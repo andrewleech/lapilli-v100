@@ -2666,6 +2666,9 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Q8P
 #endif
 }
 
+// (Lapilli, V100) the most columns one launch of the dp4a kernel takes on a card without int8 MMA
+constexpr int kGemvColsV70 = 8;
+
 // The segments' (up to 3) rows for ncols columns, in the order above
 // up to 3 columns: a warp a row (4 a block), lane group i (4 lanes, 8 bytes of a block each) the block kb0 + i of each
 // 8, so groups i and i + 4 hold chain i % 4's two blocks of the step, added in order by group i
@@ -2732,21 +2735,25 @@ void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Bl
                       int ncols, cudaStream_t s, float softcap) {
     if (n_in % 256 != 0) throw std::invalid_argument("native MMVQ: Q8_0 planes need K a multiple of 256");
     // (Lapilli, V100) native_q8p_chain_kernel's body is int8 MMA (sm_80+), compiled EMPTY for a V100: on a card without it
-    // the columns go three at a time through the dp4a kernel (a column's bits never depend on the columns beside it)
-    if (ncols > 3 && mmvq_mma_sms() == 0) {
+    // every column goes through the dp4a kernel, up to kGemvColsV70 of them a launch (as many as Lapilli v0.7's Q8-plane
+    // kernels took). A column's sums are its own, in the same order whatever the columns beside it: the bits of one column
+    // alone. (Three at a time read each matrix three times for a verify window of 8 rows: on Inkling 2 Mini, 2x V100,
+    // 9.2 ms a window in these products against v0.7's 4.8.)
+    const bool gemv = ncols <= 3 || mmvq_mma_sms() == 0;
+    if (gemv && ncols > kGemvColsV70) {
         const int nb = n_in / 32;
-        for (int c0 = 0; c0 < ncols; c0 += 3) {
+        for (int c0 = 0; c0 < ncols; c0 += kGemvColsV70) {
             const Q81Block* xc[3] = {};
             float* yc[3] = {};
             for (int i = 0; i < n_seg && i < 3; ++i) {
                 xc[i] = x[i] + (size_t) c0 * (size_t) nb;
                 yc[i] = y[i] + (size_t) c0 * (size_t) n_out[i];
             }
-            launch_q8p_chain(w, row0, n_out, xc, yc, n_seg, n_in, std::min(3, ncols - c0), s, softcap);
+            launch_q8p_chain(w, row0, n_out, xc, yc, n_seg, n_in, std::min(kGemvColsV70, ncols - c0), s, softcap);
         }
         return;
     }
-    const int rows = ncols <= 3 ? 4 : ncols <= 16 ? 32 : 128;
+    const int rows = gemv ? 4 : ncols <= 16 ? 32 : 128;
     SegArgs a{};
     int end = 0;
     for (int i = 0; i < 3; ++i) {
@@ -2759,11 +2766,17 @@ void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Bl
         a.y[i] = y[k];
         if (((uintptr_t) x[k] & 15) != 0) throw std::invalid_argument("native MMVQ: Q8_1 columns must be 16-byte aligned");
     }
-    if (ncols <= 3) {
+    if (gemv) {
         switch (ncols) {
         case 1: launch_pdl(native_q8p_chain_gemv_kernel<1>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
         case 2: launch_pdl(native_q8p_chain_gemv_kernel<2>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
-        default: launch_pdl(native_q8p_chain_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
+        case 3: launch_pdl(native_q8p_chain_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
+        // (Lapilli, V100) 4 to kGemvColsV70 columns: a card without int8 MMA only
+        case 4: launch_pdl(native_q8p_chain_gemv_kernel<4>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
+        case 5: launch_pdl(native_q8p_chain_gemv_kernel<5>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
+        case 6: launch_pdl(native_q8p_chain_gemv_kernel<6>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
+        case 7: launch_pdl(native_q8p_chain_gemv_kernel<7>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
+        default: launch_pdl(native_q8p_chain_gemv_kernel<8>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
         }
     } else if (ncols <= 8) {
         launch_q8p_chain_as<1, 1, 2, 1>(w, a, end, n_in, ncols, s, softcap);
