@@ -42,6 +42,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>   // (Lapilli) tc_experts_card
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -55,6 +56,24 @@
 
 namespace basalt::models::inkling2 {
 namespace {
+// (Lapilli, V100) the decode's tensor-core experts (experts_gate_up, experts_down: block-scaled FP4 and MXFP8 products,
+// expert_tile.cuh's cvt.rn.f16x2.e2m1x2) need Blackwell's tensor cores (compute capability 10 and up); a card without them
+// (a V100: the kernel stops, "unspecified launch failure") runs every format through native_expert_grouped, as Lapilli v0.7
+// did; the prompt makes the same choice (prompt.cpp, fp4_hardware)
+bool tc_experts_card() {
+    static std::atomic<int> cc{-1};
+    int c = cc.load(std::memory_order_acquire);
+    if (c < 0) {
+        int dev = 0, major = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        c = major;
+        cc.store(c, std::memory_order_release);
+    }
+    return c >= 10;
+}
 
 namespace bk = basalt::kernels;
 
@@ -1725,7 +1744,7 @@ private:
         mf.resid = x.resid_;
         mf.out = out;
         mf.tap = tap;
-        const bool fast_experts = (w.gu_type == 40 || w.gu_type == 46) && w.d_type == w.gu_type;
+        const bool fast_experts = tc_experts_card() && (w.gu_type == 40 || w.gu_type == 46) && w.d_type == w.gu_type;
         if (fast_experts) {
             experts_gate_up(ec, k.stream);
             if (on_cpu) {   // the card's rows, the RAM experts' rows beside them, then the finish
