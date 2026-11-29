@@ -90,7 +90,10 @@ def fits(model: dict, m: dict) -> str | None:
 
 class _Job:
     """Windows: a job object for the converter. Every process it starts stays in it (and ends with it when the server
-    goes); each gets a hard working-set cap, the first one before it runs."""
+    goes) and gets the job's working-set cap from its creation, a hard one (measured on a V100 machine: a child
+    that touched 1.5 GB stayed at 256 MB of working set under a 256 MB job cap); the venv's python.exe is a launcher that
+    starts the real interpreter, which the job holds from its first instruction. Each process's own hard cap is set too
+    (SetProcessWorkingSetSizeEx, what the measured builds ran with), the first one before it runs."""
 
     def __init__(self, cap: int):
         import ctypes
@@ -114,8 +117,9 @@ class _Job:
                         ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
                         ("PeakJobMemoryUsed", ctypes.c_size_t)]
         info = Extended()
-        info.Basic.LimitFlags = 0x2000 | 0x20              # KILL_ON_JOB_CLOSE | PRIORITY_CLASS
+        info.Basic.LimitFlags = 0x2000 | 0x20 | 0x1        # KILL_ON_JOB_CLOSE | PRIORITY_CLASS | WORKINGSET
         info.Basic.PriorityClass = 0x4000                  # BELOW_NORMAL_PRIORITY_CLASS
+        info.Basic.MinimumWorkingSetSize, info.Basic.MaximumWorkingSetSize = 1 << 20, cap
         if not self.k32.SetInformationJobObject(wintypes.HANDLE(self.handle), 9, ctypes.byref(info), ctypes.sizeof(info)):
             raise OSError(ctypes.get_last_error(), "SetInformationJobObject")
         self.capped: set[int] = set()

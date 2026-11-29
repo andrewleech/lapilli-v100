@@ -193,9 +193,10 @@ class SettingsTest(unittest.TestCase):
 
     def test_catalog_settings_alone(self):
         ap = build_parser()
-        entry = {"model": "/m/Qwen3.8-FN-UD-Q4_K_XL.basalt", "alias": "flash-next", **C.MODELS["flash-next"]["settings"]}
+        here = Path(tempfile.gettempdir()).resolve()       # an absolute path on this system (Windows reads "/m" on the current drive)
+        entry = {"model": str(here / "Qwen3.8-FN-UD-Q4_K_XL.basalt"), "alias": "flash-next", **C.MODELS["flash-next"]["settings"]}
         a, argv, file_words, cli_words = catalog_settings(
-            ap, ["--model", "/m/other.basalt", "--gpu", "1", "--kv", "fp16", "--port", "8091", "--engine-bin", "b"], entry, None)
+            ap, ["--model", str(here / "other.basalt"), "--gpu", "1", "--kv", "fp16", "--port", "8091", "--engine-bin", "b"], entry, None)
         self.assertEqual((a.model, a.alias, a.gpu, a.port, a.engine_bin), (entry["model"], "flash-next", "0,1", 8091, "b"))
         self.assertIn("--mmap-experts", file_words)
         self.assertEqual(file_words[file_words.index("--kv") + 1], "int8")      # its own, not the command line's fp16
