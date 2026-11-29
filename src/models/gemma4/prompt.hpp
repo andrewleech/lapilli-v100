@@ -7,6 +7,8 @@
 // buffer the attention reads in place. A chunk leaves the caches as decode windows of the same tokens would: a window
 // layer's ring holds the window and a chunk, so the chunk's keys go straight to their cells. A picture's rows take the place
 // of the token embeddings and are read as one chunk whose window layers attend both ways among its rows.
+// (Lapilli, V100) On a card without FP8 / FP4 tensor cores (fp8_cores()) the F8 matrices are Q8_0 blocks and their products
+// run on MMQ (v70_product), and the experts take the decode path's grouped kernels over the same blobs (v70_experts).
 #pragma once
 
 #include "basalt/prefill/moe_mmq.hpp"   // (Lapilli, V100) mmq::Context
@@ -22,7 +24,8 @@
 namespace basalt::models::gemma4 {
 
 class Gemma4Model;
-struct Mat;   // (Lapilli, V100) v70_product's matrix (model.hpp)
+struct Mat;            // (Lapilli, V100) v70_product's matrix (model.hpp)
+struct LayerWeights;   // (Lapilli, V100) v70_experts' layer (model.hpp)
 struct Geometry;
 
 /// The prompt path's buffers, shared by the model's sessions (one read at a time), and its chunk forward.
@@ -76,6 +79,14 @@ private:
     int32_t *v70_bounds_ = nullptr, *v70_ids_ = nullptr;
     void v70_quantize(const float* x, int64_t K, int rows, cudaStream_t st);
     void v70_product(const Mat& w, int64_t K, int rows, float* y, cudaStream_t st);
+    // (Lapilli, V100) the experts without FP4 tensor cores: the decode path's grouped kernels (native_expert_grouped, the
+    // GELU gate) over tabs_, kernels::kPlanMaxPairs pairs a call (moe_plan's bound): the chunk's normed rows as q8_1, a
+    // call's groups (blob, first entry, count) and the kernels' scratch; carved only on such a card (null elsewhere)
+    void* v70_xq8_ = nullptr;
+    unsigned long long* v70_ptr_ = nullptr;
+    int32_t *v70_start_ = nullptr, *v70_ng_ = nullptr;
+    void* v70_scr_ = nullptr;
+    void v70_experts(const LayerWeights& w, int l, int rows, cudaStream_t st);
     void* a4m_ = nullptr;                                                     // an NVFP4 MLP's FP4 activations
     float* gsm_ = nullptr;                                                    // and their token scales [C]
     float *rlog_ = nullptr, *rw_ = nullptr;

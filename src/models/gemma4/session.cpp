@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>   // (Lapilli) std::getenv
 #include <cstring>
 #include <map>
 #include <memory>
@@ -318,10 +319,13 @@ public:
         hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
         stale_ = true;   // until the rows are in (an error or an exception leaves it set)
         std::string err;
-        // (Lapilli, V100) a model with experts reads its prompt by decode windows on a V100 for now: the prompt path's
-        // expert products are Blackwell's FP4 / MXFP8 ones (their MMQ form, over the tier's table of blobs, is still to
-        // write); the dense models' projections there already run on MMQ (PromptPath::v70_product)
-        const bool windows_only = m_.q8_blocks() && m_.geo().moe();
+        // (Lapilli, V100) the prompt path runs on every card (on a V100: its projections on MMQ, its experts on the decode
+        // path's grouped kernels, PromptPath::v70_experts); BASALT_GEMMA4_PROMPT_WINDOWS=1 reads every prompt by decode
+        // windows instead, the same rows through the decode kernels: the prompt path's check
+        static const bool windows_only = [] {
+            const char* e = std::getenv("BASALT_GEMMA4_PROMPT_WINDOWS");
+            return e != nullptr && e[0] == '1';
+        }();
         if (r.n_tokens > kRows && !windows_only) {   // the prompt path, chunk by chunk
             if (!sh_->prompt.begin(stream_, err)) return {model::Status::Error, "gemma4: " + err};
             struct End {
@@ -381,8 +385,6 @@ public:
         if (stale_ && pos > 0) return stale();
         if (n_rows < 1 || n_rows > kChunk) return {model::Status::Error, "gemma4: a picture of more rows than a prompt chunk"};
         if (pos + n_rows > m_.context()) return {model::Status::Refused, "gemma4: the prompt runs past the context"};
-        if (m_.q8_blocks() && m_.geo().moe())   // (Lapilli, V100) a picture is one prompt chunk: its experts' MMQ form first
-            return {model::Status::NotImplemented, "gemma4: pictures on this card wait for the prompt path's expert products"};
         hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
         stale_ = true;   // until the rows are in
         std::string berr;

@@ -22,6 +22,11 @@ constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 2048;
 
+/// (Lapilli, V100) whether the current card has the FP8 / FP4 tensor cores upstream's products use (compute capability 10
+/// and up). A V100 has not: its F8 matrices become Q8_0 blocks (Gemma4Model::to_q8) and the prompt path's experts take the
+/// decode path's grouped kernels (PromptPath::v70_experts).
+bool fp8_cores();
+
 /// A projection [rows][K]: FP8 E4M3 codes, or NVFP4 planes (kernels/nvfp4_planes.hpp), and its device FP32 scale (per
 /// matrix, or per row for the FP8 head).
 struct Mat {

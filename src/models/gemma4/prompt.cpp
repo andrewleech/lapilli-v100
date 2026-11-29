@@ -4,6 +4,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"   // (Lapilli, V100) native_quantize_q8_1 for v70_experts
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
@@ -71,6 +72,13 @@ void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, 
     a4h_ = c.take<uint8_t>(fp4::a4_bytes((int64_t) P, 2 * (int64_t) ((Fe + 127) / 128 * 128), (int) NE));
     gsh_ = c.take<float>(fp4::scale_count((int64_t) P, (int) NE));
     h_ = c.take<float>(P * Fe), ex_ = c.take<float>(P * E);
+    if (!fp8_cores()) {   // (Lapilli, V100) v70_experts' buffers: the chunk's rows as q8_1, a call's plan and scratch
+        const size_t calls = (size_t) bk::kPlanMaxPairs;
+        v70_xq8_ = c.take<uint8_t>(bk::native_q8_1_bytes((int) E, (int) C));
+        v70_ptr_ = c.take<unsigned long long>(calls);
+        v70_start_ = c.take<int32_t>(calls + 2), v70_ng_ = c.take<int32_t>(1);
+        v70_scr_ = c.take<uint8_t>(bk::native_expert_scratch_bytes((int64_t) calls, (int64_t) Fe));
+    }
     if (!mxfp8) return;
     const size_t Fk = (Fe + 127) / 128 * 128;   // an MXFP8 down reads whole 128-value blocks: H's columns past Fe stay zero
     mxx_ = c.take<uint8_t>(mx8::act_bytes((int64_t) C, (int64_t) E));
@@ -169,6 +177,32 @@ void PromptPath::v70_product(const Mat& w, int64_t K, int rows, float* y, cudaSt
     p.ld_dst = w.rows;
     mmq_->run(p, st);
     if (w.scale) bk::scale_values(y, w.scale, (int64_t) rows * w.rows, st);
+}
+
+// (Lapilli, V100) layer l's experts over the chunk's `rows` rows (xn_: the pre_ffw2-normed rows; ids_: the router's choices)
+// on a card without FP4 tensor cores: the decode path's grouped kernels (native_expert_grouped with the GELU gate, as
+// Session's windows run them) on the same blobs, tabs_ (the card's slots, and the staging of the experts off it); each
+// pair's row into ex_ in pair order (row * k + slot), as upstream's products leave them for ffn_end
+void PromptPath::v70_experts(const LayerWeights& w, int l, int rows, cudaStream_t st) {
+    const Geometry& g = m_->geo();
+    const int E = g.n_embd, k = g.n_used, NE = g.n_expert;
+    const size_t row_q8 = bk::native_q8_1_bytes(E, 1);
+    constexpr int kQuantCols = 256;   // native_quantize_q8_1 takes at most 320 columns a call
+    for (int r0 = 0; r0 < rows; r0 += kQuantCols)
+        bk::native_quantize_q8_1(xn_ + (size_t) r0 * E, static_cast<uint8_t*>(v70_xq8_) + (size_t) r0 * row_q8, E,
+                                 std::min(kQuantCols, rows - r0), st);
+    bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, g.n_ff_exp);
+    L.gelu = true;
+    const unsigned long long* blobs = tabs_ + (size_t) l * NE;
+    if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);   // the layer's experts off the card are in their staging
+    const int step = bk::kPlanMaxPairs / k;                       // moe_plan takes kPlanMaxPairs pairs a call
+    for (int r0 = 0; r0 < rows; r0 += step) {
+        const int n = std::min(step, rows - r0), pairs = n * k;
+        bk::moe_plan(ids_ + (size_t) r0 * k, n, k, NE, blobs, v70_ptr_, v70_start_, v70_ng_, dst_, tok_, st);
+        bk::native_expert_grouped(L, v70_ptr_, v70_start_, v70_ng_, dst_, tok_, std::min(pairs, NE), pairs,
+                                  static_cast<const uint8_t*>(v70_xq8_) + (size_t) r0 * row_q8, v70_scr_,
+                                  ex_ + (size_t) r0 * k * E, st);
+    }
 }
 
 bool PromptPath::begin(cudaStream_t st, std::string& err) {
@@ -365,37 +399,41 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
             ra.n_expert = NE, ra.n_embd = E, ra.k = k, ra.weight_scale = 1.f, ra.gate = bk::RouterGate::Softmax;
             bk::router_select(rlog_, nullptr, rows, ra, ids_, rw_, st);
             bk::rms_norm_rows(x_, w.pre_ffw2, rows, E, eps, xn_, st);
-            bk::moe_sort(ids_, rows, k, NE, sort_scr_, bounds_, tok_, dst_, exp_, st);
-            const unsigned long long* blobs = tabs_ + (size_t) l * NE;
-            if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
-            const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, Fe);
-            if (w.gu_type == kTypeMxfp8) {   // E4M3 activations per 32 values; H rounded to fp16 between the products
-                const int64_t Fk = (Fe + 127) / 128 * 128;   // the down rows' padded width: H's columns past Fe stay zero
-                mx8::plan_blocks(bounds_, NE, mx_blk_, st);
-                mx8::quantize_tokens(xn_, rows, E, E, mxx_, st);
-                mx8::Product gu;
-                gu.blobs = blobs, gu.w_off = 0, gu.w_rows = 2 * Fe, gu.w_cols = E, gu.n = NE;
-                gu.act = mxx_, gu.act_rows = rows, gu.bounds = bounds_, gu.blk_off = mx_blk_, gu.blocks = mx8::max_blocks(P, NE);
-                gu.ids = tok_, gu.dst_f16 = h16_, gu.ld_dst = Fk, gu.swiglu = true, gu.gelu = true;
-                mx8::run(gu, st);
-                mx8::quantize_f16(h16_, P, Fk, Fk, mxh_, st);
-                mx8::Product dn = gu;
-                dn.swiglu = false, dn.gelu = false, dn.ids = nullptr, dn.w_off = L.down_off, dn.w_rows = E, dn.w_cols = Fk;
-                dn.act = mxh_, dn.act_rows = P, dn.dst_f16 = nullptr, dn.dst = ex_, dn.dst_ids = dst_, dn.ld_dst = E;
-                mx8::run(dn, st);
-            } else {   // NVFP4
-                fp4::plan_blocks(bounds_, NE, tile_off_, blk_off_, st);
-                fp4::quantize_tokens(xn_, rows, E, E, a4x_, gsx_, st, true);
-                fp4::Product up;
-                up.blobs = blobs, up.blk_off = blk_off_, up.blocks = fp4::max_blocks(P, NE), up.n = NE;
-                up.w_rows = 2 * Fe, up.w_cols = E, up.a4 = a4x_, up.gs = gsx_, up.bounds = bounds_, up.ids = tok_, up.tokens = rows;
-                up.swiglu = true, up.gelu = true, up.tail_off = L.bytes - 16, up.dst = h_, up.ld_dst = Fe, up.two = true;
-                fp4::run(up, st);
-                fp4::quantize(h_, nullptr, bounds_, tile_off_, NE, a4h_, gsh_, Fe, Fe, P, st, true);
-                fp4::Product dn = up;
-                dn.swiglu = false, dn.gelu = false, dn.ids = nullptr, dn.w_off = L.down_off, dn.w_rows = E, dn.w_cols = Fe;
-                dn.a4 = a4h_, dn.gs = gsh_, dn.tile_off = tile_off_, dn.dst = ex_, dn.dst_ids = dst_, dn.ld_dst = E;
-                fp4::run(dn, st);
+            if (v70_scr_) {   // (Lapilli, V100) no FP4 tensor cores: the decode path's grouped kernels (v70_experts)
+                v70_experts(w, l, rows, st);
+            } else {
+                bk::moe_sort(ids_, rows, k, NE, sort_scr_, bounds_, tok_, dst_, exp_, st);
+                const unsigned long long* blobs = tabs_ + (size_t) l * NE;
+                if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
+                const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, Fe);
+                if (w.gu_type == kTypeMxfp8) {   // E4M3 activations per 32 values; H rounded to fp16 between the products
+                    const int64_t Fk = (Fe + 127) / 128 * 128;   // the down rows' padded width: H's columns past Fe stay zero
+                    mx8::plan_blocks(bounds_, NE, mx_blk_, st);
+                    mx8::quantize_tokens(xn_, rows, E, E, mxx_, st);
+                    mx8::Product gu;
+                    gu.blobs = blobs, gu.w_off = 0, gu.w_rows = 2 * Fe, gu.w_cols = E, gu.n = NE;
+                    gu.act = mxx_, gu.act_rows = rows, gu.bounds = bounds_, gu.blk_off = mx_blk_, gu.blocks = mx8::max_blocks(P, NE);
+                    gu.ids = tok_, gu.dst_f16 = h16_, gu.ld_dst = Fk, gu.swiglu = true, gu.gelu = true;
+                    mx8::run(gu, st);
+                    mx8::quantize_f16(h16_, P, Fk, Fk, mxh_, st);
+                    mx8::Product dn = gu;
+                    dn.swiglu = false, dn.gelu = false, dn.ids = nullptr, dn.w_off = L.down_off, dn.w_rows = E, dn.w_cols = Fk;
+                    dn.act = mxh_, dn.act_rows = P, dn.dst_f16 = nullptr, dn.dst = ex_, dn.dst_ids = dst_, dn.ld_dst = E;
+                    mx8::run(dn, st);
+                } else {   // NVFP4
+                    fp4::plan_blocks(bounds_, NE, tile_off_, blk_off_, st);
+                    fp4::quantize_tokens(xn_, rows, E, E, a4x_, gsx_, st, true);
+                    fp4::Product up;
+                    up.blobs = blobs, up.blk_off = blk_off_, up.blocks = fp4::max_blocks(P, NE), up.n = NE;
+                    up.w_rows = 2 * Fe, up.w_cols = E, up.a4 = a4x_, up.gs = gsx_, up.bounds = bounds_, up.ids = tok_, up.tokens = rows;
+                    up.swiglu = true, up.gelu = true, up.tail_off = L.bytes - 16, up.dst = h_, up.ld_dst = Fe, up.two = true;
+                    fp4::run(up, st);
+                    fp4::quantize(h_, nullptr, bounds_, tile_off_, NE, a4h_, gsh_, Fe, Fe, P, st, true);
+                    fp4::Product dn = up;
+                    dn.swiglu = false, dn.gelu = false, dn.ids = nullptr, dn.w_off = L.down_off, dn.w_rows = E, dn.w_cols = Fe;
+                    dn.a4 = a4h_, dn.gs = gsh_, dn.tile_off = tile_off_, dn.dst = ex_, dn.dst_ids = dst_, dn.ld_dst = E;
+                    fp4::run(dn, st);
+                }
             }
             if (staging_) {   // the buffer is free for the layer after the next
                 cudaEventRecord(done_[l & 1], st);

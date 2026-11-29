@@ -39,8 +39,10 @@ constexpr int kTypeNvfp4Planes = 45;
 // modules and the driver
 constexpr uint64_t kSessionFixed = 96 * kMiB;
 constexpr uint64_t kCardSpare = 1024 * kMiB;
-// (Lapilli, V100) whether the card has the FP8 / FP4 tensor cores upstream's products use (Blackwell); a V100 has not:
-// its F8 matrices become Q8 planes (Gemma4Model::to_q8)
+}  // namespace
+
+// (Lapilli, V100) model.hpp: whether the card has the FP8 / FP4 tensor cores upstream's products use (Blackwell); a V100 has
+// not: its F8 matrices become Q8_0 blocks (Gemma4Model::to_q8)
 bool fp8_cores() {
     int dev = 0, major = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
@@ -49,6 +51,8 @@ bool fp8_cores() {
     }
     return major >= 10;
 }
+
+namespace {
 
 uint64_t layer_cache_bytes(const Geometry& g, int l, int64_t context, KvType kv) {
     const LayerShape s = g.shape(l);
@@ -217,6 +221,13 @@ bool Gemma4Model::mat(const std::string& name, int64_t rows, int64_t K, core::Lo
         err = name + ".weight" + (t ? std::string(" is not ") + (nvfp4 ? "NVFP4_PLANES" : "F8_E4M3") + " [" + std::to_string(rows) +
                                           "][" + std::to_string(K) + "]"
                                     : " is missing");
+        return false;
+    }
+    // (Lapilli, V100) NVFP4 planes (a pack converted with --mlp-nvfp4) are products of the FP4 tensor cores only: refused
+    // here on a card without them, rather than stopped by their kernels
+    if (nvfp4 && !fp8_cores()) {
+        err = name + ".weight is NVFP4 planes, a product of the FP4 tensor cores this card has not (a pack without --mlp-nvfp4 "
+                     "runs here)";
         return false;
     }
     // (Lapilli, V100) without FP8 tensor cores the F8 codes land at the start of their Q8 region (to_q8 at attach)
