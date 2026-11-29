@@ -24,6 +24,7 @@
 <script defer src="web/lapilli-langue.js"></script>
 <script defer src="web/lapilli-monitor.js"></script>
 <script defer src="web/lapilli-images.js"></script>
+<script defer src="web/lapilli-modeles.js"></script>
 <script defer src="web/lapilli.js"></script>
 </head>
 <body>
@@ -427,23 +428,74 @@
   <!-- ================================ About ================================ -->
   <section class="vue vue--defile" id="vue-apropos" role="tabpanel" aria-labelledby="onglet-apropos" hidden>
     <div class="apropos">
-      <div class="carte" id="carte-modeles" hidden>
-        <span class="carte__titre" data-fr="Modèles">Models</span>
-        <div class="modeles" id="modeles-liste"></div>
-        <div class="etat-moteur" id="mo-etat-boite" hidden>
-          <svg class="ic" id="mo-etat-ic" hidden><use href="web/lapilli-icons.svg#i-succes"/></svg>
-          <span class="petit" id="mo-etat" role="status"></span>
-          <button class="btn btn--icone btn--mini" id="mo-etat-fermer" type="button" aria-label="Dismiss" data-fr-aria-label="Fermer" title="Close" data-fr-title="Fermer" hidden>
+      <!-- (v0.8) Models: the server's models, then the catalog's others to download; the card folds (its header) -->
+      <div class="carte carte--repliable" id="carte-modeles" hidden>
+        <button class="carte__bascule" id="mo-bascule" type="button" aria-expanded="true" aria-controls="mo-corps">
+          <span class="carte__icone" aria-hidden="true"><svg class="ic"><use href="web/lapilli-icons.svg#i-cube"/></svg></span>
+          <span class="carte__titres">
+            <span class="carte__titre" data-fr="Modèles">Models</span>
+            <span class="carte__resume" id="mo-resume"></span>
+          </span>
+          <svg class="ic chevron" aria-hidden="true"><use href="web/lapilli-icons.svg#i-chevron"/></svg>
+        </button>
+        <div class="carte__corps" id="mo-corps">
+          <div class="modeles" id="modeles-liste"></div>
+          <div class="etat-moteur" id="mo-etat-boite" hidden>
+            <svg class="ic" id="mo-etat-ic" hidden><use href="web/lapilli-icons.svg#i-succes"/></svg>
+            <span class="petit" id="mo-etat" role="status"></span>
+            <button class="btn btn--icone btn--mini" id="mo-etat-fermer" type="button" aria-label="Dismiss" data-fr-aria-label="Fermer" title="Close" data-fr-title="Fermer" hidden>
+              <svg class="ic"><use href="web/lapilli-icons.svg#i-croix"/></svg></button>
+          </div>
+          <p class="doux petit" id="modeles-aide"></p>
+          <section class="catalogue" id="mo-catalogue" aria-labelledby="mo-catalogue-titre" hidden>
+            <div class="catalogue__tete">
+              <h3 class="catalogue__titre" id="mo-catalogue-titre" data-fr="À télécharger">Available to download</h3>
+              <span class="catalogue__dossier" id="mo-dossier"></span>
+            </div>
+            <div class="catalogue__liste" id="mo-catalogue-liste"></div>
+          </section>
+        </div>
+      </div>
+      <!-- (v0.8) the download of a model of the catalog: what it takes, its licenses, then its steps as they go -->
+      <div class="carte carte--telechargement" id="carte-telechargement" hidden>
+        <div class="carte__tete carte__tete--icone">
+          <span class="carte__icone carte__icone--vive" aria-hidden="true"><svg class="ic"><use href="web/lapilli-icons.svg#i-telecharger"/></svg></span>
+          <span class="carte__titres">
+            <span class="carte__titre" id="tl-titre"></span>
+            <span class="carte__resume" id="tl-sous-titre"></span>
+          </span>
+          <span class="tl-taille" id="tl-taille"></span>
+          <button class="btn btn--icone btn--mini" id="tl-fermer" type="button" aria-label="Close the download card" data-fr-aria-label="Fermer la carte du téléchargement" title="Close" data-fr-title="Fermer">
             <svg class="ic"><use href="web/lapilli-icons.svg#i-croix"/></svg></button>
         </div>
-        <p class="doux petit" id="modeles-aide"></p>
+        <ol class="etapes" id="tl-etapes"></ol>
+        <div class="tl-progres" id="tl-progres" hidden>
+          <div class="barre barre--grande" id="tl-barre"><div class="barre__plein" id="tl-plein"></div></div>
+          <div class="tl-ligne"><span class="tl-chiffres" id="tl-chiffres"></span><span class="tl-reste" id="tl-reste"></span></div>
+          <div class="tl-fichier" id="tl-fichier"></div>
+        </div>
+        <dl class="faits faits--plan" id="tl-plan"></dl>
+        <div class="tl-notes" id="tl-notes"></div>
+        <div class="tl-licences" id="tl-licences"></div>
+        <label class="tl-accord" id="tl-accord-ligne"><input type="checkbox" id="tl-accord"><span data-fr="J&#x27;accepte ces licences">I accept these licenses</span></label>
+        <div class="etat-moteur tl-resultat" id="tl-resultat" hidden>
+          <svg class="ic" id="tl-resultat-ic"><use href="web/lapilli-icons.svg#i-succes"/></svg>
+          <span class="petit" id="tl-resultat-texte" role="status"></span>
+        </div>
+        <div class="carte__pied tl-pied">
+          <button class="btn btn--accent btn--petit" id="tl-go" type="button"></button>
+          <button class="btn btn--doux btn--petit" id="tl-stop" type="button" data-fr="Arrêter le téléchargement" hidden>Stop the download</button>
+          <button class="btn btn--accent btn--petit" id="tl-utiliser" type="button" hidden></button>
+          <button class="btn btn--doux btn--petit" id="tl-effacer" type="button" hidden></button>
+          <button class="btn btn--doux btn--petit" id="tl-annuler" type="button" data-fr="Annuler" hidden>Cancel</button>
+        </div>
       </div>
       <div class="carte">
-        <span class="carte__titre" data-fr="Modèle et moteur">Model and engine</span>
+        <div class="carte__tete carte__tete--icone"><span class="carte__icone" aria-hidden="true"><svg class="ic"><use href="web/lapilli-icons.svg#i-eclair"/></svg></span><span class="carte__titre" data-fr="Modèle et moteur">Model and engine</span></div>
         <dl class="faits" id="faits-moteur"></dl>
       </div>
       <div class="carte" id="carte-reglages-moteur" hidden>
-        <span class="carte__titre" data-fr="Réglages du moteur">Engine settings</span>
+        <div class="carte__tete carte__tete--icone"><span class="carte__icone" aria-hidden="true"><svg class="ic"><use href="web/lapilli-icons.svg#i-reglages"/></svg></span><span class="carte__titre" data-fr="Réglages du moteur">Engine settings</span></div>
         <p class="doux" data-fr="Ce serveur les garde pour ce modèle, pour tous ceux qui s&#x27;en servent. Appliquer relance le moteur&#8239;; une réponse en cours d&#x27;écriture se termine d&#x27;abord.">This server keeps them for this model, for everyone who uses it. Applying restarts the engine;
           a response being written finishes first.</p>
         <div class="champ">
@@ -464,16 +516,16 @@
         </div>
       </div>
       <div class="carte">
-        <span class="carte__titre">Hardware</span>
+        <div class="carte__tete carte__tete--icone"><span class="carte__icone" aria-hidden="true"><svg class="ic"><use href="web/lapilli-icons.svg#i-carte"/></svg></span><span class="carte__titre" data-fr="Matériel">Hardware</span></div>
         <dl class="faits" id="faits-machine"></dl>
       </div>
       <div class="carte">
-        <span class="carte__titre" data-fr="Connecter tes outils">Connect your tools</span>
+        <div class="carte__tete carte__tete--icone"><span class="carte__icone" aria-hidden="true"><svg class="ic"><use href="web/lapilli-icons.svg#i-lien"/></svg></span><span class="carte__titre" data-fr="Connecter tes outils">Connect your tools</span></div>
         <p class="doux" data-fr="Tout client compatible avec OpenAI ou Anthropic marche avec ces adresses.">Any OpenAI- or Anthropic-compatible client works with these URLs.</p>
         <dl class="faits" id="faits-api"></dl>
       </div>
       <div class="carte">
-        <span class="carte__titre" data-fr="Réglages de la page">Page settings</span>
+        <div class="carte__tete carte__tete--icone"><span class="carte__icone" aria-hidden="true"><svg class="ic"><use href="web/lapilli-icons.svg#i-panneau"/></svg></span><span class="carte__titre" data-fr="Réglages de la page">Page settings</span></div>
         <div class="champ">
           <span class="champ__libelle" id="lib-langue" data-fr="Langue de la page">Page language</span>
           <div class="segments segments--deux" id="langue" role="radiogroup" aria-labelledby="lib-langue">
@@ -489,7 +541,7 @@
         <p class="doux petit" data-fr="Les conversations, les réglages et la clé restent dans ce navigateur.">Conversations, settings and the key stay in this browser.</p>
       </div>
       <div class="carte">
-        <span class="carte__titre" data-fr="Crédits">Credits</span>
+        <div class="carte__tete carte__tete--icone"><span class="carte__icone" aria-hidden="true"><svg class="ic"><use href="web/lapilli-icons.svg#i-info"/></svg></span><span class="carte__titre" data-fr="Crédits">Credits</span></div>
         <p class="credits" data-fr-html="Lapilli est un portage de &lt;a href=&quot;https://github.com/jesdga95/basalt&quot; target=&quot;_blank&quot; rel=&quot;noopener noreferrer&quot;&gt;Basalt&lt;/a&gt; (par jesdga95, licence MIT) pour les cartes NVIDIA V100 (Volta). Son interface suit l&#x27;esprit de celle de &lt;a href=&quot;https://github.com/Niko1221/Strata&quot; target=&quot;_blank&quot; rel=&quot;noopener noreferrer&quot;&gt;Strata&lt;/a&gt; (par Niko1221, licence MIT). Le texte est mis en forme par &lt;a href=&quot;https://github.com/markedjs/marked&quot; target=&quot;_blank&quot; rel=&quot;noopener noreferrer&quot;&gt;marked&lt;/a&gt; (licence MIT)&#8239;; les images et les vidéos sont faites par &lt;a href=&quot;https://github.com/leejet/stable-diffusion.cpp&quot; target=&quot;_blank&quot; rel=&quot;noopener noreferrer&quot;&gt;stable-diffusion.cpp&lt;/a&gt; (par leejet, licence MIT)&#8239;; la police est Geist (SIL Open Font License).">Lapilli is a port of <a href="https://github.com/jesdga95/basalt" target="_blank" rel="noopener noreferrer">Basalt</a>
           (by jesdga95, MIT license) to NVIDIA V100 (Volta) GPUs. Its interface follows the spirit of
           <a href="https://github.com/Niko1221/Strata" target="_blank" rel="noopener noreferrer">Strata</a>'s (by Niko1221, MIT license).

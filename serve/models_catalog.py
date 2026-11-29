@@ -1,0 +1,606 @@
+"""(Lapilli) The chat models About > Models can download: the packs this fork measured on V100s, each from Hugging Face at
+a fixed revision, checked by its size and its SHA-256. Written by the study's fabriquer_catalogue.py from Hugging Face's own
+listing (every size and hash copied by the program, never by hand). Nothing else is ever downloaded: a request names a model
+of this list, never an address.
+
+* A model Basalt publishes as a ready pack ("source") is that one file. The others ("build") are made here by
+  tools/convert/convert.py from their published files, with the very command that made the pack measured; the pack built
+  must be that one, byte for byte (its SHA-256), else it is removed.
+* In "args": {src:DIR} is the folder of the sources of that "dir", {src:DIR/NAME} one of them, {pack} the pack being made,
+  {pack:MODEL} the installed pack of another model of this list ("uses": installed first when it is missing), {undo} a new
+  folder for what the step could undo.
+* "settings": the measured command line as a config entry (the v0.7 session of seven models); "needs": the cards and the
+  RAM it was measured with (a 96 GB machine shows about 90 GiB)."""
+
+HF = "https://huggingface.co/{repo}/resolve/{rev}/{path}"
+
+# id (the name the API reports) -> the model
+MODELS = {
+    "qwen3.8-27b": {
+        "label": "Qwen3.8-27B",
+        "description": "A dense model of 27 billion parameters, with thinking and tools; its drafter writes several tokens at a time.",
+        "pack": {
+            "name": "Qwen3.8-27B-QUASAR-NVFP4.basalt",
+            "size": 21149505930,
+            "sha256": "5ec89e71b4bd461a5abf607825d3cd99e74d2476b8ba087fd690f09a067919ba"
+        },
+        "source": {
+            "repo": "jesdga/Qwen3.8-27B-Basalt",
+            "rev": "10c9a90e0bf9e0809c37ae439c735647b835b74e",
+            "path": "Qwen3.8-27B-QUASAR-NVFP4.basalt",
+            "size": 21149505930,
+            "sha256": "5ec89e71b4bd461a5abf607825d3cd99e74d2476b8ba087fd690f09a067919ba"
+        },
+        "needs": {
+            "gpus": 1,
+            "ram_gib": 0
+        },
+        "settings": {
+            "gpu": "0",
+            "kv": "int8"
+        },
+        "licenses": [
+            "apache-2.0"
+        ]
+    },
+    "inkling-2-mini": {
+        "label": "Inkling 2 Mini",
+        "description": "Thinking Machines Lab's mixture of experts: 26.2 billion parameters, 3.4 billion active, image input.",
+        "pack": {
+            "name": "Inkling-2-Mini-NVFP4-DQ8.basalt",
+            "size": 19734300551,
+            "sha256": "f7b4e5f8e17681c4735a7dfc51ffd8e805c44184fad4e1778b13187d79dc3787"
+        },
+        "source": {
+            "repo": "jesdga/Inkling-2-Mini-Basalt",
+            "rev": "3d27b47c40f290ecfbf3ae70265bddb65c2635c1",
+            "path": "Inkling-2-Mini-NVFP4-DQ8.basalt",
+            "size": 19734300551,
+            "sha256": "f7b4e5f8e17681c4735a7dfc51ffd8e805c44184fad4e1778b13187d79dc3787"
+        },
+        "needs": {
+            "gpus": 1,
+            "ram_gib": 0
+        },
+        "settings": {
+            "gpu": "0",
+            "kv": "fp16",
+            "vram-reserve-mib": 700
+        },
+        "licenses": [
+            "apache-2.0"
+        ]
+    },
+    "gemma-4-26b-a4b": {
+        "label": "Gemma 4 26B A4B",
+        "description": "Google's mixture of experts: 26 billion parameters, 4 billion active, image input.",
+        "pack": {
+            "name": "Gemma-4-26B-A4B-it-NVFP4-F8.basalt",
+            "size": 18425226881,
+            "sha256": "47b5c5a4fcabee663544a4a6b1f7551bfe780b4925b02b6f1cd0ff5ae8e2db9d"
+        },
+        "source": {
+            "repo": "jesdga/Gemma-4-Basalt",
+            "rev": "aec7c37c4ed2c0066d56d8597aa064f0114c81e6",
+            "path": "Gemma-4-26B-A4B-it-NVFP4-F8.basalt",
+            "size": 18425226881,
+            "sha256": "47b5c5a4fcabee663544a4a6b1f7551bfe780b4925b02b6f1cd0ff5ae8e2db9d"
+        },
+        "needs": {
+            "gpus": 1,
+            "ram_gib": 0
+        },
+        "settings": {
+            "gpu": "0"
+        },
+        "licenses": [
+            "apache-2.0"
+        ]
+    },
+    "daisyrose-27b": {
+        "label": "DaisyRose-27B",
+        "description": "RadixArk's fine-tune of the 27B for agent tasks, built here from its NVFP4 checkpoint with the 27B's drafter.",
+        "pack": {
+            "name": "DaisyRose-27B-NVFP4.basalt",
+            "size": 23749973433,
+            "sha256": "27103e958844ecafc1f10ce0ecb501a69e09ee901128649cb240d09d300b6cf4"
+        },
+        "build": {
+            "sources": [
+                {
+                    "repo": "RadixArk/DaisyRose-27B-NVFP4",
+                    "rev": "d7a485994f1cc0c756efb9f157a9842b2df703fc",
+                    "path": "LICENSE",
+                    "size": 11544,
+                    "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a",
+                    "dir": "checkpoint"
+                },
+                {
+                    "repo": "RadixArk/DaisyRose-27B-NVFP4",
+                    "rev": "d7a485994f1cc0c756efb9f157a9842b2df703fc",
+                    "path": "README.md",
+                    "size": 14629,
+                    "sha256": "99982116042911f05dde0cd181285b062fddd5dd11d9bc4764bd4993b4b03404",
+                    "dir": "checkpoint"
+                },
+                {
+                    "repo": "RadixArk/DaisyRose-27B-NVFP4",
+                    "rev": "d7a485994f1cc0c756efb9f157a9842b2df703fc",
+                    "path": "chat_template.jinja",
+                    "size": 8952,
+                    "sha256": "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041",
+                    "dir": "checkpoint"
+                },
+                {
+                    "repo": "RadixArk/DaisyRose-27B-NVFP4",
+                    "rev": "d7a485994f1cc0c756efb9f157a9842b2df703fc",
+                    "path": "config.json",
+                    "size": 81834,
+                    "sha256": "36f53bd9dad0963c2800c934f920998357f467f3e6795f7d03146faf221ee865",
+                    "dir": "checkpoint"
+                },
+                {
+                    "repo": "RadixArk/DaisyRose-27B-NVFP4",
+                    "rev": "d7a485994f1cc0c756efb9f157a9842b2df703fc",
+                    "path": "generation_config.json",
+                    "size": 214,
+                    "sha256": "d0d6dc40794a570ed9a66a005146ea5dc537ce11c42eb00c676bd220f6c01cf2",
+                    "dir": "checkpoint"
+                },
+                {
+                    "repo": "RadixArk/DaisyRose-27B-NVFP4",
+                    "rev": "d7a485994f1cc0c756efb9f157a9842b2df703fc",
+                    "path": "hf_quant_config.json",
+                    "size": 52968,
+                    "sha256": "f599595eb5dde0eb7204a6abc7454161fbc472b234437c8a3f45813f33c712e2",
+                    "dir": "checkpoint"
+                },
+                {
+                    "repo": "RadixArk/DaisyRose-27B-NVFP4",
+                    "rev": "d7a485994f1cc0c756efb9f157a9842b2df703fc",
+                    "path": "merges.txt",
+                    "size": 3353259,
+                    "sha256": "a9d356d7bdf1ef4949e3e748e95b8e10ad9d4e2e838eddc38a0a7b6b94d1db8d",
+                    "dir": "checkpoint"
+                },
+                {
+                    "repo": "RadixArk/DaisyRose-27B-NVFP4",
+                    "rev": "d7a485994f1cc0c756efb9f157a9842b2df703fc",
+                    "path": "model-00001-of-00006.safetensors",
+                    "size": 3033102744,
+                    "sha256": "ce75a78ba1c49ee849ac043e8744b2adbe23968c66e36d8682947763318e5cdc",
+                    "dir": "checkpoint"
+                },
+                {
+                    "repo": "RadixArk/DaisyRose-27B-NVFP4",
+                    "rev": "d7a485994f1cc0c756efb9f157a9842b2df703fc",
+                    "path": "model-00002-of-00006.safetensors",
+                    "size": 3965729704,
+                    "sha256": "cb46114c3c5ce503b211874c1d91037e65c875907b3d4d37c4ec7f293f2015a7",
+                    "dir": "checkpoint"
+                },
+                {
+                    "repo": "RadixArk/DaisyRose-27B-NVFP4",
+                    "rev": "d7a485994f1cc0c756efb9f157a9842b2df703fc",
+                    "path": "model-00003-of-00006.safetensors",
+                    "size": 3972501312,
+                    "sha256": "67a01bde0b6e5e59e7580060f0c7557c217ae1602eca0d363bf24fa71688890c",
+                    "dir": "checkpoint"
+                },
+                {
+                    "repo": "RadixArk/DaisyRose-27B-NVFP4",
+                    "rev": "d7a485994f1cc0c756efb9f157a9842b2df703fc",
+                    "path": "model-00004-of-00006.safetensors",
+                    "size": 3951782744,
+                    "sha256": "8e4f0c3e643e0c9ea9ee13b03a34ddb805322ff49fbeb10778005ec5cc406c86",
+                    "dir": "checkpoint"
+                },
+                {
+                    "repo": "RadixArk/DaisyRose-27B-NVFP4",
+                    "rev": "d7a485994f1cc0c756efb9f157a9842b2df703fc",
+                    "path": "model-00005-of-00006.safetensors",
+                    "size": 3972511736,
+                    "sha256": "47aaf5edfe09df796656afad5a88459900a5f4a6d59769f3497d70af57fab7c1",
+                    "dir": "checkpoint"
+                },
+                {
+                    "repo": "RadixArk/DaisyRose-27B-NVFP4",
+                    "rev": "d7a485994f1cc0c756efb9f157a9842b2df703fc",
+                    "path": "model-00006-of-00006.safetensors",
+                    "size": 3026080344,
+                    "sha256": "1d25ec9530b97641a62b0a0ce68f1fa7f96b4998cb4a35d2d2464bcd0ca3b4ec",
+                    "dir": "checkpoint"
+                },
+                {
+                    "repo": "RadixArk/DaisyRose-27B-NVFP4",
+                    "rev": "d7a485994f1cc0c756efb9f157a9842b2df703fc",
+                    "path": "model.safetensors.index.json",
+                    "size": 214866,
+                    "sha256": "7833ddbee2e0f15a340d5c318aeeabdd42d1fc4f33dff91c1e3477382eec8999",
+                    "dir": "checkpoint"
+                },
+                {
+                    "repo": "RadixArk/DaisyRose-27B-NVFP4",
+                    "rev": "d7a485994f1cc0c756efb9f157a9842b2df703fc",
+                    "path": "preprocessor_config.json",
+                    "size": 390,
+                    "sha256": "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516",
+                    "dir": "checkpoint"
+                },
+                {
+                    "repo": "RadixArk/DaisyRose-27B-NVFP4",
+                    "rev": "d7a485994f1cc0c756efb9f157a9842b2df703fc",
+                    "path": "tokenizer.json",
+                    "size": 12809320,
+                    "sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+                    "dir": "checkpoint"
+                },
+                {
+                    "repo": "RadixArk/DaisyRose-27B-NVFP4",
+                    "rev": "d7a485994f1cc0c756efb9f157a9842b2df703fc",
+                    "path": "tokenizer_config.json",
+                    "size": 17928,
+                    "sha256": "b11349aafa7cdc6a320767cf7ceb29ed82f7eda5d65e8e0819e76f0ce947bf27",
+                    "dir": "checkpoint"
+                },
+                {
+                    "repo": "RadixArk/DaisyRose-27B-NVFP4",
+                    "rev": "d7a485994f1cc0c756efb9f157a9842b2df703fc",
+                    "path": "video_preprocessor_config.json",
+                    "size": 385,
+                    "sha256": "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13",
+                    "dir": "checkpoint"
+                },
+                {
+                    "repo": "RadixArk/DaisyRose-27B-NVFP4",
+                    "rev": "d7a485994f1cc0c756efb9f157a9842b2df703fc",
+                    "path": "vocab.json",
+                    "size": 6722759,
+                    "sha256": "ce99b4cb2983d118806ce0a8b777a35b093e2000a503ebde25853284c9dfa003",
+                    "dir": "checkpoint"
+                },
+                {
+                    "repo": "z-lab/Qwen3.8-27B-DFlash2",
+                    "rev": "50307d4c4cde6860d4eee73e2547cd786fe8e8a4",
+                    "path": "README.md",
+                    "size": 5397,
+                    "sha256": "0c06405ffff835f4da26115114a6dd7bb4a8b8a6881c17edd3a1086a99281269",
+                    "dir": "drafter"
+                },
+                {
+                    "repo": "z-lab/Qwen3.8-27B-DFlash2",
+                    "rev": "50307d4c4cde6860d4eee73e2547cd786fe8e8a4",
+                    "path": "config.json",
+                    "size": 1239,
+                    "sha256": "873e3556509b0da06e29654ba00d4944888d4b5e8a33afde25f7eb27d321e980",
+                    "dir": "drafter"
+                },
+                {
+                    "repo": "z-lab/Qwen3.8-27B-DFlash2",
+                    "rev": "50307d4c4cde6860d4eee73e2547cd786fe8e8a4",
+                    "path": "model.safetensors",
+                    "size": 3848817896,
+                    "sha256": "67fc76d68dc5a9415511a4f394ef744d67510cd20e93b37cc2cc7d28e4bab65c",
+                    "dir": "drafter"
+                }
+            ],
+            "steps": [
+                {
+                    "what": "pack",
+                    "minutes": 2,
+                    "args": [
+                        "--checkpoint",
+                        "{src:checkpoint}",
+                        "--drafter",
+                        "{src:drafter}",
+                        "--out",
+                        "{pack}",
+                        "--name",
+                        "DaisyRose-27B NVFP4",
+                        "--workers",
+                        "8"
+                    ]
+                }
+            ]
+        },
+        "needs": {
+            "gpus": 1,
+            "ram_gib": 0
+        },
+        "settings": {
+            "gpu": "0",
+            "kv": "int8"
+        },
+        "licenses": [
+            "apache-2.0"
+        ]
+    },
+    "flash-next": {
+        "label": "Qwen3.8-Flash-Next",
+        "description": "A mixture of experts: 512 experts in each of its 48 layers, image input; the experts that do not fit on the cards are read from RAM.",
+        "pack": {
+            "name": "Qwen3.8-FN-UD-Q4_K_XL.basalt",
+            "size": 115307561176,
+            "sha256": "1e33bd4837ec26f5771509e3f8e2ab911af4562264e6fb8e0993d6711da00c01"
+        },
+        "source": {
+            "repo": "jesdga/Qwen3.8-Flash-Next-Basalt",
+            "rev": "fc721830e519ab52012d372e89b90d9a7df30ff2",
+            "path": "Qwen3.8-FN-UD-Q4_K_XL.basalt",
+            "size": 115307561176,
+            "sha256": "1e33bd4837ec26f5771509e3f8e2ab911af4562264e6fb8e0993d6711da00c01"
+        },
+        "needs": {
+            "gpus": 2,
+            "ram_gib": 90
+        },
+        "settings": {
+            "gpu": "0,1",
+            "kv": "int8",
+            "mmap-experts": True,
+            "resident-experts": True,
+            "peer-exclusive": True,
+            "vram-reserve-mib": 700,
+            "ram-reserve-mib": 16384
+        },
+        "licenses": [
+            "qwen-community-fn"
+        ]
+    },
+    "tinfield-1": {
+        "label": "Tinfield-1",
+        "description": "badtheorylabs' fine-tune of the Flash-Next for terminal work, built here from its GGUF files and the Flash-Next pack.",
+        "pack": {
+            "name": "Tinfield-1-Q4_K_XL.basalt",
+            "size": 115250943691,
+            "sha256": "58f46e18fd25a9a3346a00a79742311451897f6d935966802ac8c7c3f187da7c"
+        },
+        "build": {
+            "sources": [
+                {
+                    "repo": "badtheorylabs/Tinfield-1-Q4_K_XL-GGUF",
+                    "rev": "ea53c4c66cff9efdd08c96423838d9a221cca53e",
+                    "path": "tinfield-1-Q4_K_XL-00001-of-00006.gguf",
+                    "size": 3364284800,
+                    "sha256": "abc73634210c74e999526d5f37d192ebcebf4a9ac883eed501e1d14436a2f746",
+                    "dir": "gguf"
+                },
+                {
+                    "repo": "badtheorylabs/Tinfield-1-Q4_K_XL-GGUF",
+                    "rev": "ea53c4c66cff9efdd08c96423838d9a221cca53e",
+                    "path": "tinfield-1-Q4_K_XL-00002-of-00006.gguf",
+                    "size": 28800138432,
+                    "sha256": "01ea9ac70e5051ab255ad73c3fe270dbd955c01cfeb16b69e3def867fa4a2c0c",
+                    "dir": "gguf"
+                },
+                {
+                    "repo": "badtheorylabs/Tinfield-1-Q4_K_XL-GGUF",
+                    "rev": "ea53c4c66cff9efdd08c96423838d9a221cca53e",
+                    "path": "tinfield-1-Q4_K_XL-00003-of-00006.gguf",
+                    "size": 24164555328,
+                    "sha256": "f5559a6971719745a288c97a6536f64fb4f3661278faf0f17d5421acd07e43a6",
+                    "dir": "gguf"
+                },
+                {
+                    "repo": "badtheorylabs/Tinfield-1-Q4_K_XL-GGUF",
+                    "rev": "ea53c4c66cff9efdd08c96423838d9a221cca53e",
+                    "path": "tinfield-1-Q4_K_XL-00004-of-00006.gguf",
+                    "size": 23988456000,
+                    "sha256": "09d0976ed0086e8e89035adb1af9b553b2daad17d46f12007ddb039ecb2ad964",
+                    "dir": "gguf"
+                },
+                {
+                    "repo": "badtheorylabs/Tinfield-1-Q4_K_XL-GGUF",
+                    "rev": "ea53c4c66cff9efdd08c96423838d9a221cca53e",
+                    "path": "tinfield-1-Q4_K_XL-00005-of-00006.gguf",
+                    "size": 24646974976,
+                    "sha256": "60fe7a97c12fe1376c8e95d18626c1b68abb4f2fe3604c9f9f8517150ed32b75",
+                    "dir": "gguf"
+                },
+                {
+                    "repo": "badtheorylabs/Tinfield-1-Q4_K_XL-GGUF",
+                    "rev": "ea53c4c66cff9efdd08c96423838d9a221cca53e",
+                    "path": "tinfield-1-Q4_K_XL-00006-of-00006.gguf",
+                    "size": 6314190752,
+                    "sha256": "556986cee220d9dc0dc15acdba75710852e7a8f2d05621e3afc3eba28afe56cc",
+                    "dir": "gguf"
+                }
+            ],
+            "uses": [
+                "flash-next"
+            ],
+            "steps": [
+                {
+                    "what": "pack",
+                    "minutes": 25,
+                    "args": [
+                        "--gguf",
+                        "{src:gguf/tinfield-1-Q4_K_XL-00001-of-00006.gguf}",
+                        "--sections-from",
+                        "{pack:flash-next}",
+                        "--compat-bf16",
+                        "--out",
+                        "{pack}",
+                        "--name",
+                        "Tinfield-1 Q4_K_XL"
+                    ]
+                }
+            ]
+        },
+        "needs": {
+            "gpus": 2,
+            "ram_gib": 90
+        },
+        "settings": {
+            "gpu": "0,1",
+            "kv": "int8",
+            "mmap-experts": True,
+            "resident-experts": True,
+            "peer-exclusive": True,
+            "vram-reserve-mib": 700,
+            "ram-reserve-mib": 16384
+        },
+        "licenses": [
+            "qwen-community-tinfield"
+        ]
+    },
+    "deepseek-coder": {
+        "label": "DeepSeek-V4.1-Flash Coder",
+        "description": "ISTA-DASLab's version of DeepSeek-V4.1-Flash for code (192 of its 384 experts in each layer), built here from its GGUF files with Unsloth's drafter.",
+        "pack": {
+            "name": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS.basalt",
+            "size": 192059655012,
+            "sha256": "2f3a4b6dc5552e3b902bc4d613427559e212db7acc20432d2dac788c477277ea"
+        },
+        "build": {
+            "sources": [
+                {
+                    "repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF",
+                    "rev": "54229d38d588a66d1c6cff08af7b281b9326c656",
+                    "path": "IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00001-of-00006.gguf",
+                    "size": 5780704,
+                    "sha256": "108e63d27240da2d99846250727a7b282e05a7fdf2448435e81904b9a98d8a4a",
+                    "dir": "gguf",
+                    "name": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00001-of-00006.gguf"
+                },
+                {
+                    "repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF",
+                    "rev": "54229d38d588a66d1c6cff08af7b281b9326c656",
+                    "path": "IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00002-of-00006.gguf",
+                    "size": 19776064960,
+                    "sha256": "75079999eb3a492ad695f3466fd6a068a1cf1920980eac1c7f51406363fadf7a",
+                    "dir": "gguf",
+                    "name": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00002-of-00006.gguf"
+                },
+                {
+                    "repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF",
+                    "rev": "54229d38d588a66d1c6cff08af7b281b9326c656",
+                    "path": "IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00003-of-00006.gguf",
+                    "size": 19939989696,
+                    "sha256": "ea964e525922f36d3b984299c1a5bb8d896f50b9c2942364cd221c37863331f2",
+                    "dir": "gguf",
+                    "name": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00003-of-00006.gguf"
+                },
+                {
+                    "repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF",
+                    "rev": "54229d38d588a66d1c6cff08af7b281b9326c656",
+                    "path": "IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00004-of-00006.gguf",
+                    "size": 19682533472,
+                    "sha256": "2d95806d186597cb0ea32635c92f0b66a9a6afae1a399ff74b13aebaa4ac7a52",
+                    "dir": "gguf",
+                    "name": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00004-of-00006.gguf"
+                },
+                {
+                    "repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF",
+                    "rev": "54229d38d588a66d1c6cff08af7b281b9326c656",
+                    "path": "IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00005-of-00006.gguf",
+                    "size": 12719198624,
+                    "sha256": "3665b48c3bd46330780caf286ee40a087ac11499e5b7df8c943b098d10f426d4",
+                    "dir": "gguf",
+                    "name": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00005-of-00006.gguf"
+                },
+                {
+                    "repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF",
+                    "rev": "54229d38d588a66d1c6cff08af7b281b9326c656",
+                    "path": "DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf",
+                    "size": 110595290816,
+                    "sha256": "3dac4c54893ad7aa89103c0028500eadc78e74112cef3a2930a97e67dc9fb4f3",
+                    "dir": "gguf",
+                    "name": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00006-of-00006.gguf"
+                },
+                {
+                    "repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF",
+                    "rev": "54229d38d588a66d1c6cff08af7b281b9326c656",
+                    "path": "mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf",
+                    "size": 972208096,
+                    "sha256": "0fdc4b7693f287e9665940cf42bd39c546ffe4f0def89c569d7d0e45d60d2df1",
+                    "dir": "gguf"
+                },
+                {
+                    "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+                    "rev": "dfcee0ec8d6b874c6663eca0fc55d90ab32534c8",
+                    "path": "dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf",
+                    "size": 7976914240,
+                    "sha256": "6ba6ac1b331c540691a209e7fc97dec2a24e295acb1e755c84c7d24a4373927a",
+                    "dir": "drafter"
+                }
+            ],
+            "steps": [
+                {
+                    "what": "pack",
+                    "minutes": 11,
+                    "args": [
+                        "--gguf",
+                        "{src:gguf/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00001-of-00006.gguf}",
+                        "--mmproj",
+                        "{src:gguf/mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf}",
+                        "--out",
+                        "{pack}"
+                    ]
+                },
+                {
+                    "what": "drafter",
+                    "minutes": 1,
+                    "args": [
+                        "--dspark",
+                        "{src:drafter/dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf}",
+                        "--into",
+                        "{pack}",
+                        "--undo-dir",
+                        "{undo}"
+                    ]
+                }
+            ]
+        },
+        "needs": {
+            "gpus": 2,
+            "ram_gib": 90
+        },
+        "settings": {
+            "gpu": "0,1",
+            "kv": "fp16",
+            "vram-reserve-mib": 700,
+            "ram-reserve-mib": 20480
+        },
+        "licenses": [
+            "mit"
+        ]
+    },
+    "hy4-flash": {
+        "label": "Hy4-flash",
+        "description": "Tencent's mixture of experts: 220 billion parameters, 12 billion active, image input.",
+        "pack": {
+            "name": "Hy4-flash-NVFP4.basalt",
+            "size": 158746168309,
+            "sha256": "f719c779ed92235e74c40cbb5b1555d6007cf51c073d43ca8ff4eb7e9b340178"
+        },
+        "source": {
+            "repo": "jesdga/Hy4-flash-Basalt",
+            "rev": "598f2ceedba9e1e5821dcb1c83e8530707069928",
+            "path": "Hy4-flash-NVFP4.basalt",
+            "size": 158746168309,
+            "sha256": "f719c779ed92235e74c40cbb5b1555d6007cf51c073d43ca8ff4eb7e9b340178"
+        },
+        "needs": {
+            "gpus": 2,
+            "ram_gib": 90
+        },
+        "settings": {
+            "gpu": "0,1",
+            "kv": "fp16",
+            "vram-reserve-mib": 700,
+            "ram-reserve-mib": 10240
+        },
+        "licenses": [
+            "tencent-hy"
+        ]
+    }
+}
+
+LICENSES = {
+    'apache-2.0': ('Apache 2.0', 'https://www.apache.org/licenses/LICENSE-2.0'),
+    'mit': ('MIT', 'https://opensource.org/license/mit'),
+    'qwen-community-fn': ('Qwen Community License 1.0', 'https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt/blob/main/LICENSE'),
+    'qwen-community-tinfield': ('Qwen Community License 1.0', 'https://huggingface.co/badtheorylabs/Tinfield-1/blob/main/LICENSE'),
+    'tencent-hy': ('Tencent Hy License 1.0', 'https://huggingface.co/jesdga/Hy4-flash-Basalt/blob/main/LICENSE'),
+}

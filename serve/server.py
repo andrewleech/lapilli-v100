@@ -23,7 +23,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script
 from serve import ROOT, service  # noqa: E402
-from serve.config import (build_parser, check_engine_flags,  # noqa: E402
+from serve.config import (build_parser, catalog_settings, check_engine_flags,  # noqa: E402
                           engine_flags_of, grammar_words, model_line, model_settings, more_samplers_on,
                           sampling_defaults_from_config, sampling_items, shared_line, slots_text,
                           start_items, with_spec)
@@ -56,6 +56,11 @@ def fail(msg: str) -> None:
     """Print a startup error and exit with status 2."""
     print(f"[server] error: {msg}", file=sys.stderr)
     raise SystemExit(2)
+
+
+class StartError(Exception):
+    """(Lapilli) What stops one model's start, from check_model() and build_model(): fail() for a model the user lists; for a
+    pack of the models catalog (serve/models_install.py), the reason its row shows: it never stops the server."""
 
 
 def warn_tight_ram(arena_mib) -> None:
@@ -175,28 +180,28 @@ def page_settings_for(a, file_engine: list[str], cli_engine: list[str], cfg: dic
 
 
 def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: list[str], known) -> dict:
-    """What one configured model's file and flags imply, by the engine's own rules and without loading anything; fail()
-    for what stops the start."""
+    """What one configured model's file and flags imply, by the engine's own rules and without loading anything; StartError
+    for what stops its start."""
     cfg = {}                                            # what the model file implies
     lines = cfg["start_lines"] = []                     # printed with the model's other lines once all are checked
     try:
         check_gpu(a.gpu, a.gpu_mode, a.gpu_share)
     except ValueError as e:
-        fail(str(e))
+        raise StartError(str(e))
     if not a.mock_engine and not (a.model and a.engine_bin):
-        fail("the server needs --model and the engine binary: run it as basalt serve --config FILE (or --mock-engine)")
+        raise StartError("the server needs --model and the engine binary: run it as basalt serve --config FILE (or --mock-engine)")
     if (file_engine or cli_engine) and not a.model:
-        fail("engine flags need --model")
+        raise StartError("engine flags need --model")
     pack = bool(a.model) and not (a.mock_engine and a.config)   # the scripted engine of a config file reads no model files
     if pack:
         if not a.engine_bin:
-            fail("--model needs --engine-bin BINARY")
+            raise StartError("--model needs --engine-bin BINARY")
         from serve.engine import modelfile
         try:
             check_engine_flags(file_engine, known, f"--config {a.config}")
             check_engine_flags(cli_engine, known, "command line")
         except ValueError as e:
-            fail(str(e))
+            raise StartError(str(e))
         mode = a.vision
         if not a.mock_engine:
             mode = page_settings_for(a, file_engine, cli_engine, cfg)
@@ -206,18 +211,18 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
         try:
             cfg.update(modelfile.model_config(spec, a.engine_bin))
         except (OSError, ValueError, KeyError) as e:
-            fail(f"{a.model}: {e}")
+            raise StartError(f"{a.model}: {e}")
         if not a.mock_engine:
             # the engine's own choice and its own flag rules, printed once here; the engine then sees only these cards,
             # main first
             try:
                 plan = model_plan(a.engine_bin, a.model, spec.gpu, list(spec.engine_words), a.gpu_mode, a.gpu_share)
             except ValueError as e:
-                fail(f"{a.model}: {e}")
+                raise StartError(f"{a.model}: {e}")
             card = vision_card(mode)
             if card is not None:                       # a numbered sidecar card: the engine's sm_120 rule is the
                 if gpu_card_name(card) is None:        # engine's; the sidecar is its own build and says whether
-                    fail(f"vision: GPU {card} is not found by nvidia-smi")   # the sidecar checks the card itself
+                    raise StartError(f"vision: GPU {card} is not found by nvidia-smi")   # the sidecar checks the card itself
             for note in plan.get("notes") or []:
                 lines.append(f"[server] {note}")
             if plan.get("warning"):
@@ -284,7 +289,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         tdir = Path(a.tokenizer)
         files = {n: (tdir / n).read_bytes() for n in modelfile.TOKENIZER_SECTIONS if (tdir / n).exists()}
     if not a.mock_engine and "vocab.json" not in files:
-        fail(f"tokenizer missing: {a.tokenizer}/vocab.json")
+        raise StartError(f"tokenizer missing: {a.tokenizer}/vocab.json")
     tok = ByteTokenizer()
     if "vocab.json" in files:
         import tokenizer as ST
@@ -322,7 +327,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             print(tagged("warning", "grammar is on but this engine has no --grammar; requests go without one"), flush=True)
         gwords = grammar_words(known)
         if not more_samplers and more_samplers_on(sampling_defaults):
-            fail("--more-samplers is off: a default that sets " + ", ".join(more_samplers_on(sampling_defaults))
+            raise StartError("--more-samplers is off: a default that sets " + ", ".join(more_samplers_on(sampling_defaults))
                  + " needs --more-samplers on")
         if more_samplers and (known is None or "--more-samplers" not in known):
             print(tagged("warning", "--more-samplers is on but this engine has no --more-samplers; a request that sets "
@@ -395,6 +400,42 @@ def check_models(services: list[Service]) -> None:
             fail(f"--config: {svc.model} and {folders[where]} share the conversation folder {where}: give each its own")
 
 
+def catalog_models(ap, folder, settings, cfgs, known, refused, config) -> list[tuple]:
+    """(Lapilli) The packs of the models catalog that the model folder holds, as (model, settings, cfg) to serve after the
+    models the user lists (serve/models_install.py). A pack the user's config or command line already serves (the same file
+    name and size) is not doubled; one whose names a listed model takes, or that cannot run here, is left out with its
+    reason (folder.unavailable): it never stops the start."""
+    taken: set[str] = set()
+    for (m, *_), cfg in zip(settings, cfgs):
+        if not m.model:
+            continue
+        name, file = cfg.get("model_name") or Path(m.model).name, Path(m.model).name
+        k = folder.match(m.model)
+        if k:
+            folder.configured[k] = name
+        taken |= {name, file}
+    out = []
+    for k in folder.present():
+        if k in folder.configured:
+            continue
+        entry = folder.entry(k)
+        clash = {k, Path(entry["model"]).name} & taken
+        if clash:
+            folder.unavailable[k] = f"a model of this server is already named {sorted(clash)[0]}"
+            continue
+        try:
+            st = catalog_settings(ap, sys.argv[1:], entry, config, refused)
+            cfg = check_model(st[0], st[2], st[3], st[1], known)
+        except (StartError, ValueError) as e:
+            folder.unavailable[k] = str(e)
+            continue
+        except SystemExit:                              # argparse refused a value (its message went to stderr)
+            folder.unavailable[k] = "its settings were refused"
+            continue
+        out.append((k, st, cfg))
+    return out
+
+
 RAM_FLOOR_BEAT_MIB = 1024    # kept free above the engines' own RAM reserve while models are parked
 RAM_RESERVE_DEFAULT_MIB = 2048
 
@@ -446,8 +487,21 @@ def main() -> int:
     if problems:
         return 2
     known = engine_flags_of(a.engine_bin) if a.engine_bin else None
-    cfgs = [check_model(m, file_engine, cli_engine, used_argv, known)
-            for m, used_argv, file_engine, cli_engine in settings]
+    try:
+        cfgs = [check_model(m, file_engine, cli_engine, used_argv, known)
+                for m, used_argv, file_engine, cli_engine in settings]
+    except StartError as e:
+        fail(str(e))
+    # (Lapilli) the packs of the models catalog the model folder holds (serve/models_install.py), served after the models
+    # the user lists, with their measured settings; About > Models downloads the others
+    from serve.models_install import ModelsFolder
+    refused = (lambda path, group: flag_refused(engine_bin, path, group)) if engine_bin else None
+    folder = ModelsFolder(a.models_dir or str(ROOT / "models"), ROOT)
+    listed = len(settings)
+    offered = [] if a.mock_engine else catalog_models(ap, folder, settings, cfgs, known, refused, a.config)
+    settings = settings + [st for _, st, _ in offered]
+    cfgs = cfgs + [cfg for _, _, cfg in offered]
+    multi = len(settings) > 1
     if (a.image_url_host or a.image_dir) and not a.mock_engine and all(m[0].vision == "off" for m in settings):
         fail("--image-url-host and --image-dir need --vision (image input is off)")
     try:
@@ -465,7 +519,19 @@ def main() -> int:
         print(tagged("engine", line), flush=True)
     for c in cfgs:
         c["shared_items"], c["name_width"] = shared, width
-    services = [build_model(m[0], cfg, logs, multi, known) for m, cfg in zip(settings, cfgs)]
+    services, models_of = [], []                       # each service, and the settings it was built from
+    for i, (m, cfg) in enumerate(zip(settings, cfgs)):
+        try:
+            svc = build_model(m[0], cfg, logs, multi, known)
+        except StartError as e:
+            if i < listed:
+                fail(str(e))
+            folder.unavailable[offered[i - listed][0]] = str(e)
+            continue
+        if i >= listed:
+            folder.served[offered[i - listed][0]] = svc.model
+        services.append(svc)
+        models_of.append(m[0])
     check_models(services)
     router = Router(services, *model_cache_plan(a, services))
     router.images = None
@@ -481,8 +547,13 @@ def main() -> int:
         router.images = Images(ImagesConfig(server=a.images_server, models=a.images_models, card=a.images_card,
                                             port=a.images_port, cap_gib=a.images_cap_gib,
                                             ffmpeg=getattr(a, "images_ffmpeg", "") or None), router)
-        for s in services:
+
+    def give_cards(s: Service) -> None:
+        if router.images is not None:
             s.release_gpu = router.images.release_gpu
+    for s in services:
+        give_cards(s)
+    if router.images is not None:
         print(tagged("images", f"{a.images_server} on card {a.images_card}, models {a.images_models}"), flush=True)
     svc = router.front
     svc.image_sources = image_sources
@@ -533,7 +604,8 @@ def main() -> int:
         s.cost_cache_write_per_million = a.cost_cache_write
         s.cost_cache_hit_per_million = a.cost_cache_hit
     totals_owner: dict[str, str] = {}
-    for s in services:
+
+    def keep_totals(s: Service, multi: bool) -> None:
         tp = totals_path_of(a.totals_file, a.config)
         if tp and multi:
             tp = totals_path_for_model(tp, s.model)
@@ -548,6 +620,8 @@ def main() -> int:
                     print(tagged("totals", f"reset {s.model}, previous saved to {prev}"), flush=True)
             s.totals_path = tp
             s.load_totals(pricing_cli)
+    for s in services:
+        keep_totals(s, multi)
     httpd = serve(router, host=a.host, port=a.port)
     here = url_host(a.host)
 
@@ -577,10 +651,46 @@ def main() -> int:
 
     if router.cache is not None:
         router.start_guard()
-    for s, m in zip(services, (x[0] for x in settings)):
+
+    def follow(s: Service, m, multi: bool) -> None:
         s.start_idle_unload(unloader=lambda idle_for=None, s=s: router.unload(s, idle_for=idle_for))
         s.start_idle_sleep(announce=not shared_sleep, name=s.model if multi else None)
         s.on_loaded = announcer(s, m)
+    for s, m in zip(services, models_of):
+        follow(s, m, multi)
+
+    def add_model(model: str) -> None:
+        """(Lapilli) A pack About > Models downloaded joins the router without a restart, built as at start; StartError
+        (the row shows it) when it cannot run here."""
+        entry = folder.entry(model)
+        try:
+            st = catalog_settings(ap, sys.argv[1:], entry, a.config, refused)
+        except (ValueError, SystemExit) as e:
+            raise StartError(f"its settings were refused: {e}") from None
+        cfg = check_model(st[0], st[2], st[3], st[1], known)
+        names = {n for x in router.services for n in x.served_names()}
+        clash = {model, Path(entry["model"]).name} & names
+        if clash:
+            raise StartError(f"a model of this server is already named {sorted(clash)[0]}")
+        cfg["shared_items"], cfg["name_width"] = [], 0
+        s = build_model(st[0], cfg, logs, True, known)
+        s.start_tries = SWAP_START_TRIES
+        router.front.start_tries = SWAP_START_TRIES     # a router of one model no longer is
+        give_cards(s)
+        s.cost_input_per_million, s.cost_output_per_million = a.cost_in, a.cost_out
+        s.cost_cache_write_per_million, s.cost_cache_hit_per_million = a.cost_cache_write, a.cost_cache_hit
+        try:
+            keep_totals(s, True)
+        except SystemExit as e:
+            raise StartError(str(e)) from None
+        follow(s, st[0], True)
+        router.add(s)
+        folder.served[model] = s.model
+        folder.unavailable.pop(model, None)
+        print(tagged("models", f"{s.model} added: {entry['model']}"), flush=True)
+    folder.on_installed = add_model
+    router.models_folder = folder
+    router.lenient = not a.config                    # one model named on the command line: see Router.lenient
 
     # the one place the addresses and the APIs are printed: the server listens before the model loads
     print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats http://{here}:{a.port}/"
@@ -623,14 +733,14 @@ def main() -> int:
     except KeyboardInterrupt:
         if not rc:
             print("[server] stopping (Ctrl+C again to force)", flush=True)
-        closers = [router.stop, httpd.shutdown, router.images.close if router.images else None]
-        for s in services:
+        closers = [router.stop, httpd.shutdown, router.images.close if router.images else None, folder.installer.cancel]
+        for s in router.services:
             closers += [getattr(s.engine, "close", None), s.vision.close if s.vision else None]
         for close in filter(None, closers):
             try:
                 close()
             except KeyboardInterrupt:                   # second Ctrl+C: do not wait for the engine
-                for s in services:
+                for s in router.services:
                     if getattr(s.engine, "proc", None):
                         s.engine.proc.kill()
         print("[server] stopped", flush=True)

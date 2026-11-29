@@ -1,0 +1,451 @@
+"""(Lapilli) About > Models (serve/models_install.py, serve/models_catalog.py): the catalog's packs in the model folder, the
+"Download" of a ready pack or of a pack built here by the converter, and what a catalog pack takes from the command line
+(serve/config.py: server_words, catalog_settings). The downloads come from a local server standing for Hugging Face; the
+converter is a stand-in script with the real one's command line."""
+from __future__ import annotations
+
+import hashlib
+import http.server
+import json
+import os
+import shutil
+import socketserver
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from collections import namedtuple
+from pathlib import Path
+from unittest import mock
+
+from serve import models_catalog as C
+from serve import models_install as M
+from serve.config import build_parser, catalog_settings, config_from_raw, server_words
+
+Usage = namedtuple("Usage", "total used free")
+
+
+def blob(n: int, seed: int) -> bytes:
+    return bytes((i * 37 + seed) % 251 for i in range(n))
+
+
+class Files(http.server.BaseHTTPRequestHandler):
+    """Serves /<repo>/<rev>/<path> from .data (keyed by that whole path); honors Range; .slow between chunks."""
+    data, slow, seen = {}, 0.0, []
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        key = self.path.lstrip("/")
+        Files.seen.append((key, self.headers.get("Range")))
+        if key not in Files.data:
+            self.send_response(404)
+            self.end_headers()
+            return
+        body, start = Files.data[key], 0
+        rng = self.headers.get("Range")
+        if rng:
+            start = int(rng.split("=")[1].split("-")[0])
+            self.send_response(206)
+        else:
+            self.send_response(200)
+        part = body[start:]
+        self.send_header("Content-Length", str(len(part)))
+        self.end_headers()
+        for i in range(0, len(part), 4096):
+            self.wfile.write(part[i:i + 4096])
+            if Files.slow:
+                time.sleep(Files.slow)
+
+
+class Threads(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        pass
+
+
+# the stand-in converter: the real one's command line; its "pack" is a digest of what it read, so a wrong source or a
+# wrong argument gives another pack. --into appends the drafter's digest; FAIL in a source's name: exit 3 with a message
+CONVERTER = r'''
+import hashlib, sys
+from pathlib import Path
+a = sys.argv[1:]
+def val(flag):
+    return a[a.index(flag) + 1] if flag in a else None
+def digest(paths):
+    h = hashlib.sha256()
+    for p in paths:
+        h.update(Path(p).name.encode() + b"\0" + Path(p).read_bytes())
+    return h.digest()
+print("stand-in converter", " ".join(a), flush=True)
+if "--into" in a:
+    with open(val("--into"), "ab") as f:
+        f.write(b"drafter:" + digest([val("--dspark")]))
+    sys.exit(0)
+srcs = []
+for flag in ("--checkpoint", "--drafter"):
+    if val(flag):
+        srcs += sorted(str(p) for p in Path(val(flag)).iterdir())
+for flag in ("--gguf", "--mmproj", "--sections-from"):
+    if val(flag):
+        srcs.append(val(flag))
+if any("FAIL" in Path(s).name for s in srcs):
+    print("error: a source the stand-in refuses", flush=True)
+    sys.exit(3)
+with open(val("--out"), "wb") as f:
+    f.write(b"pack:" + (val("--name") or "").encode() + b":" + digest(srcs) * 64)
+'''
+
+
+def converter_pack(files: list, name: str, drafter: bytes | None = None) -> bytes:
+    """What the stand-in writes for these sources ([(name, bytes)], in its order; a name may come twice)."""
+    h = hashlib.sha256()
+    for n, b in files:
+        h.update(n.encode() + b"\0" + b)
+    out = b"pack:" + name.encode() + b":" + h.digest() * 64
+    if drafter is not None:
+        d = hashlib.sha256()
+        d.update(b"dspark.gguf\0" + drafter)
+        out += b"drafter:" + d.digest()
+    return out
+
+
+class CatalogTest(unittest.TestCase):
+    """The real catalog: what the page offers and the server serves must be whole and consistent."""
+
+    def test_models_are_whole(self):
+        self.assertEqual(len(C.MODELS), 8)
+        ap = build_parser()
+        for k, m in C.MODELS.items():
+            with self.subTest(model=k):
+                for key in ("label", "description", "needs", "settings", "licenses"):
+                    self.assertIn(key, m)
+                for lic in m["licenses"]:
+                    self.assertIn(lic, C.LICENSES)
+                files = m["build"]["sources"] if "build" in m else [m["source"]]
+                for e in files:
+                    self.assertRegex(e["rev"], r"^[0-9a-f]{40}$")       # a fixed revision, never a branch
+                    self.assertRegex(e["sha256"], r"^[0-9a-f]{64}$")
+                    self.assertGreater(e["size"], 0)
+                if m["pack"] is not None:
+                    self.assertRegex(m["pack"]["sha256"], r"^[0-9a-f]{64}$")
+                    self.assertTrue(m["pack"]["name"].endswith(".basalt"))
+                if "source" in m:
+                    self.assertEqual(m["source"]["size"], m["pack"]["size"])
+                    self.assertEqual(m["source"]["sha256"], m["pack"]["sha256"])
+                # its settings read as a config entry by the server's own rules
+                cfg = config_from_raw({"version": 2, "models": [{"model": "/x/" + (m["pack"] or {"name": "p.basalt"})["name"],
+                                                                 "alias": k, **m["settings"]}]}, Path("/x"), ap)
+                self.assertEqual(len(cfg.models), 1)
+
+    def test_build_arguments_name_their_sources(self):
+        for k, m in C.MODELS.items():
+            if "build" not in m:
+                continue
+            with self.subTest(model=k):
+                dirs = {e["dir"] for e in m["build"]["sources"]}
+                names = {f"{e['dir']}/{M.file_name(e)}" for e in m["build"]["sources"]}
+                for s in m["build"]["steps"]:
+                    for arg in s["args"]:
+                        if arg.startswith("{src:"):
+                            ref = arg[5:-1]
+                            self.assertTrue(ref in dirs or ref in names, ref)
+                        elif arg.startswith("{pack:"):
+                            self.assertIn(arg[6:-1], C.MODELS)
+                for u in m["build"].get("uses", ()):
+                    self.assertIn("source", C.MODELS[u])        # a pack it uses is a ready one
+
+    def test_measured_recipes(self):
+        """The commands that made the packs measured (DaisyRose's, the DeepSeek Coder's, Tinfield's)."""
+        dr = C.MODELS["daisyrose-27b"]["build"]["steps"][0]["args"]
+        self.assertEqual(dr[dr.index("--name") + 1], "DaisyRose-27B NVFP4")
+        self.assertEqual(dr[dr.index("--workers") + 1], "8")
+        ds = C.MODELS["deepseek-coder"]["build"]
+        self.assertEqual([s["what"] for s in ds["steps"]], ["pack", "drafter"])
+        engram = [e for e in ds["sources"] if e["path"].endswith("Engram-IQ4_NL.gguf")]
+        self.assertEqual(M.file_name(engram[0]), "DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00006-of-00006.gguf")
+        tf = C.MODELS["tinfield-1"]["build"]["steps"][0]["args"]
+        self.assertIn("--compat-bf16", tf)
+        self.assertEqual(tf[tf.index("--sections-from") + 1], "{pack:flash-next}")
+        self.assertEqual(C.MODELS["tinfield-1"]["build"]["uses"], ["flash-next"])
+
+    def test_hf_endpoint(self):
+        e = C.MODELS["qwen3.8-27b"]["source"]
+        self.assertTrue(M.hf_url(e).startswith("https://huggingface.co/jesdga/Qwen3.8-27B-Basalt/resolve/"))
+        with mock.patch.dict(os.environ, {"HF_ENDPOINT": "https://mirror.example/"}):
+            self.assertTrue(M.hf_url(e).startswith("https://mirror.example/jesdga/Qwen3.8-27B-Basalt/resolve/"))
+
+
+class SettingsTest(unittest.TestCase):
+    """What a catalog pack takes from the command line: its server options, never another model's settings."""
+
+    def test_server_words(self):
+        ap = build_parser()
+        cli = ["--model", "x.basalt", "--engine-bin", "b.exe", "--gpu", "0", "--kv", "int8", "--port", "8090",
+               "--api-key", "k", "--vision", "dynamic", "--mmap-experts", "--idle-unload", "60", "--host=0.0.0.0",
+               "--alias", "mine", "--images-server", "off", "--no-kv-pool"]
+        self.assertEqual(server_words(ap, cli), ["--engine-bin", "b.exe", "--port", "8090", "--api-key", "k",
+                                                 "--host=0.0.0.0", "--images-server", "off"])
+        self.assertEqual(server_words(ap, ["--vision", "--port", "1"]), ["--port", "1"])     # a bare --vision
+
+    def test_catalog_settings_alone(self):
+        ap = build_parser()
+        entry = {"model": "/m/Qwen3.8-FN-UD-Q4_K_XL.basalt", "alias": "flash-next", **C.MODELS["flash-next"]["settings"]}
+        a, argv, file_words, cli_words = catalog_settings(
+            ap, ["--model", "/m/other.basalt", "--gpu", "1", "--kv", "fp16", "--port", "8091", "--engine-bin", "b"], entry, None)
+        self.assertEqual((a.model, a.alias, a.gpu, a.port, a.engine_bin), (entry["model"], "flash-next", "0,1", 8091, "b"))
+        self.assertIn("--mmap-experts", file_words)
+        self.assertEqual(file_words[file_words.index("--kv") + 1], "int8")      # its own, not the command line's fp16
+        self.assertNotIn("--kv", cli_words)
+
+    def test_catalog_settings_under_a_config(self):
+        ap = build_parser()
+        tmp = Path(tempfile.mkdtemp(prefix="lapilli-cfg-"))
+        self.addCleanup(shutil.rmtree, tmp)
+        cfg = tmp / "models.json"
+        cfg.write_text(json.dumps({"version": 2, "server": {"port": 8093},
+                                   "engine": {"conversation-cache-disk-mib": 4096, "kv": "fp16"},
+                                   "models": [{"model": "a.basalt"}]}), encoding="utf-8")
+        entry = {"model": str(tmp / "Qwen3.8-27B-QUASAR-NVFP4.basalt"), "alias": "qwen3.8-27b", **C.MODELS["qwen3.8-27b"]["settings"]}
+        refused = mock.Mock(return_value=False)
+        a, argv, file_words, cli_words = catalog_settings(ap, ["--config", str(cfg)], entry, str(cfg), refused)
+        self.assertEqual(a.port, 8093)
+        self.assertIn("--conversation-cache-disk-mib", file_words)              # the file's top level, for every model
+        self.assertEqual(file_words[file_words.index("--kv") + 1], "int8")       # the entry's own value wins
+        self.assertNotIn("--kv", file_words[file_words.index("--kv") + 2:])
+        refused.side_effect = lambda path, group: group[0] == "--conversation-cache-disk-mib"
+        a, _, file_words, _ = catalog_settings(ap, [], entry, str(cfg), refused)
+        self.assertNotIn("--conversation-cache-disk-mib", file_words)            # a flag the model lacks: skipped
+        self.assertEqual(a.skipped, ["--conversation-cache-disk-mib"])
+
+
+class InstallTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.http = Threads(("127.0.0.1", 0), Files)
+        threading.Thread(target=cls.http.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.http.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.http.shutdown()
+
+    def setUp(self):
+        Files.data, Files.slow, Files.seen = {}, 0.0, []
+        self.tmp = Path(tempfile.mkdtemp(prefix="lapilli-models-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.folder = self.tmp / "models"
+        self.root = self.tmp / "root"
+        (self.root / "tools" / "convert").mkdir(parents=True)
+        (self.root / "tools" / "convert" / "convert.py").write_text(CONVERTER, encoding="utf-8")
+
+        def serve(repo, path, data):
+            Files.data[f"{repo}/{'1' * 40}/{path}"] = data
+            return {"repo": repo, "rev": "1" * 40, "path": path, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        ready = blob(700_000, 1)
+        base = blob(500_000, 2)
+        ck = {"config.json": blob(900, 3), "README.md": blob(400, 4), "model.safetensors": blob(300_000, 5)}
+        dr = {"README.md": blob(500, 6), "model.safetensors": blob(200_000, 7)}
+        gg = {"p-00001.gguf": blob(250_000, 8), "p-00002.gguf": blob(260_000, 9)}
+        dspark = blob(90_000, 10)
+        self.catalog = {
+            "ready": {"label": "Ready", "description": "", "pack": {"name": "Ready.basalt", "size": len(ready),
+                                                                     "sha256": hashlib.sha256(ready).hexdigest()},
+                      "source": serve("j/ready", "Ready.basalt", ready), "needs": {"gpus": 1, "ram_gib": 0},
+                      "settings": {"gpu": "0"}, "licenses": ["apache-2.0"]},
+            "base": {"label": "Base", "description": "", "pack": {"name": "Base.basalt", "size": len(base),
+                                                                   "sha256": hashlib.sha256(base).hexdigest()},
+                     "source": serve("j/base", "Base.basalt", base), "needs": {"gpus": 2, "ram_gib": 90},
+                     "settings": {"gpu": "0,1"}, "licenses": ["apache-2.0"]},
+        }
+        # built from a checkpoint and a drafter folder (two README.md: one name in two folders)
+        pack = converter_pack([(n, ck[n]) for n in sorted(ck)] + [(n, dr[n]) for n in sorted(dr)], "Built NVFP4")
+        self.catalog["built"] = {
+            "label": "Built", "description": "", "pack": {"name": "Built.basalt", "size": len(pack),
+                                                         "sha256": hashlib.sha256(pack).hexdigest()},
+            "build": {"sources": [{**serve("r/ck", n, b), "dir": "checkpoint"} for n, b in ck.items()]
+                                 + [{**serve("z/dr", n, b), "dir": "drafter"} for n, b in dr.items()],
+                      "steps": [{"what": "pack", "minutes": 1, "args": ["--checkpoint", "{src:checkpoint}", "--drafter",
+                                                                        "{src:drafter}", "--out", "{pack}", "--name", "Built NVFP4"]}]},
+            "needs": {"gpus": 1, "ram_gib": 0}, "settings": {"gpu": "0"}, "licenses": ["apache-2.0"]}
+        # built in two steps from GGUF parts (one renamed) and a pack of another model it uses
+        two = converter_pack([("p-00001.gguf", gg["p-00001.gguf"]), ("Base.basalt", base)], "Two", drafter=dspark)
+        self.catalog["two"] = {
+            "label": "Two", "description": "", "pack": {"name": "Two.basalt", "size": len(two), "sha256": hashlib.sha256(two).hexdigest()},
+            "build": {"sources": [{**serve("i/gg", "IQ/p-00001.gguf", gg["p-00001.gguf"]), "dir": "gguf", "name": "p-00001.gguf"},
+                                  {**serve("i/gg", "p-00002.gguf", gg["p-00002.gguf"]), "dir": "gguf"},
+                                  {**serve("u/ds", "dspark.gguf", dspark), "dir": "drafter"}],
+                      "uses": ["base"],
+                      "steps": [{"what": "pack", "minutes": 1, "args": ["--gguf", "{src:gguf/p-00001.gguf}", "--sections-from",
+                                                                        "{pack:base}", "--out", "{pack}", "--name", "Two"]},
+                                {"what": "drafter", "minutes": 1, "args": ["--dspark", "{src:drafter/dspark.gguf}", "--into",
+                                                                           "{pack}", "--undo-dir", "{undo}"]}]},
+            "needs": {"gpus": 2, "ram_gib": 90}, "settings": {"gpu": "0,1"}, "licenses": ["mit"]}
+        self.patches = [mock.patch.object(C, "MODELS", self.catalog), mock.patch.object(C, "HF", self.base + "/{repo}/{rev}/{path}"),
+                        mock.patch("serve.images_install.CHUNK", 16384)]
+        for p in self.patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.folder_obj = M.ModelsFolder(str(self.folder), self.root, python=sys.executable)
+        self.added = []
+        self.folder_obj.on_installed = self.added.append
+
+    def wait(self, timeout: float = 30.0) -> dict:
+        t = time.time() + timeout
+        while self.folder_obj.installer.running() and time.time() < t:
+            time.sleep(0.02)
+        self.assertFalse(self.folder_obj.installer.running(), "the install did not end")
+        return self.folder_obj.installer.view()
+
+    def test_ready_pack(self):
+        st = self.folder_obj.state()
+        row = next(r for r in st["models"] if r["id"] == "ready")
+        self.assertEqual((row["state"], row["install"]["files"], row["install"]["download"]), ("absent", 1, 700_000))
+        self.folder_obj.install("ready", True)
+        j = self.wait()
+        self.assertEqual((j["state"], j["error"], j["stages"]), ("done", None, ["download"]))
+        p = self.folder / "Ready.basalt"
+        self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(), self.catalog["ready"]["pack"]["sha256"])
+        self.assertEqual(self.added, ["ready"])
+        self.assertFalse((self.folder / ".install").exists())
+        self.assertEqual(self.folder_obj.present(), ["ready"])
+        row = next(r for r in self.folder_obj.state()["models"] if r["id"] == "ready")
+        self.assertEqual(row["state"], "installed")                 # in the folder; "served" once the server adds it
+
+    def test_licenses_and_refusals(self):
+        with self.assertRaisesRegex(ValueError, "Accept the licenses"):
+            self.folder_obj.install("ready", None)
+        with self.assertRaisesRegex(ValueError, "unknown model"):
+            self.folder_obj.install("nope", True)
+        self.folder.mkdir(parents=True)
+        (self.folder / "Ready.basalt").write_bytes(b"another file")
+        row = next(r for r in self.folder_obj.state()["models"] if r["id"] == "ready")
+        self.assertIn("Another file named Ready.basalt", row["install"]["blocked"])
+        with self.assertRaisesRegex(ValueError, "Another file named"):
+            self.folder_obj.install("ready", True)
+
+    def test_disk_room(self):
+        with mock.patch("serve.models_install.shutil.disk_usage", return_value=Usage(1 << 40, 0, 4 << 30)):
+            plan = self.folder_obj.installer.plan("built")
+        self.assertRegex(plan["blocked"], r"^It needs [\d.]+ GB free on this disk; 4\.0 GB are free\.$")
+        self.assertEqual(plan["disk"], sum(e["size"] for e in self.catalog["built"]["build"]["sources"])
+                         + self.catalog["built"]["pack"]["size"])
+
+    def test_built_pack(self):
+        self.folder_obj.install("built", True)
+        j = self.wait()
+        self.assertEqual((j["state"], j["error"]), ("done", None), j)
+        self.assertEqual(j["stages"], ["download", "build", "check"])
+        p = self.folder / "Built.basalt"
+        self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(), self.catalog["built"]["pack"]["sha256"])
+        self.assertFalse((self.folder / ".install").exists())       # the sources, the log, the parts: gone
+        self.assertEqual(self.added, ["built"])
+
+    def test_two_steps_and_a_pack_it_uses(self):
+        plan = self.folder_obj.installer.plan("two")
+        self.assertEqual([u["model"] for u in plan["uses"]], ["base"])
+        self.assertEqual(plan["files"], 4)                          # the Base pack, two parts, the drafter
+        self.folder_obj.install("two", True)
+        j = self.wait()
+        self.assertEqual((j["state"], j["error"]), ("done", None), j)
+        self.assertEqual(self.added, ["base", "two"])                # the pack it uses is served first, as a model
+        self.assertEqual(hashlib.sha256((self.folder / "Two.basalt").read_bytes()).hexdigest(),
+                         self.catalog["two"]["pack"]["sha256"])
+        self.assertTrue((self.folder / "Base.basalt").is_file())
+        self.assertFalse((self.folder / ".install").exists())
+
+    def test_converter_failure(self):
+        self.catalog["built"]["build"]["sources"][0] = {**self.catalog["built"]["build"]["sources"][0], "name": "FAIL.json"}
+        self.folder_obj.install("built", True)
+        j = self.wait()
+        self.assertEqual(j["state"], "failed")
+        self.assertIn("The converter stopped (exit code 3): error: a source the stand-in refuses", j["error"])
+        self.assertFalse((self.folder / "Built.basalt").exists())
+        kept = self.folder_obj.installer.kept()
+        self.assertEqual([k["model"] for k in kept], ["built"])     # the sources stay for a resume
+        self.folder_obj.clear("built")
+        self.assertEqual(self.folder_obj.installer.kept(), [])
+        self.assertFalse((self.folder / ".install").exists())
+
+    def test_another_pack_than_the_measured_one(self):
+        self.catalog["built"]["pack"] = {**self.catalog["built"]["pack"], "sha256": "0" * 64}
+        self.folder_obj.install("built", True)
+        j = self.wait()
+        self.assertEqual(j["state"], "failed")
+        self.assertIn("not the one measured", j["error"])
+        self.assertFalse((self.folder / "Built.basalt").exists())
+        self.assertEqual(self.added, [])
+
+    def test_cancel_then_resume(self):
+        Files.slow = 0.002
+        self.folder_obj.install("built", True)
+        t = time.time() + 10
+        while time.time() < t and (self.folder_obj.installer.view() or {}).get("step", 0) < 3:
+            time.sleep(0.01)
+        self.folder_obj.cancel()
+        j = self.wait()
+        self.assertEqual(j["state"], "cancelled")
+        kept = self.folder_obj.installer.kept()
+        self.assertTrue(kept and kept[0]["model"] == "built" and kept[0]["bytes"] > 0)
+        Files.slow, Files.seen = 0.0, []
+        plan = self.folder_obj.installer.plan("built")
+        self.assertGreater(plan["kept"], 0)                         # what is there counts against the room needed
+        self.folder_obj.install("built", True)
+        j = self.wait()
+        self.assertEqual((j["state"], j["error"]), ("done", None), j)
+        fetched = [k for k, _ in Files.seen]
+        self.assertNotIn(f"r/ck/{'1' * 40}/config.json", fetched)   # a finished source is not downloaded again
+
+    def test_machine_fit(self):
+        two_cards = {"gpus": [{"index": 0, "name": "Tesla V100-SXM2-32GB", "mib": 32768},
+                              {"index": 1, "name": "Tesla V100-SXM2-32GB", "mib": 32768}], "ram_total": 96 << 30}
+        one_card = {"gpus": [two_cards["gpus"][0]], "ram_total": 64 << 30}
+        self.assertIsNone(M.fits(self.catalog["base"], two_cards))
+        self.assertEqual(M.fits(self.catalog["base"], one_card),
+                         "It was measured on two 32 GB V100s; this machine has one such card.")
+        self.assertEqual(M.fits(self.catalog["base"], {**two_cards, "ram_total": 64 << 30}),
+                         "It needs 96 GB of RAM; this machine has 64 GB.")
+        self.assertIsNone(M.fits(self.catalog["ready"], one_card))
+        self.assertIsNone(M.fits(self.catalog["base"], {"gpus": [], "ram_total": None}))     # nothing read: nothing said
+
+    def test_served_and_configured(self):
+        self.folder.mkdir(parents=True)
+        (self.folder / "Ready.basalt").write_bytes(b"x" * self.catalog["ready"]["pack"]["size"])
+        self.assertEqual(self.folder_obj.match(str(self.folder / "Ready.basalt")), "ready")
+        self.assertIsNone(self.folder_obj.match(str(self.folder / "Other.basalt")))
+        self.folder_obj.configured["ready"] = "my-ready"
+        rows = {r["id"]: r for r in self.folder_obj.state()["models"]}
+        self.assertEqual((rows["ready"]["state"], rows["ready"]["name"]), ("served", "my-ready"))
+        with self.assertRaisesRegex(ValueError, "already on this server"):
+            self.folder_obj.install("ready", True)
+
+
+class RouterTest(unittest.TestCase):
+    """A model joins the router at run time; a server started for one model keeps answering names it does not know."""
+
+    def svc(self, name):
+        s = mock.Mock()
+        s.model = name
+        s.served_names.return_value = [name, name + ".basalt"]
+        return s
+
+    def test_add_and_lenient_names(self):
+        from serve.router import Router
+        a, b = self.svc("mine"), self.svc("gemma-4-26b-a4b")
+        r = Router([a])
+        self.assertIs(r.service_for("anything"), None)              # the handler serves it with the one model (#456)
+        self.assertIs(r.service_for(None), a)
+        r.add(b)
+        self.assertTrue(r.multi)
+        self.assertIs(r.service_for("gemma-4-26b-a4b"), b)
+        self.assertIs(r.service_for(None), None)                    # several models: name one (a --config server)
+        r.lenient = True                                            # started for one model on the command line
+        self.assertIs(r.service_for(None), a)                       # the model in service answers
+        self.assertIs(r.service_for("gemma-4-26b-a4b.basalt"), b)
+
+
+if __name__ == "__main__":
+    unittest.main()

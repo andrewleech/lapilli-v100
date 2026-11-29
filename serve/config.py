@@ -181,7 +181,11 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
     whole server shares; `engine` what applies to every model that takes it; each entry of `models` names one model, and
     its settings win over `engine`'s. Engine flags map to values (true: switch, false: off, a list: several values). Paths
     are relative to the file; ValueError for anything else."""
-    raw = read_config(path)
+    return config_from_raw(read_config(path), Path(path).resolve().parent, ap)
+
+
+def config_from_raw(raw: dict, here: Path, ap: argparse.ArgumentParser) -> ConfigFile:
+    """load_config_file() on the file's object, its paths relative to `here`."""
     server, shared, entries = raw.get("server", {}), raw.get("engine", {}), raw["models"]
     for k, v in (("server", server), ("engine", shared)):
         if not isinstance(v, dict):
@@ -192,7 +196,6 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
         for key in section:
             if re.sub(r"[^a-z]", "", str(key).lower()).startswith("apikey"):
                 raise ValueError("api-key can't be set in a config file; pass --api-key on the command line")
-    here = Path(path).resolve().parent
     known = server_options(ap)
     server_argv: list[str] = []
     for key, value in server.items():
@@ -263,6 +266,52 @@ def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None) ->
         settings[0].skipped = skipped
         out.append(settings)
     return out
+
+
+def server_words(ap: argparse.ArgumentParser, cli: list[str]) -> list[str]:
+    """(Lapilli) The command line's server options only (port, key, hosts, images...), as a config file's "server" section
+    takes them: what a pack of the models catalog takes from the command line. Its model settings and engine flags are for
+    the model it names, or with --config for the models the file lists."""
+    acts = ap._option_string_actions
+    per_model = ENTRY_OPTIONS | MODEL_OPTIONS | {"config"}
+    out: list[str] = []
+    i = 0
+    while i < len(cli):
+        word = cli[i]
+        act = acts.get(word.split("=", 1)[0]) if word.startswith("--") else None
+        if act is None:                                    # an engine flag and its values (or a stray word)
+            i += 1
+            while i < len(cli) and not cli[i].startswith("--"):
+                i += 1
+            continue
+        took = [word]
+        if "=" not in word and act.nargs != 0 and i + 1 < len(cli):
+            if act.nargs != "?" or not cli[i + 1].startswith("-"):
+                took.append(cli[i + 1])
+        i += len(took)
+        if act.option_strings[0][2:] not in per_model:
+            out += took
+    return out
+
+
+def catalog_settings(ap: argparse.ArgumentParser, cli: list[str], entry: dict, config: str | None, refused=None) -> tuple:
+    """(Lapilli) parse_settings() for a pack of the models catalog served from the model folder: its entry (the file, the
+    alias and the measured settings) read as a --config entry is, under the config file's "server" and "engine" sections
+    when the server has one (the entry's own values win, a top-level flag the model lacks is skipped), and from the command
+    line only its server options (server_words). ValueError, SystemExit(2) as parse_settings()."""
+    raw = read_config(config) if config else {"version": CONFIG_VERSION, "models": []}
+    here = Path(config).resolve().parent if config else Path(entry["model"]).resolve().parent
+    cfg = config_from_raw({**raw, "models": [entry]}, here, ap)
+    model = cfg.models[0]
+    kept, skipped = [], []
+    for group in engine_groups(model.shared_words):
+        if refused is not None and refused(model.path, group):
+            skipped.append(group[0])
+        else:
+            kept += group
+    settings = parse_settings(ap, server_words(ap, cli), cfg.server_argv, model.argv, kept + model.own_words)
+    settings[0].skipped = skipped
+    return settings
 
 
 def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), model_argv=(), words=()):
@@ -669,6 +718,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="the image server's port, on 127.0.0.1 only (default 8099)")
     ap.add_argument("--images-cap-gib", type=int, default=40, metavar="GIB",
                     help="Windows: the hard cap of the image server's working set, from its start (default 40)")
+    ap.add_argument("--models-dir", default="", metavar="DIR",
+                    help="(Lapilli) the folder of the packs About > Models downloads: a pack of its catalog found there is "
+                         "served with its measured settings (default: models next to the server)")
     ap.add_argument("--grammar", action=argparse.BooleanOptionalAction, default=GRAMMAR_DEFAULT,
                     help="hold every tool call and JSON response format to a grammar in the engine (on by default; a request "
                          "with strict: true gets it either way); --no-grammar turns it off")

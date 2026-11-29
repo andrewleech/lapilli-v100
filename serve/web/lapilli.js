@@ -120,7 +120,7 @@ function montrerVue(nom) {
   if (vue === "discussion" && !estTactile()) $("saisie").focus();
   if (mesures) dessinerMesures(mesures);
   if (vue === "experts" && mesures && !mesures.experts_map) relever();   // its map now, not at the next reading
-  if (vue === "apropos") lireReglagesMoteur();
+  if (vue === "apropos") { lireReglagesMoteur(); Catalogue.montrer(); }
   if (vue === "images") Imagier.montrer();
 }
 for (const b of document.querySelectorAll(".onglet")) b.onclick = () => montrerVue(b.dataset.vue);
@@ -576,16 +576,34 @@ function dessinerModeles(m) {
   $("mo-etat-ic").toggleAttribute("hidden", !genre);     // an <svg> has no .hidden property: the attribute itself
   $("mo-etat-ic").querySelector("use").setAttribute("href", `web/lapilli-icons.svg#i-${genre === "echec" ? "erreur" : "succes"}`);
   $("mo-etat-fermer").hidden = !genre;
-  // the help: what the card does; with one model, how to give the server several
+  // the help: what the card does; with one model, how to give the server several (v0.8: the catalog below, when it offers some)
   const aide = $("modeles-aide");
-  const cleAide = `${LANGUE}:${liste.length}`;
+  const offres = Catalogue.aDesOffres();
+  const cleAide = `${LANGUE}:${liste.length}:${offres}`;
   if (aideModeles !== cleAide) {
     aideModeles = cleAide;
     if (liste.length > 1) aide.textContent = tr(`${liste.length} models on this server; one runs at a time. Switching unloads the one running, then loads the other; requests wait meanwhile.`,
       `${liste.length}\u00a0modèles sur ce serveur, un seul tourne à la fois. Changer décharge celui qui tourne, puis charge l'autre\u00a0; les demandes attendent pendant ce temps.`);
+    else if (offres) aide.textContent = tr("One model on this server. Download another below: it joins this list by itself, and one runs at a time.",
+      "Un seul modèle sur ce serveur. Télécharges-en un autre plus bas\u00a0: il rejoint cette liste tout seul, et un seul tourne à la fois.");
     else phraseDrapeaux(aide, tr("To switch between several models, list them in the server's config file (", "Pour passer d'un modèle à l'autre, liste-les dans le fichier de config du serveur ("),
       "--config", tr("): one runs at a time.", ")\u00a0: un seul tourne à la fois."));
   }
+  // (v0.8) the card's head says what runs, folded or not
+  const ici = lignes.find((l) => l.row.id === enService);
+  Catalogue.resume(enService, ici ? ici.e.texte : "", liste.length);
+}
+// (v0.8) the download card's "Use": the row of that model asks, as its own Use does (the card unfolds first)
+function demanderUtiliser(nom) {
+  Catalogue.basculer(true);
+  confirmation = {quoi: "use", modele: nom};
+  resultatModeles = null;
+  if (mesures) dessinerModeles(mesures);
+  const ligneModele_ = $("modeles-liste").querySelector(`.modele[data-modele="${CSS.escape(nom)}"]`);
+  if (!ligneModele_) return;
+  ligneModele_.scrollIntoView({block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth"});
+  const b = ligneModele_.querySelector(".modele__confirmer [data-geste='annuler']");
+  if (b) b.focus({preventScroll: true});
 }
 async function faireGeste(quoi, modele) {
   confirmation = null;
@@ -756,6 +774,7 @@ const nomProcesseur = (st) => {
 };
 Moniteur.init();
 Imagier.init();
+Catalogue.init();
 
 function faits(el, lignes) {
   el.innerHTML = lignes.filter((l) => l[1] != null && l[1] !== "").map(([k, v, copie]) => `<dt>${esc(k)}</dt><dd>${copie
@@ -799,6 +818,8 @@ function dessinerApropos(m) {
     [tr("OpenAI URL", "Adresse OpenAI"), `${base}/v1`, true],
     [tr("Anthropic URL", "Adresse Anthropic"), base, true],
     [tr("Model name", "Nom du modèle"), eng.model || sante.model, true],
+    // (v0.8) OpenAI's images API, when this server makes images (--images-server)
+    [tr("Images URL", "Adresse des images"), m.images ? `${base}/v1/images/generations` : null, true],
   ]);
 }
 document.addEventListener("click", (e) => {

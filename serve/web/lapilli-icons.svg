@@ -46,4 +46,6 @@
   <symbol id="i-fichier" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3.5H7.2a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h9.6a2 2 0 0 0 2-2V8.3z"/><path d="M14 3.5v4.8h4.8M9 13h6M9 16.5h4"/></symbol>
   <symbol id="i-disque" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="6.2" rx="7.8" ry="2.8"/><path d="M4.2 6.2v11.6c0 1.55 3.5 2.8 7.8 2.8s7.8-1.25 7.8-2.8V6.2M4.2 12c0 1.55 3.5 2.8 7.8 2.8s7.8-1.25 7.8-2.8"/></symbol>
   <symbol id="i-outil" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.6 3.6a4.6 4.6 0 0 0-4.1 6.3l-6.2 6.2a2 2 0 0 0 2.8 2.8l6.2-6.2a4.6 4.6 0 0 0 6.3-4.1l-2.8 2.8-2.6-.6-.6-2.6z"/></symbol>
+  <symbol id="i-telecharger" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v10.5M7.5 10l4.5 4.5 4.5-4.5M5 19.5h14"/></symbol>
+  <symbol id="i-cube" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.2 4.5 7.4v9.2l7.5 4.2 7.5-4.2V7.4L12 3.2Z"/><path d="m4.5 7.4 7.5 4.3 7.5-4.3M12 11.7v9.1"/></symbol>
 </svg>

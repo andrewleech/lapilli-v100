@@ -1,0 +1,559 @@
+"""(Lapilli) About > Models: the chat models of the catalog (serve/models_catalog.py) that the model folder holds, and the
+"Download" of the others. A pack of the catalog found in the folder, at its exact name and size, is served by the router with
+its measured settings (serve/server.py); a model downloaded from the page joins the router without a restart. One install at
+a time, in its own thread; the page follows it through GET /api/models.
+
+* The downloads are the Images tab's (serve/images_install.py, reused as it is): each file under <folder>/.install/,
+  hashed as it arrives, put in place only when its size and its SHA-256 are right; a cut connection is resumed; after a
+  restart the part already there is hashed again, then continued.
+* A model published as a ready pack is that one file. A model built here has its sources under .install/<model>/, then
+  tools/convert/convert.py runs with the very command that made the pack measured, at low priority. On Windows it runs in a
+  job object, which holds every process it starts (the converter's workers) and ends them all if the server goes, and each
+  of them gets a hard cap of its working set (the converter reads its sources memory-mapped: uncapped, a 190 GB read took
+  the machine's available RAM down to 3 GB), the first one before it runs. While it runs the available RAM is watched:
+  under RAM_FLOOR the build is stopped. The pack built must be the one measured (size and SHA-256), else it is removed; then
+  the sources go (all at the end: the peak is the end of the first step either way, and a resume finds them).
+* The disk must hold the peak (what is still to download, the pack being made) and a margin before anything starts.
+* Cancel stops the install; the part being downloaded and a pack half made go; the sources already downloaded stay for a
+  resume ("kept"), and the page offers to remove them.
+* The licenses come with the request (accept: true), as for the images."""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+from serve import models_catalog as C
+from serve.images_install import Cancelled, Installer, InstallError, _gb
+
+MARGIN = 8 << 30               # room kept free on the disk beyond the peak
+RAM_FLOOR = 4 << 30            # a build is stopped when the machine's available RAM drops under this
+CAP = 6 << 30                  # Windows: each converter process's working set, at most (what the measured builds ran with)
+BEAT = 0.25                    # the build's watch: the processes capped, the RAM, the cancel, the pack's size
+WINDOWS = os.name == "nt"
+PROCESS_SET_QUOTA, PROCESS_QUERY_INFORMATION = 0x0100, 0x0400
+
+
+def hf_url(e: dict) -> str:
+    """A file's address on Hugging Face, or on the mirror HF_ENDPOINT names."""
+    host = (os.environ.get("HF_ENDPOINT") or "https://huggingface.co").rstrip("/")
+    return C.HF.replace("https://huggingface.co", host).format(**e)
+
+
+def file_name(e: dict) -> str:
+    """The name a source is kept under (the DeepSeek's Engram table is its sixth part)."""
+    return e.get("name") or e["path"].rsplit("/", 1)[-1]
+
+
+_machine: dict | None = None
+
+
+def machine() -> dict:
+    """The machine's cards (nvidia-smi: index, name, MiB) and RAM, read once."""
+    global _machine
+    if _machine is None:
+        gpus = []
+        try:
+            out = subprocess.run(["nvidia-smi", "--query-gpu=index,name,memory.total", "--format=csv,noheader,nounits"],
+                                 capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL).stdout
+            for line in out.splitlines():
+                i, name, mib = [x.strip() for x in line.split(",")]
+                gpus.append({"index": int(i), "name": name, "mib": int(float(mib))})
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        try:
+            import psutil
+            ram = psutil.virtual_memory().total
+        except Exception:                                  # noqa: BLE001 (no psutil: the RAM is not told)
+            ram = None
+        _machine = {"gpus": gpus, "ram_total": ram}
+    return _machine
+
+
+def fits(model: dict, m: dict) -> str | None:
+    """None when this machine has what the model was measured with, else what it lacks (shown, never blocking)."""
+    need = model["needs"]
+    cards = [g for g in m["gpus"] if g["mib"] >= 30000]          # a 32 GB V100 shows 32,768 MiB
+    if m["gpus"] and len(cards) < need["gpus"]:
+        have = len(cards)
+        words = {0: "no", 1: "one", 2: "two"}
+        return (f"It was measured on {words[need['gpus']]} 32 GB V100{'s' if need['gpus'] > 1 else ''}; "
+                f"this machine has {words.get(have, str(have))} such card{'' if have == 1 else 's'}.")
+    if need["ram_gib"] and m["ram_total"] and m["ram_total"] < need["ram_gib"] << 30:
+        return f"It needs 96 GB of RAM; this machine has {m['ram_total'] / (1 << 30):.0f} GB."
+    return None
+
+
+class _Job:
+    """Windows: a job object for the converter. Every process it starts stays in it (and ends with it when the server
+    goes); each gets a hard working-set cap, the first one before it runs."""
+
+    def __init__(self, cap: int):
+        import ctypes
+        from ctypes import wintypes
+        self.ctypes, self.cap = ctypes, cap
+        self.k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.k32.CreateJobObjectW.restype = wintypes.HANDLE
+        self.k32.OpenProcess.restype = wintypes.HANDLE
+        self.handle = self.k32.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise OSError(ctypes.get_last_error(), "CreateJobObject")
+
+        class Basic(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong), ("PerJobUserTimeLimit", ctypes.c_longlong),
+                        ("LimitFlags", ctypes.c_uint32), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", ctypes.c_uint32),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", ctypes.c_uint32), ("SchedulingClass", ctypes.c_uint32)]
+
+        class Extended(ctypes.Structure):
+            _fields_ = [("Basic", Basic), ("Io", ctypes.c_ulonglong * 6), ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+        info = Extended()
+        info.Basic.LimitFlags = 0x2000 | 0x20              # KILL_ON_JOB_CLOSE | PRIORITY_CLASS
+        info.Basic.PriorityClass = 0x4000                  # BELOW_NORMAL_PRIORITY_CLASS
+        if not self.k32.SetInformationJobObject(wintypes.HANDLE(self.handle), 9, ctypes.byref(info), ctypes.sizeof(info)):
+            raise OSError(ctypes.get_last_error(), "SetInformationJobObject")
+        self.capped: set[int] = set()
+
+    def start(self, proc: subprocess.Popen) -> None:
+        """`proc` was created suspended: in the job, capped, then resumed."""
+        from ctypes import wintypes
+        if not self.k32.AssignProcessToJobObject(wintypes.HANDLE(self.handle), wintypes.HANDLE(int(proc._handle))):
+            raise OSError(self.ctypes.get_last_error(), "AssignProcessToJobObject")
+        self.cap_all()
+        if proc.pid not in self.capped:
+            raise OSError("the converter's working-set cap could not be set")
+        import psutil
+        psutil.Process(proc.pid).resume()
+
+    def pids(self) -> list[int]:
+        ctypes = self.ctypes
+        from ctypes import wintypes
+
+        class Ids(ctypes.Structure):
+            _fields_ = [("Assigned", ctypes.c_uint32), ("Listed", ctypes.c_uint32), ("Ids", ctypes.c_size_t * 256)]
+        ids = Ids()
+        if not self.k32.QueryInformationJobObject(wintypes.HANDLE(self.handle), 3, ctypes.byref(ids), ctypes.sizeof(ids), None):
+            return []
+        return [int(ids.Ids[i]) for i in range(min(ids.Listed, 256))]
+
+    def cap_all(self) -> None:
+        """Every process of the job: its working set capped (again: a cap a process lowers is put back)."""
+        ctypes = self.ctypes
+        from ctypes import wintypes
+        for pid in self.pids():
+            h = self.k32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION, False, pid)
+            if not h:
+                continue
+            try:
+                if self.k32.SetProcessWorkingSetSizeEx(wintypes.HANDLE(h), ctypes.c_size_t(1 << 20), ctypes.c_size_t(self.cap),
+                                                       0x2 | 0x4):        # MIN_DISABLE | MAX_ENABLE: a hard cap
+                    if pid not in self.capped:
+                        print(f"[models] converter process {pid}: working set capped at {_gb(self.cap)}", flush=True)
+                    self.capped.add(pid)
+            finally:
+                self.k32.CloseHandle(wintypes.HANDLE(h))
+
+    def stop(self) -> None:
+        from ctypes import wintypes
+        self.k32.TerminateJobObject(wintypes.HANDLE(self.handle), 1)
+
+    def close(self) -> None:
+        from ctypes import wintypes
+        if self.handle:
+            self.k32.CloseHandle(wintypes.HANDLE(self.handle))       # KILL_ON_JOB_CLOSE: whatever is left ends
+            self.handle = None
+
+
+class PackInstaller(Installer):
+    """The Images tab's installer (its downloads, resume, hashes, cancel) for the packs of the models catalog."""
+
+    def __init__(self, folder: str, root: Path, python: str | None = None, opener=None):
+        super().__init__(folder, sd_cli=None, cap=None, opener=opener)
+        self.root = Path(root)
+        self.python = python or sys.executable
+        self.job_object: _Job | None = None
+
+    # ----------------------------------------------------------------------------------------------- what is needed
+    def converter(self) -> Path:
+        return self.root / "tools" / "convert" / "convert.py"
+
+    def pack_path(self, model: str) -> Path:
+        return self.models / C.MODELS[model]["pack"]["name"]
+
+    def installed(self, model: str) -> bool:
+        p, pack = self.pack_path(model), C.MODELS[model]["pack"]
+        return p.is_file() and p.stat().st_size == pack["size"]
+
+    def work(self, model: str) -> Path:
+        return self.parts / model
+
+    def plan(self, model: str) -> dict | None:
+        """What Download would do for a model: its files, the bytes to download, the disk's peak and free room, the
+        licenses, and why it cannot start (None when it can)."""
+        spec = C.MODELS.get(model)
+        if spec is None or spec["pack"] is None:
+            return None
+        files: list[tuple] = []                # (model it belongs to, catalog file, where it goes)
+        uses = [u for u in spec.get("build", {}).get("uses", ()) if not self.installed(u)]
+        for u in uses:
+            files.append((u, C.MODELS[u]["source"], self.pack_path(u)))
+        build = spec.get("build")
+        if build:
+            for e in build["sources"]:
+                files.append((model, e, self.work(model) / e["dir"] / file_name(e)))
+        else:
+            files.append((model, spec["source"], self.pack_path(model)))
+        download = sum(e["size"] for _, e, _ in files)
+        have = sum(dest.stat().st_size for _, e, dest in files if dest.is_file() and dest.stat().st_size == e["size"])
+        need = download - have + (spec["pack"]["size"] if build else 0)
+        free = shutil.disk_usage(self._existing(self.models)).free
+        target = self.pack_path(model)
+        why = None
+        if target.exists() and not self.installed(model):
+            why = f"Another file named {target.name} is in the model folder: move or rename it first."
+        elif build and not self.converter().is_file():
+            why = "This copy of Lapilli has no converter (tools/convert): build the pack by hand as the README says."
+        elif free < need + MARGIN:
+            why = f"It needs {_gb(need + MARGIN)} free on this disk; {_gb(free)} are free."
+        steps = len(files) + (len(build["steps"]) if build else 0)
+        return {"files": len(files), "steps": steps, "download": download, "kept": have, "disk": need, "margin": MARGIN, "free": free,
+                "licenses": [{"name": C.LICENSES[k][0], "url": C.LICENSES[k][1]} for k in spec["licenses"]],
+                "uses": [{"model": u, "label": C.MODELS[u]["label"], "size": C.MODELS[u]["pack"]["size"]} for u in uses],
+                "build": bool(build), "minutes": sum(s["minutes"] for s in build["steps"]) if build else 0,
+                "blocked": why, "_files": files}
+
+    # ----------------------------------------------------------------------------------------------- the install
+    def start(self, model: str, label: str, plan: dict, accept: bool, done=None) -> dict:
+        """Start installing a model, or say why not (InstallError). done(model): called for each model put in place (the
+        Flash-Next Tinfield uses, then Tinfield)."""
+        if self.running():
+            raise InstallError("Another download is running: wait for it, or stop it.")
+        if plan is None:
+            raise InstallError(f"{model}: this model cannot be downloaded from the page.")
+        if accept is not True:
+            raise InstallError("Accept the licenses first.")
+        if plan["blocked"]:
+            raise InstallError(plan["blocked"])
+        if self.installed(model):
+            raise InstallError(f"{label} is already in the model folder.")
+        self.cancel_flag.clear()
+        stages = ["download", "build", "check"] if plan["build"] else ["download"]
+        self.job = {"model": model, "label": label, "state": "starting", "stage": "download", "stages": stages,
+                    "file": None, "step": 0, "steps": plan["files"], "done": 0, "total": plan["download"], "speed": None,
+                    "left_s": None, "build": None, "check": None, "error": None, "started": time.time(), "finished": None}
+        self.thread = threading.Thread(target=self._run, args=(plan, done), name="models-install", daemon=True)
+        self.thread.start()
+        return self.view()
+
+    def cancel(self) -> dict | None:
+        if not self.running():
+            return self.view()
+        self.cancel_flag.set()
+        j = self.job_object
+        if j is not None:
+            j.stop()                                       # the converter and every process it started
+        p = self.proc
+        if p is not None and p.poll() is None:
+            if WINDOWS:
+                p.terminate()
+            else:
+                try:
+                    os.killpg(p.pid, 15)                   # its session: the workers too
+                except OSError:
+                    p.terminate()
+        return self.view()
+
+    def view(self) -> dict | None:
+        with self.lock:
+            if not self.job:
+                return None
+            return {**{k: v for k, v in self.job.items() if not k.startswith("_")}, "now": time.time()}
+
+    def _run(self, plan: dict, done) -> None:
+        model = self.job["model"]
+        spec = C.MODELS[model]
+        try:
+            self.parts.mkdir(parents=True, exist_ok=True)
+            step = 0
+            for owner, e, dest in plan["_files"]:
+                step += 1
+                ready = dest.parent == self.models            # a pack, put straight in the folder (its part under .install)
+                self.parts_for(None if ready else dest.parent)
+                self._download(file_name(e), e, dest, step, url=hf_url(e))
+                if ready and owner != model and done:      # a pack the model uses (the Flash-Next for Tinfield): served now
+                    done(owner)
+            self.parts_for(None)
+            build = spec.get("build")
+            if build:
+                self._build(model, spec, build)
+            self._set(state="done", stage="done", finished=time.time(), file=None, speed=None, left_s=0)
+            print(f"[models] installed: {self.job['label']}", flush=True)
+            if done:
+                done(model)
+        except Cancelled:
+            self._set(state="cancelled", finished=time.time(), speed=None, left_s=None)
+            print(f"[models] download stopped: {self.job['label']}", flush=True)
+        except Exception as e:                            # noqa: BLE001 (any failure is the install's, shown to the page)
+            # the Images tab's words for its button, said with this card's ("Download")
+            why = (str(e) or type(e).__name__).replace("; Install downloads it again.", "; Download fetches it again.").replace(
+                ": Install goes on from there.", ": Download goes on from there.")
+            self._set(state="failed", finished=time.time(), error=why, speed=None, left_s=None)
+            print(f"[models] download failed: {self.job['label']}: {why}", flush=True)
+        finally:
+            self.proc = None
+            self.parts_for(None)
+            for d in (self.work(model), self.parts):       # only when empty: what is kept for a resume stays
+                try:
+                    d.rmdir()
+                except OSError:
+                    pass
+
+    def parts_for(self, folder: Path | None) -> None:
+        """Where the part being downloaded lives: .install/ for a pack, its own folder for a source (two sources may share
+        a name: the checkpoint's README.md and the drafter's)."""
+        self.parts = self.models / ".install" if folder is None else folder
+        self.parts.mkdir(parents=True, exist_ok=True)
+
+    # ------------------------------------------------------------------------------------------------- the build
+    def _build(self, model: str, spec: dict, build: dict) -> None:
+        work = self.work(model)
+        pack = work / spec["pack"]["name"]
+        undo = work / "undo"
+        log = work / "build.log"
+        pack.unlink(missing_ok=True)                       # a pack half made by an earlier try
+        if undo.exists():
+            shutil.rmtree(undo)
+        for i, s in enumerate(build["steps"], 1):
+            args = [self._arg(a, model, work, pack, undo) for a in s["args"]]
+            self._set(state="building", stage="build", file=None, speed=None, left_s=None,
+                      build={"what": s["what"], "index": i, "count": len(build["steps"]), "minutes": s["minutes"],
+                             "done": pack.stat().st_size if pack.exists() else 0, "total": spec["pack"]["size"],
+                             "started": time.time()})
+            self._convert_step(args, log, pack, spec["pack"]["size"])
+        self._set(state="verifying", stage="check", build=None)
+        if not pack.is_file() or pack.stat().st_size != spec["pack"]["size"] or self._hash(pack, state="verifying") != spec["pack"]["sha256"]:
+            pack.unlink(missing_ok=True)
+            raise InstallError(f"The pack built here is not the one measured (another converter?): it was removed; see {log}.")
+        os.replace(pack, self.pack_path(model))
+        shutil.rmtree(work, ignore_errors=True)            # its sources, the log, what --undo-dir kept
+
+    def _arg(self, a: str, model: str, work: Path, pack: Path, undo: Path) -> str:
+        if a == "{pack}":
+            return str(pack)
+        if a == "{undo}":
+            return str(undo)
+        if a.startswith("{pack:"):
+            return str(self.pack_path(a[6:-1]))
+        if a.startswith("{src:"):
+            return str(work / a[5:-1])
+        return a
+
+    def _convert_step(self, args: list[str], log: Path, pack: Path, total: int) -> None:
+        cmd = [self.python, "-B", str(self.converter()), *args]
+        env = dict(os.environ, PYTHONUNBUFFERED="1")
+        with open(log, "ab") as f:
+            f.write(("\n$ " + " ".join(cmd) + "\n").encode("utf-8", "replace"))
+            f.flush()
+            if WINDOWS:
+                self.job_object = _Job(CAP)
+                self.proc = subprocess.Popen(cmd, cwd=self.root, env=env, stdin=subprocess.DEVNULL, stdout=f,
+                                             stderr=subprocess.STDOUT, creationflags=0x4 | 0x4000)   # SUSPENDED | BELOW_NORMAL
+                try:
+                    self.job_object.start(self.proc)
+                except Exception:
+                    self.proc.kill()
+                    raise
+            else:
+                self.proc = subprocess.Popen(cmd, cwd=self.root, env=env, stdin=subprocess.DEVNULL, stdout=f,
+                                             stderr=subprocess.STDOUT, start_new_session=True)
+                try:                                       # low priority, before it starts its workers (they inherit it)
+                    os.setpriority(os.PRIO_PROCESS, self.proc.pid, 10)
+                except (OSError, AttributeError):
+                    pass
+        try:
+            code = self._watch(pack, total)
+        finally:
+            if self.job_object is not None:
+                self.job_object.close()
+                self.job_object = None
+        self.proc = None
+        if self.cancel_flag.is_set():
+            pack.unlink(missing_ok=True)
+            raise Cancelled()
+        if code != 0:
+            pack.unlink(missing_ok=True)
+            raise InstallError(f"The converter stopped (exit code {code}): {self._last_line(log)}")
+
+    def _watch(self, pack: Path, total: int) -> int:
+        """Until the converter ends: its processes capped, the RAM watched, the pack's size as the progress."""
+        try:
+            import psutil
+        except ImportError:
+            psutil = None
+        while True:
+            code = self.proc.poll()
+            if code is not None:
+                return code
+            if self.job_object is not None:
+                self.job_object.cap_all()
+            if psutil is not None:
+                avail = psutil.virtual_memory().available
+                if avail < RAM_FLOOR:
+                    self.cancel_flag.set()
+                    self.cancel()
+                    self.proc.wait()
+                    pack.unlink(missing_ok=True)
+                    raise InstallError(f"The machine ran short of memory ({_gb(avail)} available): the build was stopped.")
+            if pack.exists():
+                with self.lock:
+                    b = self.job.get("build")
+                    if b:
+                        b["done"] = pack.stat().st_size
+            time.sleep(BEAT)
+
+    @staticmethod
+    def _last_line(log: Path) -> str:
+        try:
+            lines = [x.strip() for x in log.read_text(encoding="utf-8", errors="replace").splitlines() if x.strip()]
+            return lines[-1][:300] if lines else f"see {log}"
+        except OSError:
+            return f"see {log}"
+
+    def _hash(self, path: Path, keep: bool = False, state: str = "checking"):
+        """The Images installer's hash, with its progress (a 190 GB pack takes minutes)."""
+        import hashlib
+        from serve.images_install import CHUNK
+        self._set(state=state, check={"done": 0, "total": path.stat().st_size})
+        h = hashlib.sha256()
+        n = 0
+        with open(path, "rb") as f:
+            while b := f.read(CHUNK):
+                h.update(b)
+                n += len(b)
+                with self.lock:
+                    self.job["check"]["done"] = n
+                if self.cancel_flag.is_set():
+                    raise Cancelled()
+        self._set(check=None)
+        return h if keep else h.hexdigest()
+
+    # --------------------------------------------------------------------------------------------- what is kept
+    def kept(self) -> list[dict]:
+        """The sources an earlier install left under .install/ (for a resume), by model."""
+        out = []
+        if self.running():
+            return out
+        base = self.models / ".install"
+        for model in C.MODELS:
+            d = base / model
+            if d.is_dir():
+                n = sum(p.stat().st_size for p in d.rglob("*") if p.is_file())
+                out.append({"model": model, "label": C.MODELS[model]["label"], "bytes": n})
+        parts = [p for p in base.glob("*.part") if p.is_file()] if base.is_dir() else []
+        for model, spec in C.MODELS.items():
+            src = spec.get("source")
+            p = base / (src["path"] + ".part") if src else None
+            if p is not None and p in parts:
+                out.append({"model": model, "label": spec["label"], "bytes": p.stat().st_size})
+        return out
+
+    def clear(self, model: str) -> list[dict]:
+        """Remove what an earlier install of `model` left (its folder under .install/, its part)."""
+        if self.running():
+            raise InstallError("A download is running: stop it first.")
+        if model not in C.MODELS:
+            raise InstallError(f"unknown model: {model!r}")
+        base = self.models / ".install"
+        d = base / model
+        if d.is_dir():
+            shutil.rmtree(d)
+        src = C.MODELS[model].get("source")
+        if src:
+            (base / (src["path"] + ".part")).unlink(missing_ok=True)
+        try:
+            base.rmdir()
+        except OSError:
+            pass
+        return self.kept()
+
+
+class ModelsFolder:
+    """The catalog against the model folder and the router: what /api/models shows, and the installs."""
+
+    def __init__(self, folder: str, root: Path, opener=None, python: str | None = None):
+        self.folder = Path(folder)
+        self.installer = PackInstaller(folder, root, python=python, opener=opener)
+        self.served: dict[str, str] = {}       # catalog model -> the name the router serves it under
+        self.configured: dict[str, str] = {}   # catalog model the user's config (or command line) serves -> that name
+        self.unavailable: dict[str, str] = {}  # catalog model in the folder that cannot be served here -> why
+        self.on_installed = None               # on_installed(model): the server adds it to the router
+
+    def present(self) -> list[str]:
+        """The catalog's packs in the folder, at their exact name and size."""
+        return [k for k, m in C.MODELS.items() if m["pack"] and self.installer.installed(k)]
+
+    def entry(self, model: str) -> dict:
+        """The config entry the server builds a catalog pack's service from."""
+        return {"model": str(self.installer.pack_path(model)), "alias": model, **C.MODELS[model]["settings"]}
+
+    def match(self, path: str) -> str | None:
+        """The catalog model a configured file is (same name and size), if any."""
+        p = Path(path)
+        for k, m in C.MODELS.items():
+            if m["pack"] and p.name == m["pack"]["name"]:
+                try:
+                    if p.stat().st_size == m["pack"]["size"]:
+                        return k
+                except OSError:
+                    return None
+        return None
+
+    def state(self) -> dict:
+        job = self.installer.view()
+        mach = machine()
+        rows = []
+        for k, m in C.MODELS.items():
+            if k in self.configured or k in self.served:
+                state = "served"
+            elif m["pack"] and self.installer.installed(k):
+                state = "installed"
+            else:
+                state = "absent"
+            plan = self.installer.plan(k) if state == "absent" else None
+            rows.append({"id": k, "label": m["label"], "description": m["description"],
+                         "name": self.configured.get(k) or self.served.get(k), "state": state,
+                         "unavailable": self.unavailable.get(k) if state == "installed" else None,
+                         "size": m["pack"]["size"] if m["pack"] else None, "needs": m["needs"], "fits": fits(m, mach),
+                         "build": "build" in m,
+                         "install": None if plan is None else {x: y for x, y in plan.items() if not x.startswith("_")},
+                         "measured": m["pack"] is not None})
+        return {"folder": str(self.folder), "free": shutil.disk_usage(self.installer._existing(self.folder)).free,
+                "machine": {"gpus": len(mach["gpus"]), "ram_total": mach["ram_total"]},
+                "models": rows, "install_job": job, "kept": self.installer.kept(), "now": time.time()}
+
+    def install(self, model: str, accept) -> dict:
+        if model not in C.MODELS:
+            raise InstallError(f"unknown model: {model!r}")
+        if model in self.configured or model in self.served:
+            raise InstallError(f"{C.MODELS[model]['label']} is already on this server.")
+        return self.installer.start(model, C.MODELS[model]["label"], self.installer.plan(model), accept, done=self._done)
+
+    def cancel(self) -> dict | None:
+        return self.installer.cancel()
+
+    def clear(self, model: str) -> list[dict]:
+        return self.installer.clear(model)
+
+    def _done(self, model: str) -> None:
+        if self.on_installed is not None and model not in self.served and model not in self.configured:
+            try:
+                self.on_installed(model)
+            except Exception as e:                        # noqa: BLE001 (the row says why it could not be added)
+                self.unavailable[model] = str(e) or type(e).__name__
+                print(f"[models] {model} could not be added: {e}", flush=True)

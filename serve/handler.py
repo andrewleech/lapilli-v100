@@ -473,6 +473,10 @@ def make_handler(target: Service | Router):
             elif path == "/api/engine-settings":           # (Lapilli) the page's Engine settings
                 if self._authorized():
                     self._json(200, router.shown().engine_settings())
+            elif path == "/api/models":                      # (Lapilli) About > Models: the catalog, the folder, a download
+                if self._authorized():
+                    mf = getattr(router, "models_folder", None)
+                    self._json(200, mf.state() if mf else {"configured": False})
             elif path == "/api/images":                      # (Lapilli, V100) the Images tab: what it can do, its jobs
                 if self._authorized():
                     im = getattr(router, "images", None)
@@ -633,6 +637,22 @@ def make_handler(target: Service | Router):
                         result = "loaded"
                     self._json(200, {"status": result, **target.v1_status()})
                     return
+                if path in ("/api/models/install", "/api/models/install/cancel", "/api/models/install/clear"):
+                    # (Lapilli) About > Models' "Download": a model of the catalog (serve/models_catalog.py), never an
+                    # address; the licenses accepted in the request; from this server's page only
+                    if not self._own_page("models can be downloaded"):
+                        return
+                    mf = getattr(router, "models_folder", None)
+                    if mf is None:
+                        self._json(404, {"error": {"message": "this server has no model folder"}})
+                        return
+                    if path == "/api/models/install":
+                        self._json(202, mf.install(str(req.get("model") or ""), req.get("accept")))
+                    elif path == "/api/models/install/cancel":
+                        self._json(200, mf.cancel() or {})
+                    else:
+                        self._json(200, {"kept": mf.clear(str(req.get("model") or ""))})
+                    return
                 if path in ("/api/images/install", "/api/images/install/cancel"):
                     # (Lapilli, V100) the Images tab's "Install": a model's files from the catalog (serve/images_catalog.py),
                     # never an address; the licenses accepted in the request; from this server's page only
@@ -754,7 +774,7 @@ def make_handler(target: Service | Router):
                     "/tokenize", "/detokenize", "/v1/completions", "/api/v1/generate",
                     "/api/extra/generate/stream", "/api/extra/tokencount")
                 self.svc = router.shown() if raw_model_optional else router.service_for(requested)
-                if self.svc is None and not router.multi and isinstance(requested, str) and requested.strip():
+                if self.svc is None and (not router.multi or router.lenient) and isinstance(requested, str) and requested.strip():
                     # One model loaded: the name cannot route anywhere else, so an unknown one is still served by it,
                     # as Strata and llama.cpp's single-model servers do (#456). The reply names the served model, never
                     # the requested one (below). A missing or blank name stays a 404: a conversation must name its model.
