@@ -197,7 +197,9 @@ class PackInstaller(Installer):
         return p.is_file() and p.stat().st_size == pack["size"]
 
     def work(self, model: str) -> Path:
-        return self.parts / model
+        """A model's own folder under .install/ (its sources, its build): fixed, whatever folder the part being downloaded
+        sits in meanwhile (parts_for)."""
+        return self.models / ".install" / model
 
     def plan(self, model: str) -> dict | None:
         """What Download would do for a model: its files, the bytes to download, the disk's peak and free room, the

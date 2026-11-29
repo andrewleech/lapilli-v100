@@ -504,6 +504,21 @@ class InstallTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already on this server"):
             self.folder_obj.install("ready", True)
 
+    def test_plans_read_what_is_kept_while_a_source_downloads(self):
+        """A plan reads what is kept in each model's own folder under .install/, wherever the part being downloaded sits
+        meanwhile (a source's part lives in its source's folder while it downloads: the page reads the plans every second)."""
+        inst = self.folder_obj.installer
+        e = next(s for s in self.catalog["built"]["build"]["sources"] if s["dir"] == "checkpoint" and s["path"] == "model.safetensors")
+        part = self.folder / ".install" / "built" / "checkpoint" / "model.safetensors.part"
+        part.parent.mkdir(parents=True)
+        part.write_bytes(b"x" * 1000)
+        self.assertLess(1000, e["size"])
+        self.assertEqual(inst.plan("built")["kept"], 1000)
+        inst.parts_for(self.folder / ".install" / "two" / "gguf")      # another model's source downloading
+        self.addCleanup(inst.parts_for, None)
+        self.assertEqual(inst.plan("built")["kept"], 1000)
+        self.assertEqual(inst.plan("built")["_files"][0][2].parent, self.folder / ".install" / "built" / "checkpoint")
+
     def test_a_pack_that_cannot_be_served_never_stops_the_start(self):
         """(server.catalog_models) each pack of the folder that cannot be served here is left out with its reason, which its
         row shows; the start goes on and the others are offered to the router."""
