@@ -119,7 +119,7 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
             mb_init(full_sc + s, 32);
             mb_init(empty + s, WT * WR);
         }
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        BASALT_SM100_ASM("fence.mbarrier_init.release.cluster;" ::: "memory");   // (Lapilli) never on a V100
     }
     __syncthreads();
 
@@ -282,7 +282,7 @@ void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
             mb_init(full + s, 1);
             mb_init(full_sc + s, 64);
         }
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        BASALT_SM100_ASM("fence.mbarrier_init.release.cluster;" ::: "memory");   // (Lapilli) never on a V100
     }
     __syncthreads();
 

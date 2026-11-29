@@ -22,6 +22,7 @@
 namespace basalt::models::gemma4 {
 
 class Gemma4Model;
+struct Mat;   // (Lapilli, V100) v70_product's matrix (model.hpp)
 struct Geometry;
 
 /// The prompt path's buffers, shared by the model's sessions (one read at a time), and its chunk forward.

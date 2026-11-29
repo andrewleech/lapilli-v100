@@ -33,6 +33,18 @@ __device__ __forceinline__ void st_s128(unsigned a, uint4 v) {
     asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" ::"r"(a), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
 }
 
+// ---------------------------------------------------------------- tanh.approx.f32 (sm_75)
+// On Volta the libm tanhf (closer to the exact value than the approximation; the GELU tanh form reads it)
+__device__ __forceinline__ float tanh_approx(float x) {
+#ifndef BASALT_VOLTA_ASM
+    float y;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+#else
+    return tanhf(x);
+#endif
+}
+
 // ---------------------------------------------------------------- cp.async, emulated
 // N bytes copied from g to the shared address s; with src_n < N, the rest is zero-filled (the "zfill" form of cp.async)
 template <int N>

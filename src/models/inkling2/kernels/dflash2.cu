@@ -1,5 +1,6 @@
 // src/models/inkling2/kernels/dflash2.cu - Inkling 2's DFlash 2 block-diffusion drafter kernels
 // (include/basalt/models/inkling2/dflash2_kernels.hpp).
+#include "basalt/kernels/volta_compat.cuh"   // (Lapilli) tanh_approx on a V100
 #include "basalt/models/inkling2/dflash2_kernels.hpp"
 
 #include "basalt/kernels/pdl.hpp"
@@ -47,7 +48,7 @@ __device__ __forceinline__ uint16_t f2bf16(float v) { return __bfloat16_as_ushor
 
 __device__ __forceinline__ float fast_tanh(float x) {
     float y;
-    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    y = basalt::volta::tanh_approx(x);
     return y;
 }
 

@@ -74,7 +74,7 @@ static PeerShare::Dims share_dims(int64_t Tp, int64_t G, const MmqPlan& mp) {
         const char* e = std::getenv("BASALT_PEER_COMBINE");
         return !(e != nullptr && e[0] == '0');
     }();
-    d.combine = tf == 0 && combine_on;
+    d.combine = combine_on;   // (the FP4 share upstream removed kept its rows)
     // the sums as FP16 rows with a power-of-two scale per row; BASALT_PEER_SUMS16=0 keeps them FP32
     static const bool sums16_on = [] {
         const char* e = std::getenv("BASALT_PEER_SUMS16");

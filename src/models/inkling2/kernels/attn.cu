@@ -1507,7 +1507,7 @@ __global__ void __launch_bounds__(kRowsThreads, 1) attn_rows_kernel(AttnArgs a, 
         span[i] = kUnit;
         if (r0 + i < rows) {
             pp[i] = a.pos[r0 + i];
-            span[i] = span_of(pp[i] + 1);
+            span[i] = span_of(pp[i] + 1, kMaxSplits);   // (Lapilli) v0.7's span (upstream's span_of takes the slices)
             if (s * span[i] < pp[i] + 1) todo |= 1u << i;
         }
     }

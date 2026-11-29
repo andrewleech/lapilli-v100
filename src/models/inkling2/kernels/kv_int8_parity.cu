@@ -288,7 +288,7 @@ static void cpu_attention(int pos, const float* q, const float* r, const float* 
     const int near_first = std::max(0, pos + 1 - ink::kExtent);
     for (int h = 0; h < ink::kHeads; ++h) {
         const int kvh = h / (ink::kHeads / ink::kKvHeads);
-        double base[kPeriod], near[ink::kExtent], weights[kPeriod] = {};
+        double base[kPeriod], near_v[ink::kExtent], weights[kPeriod] = {};
         double m = sink[h];
         for (int key = 0; key < kPeriod; ++key) {
             const double* k = kc.data() + (key * ink::kKvHeads + kvh) * ink::kHeadDim;
@@ -302,15 +302,15 @@ static void cpu_attention(int pos, const float* q, const float* r, const float* 
             double bias = 0.;
             for (int d = 0; d < ink::kRel; ++d)
                 bias += (double) r[h * ink::kRel + d] * table[d * ink::kExtent + dist];
-            near[dist] = base[key % kPeriod] + bias;
-            m = std::max(m, near[dist]);
+            near_v[dist] = base[key % kPeriod] + bias;
+            m = std::max(m, near_v[dist]);
         }
         for (int key = 0; key < kPeriod; ++key) {
             const int count = near_first / kPeriod + (key < near_first % kPeriod);
             if (count) weights[key] = count * std::exp(base[key] - m);
         }
         for (int key = near_first; key <= pos; ++key)
-            weights[key % kPeriod] += std::exp(near[pos - key] - m);
+            weights[key % kPeriod] += std::exp(near_v[pos - key] - m);
         double denom = std::exp(sink[h] - m), numer[ink::kHeadDim] = {};
         for (int key = 0; key < kPeriod; ++key) {
             const double* v = vc.data() + (key * ink::kKvHeads + kvh) * ink::kHeadDim;

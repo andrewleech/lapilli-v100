@@ -79,7 +79,7 @@ union Smem<KvKind::F16> {
         KvTile t1;
         __half band[kBand][kBandLd];
         float gx[kWarps][16][kGLd];
-    } near;
+    } near_t;   // (Lapilli) not `near`: Windows' minwindef.h defines it as an empty macro
 };
 
 void check(const char* what) {
@@ -465,18 +465,18 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
     const auto far_tile = [&](int64_t k0) { return q0 - k0 - (kKeys - 1) >= kExtent; };
 
     __half (*band)[kBandLd] = [&]() -> __half (*)[kBandLd] {
-        if constexpr (K == KvKind::F16) return sm.near.band;
+        if constexpr (K == KvKind::F16) return sm.near_t.band;
         else return sm.near_q.band;
     }();
     float (*gx)[kGLd] = [&]() -> float (*)[kGLd] {
-        if constexpr (K == KvKind::F16) return sm.near.gx[w];
+        if constexpr (K == KvKind::F16) return sm.near_t.gx[w];
         else return sm.near_q.gx[w];
     }();
 
     int cur = 0;
     if (k_first <= hi) {
         if constexpr (K == KvKind::F16)
-            load_tile_f16(a, sm.near.t0, kvh, k_first, lo, hi, tid, cap_pow2, chunk_pow2);
+            load_tile_f16(a, sm.near_t.t0, kvh, k_first, lo, hi, tid, cap_pow2, chunk_pow2);
         else
             load_raw_tile<K>(a, sm.near_q.raw[0], kvh, k_first, lo, hi, tid, cap_pow2, chunk_pow2);
         basalt::volta::cp_async_commit();
@@ -485,7 +485,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
         const bool has_next = k0 + kKeys <= hi;
         if (has_next) {
             if constexpr (K == KvKind::F16)
-                load_tile_f16(a, cur ? sm.near.t0 : sm.near.t1, kvh, k0 + kKeys, lo, hi, tid, cap_pow2, chunk_pow2);
+                load_tile_f16(a, cur ? sm.near_t.t0 : sm.near_t.t1, kvh, k0 + kKeys, lo, hi, tid, cap_pow2, chunk_pow2);
             else
                 load_raw_tile<K>(a, sm.near_q.raw[cur ^ 1], kvh, k0 + kKeys, lo, hi, tid, cap_pow2, chunk_pow2);
             basalt::volta::cp_async_commit();
@@ -507,7 +507,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
             __syncthreads();
         }
         const KvTile& kt = [&]() -> const KvTile& {
-            if constexpr (K == KvKind::F16) return cur ? sm.near.t1 : sm.near.t0;
+            if constexpr (K == KvKind::F16) return cur ? sm.near_t.t1 : sm.near_t.t0;
             else return sm.near_q.kt;
         }();
 

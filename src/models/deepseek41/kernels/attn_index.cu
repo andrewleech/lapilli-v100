@@ -461,6 +461,7 @@ __global__ void __launch_bounds__(kTcThreads) idx_score_tc_kernel(const float* _
                                                                    const int32_t* __restrict__ pos, int n_tokens,
                                                                    const uint8_t* __restrict__ ik, int n_comp, int ratio,
                                                                    float w_scale, float* __restrict__ scores) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800   // (Lapilli) bf16 WMMA: sm_80+; a V100 runs idx_score_kernel
     using namespace nvcuda;
     extern __shared__ __align__(128) unsigned char tc_smem[];
     __nv_bfloat16* As = reinterpret_cast<__nv_bfloat16*>(tc_smem);
@@ -527,6 +528,7 @@ __global__ void __launch_bounds__(kTcThreads) idx_score_tc_kernel(const float* _
             scores[(size_t) (t0 + t) * n_comp + j] = s;
         }
     }
+#endif
 }
 
 // Best score per block, plus 1e30 on the block holding the newest visible row.
@@ -1319,6 +1321,19 @@ void kv_window(const float* kv_raw, const float* norm_w, const int32_t* pos, int
 }
 
 namespace {
+// Lapilli: BF16 tensor cores (WMMA on __nv_bfloat16) exist from compute capability 8.0 (read once per card): a V100 keeps
+// idx_score_kernel, idx_score_tc_kernel being empty in its build
+bool bf16_tc_card() {
+    static int known[64] = {};   // per card: 0 not read yet, 1 yes, -1 no
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    if (known[dev] == 0) {
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) { (void) cudaGetLastError(); major = 0; }
+        known[dev] = major >= 8 ? 1 : -1;
+    }
+    return known[dev] > 0;
+}
 // Lapilli: thread-block clusters exist from compute capability 9.0 (read once per card).
 bool has_clusters() {
     static int known[64] = {};   // per card: 0 not read yet, 1 yes, -1 no
@@ -1574,7 +1589,7 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
     if (a.mode == IndexMode::Level2) mark_blocks_kernel<<<n_tokens, 256, 0, s>>>(a.cand_ids, a.cand_n, n_blk, pos, a.n_comp, a.ratio,
                                                           a.block_size, w.blk_ok);
     // the fp16 cache and Level2's candidate mask keep idx_score_kernel
-    if (a.format == CacheFormat::Fp8 && a.mode != IndexMode::Level2) {
+    if (a.format == CacheFormat::Fp8 && a.mode != IndexMode::Level2 && bf16_tc_card()) {   // (Lapilli) not on a V100
         static bool attr = false;
         if (!attr) {
             cudaFuncSetAttribute(idx_score_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcSmem);

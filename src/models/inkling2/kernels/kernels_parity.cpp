@@ -5,6 +5,7 @@
 // and the decode window's fused kernels against the references and the kernels they replace, their q8_1 blocks against a
 // CPU rounding of their own fp32 rows. Every kernel is checked for a row's bits not depending on the rows beside it, and
 // timed. Exit 77 without a GPU.
+#include "basalt/kernels/expert_plan.hpp"   // (Lapilli) moe_plan, test_experts_minb
 #include "basalt/core/device_copy.hpp"
 #include "../cpu_expert_drain.hpp"
 #include "basalt/ggml/ggml.h"
