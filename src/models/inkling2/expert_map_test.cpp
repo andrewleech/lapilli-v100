@@ -1,6 +1,7 @@
 // src/models/inkling2/expert_map_test.cpp - the expert map from the card's running counts: the sample, all in VRAM, and
 // each sampled pair's lookups since the last take (the first take starts the counting; a wrapped count still differs right),
-// and the card's share settled at each placement change.
+// and the card's share settled at each placement change. (Lapilli) Up to ResidentExpertMap::kWholeMap pairs the "sample" is
+// every pair (Inkling's 3,072: the Experts tab's whole map); past it, kCells of them as upstream's.
 #include "models/inkling2/expert_map.hpp"
 
 #include <cstdio>
@@ -21,7 +22,8 @@ void expect(bool ok, const char* what) {
 int main() {
     const int n_layers = 24, n_expert = 128;
     std::vector<uint32_t> counts((size_t) n_layers * n_expert, 0u);
-    const std::vector<int32_t> pairs = basalt::core::expert_map_pairs((int64_t) counts.size(), basalt::core::ExpertMapTally::kCells);
+    // (Lapilli) 3,072 pairs, at most kWholeMap: the map takes every one of them (upstream sampled kCells, 640)
+    const std::vector<int32_t> pairs = basalt::core::expert_map_pairs((int64_t) counts.size(), (int) counts.size());
     ResidentExpertMap map;
     int64_t total = 0;
     std::vector<uint8_t> homes;
@@ -29,7 +31,7 @@ int main() {
     for (size_t i = 0; i < counts.size(); ++i) counts[i] = (uint32_t) (7 * i);
     map.take(counts, total, homes, routed);
     expect(total == 3072, "the total is every (layer, expert) pair");
-    expect(homes.size() == pairs.size() && routed.size() == pairs.size() && pairs.size() == 640, "the sample's size");
+    expect(homes.size() == pairs.size() && routed.size() == pairs.size() && pairs.size() == 3072, "the whole map's size");
     bool vram = true, zero = true;
     for (size_t i = 0; i < homes.size(); ++i) {
         vram = vram && homes[i] == (uint8_t) basalt::core::ExpertHome::Vram;
@@ -98,6 +100,22 @@ int main() {
         const CardShare r3 = s.read(c, ne, where, loan);
         expect(r3.all - r2.all == 7 + 5 + 0xFFFFFFF0ull + 0x20 && loan == 7 && r3.peer == 5, "loan and peer counted apart");
         expect(r3.card - r2.card == 7 + 0xFFFFFFF0ull + 0x20, "a wrapped count still adds its lookups");
+    }
+    {   // (Lapilli) past kWholeMap pairs the map samples kCells of them, as upstream's
+        const int nl = 72, ne = 128;   // 9,216 pairs
+        std::vector<uint32_t> c((size_t) nl * ne, 0u);
+        const std::vector<int32_t> sp = basalt::core::expert_map_pairs((int64_t) c.size(), basalt::core::ExpertMapTally::kCells);
+        ResidentExpertMap big;
+        int64_t t = 0;
+        std::vector<uint8_t> h;
+        std::vector<uint32_t> r;
+        big.take(c, t, h, r);
+        expect(t == 9216 && sp.size() == 640 && h.size() == sp.size() && r.size() == sp.size(), "past kWholeMap pairs: the sample's size");
+        for (size_t i = 0; i < c.size(); ++i) c[i] += (uint32_t) (i % 7);
+        big.take(c, t, h, r);
+        bool ok = true;
+        for (size_t i = 0; i < sp.size(); ++i) ok = ok && r[i] == (uint32_t) (sp[i] % 7);
+        expect(ok, "past kWholeMap pairs: each sampled pair's lookups since the last take");
     }
     if (failures) return 1;
     std::printf("inkling2 expert map: ok\n");
