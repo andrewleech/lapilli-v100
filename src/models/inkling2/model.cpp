@@ -82,6 +82,10 @@ constexpr ProjPart kProjParts[] = {
     {"attn_v.weight", kRowV, 1024, false},       {"attn_v_conv_proj.weight", kRowV + kOffTaps, 32, true},
 };
 const char* const kStreamNames[kStreams] = {"q", "k", "v", "ffn"};
+// (Lapilli, V100) the KV pool backs a session's cells as its conversation grows, which needs the driver's virtual memory
+// management; a card without it (a V100 under Windows) runs as --kv-pool off: each session holds its whole context, each
+// cache one allocation (core::ElasticArray's plain mode), as Lapilli v0.7's sessions did
+bool kv_pool_on(const model::LoadRequest& req) { return req.kv_pool && core::vmm::supported(); }
 }  // namespace
 
 namespace {
@@ -210,6 +214,10 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "inkling2: " + err};
     flags_ = req;
+    flags_.kv_pool = kv_pool_on(req);   // (Lapilli, V100) sessions read it (session.cpp)
+    if (req.kv_pool && !flags_.kv_pool)
+        basalt::log::info("basalt inkling2", "this card has no virtual memory management: each slot holds its whole context "
+                          "(--kv-pool off)");
     if (req.vram_reserve_mib > 0) {
         const int floor = platform::gpu_memory_pages() ? 256 : 128;   // less makes the driver page GPU memory
         if (req.vram_reserve_mib < floor)
@@ -425,8 +433,8 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         const uint64_t spare_base = spare_ ? spare_ : kCardSpare;
         const uint64_t spare = spare_base > vision_modules ? spare_base - vision_modules : 0;   // [vision]
         const int n_sess = std::max(req.sessions, 1);
-        if (!core::vmm::supported()) return fail("the KV pool needs virtual memory management, which this card does not offer");
-        const uint64_t gran = core::vmm::granularity();
+        // (Lapilli, V100) without virtual memory management: --kv-pool off (kv_pool_on), sizes in whole bytes (as plan_cards)
+        const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 1;
         // DSPARK HOOK: a session's drafter beside its own buffers, its full layers' cells in the main card's pool
         const auto own_on = [&](int c) { return session_bytes(g, want, fp8_, int8_, nvfp4_, cut_, c) + (c == 0 && dspark_ ? dspark_session_bytes(pack_) : 0); };
         // a pool of `positions` positions of one session (its granules rounded as `round` says)
@@ -437,7 +445,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         // takes what is left after the experts, and the card's idle room holds expert copies that give way as caches grow; a
         // conversation beyond the pool waits for room or is refused); with --kv-pool off every session holds the whole context
         const auto pool_on = [&](int c) {
-            return req.kv_pool ? std::max(one_on(c, want, gran), (uint64_t) n_sess * one_on(c, 1, gran))
+            return flags_.kv_pool ? std::max(one_on(c, want, gran), (uint64_t) n_sess * one_on(c, 1, gran))
                                : (uint64_t) n_sess * one_on(c, want, gran);
         };
         // a position's bytes in card c's pool, granules aside
@@ -562,7 +570,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             return fail("out of device memory for the sampler's list (" + std::to_string(kernels::sampler_wide_bytes((int) g.n_vocab) >> 20) +
                         " MiB)");
         for (int c = 0; c < cards(); ++c)
-            if (!req.kv_pool)
+            if (!flags_.kv_pool)
                 basalt::log::info("basalt inkling2", "KV%s: each of the %d slot%s holds its own %lld positions (--kv-pool off)",
                                   cards() > 1 ? (" on CUDA" + std::to_string(card_device(c))).c_str() : "", n_sess, n_sess == 1 ? "" : "s",
                                   (long long) want);
@@ -781,7 +789,7 @@ model::SplitSpec InklingModel::split_spec(const model::GpuCards& c) const {
         const uint64_t cells = (uint64_t) kKvHeads * kv_cache_row_bytes(fp8, int8, nvfp4) * (uint64_t) want;
         const uint64_t full = (cells + gran - 1) / gran * gran;
         const uint64_t kv = g.swa[(size_t) l] ? visit_cache_bytes(g, l, want, fp8, int8, nvfp4) * n_sess
-                                              : 2 * (req.kv_pool ? std::max(full, n_sess * gran) : n_sess * full);
+                                              : 2 * (kv_pool_on(req) ? std::max(full, n_sess * gran) : n_sess * full);
         s.layer.push_back((uint64_t) g.n_expert * kernels::native_expert_stride(el.gu_type, el.blob_bytes) + dense + (uint64_t) visits[(size_t) l] * kv);
     }
     const uint64_t slot_rest = session_bytes(g, want, fp8, int8, nvfp4, g.n_layers, 1);   // a slot's own beyond its caches (no layer on card 1)
