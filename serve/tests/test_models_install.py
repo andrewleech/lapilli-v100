@@ -129,15 +129,17 @@ for flag in ("--gguf", "--mmproj", "--sections-from"):
 if any("FAIL" in Path(s).name for s in srcs):
     print("error: a source the stand-in refuses", flush=True)
     sys.exit(3)
-# as convert.py: the new pack under <out>.partial, renamed at its end; SLOW in the name: half of it, a pause, the rest
+# as convert.py: the new pack under <out>.partial, renamed at its end; SLOW in the name: in ten pieces, 0.15 s apart (a pack
+# that grows as a build's does)
 data = b"pack:" + (val("--name") or "").encode() + b":" + digest(srcs) * 64
 part = val("--out") + ".partial"
 with open(part, "wb") as f:
     if "SLOW" in (val("--name") or ""):
-        f.write(data[:len(data) // 2])
-        f.flush()
-        time.sleep(1.5)
-        f.write(data[len(data) // 2:])
+        k = len(data) // 10
+        for i in range(10):
+            f.write(data[i * k:(i + 1) * k] if i < 9 else data[i * k:])
+            f.flush()
+            time.sleep(0.15)
     else:
         f.write(data)
 os.replace(part, val("--out"))
@@ -309,10 +311,20 @@ class PaceTest(unittest.TestCase):
             self.assertEqual(M.Pace(0, now=10.0).note(5, 10, now=10.0), (None, None))                      # no time between
 
     def test_a_steady_speed(self):
-        (speed, left), t, done = self.feed(M.Pace(0, now=0.0), [(30, 10_000_000)], 10**9)
-        self.assertEqual((t, done), (30.0, 300_000_000))
+        (speed, left), t, done = self.feed(M.Pace(0, now=0.0), [(90, 10_000_000)], 2 * 10**9)
+        self.assertEqual((t, done), (90.0, 900_000_000))
         self.assertAlmostEqual(speed, 10_000_000)
-        self.assertAlmostEqual(left, 70.0)
+        self.assertAlmostEqual(left, 110.0)
+
+    def test_the_time_left_waits_for_a_minute(self):
+        """DaisyRose's converter on a hard disk: 18 MB in its first 30 s, then 50 MB/s. At 25 s, a time left at
+        that speed said 9 hours: the speed is said, the time left waits for a whole minute of measure."""
+        (speed, left), _, _ = self.feed(M.Pace(0, now=0.0), [(1, 18_000_000), (24, 0)], 23_750_000_000)
+        self.assertAlmostEqual(speed, 18_000_000 / 25)
+        self.assertIsNone(left)
+        (speed, left), _, done = self.feed(M.Pace(0, now=0.0), [(1, 18_000_000), (29, 0), (60, 50_000_000)], 23_750_000_000)
+        self.assertAlmostEqual(speed, 50_000_000)
+        self.assertAlmostEqual(left, (23_750_000_000 - done) / 50_000_000)
 
     def test_the_last_minute_counts(self):
         """The DeepSeek Coder's build on a hard disk went at 30 MB/s, then 50: the time left follows the speed of now."""
@@ -571,7 +583,7 @@ class InstallTest(unittest.TestCase):
         minutes said "about 11 min in all" while the DeepSeek Coder's build took 77 on a hard disk."""
         self.slow_build()
         self.assertNotIn("minutes", self.folder_obj.installer.plan("built"))
-        with mock.patch.object(M, "PACE_FIRST", 0.2):
+        with mock.patch.object(M, "PACE_FIRST", 0.1), mock.patch.object(M, "PACE", 0.5):   # a minute, as 0.5 s
             self.folder_obj.install("built", True)
             seen, t = [], time.time() + 20
             while time.time() < t and self.folder_obj.installer.running():
@@ -582,8 +594,8 @@ class InstallTest(unittest.TestCase):
             j = self.wait()
         self.assertEqual((j["state"], j["error"]), ("done", None), j)
         self.assertTrue(seen and all("minutes" not in b for b in seen), seen[-3:])
-        measured = [b for b in seen if b["speed"]]
-        self.assertTrue(measured, seen[-3:])                         # the stand-in writes half its pack, then waits 1.5 s
+        measured = [b for b in seen if b["speed"] and b["left_s"] is not None]
+        self.assertTrue(measured, seen[-3:])                         # the stand-in writes its pack in ten pieces, over 1.5 s
         total = self.catalog["built"]["pack"]["size"]
         for b in measured:                                           # one reading: its size, its speed, its time left
             self.assertAlmostEqual(b["left_s"], (total - b["done"]) / b["speed"], places=6)

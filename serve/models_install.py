@@ -37,8 +37,8 @@ MARGIN = 8 << 30               # room kept free on the disk beyond the peak
 RAM_FLOOR = 4 << 30            # a build is stopped when the machine's available RAM drops under this
 CAP = 6 << 30                  # Windows: each converter process's working set, at most (what the measured builds ran with)
 BEAT = 0.25                    # the build's watch: the processes capped, the RAM, the cancel, the pack's size
-PACE = 60.0                    # a build's or a check's speed: over its last minute (Pace)
-PACE_FIRST = 5.0               # ... said once it has been measured that long
+PACE = 60.0                    # a build's or a check's speed: over its last minute (Pace); its time left: once a minute is measured
+PACE_FIRST = 5.0               # its speed: once it has been measured that long
 WINDOWS = os.name == "nt"
 PROCESS_SET_QUOTA, PROCESS_QUERY_INFORMATION = 0x0100, 0x0400
 
@@ -57,13 +57,16 @@ def file_name(e: dict) -> str:
 class Pace:
     """The speed of a long disk job (a pack being built, files being hashed) over its last minute, and the time still left
     at that speed. Measured, never guessed: the catalog once gave a build its minutes, measured on an NVMe SSD; on a
-    hard disk the DeepSeek Coder's build took 77 min where it said 12, and its check 29."""
+    hard disk the DeepSeek Coder's build took 77 min where it said 12, and its check 29. The time left
+    waits for a whole minute of measure: a build's first seconds may write next to nothing (DaisyRose's converter wrote
+    18 MB in its first 30 s, then 50 MB/s; at 25 s, a time left at that speed said 9 hours)."""
 
     def __init__(self, done: int = 0, now: float | None = None):
         self.seen = collections.deque([(time.time() if now is None else now, done)])
 
     def note(self, done: int, total: int, now: float | None = None) -> tuple[float | None, float | None]:
-        """(bytes per second, seconds left); (None, None) while nothing is measured yet: its first seconds, a pause."""
+        """(bytes per second, seconds left): None while it is not measured yet (the speed: its first seconds, a pause; the
+        time left: its first minute)."""
         now = time.time() if now is None else now
         seen = self.seen
         if now - seen[-1][0] >= BEAT:
@@ -74,7 +77,7 @@ class Pace:
         if now - t0 < PACE_FIRST or now <= t0 or done <= n0:
             return None, None
         speed = (done - n0) / (now - t0)
-        return speed, max(0.0, (total - done) / speed)
+        return speed, max(0.0, (total - done) / speed) if now - t0 >= PACE else None
 
 
 _machine: dict | None = None

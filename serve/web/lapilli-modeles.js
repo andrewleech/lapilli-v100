@@ -29,7 +29,8 @@ const Catalogue = (() => {
     return tr(`${h} h ${String(m).padStart(2, "0")} min`, `${h}\u00a0h ${String(m).padStart(2, "0")}\u00a0min`);
   }
   // a speed the server measured and the time left at it: the download's over its last second, a build's or a check's
-  // over its last minute (a hard disk keeps its pace for an hour); nothing until it is measured
+  // over its last minute, its time left once a whole minute is measured (a hard disk keeps its pace for an hour, a build's
+  // first seconds may write next to nothing); nothing until it is measured
   const allure = (x) => morceaux([x && x.speed ? tr(`${nf(x.speed / 1e6)} MB/s`, `${nf(x.speed / 1e6)}\u00a0Mo/s`) : "",
     x && x.speed && x.left_s != null ? tr(`about ${duree(x.left_s)} left`, `il reste ${duree(x.left_s)} environ`) : ""]);
   const besoins = (n) => (n.gpus === 2
