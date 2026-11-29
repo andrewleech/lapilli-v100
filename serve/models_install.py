@@ -11,8 +11,8 @@ a time, in its own thread; the page follows it through GET /api/models.
   job object, which holds every process it starts (the converter's workers) and ends them all if the server goes, and each
   of them gets a hard cap of its working set (the converter reads its sources memory-mapped: uncapped, a 190 GB read took
   the machine's available RAM down to 3 GB), the first one before it runs. While it runs the available RAM is watched:
-  under RAM_FLOOR the build is stopped. The pack built must be the one measured (size and SHA-256), else it is removed; then
-  the sources go (all at the end: the peak is the end of the first step either way, and a resume finds them).
+  under RAM_FLOOR the build is stopped. The pack built must be the one the catalog names (size and SHA-256: the pack this
+  converter makes), else it is removed; then the sources go (all at the end: the peak is the end of the first step either way, and a resume finds them).
 * The disk must hold the peak (what is still to download, the pack being made) and a margin before anything starts.
 * Cancel stops the install; a pack half made goes; what was downloaded (the part being downloaded too) stays for a resume
   ("kept"), and the page offers to remove it.
@@ -50,39 +50,71 @@ def file_name(e: dict) -> str:
 
 
 _machine: dict | None = None
+WORDS = {0: "no", 1: "one", 2: "two"}
+
+
+def visible_cards(smi: list[dict], env: str | None) -> list[dict]:
+    """The cards the engine sees, read by its own rule (src/program/gpu_select.cpp, visible_gpus, which is CUDA's): every card
+    nvidia-smi lists; with CUDA_VISIBLE_DEVICES set, its entries up to the first empty one or "-1", an entry of up to four
+    digits being an nvidia-smi number and any other the start of a card's UUID. An entry that names no card still counts,
+    without its memory."""
+    if env is None:
+        return list(smi)
+    out = []
+    for w in (x.strip() for x in env.split(",")):
+        if not w or w == "-1":
+            break
+        if w.isdigit() and len(w) <= 4:
+            card = next((g for g in smi if g["index"] == int(w)), None)
+        else:
+            card = next((g for g in smi if g.get("uuid", "").startswith(w)), None)
+        out.append(card or {"index": None, "uuid": "", "name": "", "mib": 0})
+    return out
 
 
 def machine() -> dict:
-    """The machine's cards (nvidia-smi: index, name, MiB) and RAM, read once."""
+    """The cards this server's engines see (nvidia-smi's: index, UUID, name, MiB, as CUDA_VISIBLE_DEVICES narrows them) and
+    the machine's RAM, read once; "known" false when nvidia-smi could not be read."""
     global _machine
     if _machine is None:
-        gpus = []
+        gpus, known = [], False
         try:
-            out = subprocess.run(["nvidia-smi", "--query-gpu=index,name,memory.total", "--format=csv,noheader,nounits"],
-                                 capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL).stdout
-            for line in out.splitlines():
-                i, name, mib = [x.strip() for x in line.split(",")]
-                gpus.append({"index": int(i), "name": name, "mib": int(float(mib))})
+            out = subprocess.run(["nvidia-smi", "--query-gpu=index,uuid,name,memory.total", "--format=csv,noheader,nounits"],
+                                 capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+            for line in out.stdout.splitlines():
+                i, uuid, name, mib = [x.strip() for x in line.split(",")]
+                gpus.append({"index": int(i), "uuid": uuid, "name": name, "mib": int(float(mib))})
+            known = out.returncode == 0 and bool(gpus)
         except (OSError, ValueError, subprocess.SubprocessError):
-            pass
+            gpus = []
         try:
             import psutil
             ram = psutil.virtual_memory().total
         except Exception:                                  # noqa: BLE001 (no psutil: the RAM is not told)
             ram = None
-        _machine = {"gpus": gpus, "ram_total": ram}
+        _machine = {"gpus": visible_cards(gpus, os.environ.get("CUDA_VISIBLE_DEVICES")) if known else [], "known": known,
+                    "ram_total": ram}
     return _machine
 
 
+def short_of_cards(model: dict, m: dict) -> str | None:
+    """Why a pack cannot run here with its measured settings: they name more cards than this server's engines see. None when
+    it has them, or when the cards could not be read (the engine then judges)."""
+    need, seen = model["needs"]["gpus"], len(m["gpus"])
+    if not m["known"] or seen >= need:
+        return None
+    return (f"it was measured on {WORDS.get(need, str(need))} card{'' if need == 1 else 's'}; "
+            f"this server sees {'none' if seen == 0 else WORDS.get(seen, str(seen))}")
+
+
 def fits(model: dict, m: dict) -> str | None:
-    """None when this machine has what the model was measured with, else what it lacks (shown, never blocking)."""
+    """None when this server has what the model was measured with, else what it lacks (shown, never blocking)."""
     need = model["needs"]
     cards = [g for g in m["gpus"] if g["mib"] >= 30000]          # a 32 GB V100 shows 32,768 MiB
-    if m["gpus"] and len(cards) < need["gpus"]:
+    if m["known"] and len(cards) < need["gpus"]:
         have = len(cards)
-        words = {0: "no", 1: "one", 2: "two"}
-        return (f"It was measured on {words[need['gpus']]} 32 GB V100{'s' if need['gpus'] > 1 else ''}; "
-                f"this machine has {words.get(have, str(have))} such card{'' if have == 1 else 's'}.")
+        return (f"It was measured on {WORDS[need['gpus']]} 32 GB V100{'s' if need['gpus'] > 1 else ''}; "
+                f"this server sees {WORDS.get(have, str(have))} such card{'' if have == 1 else 's'}.")
     if need["ram_gib"] and m["ram_total"] and m["ram_total"] < need["ram_gib"] << 30:
         return f"It needs 96 GB of RAM; this machine has {m['ram_total'] / (1 << 30):.0f} GB."
     return None
@@ -535,6 +567,10 @@ class ModelsFolder:
         """The config entry the server builds a catalog pack's service from."""
         return {"model": str(self.installer.pack_path(model)), "alias": model, **C.MODELS[model]["settings"]}
 
+    def short_of_cards(self, model: str) -> str | None:
+        """Why the catalog's `model` cannot run here with its measured settings (short_of_cards), before the engine is asked."""
+        return short_of_cards(C.MODELS[model], machine())
+
     def match(self, path: str) -> str | None:
         """The catalog model a configured file is (same name and size), if any."""
         p = Path(path)
@@ -585,6 +621,11 @@ class ModelsFolder:
 
     def _done(self, model: str) -> None:
         if self.on_installed is not None and model not in self.served and model not in self.configured:
+            short = self.short_of_cards(model)          # as at start (server.catalog_models): never asked of the engine
+            if short:
+                self.unavailable[model] = short
+                print(f"[models] {model} could not be added: {short}", flush=True)
+                return
             try:
                 self.on_installed(model)
             except Exception as e:                        # noqa: BLE001 (the row says why it could not be added)

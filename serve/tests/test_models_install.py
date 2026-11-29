@@ -535,17 +535,67 @@ class InstallTest(unittest.TestCase):
         self.assertFalse((self.folder / ".install" / "built" / "Built.basalt").exists())
         self.assertTrue((self.folder / ".install" / "built" / "checkpoint").is_dir())   # its sources stay for a resume
 
+    SMI = [{"index": 0, "uuid": "GPU-aaaa-1", "name": "Tesla V100-SXM2-32GB", "mib": 32768},
+           {"index": 1, "uuid": "GPU-bbbb-2", "name": "Tesla V100-SXM2-32GB", "mib": 32768}]
+    ONE_SEEN = {"gpus": [SMI[1]], "known": True, "ram_total": 96 << 30}       # CUDA_VISIBLE_DEVICES=1
+    NOT_READ = {"gpus": [], "known": False, "ram_total": None}
+
     def test_machine_fit(self):
-        two_cards = {"gpus": [{"index": 0, "name": "Tesla V100-SXM2-32GB", "mib": 32768},
-                              {"index": 1, "name": "Tesla V100-SXM2-32GB", "mib": 32768}], "ram_total": 96 << 30}
-        one_card = {"gpus": [two_cards["gpus"][0]], "ram_total": 64 << 30}
+        two_cards = {"gpus": self.SMI, "known": True, "ram_total": 96 << 30}
+        one_card = {**two_cards, "gpus": [self.SMI[0]], "ram_total": 64 << 30}
         self.assertIsNone(M.fits(self.catalog["base"], two_cards))
         self.assertEqual(M.fits(self.catalog["base"], one_card),
-                         "It was measured on two 32 GB V100s; this machine has one such card.")
+                         "It was measured on two 32 GB V100s; this server sees one such card.")
         self.assertEqual(M.fits(self.catalog["base"], {**two_cards, "ram_total": 64 << 30}),
                          "It needs 96 GB of RAM; this machine has 64 GB.")
         self.assertIsNone(M.fits(self.catalog["ready"], one_card))
-        self.assertIsNone(M.fits(self.catalog["base"], {"gpus": [], "ram_total": None}))     # nothing read: nothing said
+        self.assertIsNone(M.fits(self.catalog["base"], self.NOT_READ))                     # nothing read: nothing said
+
+    def test_the_cards_the_engine_sees(self):
+        """CUDA_VISIBLE_DEVICES read as the engine reads it (src/program/gpu_select.cpp, visible_gpus)."""
+        def seen(env):
+            return [g["index"] for g in M.visible_cards(self.SMI, env)]
+        self.assertEqual(seen(None), [0, 1])
+        self.assertEqual(seen("0"), [0])
+        self.assertEqual(seen(" 1 , 0"), [1, 0])                   # its order, each entry trimmed
+        self.assertEqual(seen("GPU-bbbb"), [1])                    # the start of a UUID
+        self.assertEqual(seen("1,-1,0"), [1])                      # up to "-1"
+        self.assertEqual(seen("0,,1"), [0])                        # or up to an empty entry
+        self.assertEqual(seen(""), [])
+        self.assertEqual(seen("0,7"), [0, None])                   # an entry naming no card counts, without its memory
+        self.assertEqual(M.visible_cards(self.SMI, "0,7")[1]["mib"], 0)
+
+    def test_machine_reads_nvidia_smi_through_cuda_visible_devices(self):
+        out = "0, GPU-aaaa-1, Tesla V100-SXM2-32GB, 32768\n1, GPU-bbbb-2, Tesla V100-SXM2-32GB, 32768\n"
+        run = mock.Mock(return_value=mock.Mock(stdout=out, returncode=0))
+        for env, cards in ((None, [0, 1]), ("1", [1])):
+            with self.subTest(env=env), mock.patch.object(M, "_machine", None), mock.patch.object(M.subprocess, "run", run), \
+                    mock.patch.dict(os.environ, {} if env is None else {"CUDA_VISIBLE_DEVICES": env}):
+                if env is None:
+                    os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+                m = M.machine()
+                self.assertEqual(([g["index"] for g in m["gpus"]], m["known"]), (cards, True))
+                self.assertEqual(run.call_args[0][0][1], "--query-gpu=index,uuid,name,memory.total")
+        with mock.patch.object(M, "_machine", None), mock.patch.object(M.subprocess, "run", side_effect=OSError("no nvidia-smi")):
+            self.assertEqual((M.machine()["gpus"], M.machine()["known"]), ([], False))
+
+    def test_short_of_cards(self):
+        self.assertEqual(M.short_of_cards(self.catalog["base"], self.ONE_SEEN), "it was measured on two cards; this server sees one")
+        self.assertEqual(M.short_of_cards(self.catalog["base"], {**self.ONE_SEEN, "gpus": []}),
+                         "it was measured on two cards; this server sees none")
+        self.assertIsNone(M.short_of_cards(self.catalog["ready"], self.ONE_SEEN))
+        self.assertIsNone(M.short_of_cards(self.catalog["base"], {**self.ONE_SEEN, "gpus": self.SMI}))
+        self.assertIsNone(M.short_of_cards(self.catalog["base"], self.NOT_READ))             # the engine judges
+
+    def test_a_download_the_server_cannot_run_is_not_added(self):
+        """(ModelsFolder._done) as at start: a pack whose settings name two cards, downloaded on a server that sees one, stays
+        in the folder with that reason; the router is never asked."""
+        with mock.patch.object(M, "_machine", self.ONE_SEEN):
+            self.folder_obj.install("base", True)
+            j = self.wait()
+            self.assertEqual((j["state"], self.added), ("done", []))
+            row = next(r for r in self.folder_obj.state()["models"] if r["id"] == "base")
+            self.assertEqual((row["state"], row["unavailable"]), ("installed", "it was measured on two cards; this server sees one"))
 
     def test_served_and_configured(self):
         self.folder.mkdir(parents=True)
@@ -593,7 +643,7 @@ class InstallTest(unittest.TestCase):
                 raise S.StartError("Base.basalt: the engine sees one card; this model needs two")
             return {"model_name": a.alias}
         with mock.patch.object(S, "catalog_settings", side_effect=settings), mock.patch.object(S, "check_model", side_effect=check), \
-                mock.patch.object(sys, "argv", ["basalt", "serve"]):
+                mock.patch.object(sys, "argv", ["basalt", "serve"]), mock.patch.object(M, "_machine", self.NOT_READ):
             out = S.catalog_models(None, self.folder_obj, [listed], [cfg], set(), None, None)
         self.assertEqual([k for k, *_ in out], ["two"])
         self.assertEqual(self.folder_obj.unavailable, {
@@ -606,6 +656,35 @@ class InstallTest(unittest.TestCase):
             "base": ("installed", "Base.basalt: the engine sees one card; this model needs two"),
             "built": ("installed", "its settings were refused"),
             "two": ("installed", None)})
+
+    def test_a_pack_measured_on_more_cards_than_the_server_sees(self):
+        """(server.catalog_models) a pack of the folder whose settings name two cards, on a server that sees one, is left out
+        with that reason before the engine is asked; on a server that sees two, it is offered."""
+        from serve import server as S
+        self.folder.mkdir(parents=True)
+        for m in self.catalog.values():
+            (self.folder / m["pack"]["name"]).write_bytes(b"x" * m["pack"]["size"])
+        asked = []
+
+        def settings(ap, argv, entry, config, refused):
+            return mock.Mock(model=entry["model"], alias=entry["alias"]), [], [], []
+
+        def check(a, *rest):
+            asked.append(Path(a.model).name)
+            return {"model_name": a.alias}
+        for seen, offered in ((self.ONE_SEEN, ["built", "ready"]), ({**self.ONE_SEEN, "gpus": self.SMI}, ["base", "built", "ready", "two"])):
+            asked.clear()
+            self.folder_obj.unavailable.clear()
+            with self.subTest(cards=len(seen["gpus"])), mock.patch.object(S, "catalog_settings", side_effect=settings), \
+                    mock.patch.object(S, "check_model", side_effect=check), mock.patch.object(sys, "argv", ["basalt", "serve"]), \
+                    mock.patch.object(M, "_machine", seen):
+                out = S.catalog_models(None, self.folder_obj, [], [], set(), None, None)
+                self.assertEqual(sorted(k for k, *_ in out), offered)
+                self.assertEqual(sorted(asked), sorted(self.catalog[k]["pack"]["name"] for k in offered))
+                short = {} if len(offered) == 4 else {k: "it was measured on two cards; this server sees one" for k in ("base", "two")}
+                self.assertEqual(self.folder_obj.unavailable, short)
+                rows = {r["id"]: r for r in self.folder_obj.state()["models"]}
+                self.assertEqual({k: rows[k]["unavailable"] for k in short}, short)
 
 
 class RouterTest(unittest.TestCase):

@@ -423,6 +423,10 @@ def catalog_models(ap, folder, settings, cfgs, known, refused, config) -> list[t
         if clash:
             folder.unavailable[k] = f"a model of this server is already named {sorted(clash)[0]}"
             continue
+        short = folder.short_of_cards(k)                # its settings name more cards than this server sees
+        if short:
+            folder.unavailable[k] = short
+            continue
         try:
             st = catalog_settings(ap, sys.argv[1:], entry, config, refused)
             cfg = check_model(st[0], st[2], st[3], st[1], known)
