@@ -271,8 +271,15 @@ const Catalogue = (() => {
     $("tl-taille").textContent = gbT(p.download);
     etapes(p.build ? ["download", "build", "check"] : ["download"], null, null);
     $("tl-progres").hidden = true;
+    // a resume: what is left to download (what an earlier download left is checked, not fetched again). Seen on the bench:
+    // "Download · 24.0 GB" for DaisyRose with 1.3 GB here; the DeepSeek Coder with all of it here would have said
+    // "Download · 178.5 GB"
+    const reste = Math.max(0, p.download - (p.kept || 0));
     faits($("tl-plan"), [
-      [tr("To download", "À télécharger"), tr(`${go(p.download)} GB · ${nf(p.files)} ${p.files > 1 ? "files" : "file"}`, `${go(p.download)}\u00a0Go · ${nf(p.files)}\u00a0${p.files > 1 ? "fichiers" : "fichier"}`)],
+      [tr("To download", "À télécharger"), !p.kept
+        ? tr(`${go(p.download)} GB · ${nf(p.files)} ${p.files > 1 ? "files" : "file"}`, `${go(p.download)}\u00a0Go · ${nf(p.files)}\u00a0${p.files > 1 ? "fichiers" : "fichier"}`)
+        : reste > 0 ? tr(`${go(reste)} GB left of ${go(p.download)} GB`, `${go(reste)}\u00a0Go restants sur ${go(p.download)}\u00a0Go`)
+        : tr("Nothing left: all of it is here", "Plus rien\u00a0: tout est là")],
       [tr("Already here", "Déjà là"), p.kept ? tr(`${go(p.kept)} GB, kept from an earlier download`, `${go(p.kept)}\u00a0Go, gardés d'un téléchargement précédent`) : null],
       [tr("Room needed", "Place nécessaire"), p.build ? tr(`${go(p.disk + p.margin)} GB at most, while the pack is built (${go(p.margin, 0)} GB of it kept free)`, `${go(p.disk + p.margin)}\u00a0Go au plus, pendant la construction (dont ${go(p.margin, 0)}\u00a0Go gardés libres)`)
         : tr(`${go(p.disk + p.margin)} GB (${go(p.margin, 0)} GB of it kept free)`, `${go(p.disk + p.margin)}\u00a0Go (dont ${go(p.margin, 0)}\u00a0Go gardés libres)`)],
@@ -293,7 +300,8 @@ const Catalogue = (() => {
     $("tl-resultat").hidden = true;
     const go_ = $("tl-go");
     go_.hidden = false;
-    go_.textContent = tr(`Download · ${go(p.download)} GB`, `Télécharger · ${go(p.download)}\u00a0Go`);
+    go_.textContent = !p.kept ? tr(`Download · ${go(p.download)} GB`, `Télécharger · ${go(p.download)}\u00a0Go`)
+      : reste > 0 ? tr(`Resume · ${go(reste)} GB`, `Reprendre · ${go(reste)}\u00a0Go`) : tr("Resume", "Reprendre");
     go_.disabled = !!p.blocked || !$("tl-accord").checked || enCours();
     go_.title = p.blocked ? trServeur(p.blocked) : enCours() ? tr("Another download is running: wait for it.", "Un autre téléchargement est en cours\u00a0: attends-le.")
       : $("tl-accord").checked ? "" : tr("Accept the licenses first", "Accepte d'abord les licences");
