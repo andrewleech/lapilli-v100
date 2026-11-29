@@ -243,12 +243,14 @@ const Catalogue = (() => {
     if (j.state === "done" || j.state === "adding") return {pct: 100, fait: j.total, tout: j.total, mot: j.state === "adding" ? tr("Adding", "Ajout") : tr("Ready", "Prêt")};
     return {pct: pct(j.done, j.total), fait: j.done, tout: j.total, mot: tr("Downloading", "Téléchargement")};
   }
-  function etapes(stages, courant, echec) {
+  // the steps: done, under way, waiting; the step a failure stopped at (red), or the one a stop paused (amber: a stop is no
+  // failure, what was downloaded stays)
+  function etapes(stages, courant, fin) {
     const liste = [...stages, "ready"];
     const i = courant === "done" ? liste.length : liste.indexOf(courant);
     $("tl-etapes").innerHTML = liste.map((s, k) => {
-      const e = k < i ? "fait" : k === i ? (echec ? "echec" : "cours") : "attente";
-      const rond = e === "fait" ? ic("coche") : e === "echec" ? ic("croix") : `${k + 1}`;
+      const e = k < i ? "fait" : k === i ? (fin === "failed" ? "echec" : fin === "cancelled" ? "arret" : "cours") : "attente";
+      const rond = e === "fait" ? ic("coche") : e === "echec" ? ic("croix") : e === "arret" ? ic("arreter") : `${k + 1}`;
       return `<li class="etape" data-etat="${e}"${e === "cours" ? ' aria-current="step"' : ""}><span class="etape__rond">${rond}</span><span class="etape__mot">${esc(motEtape[s]())}</span></li>`;
     }).join("");
   }
@@ -262,7 +264,7 @@ const Catalogue = (() => {
     $("tl-titre").textContent = tr(`Download ${r.label}`, `Télécharger ${r.label}`);
     $("tl-sous-titre").textContent = trServeur(r.description);
     $("tl-taille").textContent = gbT(p.download);
-    etapes(p.build ? ["download", "build", "check"] : ["download"], null, false);
+    etapes(p.build ? ["download", "build", "check"] : ["download"], null, null);
     $("tl-progres").hidden = true;
     faits($("tl-plan"), [
       [tr("To download", "À télécharger"), tr(`${go(p.download)} GB · ${nf(p.files)} ${p.files > 1 ? "files" : "file"}`, `${go(p.download)}\u00a0Go · ${nf(p.files)}\u00a0${p.files > 1 ? "fichiers" : "fichier"}`)],
@@ -302,7 +304,7 @@ const Catalogue = (() => {
       : j.state === "cancelled" ? tr(`Download of ${j.label} stopped`, `Téléchargement de ${j.label} arrêté`) : titres[j.stage] || titres.download;
     $("tl-sous-titre").textContent = r ? trServeur(r.description) : "";
     $("tl-taille").textContent = gbT(j.total);
-    etapes(j.stages || ["download"], j.state === "done" ? "done" : j.stage, j.state === "failed" || j.state === "cancelled");
+    etapes(j.stages || ["download"], j.state === "done" ? "done" : j.stage, j.state);
     const p = progres(j);
     $("tl-progres").hidden = fini && j.state !== "done";
     $("tl-plein").style.width = `${p.pct.toFixed(2)}%`;

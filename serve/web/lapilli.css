@@ -858,6 +858,8 @@ div.outil__cle { margin: 0 0 6px; }
 .etape[data-etat="cours"] { color: var(--accent-texte); }
 .etape[data-etat="cours"] .etape__rond { border-color: var(--accent); color: var(--accent-texte); background: var(--accent-teinte);
                                           box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 16%, transparent); animation: etape-pouls 1.6s ease-in-out infinite; }
+.etape[data-etat="arret"] { color: var(--attente-texte); }
+.etape[data-etat="arret"] .etape__rond { border-color: var(--attente); background: var(--attente-teinte); color: var(--attente-texte); }
 .etape[data-etat="echec"] { color: var(--danger-texte); }
 .etape[data-etat="echec"] .etape__rond { border-color: var(--danger); background: var(--danger-teinte); color: var(--danger-texte); }
 @keyframes etape-pouls { 50% { box-shadow: 0 0 0 7px color-mix(in srgb, var(--accent) 6%, transparent); } }
