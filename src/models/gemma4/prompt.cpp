@@ -74,7 +74,8 @@ void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, 
     h_ = c.take<float>(P * Fe), ex_ = c.take<float>(P * E);
     if (!fp8_cores()) {   // (Lapilli, V100) v70_experts' buffers: the chunk's rows as q8_1, a call's plan and scratch
         const size_t calls = (size_t) bk::kPlanMaxPairs;
-        v70_xq8_ = c.take<uint8_t>(bk::native_q8_1_bytes((int) E, (int) C));
+        // a row's q8_1 bytes times the chunk's rows: native_q8_1_bytes itself takes at most 320 columns (as the quantizer)
+        v70_xq8_ = c.take<uint8_t>((size_t) C * bk::native_q8_1_bytes((int) E, 1));
         v70_ptr_ = c.take<unsigned long long>(calls);
         v70_start_ = c.take<int32_t>(calls + 2), v70_ng_ = c.take<int32_t>(1);
         v70_scr_ = c.take<uint8_t>(bk::native_expert_scratch_bytes((int64_t) calls, (int64_t) Fe));
