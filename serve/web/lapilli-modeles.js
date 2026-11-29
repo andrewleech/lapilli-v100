@@ -334,8 +334,10 @@ const Catalogue = (() => {
     } else if (j.check && !fini) {
       $("tl-chiffres").textContent = tr(`${go(p.fait)} of ${go(p.tout)} GB checked`, `${go(p.fait)} sur ${go(p.tout)}\u00a0Go vérifiés`);
       $("tl-reste").innerHTML = allure(j.check);
-      $("tl-fichier").textContent = j.state === "verifying" ? tr("Its SHA-256, against the pack measured", "Son SHA-256, contre celui du paquet mesuré")
-        : tr("What an earlier download left, before it goes on", "Ce qu'a laissé un téléchargement précédent, avant de continuer");
+      // a sentence, as a long piece of its line (a line of clean pieces masks the 14 px of each piece's dot: a bare text lost
+      // its first letters there, "Its SHA-256" showed "SHA-256", seen on the bench's captures)
+      $("tl-fichier").innerHTML = `<span class="morceau morceau--long">${esc(j.state === "verifying" ? tr("Its SHA-256, against the pack measured", "Son SHA-256, contre celui du paquet mesuré")
+        : tr("What an earlier download left, before it goes on", "Ce qu'a laissé un téléchargement précédent, avant de continuer"))}</span>`;
     } else {
       $("tl-chiffres").textContent = tr(`${go(p.fait)} of ${go(p.tout)} GB`, `${go(p.fait)} sur ${go(p.tout)}\u00a0Go`);
       $("tl-reste").innerHTML = fini ? "" : allure(j.state === "downloading" ? j : null);
