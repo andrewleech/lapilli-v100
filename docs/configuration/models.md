@@ -107,19 +107,23 @@ head still says which model runs and how many more can be downloaded.
 
 Lapilli knows the eight packs this fork measured on V100s (the README's [Recommended models](../../README.md#recommended-models)
 and Gemma 4 26B A4B), each at a fixed revision on Hugging Face, with its size and its SHA-256. About, **Models**, lists those the
-server does not have under **Available to download**, with what each was measured on (one or two 32 GB V100s, 96 GB of RAM).
+server does not have under **Available to download**, with what each was measured on (one or two 32 GB V100s, 96 GB of RAM), and
+a note when this server has less: the cards it sees are the engine's (`CUDA_VISIBLE_DEVICES` counts, as the engine reads it).
 
 - **The model folder is the list.** A pack of the catalog in the model folder (`models\` next to the server, or
   `--models-dir DIR`), at its exact name and size, is served with its measured settings, after the models of the command line
   or of the config file; nothing is written to your config file. A pack you already serve yourself (the same file name and
-  size) is not listed twice. One that cannot run on this machine never stops the server: its tile says why.
+  size) is not listed twice. One that cannot run here never stops the server: its tile says why (its name taken by another
+  model, or a pack measured on two cards on a server that sees one).
 - **Download** shows what it takes (the bytes to download, the room it needs on the disk, the free room, the folder) and the
   model's licenses, to accept first. Then its steps: the download (each file checked by its size and its SHA-256, a cut connection
   resumed), the build when the pack is made here, the check. The model joins the list at the end, without a restart.
 - **Built here**: DaisyRose-27B, the DeepSeek Coder and Tinfield-1 have no ready pack; the server downloads their published files,
   builds the pack with `tools/convert/convert.py` (the very command that made the pack measured, at low priority; on Windows each
   of its processes has a hard cap of 6 GB of working set, and the build stops if the machine's available RAM falls under 4 GB),
-  then compares it, byte for byte, with the pack measured, and removes the files it was built from. Tinfield is built from the
+  then compares it, byte for byte, with the pack the catalog names, and removes the files it was built from. That is the pack
+  measured, as this converter writes it: the DeepSeek Coder's was made before the converter wrote the same meta in another key
+  order (the engine reads it by name), so its SHA-256 is that of the measured pack with this converter's meta. Tinfield is built from the
   Flash-Next pack: its download brings that pack first when the folder does not have it, and it joins the list too.
 - **Room**: the disk must hold the peak (for a built pack, its files and the pack at once) and 8 GB more before anything starts.
 - **Stop** keeps what was downloaded: **Resume** goes on from there (the part already there is checked first); **Remove** deletes it.
