@@ -29,6 +29,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 #if !defined(__AVX__)
 #error "iq_avx1.cpp must be compiled with AVX enabled (see the per-source flags in CMakeLists.txt)"
@@ -467,8 +468,9 @@ void iq128_down_rows(int type, const uint8_t* w, size_t row_bytes, int n, const 
 // ggml's quantize_row_q8_K_ref in SSE4.2/AVX1: q8k_quant_avx2's arithmetic, 128-bit lanes (its packs need no
 // lane-crossing permute at 128-bit).  The same per-value operations as the scalar reference - one IEEE multiply
 // by the same iscale, the same 1.5*2^23 rounding add, the same clamp - so the bytes are identical
-// (q8k_quant_parity checks it), including the NaN and degenerate-block behavior: `ax > amax` is false for a NaN
-// and max_ps returns its second operand for a NaN first one, and a zero block leaves bsums as the reference does.
+// (q8k_quant_parity checks it), including the degenerate blocks.  (Lapilli v0.8) Since upstream's #789 the reference
+// and the AVX2 / AVX-512 quantizers write a block with a NaN as d = NaN with zero codes and sums, and an all-zero
+// block's sums as zeros: so does this one.
 void q8k_quant_avx1(const float* x, void* vy, int64_t k) {
     block_q8_K* y = (block_q8_K*) vy;
     const int64_t nb = k / QK_K;
@@ -477,14 +479,25 @@ void q8k_quant_avx1(const float* x, void* vy, int64_t k) {
     const __m128i mant = _mm_set1_epi32(0x007fffff), off = _mm_set1_epi32(0x00400000);
     const __m128i c127 = _mm_set1_epi32(127);
     for (int64_t i = 0; i < nb; ++i, x += QK_K) {
-        __m128 m = _mm_setzero_ps();
-        for (int j = 0; j < QK_K; j += 4) m = _mm_max_ps(_mm_and_ps(_mm_loadu_ps(x + j), absm), m);
+        __m128 m = _mm_setzero_ps(), nan = _mm_setzero_ps();
+        for (int j = 0; j < QK_K; j += 4) {
+            const __m128 v = _mm_loadu_ps(x + j);
+            m = _mm_max_ps(_mm_and_ps(v, absm), m);
+            nan = _mm_or_ps(nan, _mm_cmpunord_ps(v, v));
+        }
+        if (_mm_movemask_ps(nan) != 0) {   // (v0.8, upstream's #789) a NaN: d = NaN, zero codes and sums
+            y[i].d = std::numeric_limits<float>::quiet_NaN();
+            std::memset(y[i].qs, 0, QK_K);
+            std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
+            continue;
+        }
         __m128 h = _mm_max_ps(m, _mm_movehl_ps(m, m));
         h = _mm_max_ss(h, _mm_movehdup_ps(h));
         const float amax = _mm_cvtss_f32(h);
         if (!amax) {
             y[i].d = 0;
             std::memset(y[i].qs, 0, QK_K);
+            std::memset(y[i].bsums, 0, sizeof(y[i].bsums));   // (v0.8, upstream's #789) the sums written too
             continue;
         }
         float mx = 0.f;

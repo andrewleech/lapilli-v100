@@ -306,7 +306,14 @@ int check_q8k() {
         const auto cs = q8k_cases(n);
         for (int ci = 0; ci < (int) cs.size(); ++ci) bad += !same_q8k("q8k_quant_avx1 vs reference", n, ci, cs[(size_t) ci]);
     }
-    // the engine's entry points: an IQ3_S expert quantizes both of its activations (gate/up to Q8_K, down to Q8_0)
+    // the engine's entry points: an IQ3_S expert quantizes both of its activations (gate/up to Q8_K, down to Q8_0).
+    // (Lapilli v0.8) Only where they dispatch to the AVX1 quantizers (AVX, no AVX2): on an AVX2 or AVX-512 CPU they run
+    // upstream's quantizers, whose own parity is iq_avx2_test / iq_avx512_test, and which differ from the scalar references
+    // on an all-denormal block and on an infinity (the same with GCC and MSVC).
+    if (cpu::cpu_avx2_ok()) {
+        std::printf("  native_quant_act / native_quant_h: not checked here (this CPU has AVX2: they run upstream's quantizers)\n");
+        return bad;
+    }
     cpu::NativeFmt f;
     std::string err;
     if (!cpu::native_fmt(21, 20, H, FF, f, err)) { std::printf("native_fmt: %s\n", err.c_str()); return 1; }
