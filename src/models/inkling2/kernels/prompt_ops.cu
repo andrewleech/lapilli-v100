@@ -231,7 +231,8 @@ ctrl_up_blend_prompt_kernel(const float* __restrict__ dest, const float* __restr
                 cp16_cg(&wg[r][k8], w_gf + (size_t) (c0 + r) * rank + k0 + k8);
                 cp16_cg(&wf[r][k8], w_gf + (size_t) (kWidth + c0 + r) * rank + k0 + k8);
             }
-            asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::);
+            basalt::volta::cp_async_commit();   // (Lapilli) volta_compat
+            basalt::volta::cp_async_wait<0>();
         } else {
             for (int q = tid; q < kCuT * (kCuK / 4); q += 32 * kCuW) {
                 const int r = q / (kCuK / 4), k4 = (q % (kCuK / 4)) * 4;

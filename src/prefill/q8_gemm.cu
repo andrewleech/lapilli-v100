@@ -380,7 +380,7 @@ void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
                 }
             }
         }
-        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        BASALT_SM100_ASM("fence.proxy.async.shared::cta;" ::: "memory");   // (Lapilli) never on a V100
         __syncthreads();
     };
 

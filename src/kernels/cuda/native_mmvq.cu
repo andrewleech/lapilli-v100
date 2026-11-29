@@ -2731,6 +2731,21 @@ void launch_q8p_chain_as(Q8Planes w, const SegArgs& a, int tiles, int n_in, int 
 void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Block* const* x, float* const* y, int n_seg, int n_in,
                       int ncols, cudaStream_t s, float softcap) {
     if (n_in % 256 != 0) throw std::invalid_argument("native MMVQ: Q8_0 planes need K a multiple of 256");
+    // (Lapilli, V100) native_q8p_chain_kernel's body is int8 MMA (sm_80+), compiled EMPTY for a V100: on a card without it
+    // the columns go three at a time through the dp4a kernel (a column's bits never depend on the columns beside it)
+    if (ncols > 3 && mmvq_mma_sms() == 0) {
+        const int nb = n_in / 32;
+        for (int c0 = 0; c0 < ncols; c0 += 3) {
+            const Q81Block* xc[3] = {};
+            float* yc[3] = {};
+            for (int i = 0; i < n_seg && i < 3; ++i) {
+                xc[i] = x[i] + (size_t) c0 * (size_t) nb;
+                yc[i] = y[i] + (size_t) c0 * (size_t) n_out[i];
+            }
+            launch_q8p_chain(w, row0, n_out, xc, yc, n_seg, n_in, std::min(3, ncols - c0), s, softcap);
+        }
+        return;
+    }
     const int rows = ncols <= 3 ? 4 : ncols <= 16 ? 32 : 128;
     SegArgs a{};
     int end = 0;

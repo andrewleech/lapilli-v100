@@ -116,7 +116,7 @@ __device__ __forceinline__ int wrap_cap(int key, int cap, bool pow2) {
 
 __device__ __forceinline__ void attn_cp16(void* dst, const void* src, bool ok) {
     const unsigned sa = (unsigned) __cvta_generic_to_shared(dst);
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;" ::"r"(sa), "l"(src), "r"(ok ? 16 : 0) : "memory");
+    basalt::volta::cp_async_ca<16>(sa, src, ok ? 16 : 0);
 }
 
 // 8 cache values as fp32 from 16 bytes of fp16 (or the first 8 of 16 bytes of E4M3, `hi` picking the other 8)
@@ -235,7 +235,7 @@ using attn_mma::ldsm_x4;
 using attn_mma::mma16816;
 __device__ __forceinline__ void ldsm_x2_t(unsigned& r0, unsigned& r1, const void* p) {
     const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1},[%2];" : "=r"(r0), "=r"(r1) : "r"(a));
+    basalt::volta::ldmatrix_x2<true>(r0, r1, a);
 }
 
 // Convert 8 E4M3 bytes (packed in uint2) to 8 fp16 values (uint4) via hardware cvt.rn.f16x2.e4m3x2.
@@ -290,7 +290,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
             if constexpr (!FP8 && !INT8 && !NVFP4) {
 #pragma unroll
                 for (int i = 0; i < kLoads; ++i) attn_cp16(vrow + 4 * i, vp + i, true);
-                asm volatile("cp.async.commit_group;" ::: "memory");
+                basalt::volta::cp_async_commit();
             } else {
 #pragma unroll
                 for (int i = 0; i < kLoads; ++i) vr[i] = __ldg(vp + i);
@@ -308,7 +308,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
             if constexpr (!FP8 && !INT8 && !NVFP4) {
 #pragma unroll
                 for (int i = 0; i < kLoads; ++i) attn_cp16(vrow + 4 * i, vbase, false);
-                asm volatile("cp.async.commit_group;" ::: "memory");
+                basalt::volta::cp_async_commit();
             } else {
 #pragma unroll
                 for (int i = 0; i < kLoads; ++i) vr[i] = make_uint4(0, 0, 0, 0);
@@ -424,7 +424,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
             for (int u = 0; u < 4; ++u) acc[h][u] *= corr;
             m[h] = mn;
         }
-        if constexpr (!FP8 && !INT8 && !NVFP4) asm volatile("cp.async.wait_group 0;" ::: "memory");
+        if constexpr (!FP8 && !INT8 && !NVFP4) basalt::volta::cp_async_wait<0>();
         __syncwarp();
         for (int j = 0; j < kTile; ++j) {
             const uint2 u = *reinterpret_cast<const uint2*>(&sm.v[w][j][lane * 2]);
@@ -953,8 +953,7 @@ struct MmaRawTile {
 };
 
 __device__ __forceinline__ void mma_copy16(void* dst, const void* src, bool valid) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
-                 "r"(attn_mma::smem_u32(dst)), "l"(src), "r"(valid ? 16 : 0) : "memory");
+    basalt::volta::cp_async_cg16(attn_mma::smem_u32(dst), src, valid ? 16 : 0);
 }
 
 __device__ __forceinline__ void mma_prefetch(MmaRawTile& raw, const uint8_t* kc, const uint8_t* vc,
@@ -975,21 +974,20 @@ __device__ __forceinline__ void mma_prefetch(MmaRawTile& raw, const uint8_t* kc,
             mma_copy16(&raw.code[1][j][piece], vc + offset + 16 * piece, valid);
             if (piece == 0) {
                 const auto copy_scale = [valid](uint32_t* dst, const uint8_t* src) {
-                    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::
-                                 "r"(attn_mma::smem_u32(dst)), "l"(src), "r"(valid ? 4 : 0) : "memory");
+                    basalt::volta::cp_async_ca<4>(attn_mma::smem_u32(dst), src, valid ? 4 : 0);
                 };
                 copy_scale(&raw.scale[0][j], kc + offset + kHeadDim);
                 copy_scale(&raw.scale[1][j], vc + offset + kHeadDim);
             }
         }
     }
-    asm volatile("cp.async.commit_group;" ::: "memory");
+    basalt::volta::cp_async_commit();
 }
 
 __device__ __forceinline__ void mma_wait(int outstanding) {
-    if (outstanding == 2) asm volatile("cp.async.wait_group 2;" ::: "memory");
-    else if (outstanding == 1) asm volatile("cp.async.wait_group 1;" ::: "memory");
-    else asm volatile("cp.async.wait_group 0;" ::: "memory");
+    if (outstanding == 2) basalt::volta::cp_async_wait<2>();
+    else if (outstanding == 1) basalt::volta::cp_async_wait<1>();
+    else basalt::volta::cp_async_wait<0>();
 }
 
 constexpr int kMmaPieces = kHeadDim / 16;
@@ -1765,7 +1763,7 @@ __global__ void BASALT_CLUSTER_DIMS(1, 1, kClusterSplits) __launch_bounds__(kWar
         if constexpr (!FP8 && !INT8 && !NVFP4) {
 #pragma unroll
             for (int i = 0; i < kLoads; ++i) attn_cp16(sm.v[w][lane] + 4 * i, vp + i, true);
-            asm volatile("cp.async.commit_group;" ::: "memory");
+            basalt::volta::cp_async_commit();
         } else {
 #pragma unroll
             for (int i = 0; i < kLoads; ++i) vr[i] = __ldg(vp + i);
@@ -1783,7 +1781,7 @@ __global__ void BASALT_CLUSTER_DIMS(1, 1, kClusterSplits) __launch_bounds__(kWar
         if constexpr (!FP8 && !INT8 && !NVFP4) {
 #pragma unroll
             for (int i = 0; i < kLoads; ++i) attn_cp16(sm.v[w][lane] + 4 * i, vbase, false);
-            asm volatile("cp.async.commit_group;" ::: "memory");
+            basalt::volta::cp_async_commit();
         } else {
 #pragma unroll
             for (int i = 0; i < kLoads; ++i) vr[i] = make_uint4(0, 0, 0, 0);
@@ -1847,7 +1845,7 @@ __global__ void BASALT_CLUSTER_DIMS(1, 1, kClusterSplits) __launch_bounds__(kWar
     // started at the wait they put those reads in front of the preparation's (2-3x its time in the window)
     bk::pdl_launch_dependents();
     if (active) {
-        if constexpr (!FP8 && !INT8 && !NVFP4) asm volatile("cp.async.wait_group 0;" ::: "memory");
+        if constexpr (!FP8 && !INT8 && !NVFP4) basalt::volta::cp_async_wait<0>();
         if (valid && key >= p0) {   // a row of this window, as prepared above
             const uint4* kp = reinterpret_cast<const uint4*>(fs.kw[key - p0]);
             const uint4* vp = reinterpret_cast<const uint4*>(fs.vw[key - p0]);
