@@ -36,6 +36,9 @@ public:
     virtual model::Result read_rows(const float* rows, int n, int64_t pos, int32_t pad, std::vector<int32_t>& hist,
                                     const std::vector<VisitCache>& caches, DsparkHook& dspark, void* stream,
                                     const Prepare& prepare) = 0;
+    /// (Lapilli) The grid this path reads a prompt part on: chunks of this many rows from the part's first row, whatever its
+    /// length (ModelSession::prompt_grid); 0 when its chunks follow the part's length or the free memory.
+    virtual int64_t grid() const { return 0; }
 };
 
 /// The prompt path every session of the model shares (one read at a time; each read syncs before it returns), set up on

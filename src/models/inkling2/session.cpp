@@ -896,6 +896,9 @@ public:
     int max_window() const override { return dspark_.on() ? std::clamp(m_.flags().spec, 1, kWindowRows) : 1; }
     bool window_cold() const override { return window_cold_; }
     int prompt_fold_window() const override { return kWindowRows; }
+    // (Lapilli) the prompt path's grid (fixed chunks from a part's first row, one card with every expert on it): the server
+    // puts its turn checkpoints on it
+    int64_t prompt_grid() const override { return sh_->prompt ? sh_->prompt->grid() : 0; }
     bool copy_drafts() const override { return max_window() > 1; }   // prompt lookup: any window's rows verify alike
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         if (m_.wedged()) return wedged();

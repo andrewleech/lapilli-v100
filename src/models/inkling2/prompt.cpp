@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <utility>
 
@@ -266,6 +267,19 @@ public:
         }
         return true;
     }
+
+    // (Lapilli) A part read in chunks of kPromptChunk rows from its first row (the last one shorter), not in equal chunks: the
+    // grid the server puts its turn checkpoints on, so a continued conversation reads the chunks of a read from token 0. Not
+    // when the read can widen its chunks (wide_possible: by the free memory of the moment) nor across two cards;
+    // BASALT_INK_EQUAL_CHUNKS=1 (read once) keeps upstream's equal chunks, to measure.
+    bool fixed_chunks() const {
+        static const bool equal = [] {
+            const char* e = std::getenv("BASALT_INK_EQUAL_CHUNKS");
+            return e != nullptr && e[0] == '1';
+        }();
+        return !equal && !wide_possible() && m_.cards() == 1;
+    }
+    int64_t grid() const override { return fixed_chunks() ? kPromptChunk : 0; }
 
     // A long read's wider chunk: on the first card alone, with the card's copies to make room from.
     bool wide_possible() const {
@@ -519,7 +533,7 @@ private:
             ds_->use_tap(lane_[0].b.tap, chunk_);
         }
         const int chunks = (n + chunk_ - 1) / chunk_;
-        const int per = (n + chunks - 1) / chunks;
+        const int per = fixed_chunks() ? chunk_ : (n + chunks - 1) / chunks;   // (Lapilli) fixed_chunks: the server's grid
         for (int t0 = 0; go && t0 < n; t0 += per, ++k) {
             if (k > 0 && r.stop && r.stop()) break;
             const int rows = std::min(per, n - t0);
