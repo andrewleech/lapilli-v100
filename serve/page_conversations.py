@@ -9,15 +9,14 @@ On disk, in the server's folder (serve.engine.modelfile.cache_root(), where the 
 Turned on, the switch starts a new period: each browser's own conversations join the server's list once in it (the newer
 copy of a conversation wins). A conversation deleted here stays deleted: a browser that still holds it in its own list
 cannot bring it back by sending it again; only a change made after its deletion, or the page's Undo, does. Every change
-moves `rev`, which /metrics publishes, so every open page reads the list again within a second; each row of the list carries
+moves `rev` (a time in milliseconds, so it only grows, a restart included: a page drops a reading older than what it
+knows), which /metrics publishes, so every open page reads the list again within a second; each row of the list carries
 the conversation's `empreinte` (its content's SHA-256, 16 digits): a page reads again only the conversations that changed."""
 from __future__ import annotations
 
 import hashlib
-import itertools
 import json
 import os
-import random
 import re
 import secrets
 import tempfile
@@ -70,8 +69,7 @@ class PageConversations:
         self.root = Path(root)
         self.dir = self.root / "conversations"
         self._lock = threading.Lock()
-        self._revs = itertools.count(random.randrange(1, 1 << 30))   # a restarted server does not repeat a revision
-        self.rev = next(self._revs)
+        self.rev = int(time.time() * 1000)
         self._index: dict[str, dict] | None = None   # id -> its row of the list, read from the files on first use
         state = self._read_state()
         self.shared = state.get("shared") is True
@@ -244,4 +242,4 @@ class PageConversations:
             raise ConversationError(500, f"the server's conversation state could not be written: {e}") from None
 
     def _bump(self):
-        self.rev = next(self._revs)
+        self.rev = max(int(time.time() * 1000), self.rev + 1)

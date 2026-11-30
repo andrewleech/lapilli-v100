@@ -1000,6 +1000,7 @@ const convCourante = () => convs.find((c) => c.id === courante) || null;
 const Partage = (() => {
   let etat = null;               // /metrics conversations: {shared, period, rev}; null on a server without them
   let actif = false, attente = partageAttendu, periode = null, rev = null, occupe = false, enVol = false, echec = false;
+  let revVu = 0;                 // the newest revision this page has seen (a reading older than it is dropped)
   let supprimes = [];            // the ids deleted on the server (its last list): gone from this browser's own list too
   const tenus = new Map();       // id -> {modifie, empreinte}: the copy the server holds, as this page last sent or read it
   const envois = new Map();      // id -> {encore}: a send in flight; a change made meanwhile goes after it
@@ -1011,7 +1012,9 @@ const Partage = (() => {
   async function api(chemin, corps = {}) {
     const r = await fetch(`api/conversations/${chemin}`, {method: "POST", headers: entetes(true), body: JSON.stringify(corps)});
     if (!r.ok) throw await refus(r);
-    return r.json();
+    const j = await r.json();
+    if (j && typeof j.rev === "number" && j.rev > revVu) revVu = j.rev;
+    return j;
   }
   // this browser's own conversations: the ones in memory while it keeps them, else the ones it kept (and one begun while the
   // server's list had not come yet)
@@ -1137,6 +1140,13 @@ const Partage = (() => {
     attente: () => attente,
     // each reading of /metrics: the mode follows the server's switch; a revision that moved reads the list again
     mesures(e) {
+      // a reading older than what this page knows is dropped: a view drawn again from its last reading (montrerVue), or a
+      // reading the server answered before a change this page has seen (measured: About > Chat right after the switch went
+      // on took the page back off, from the reading taken before it)
+      if (e && typeof e.rev === "number") {
+        if (e.rev < revVu) return;
+        revVu = e.rev;
+      }
       etat = e || null;
       if (occupe || ecrite()) return;
       if (!etat) { if (actif || attente) sortir(); return; }   // a server that does not keep them

@@ -59,6 +59,19 @@ class StoreTest(unittest.TestCase):
         self.assertNotEqual(on2["period"], v["period"])
         self.refused(400, self.s.share, "yes")
 
+    def test_the_revision_only_grows_a_restart_included(self):
+        """A page drops a reading older than what it knows: the revision is a time in milliseconds, one more at each change
+        within the same millisecond, and a restarted server starts above the revisions it gave before."""
+        self.s.share(True)
+        with mock.patch.object(P.time, "time", return_value=1000.0):
+            s1 = P.PageConversations(self.root)
+            r0 = s1.rev
+            s1.put(conv("a1", 1))
+            s1.put(conv("b2", 2))
+            self.assertEqual((r0, s1.rev), (1_000_000, 1_000_002))
+        with mock.patch.object(P.time, "time", return_value=1000.5):
+            self.assertGreater(P.PageConversations(self.root).rev, s1.rev)
+
     def test_put_list_get_delete(self):
         self.s.share(True)
         a, b = conv("a1", 1000, "First"), conv("b2", 2000, "Second", n=3)
