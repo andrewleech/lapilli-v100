@@ -136,13 +136,19 @@ class InstallTest(unittest.TestCase):
         for p in self.patches:
             p.start()
         # the stand-in sd-cli: writes sha256(b"converted:" + source) * 1000 to -o
-        self.cli = self.tmp / "sd-cli"
-        self.cli.write_text("#!" + sys.executable + "\n"
-                            "import hashlib, sys\n"
-                            "a = sys.argv\n"
-                            "src = open(a[a.index('--diffusion-model') + 1], 'rb').read()\n"
-                            "open(a[a.index('-o') + 1], 'wb').write(hashlib.sha256(b'converted:' + src).digest() * 1000)\n")
-        self.cli.chmod(self.cli.stat().st_mode | stat.S_IXUSR)
+        code = ("import hashlib, sys\n"
+                "a = sys.argv\n"
+                "src = open(a[a.index('--diffusion-model') + 1], 'rb').read()\n"
+                "open(a[a.index('-o') + 1], 'wb').write(hashlib.sha256(b'converted:' + src).digest() * 1000)\n")
+        if os.name == "nt":   # (Lapilli) Windows starts no script as a program (WinError 193): a .cmd runs the same Python
+            script = self.tmp / "sd_cli_stand_in.py"
+            script.write_text(code)
+            self.cli = self.tmp / "sd-cli.cmd"
+            self.cli.write_text(f'@"{sys.executable}" "{script}" %*\n')
+        else:
+            self.cli = self.tmp / "sd-cli"
+            self.cli.write_text("#!" + sys.executable + "\n" + code)
+            self.cli.chmod(self.cli.stat().st_mode | stat.S_IXUSR)
 
     def tearDown(self):
         for p in reversed(self.patches):
