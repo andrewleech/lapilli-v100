@@ -838,6 +838,10 @@ div.outil__cle { margin: 0 0 6px; }
 .offre__bas .barre { flex: 1 1 120px; }
 .offre__etat { font-size: 12.5px; font-weight: 600; color: var(--accent-texte); font-variant-numeric: tabular-nums; }
 .offre__actions { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
+/* (v0.9) a tile's Remove asks first, as a row of the list above does */
+.offre__confirmer { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; padding: 10px 12px; border-radius: 10px;
+                    background: var(--surface-2); color: var(--encre); font-size: 13px; line-height: 1.45; min-width: 0; }
+.offre__confirmer > span { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
 /* the download card: its size, its steps as a track (each one a circle and its word), its progress, then what it said */
 .tl-taille { flex: none; align-self: center; padding: 4px 10px; border-radius: var(--r-pilule); background: var(--surface-2); border: 1px solid var(--ligne-douce);
              font-size: 13px; font-weight: 650; color: var(--encre); font-variant-numeric: tabular-nums; white-space: nowrap; }

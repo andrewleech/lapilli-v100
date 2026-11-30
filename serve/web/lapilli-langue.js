@@ -103,6 +103,21 @@ const SERVEUR_FR = [
   [/^(.+): the server refused it \(HTTP (\d+)\)\.$/, (n, c) => `${n}\u00a0: le serveur l'a refusé (HTTP ${c}).`],
   [/^a model of this server is already named (.+)$/, (n) => `un modèle de ce serveur s'appelle déjà ${n}`],
   [/^its settings were refused(?:: (.*))?$/, (e) => (e ? `ses réglages ont été refusés\u00a0: ${e}` : "ses réglages ont été refusés")],
+  // (v0.9) About > Models' Remove: why not (the page reads them as sentences, Catalogue.raison)
+  [/^A download is running: wait for it to end\.$/, () => "Un téléchargement est en cours\u00a0: attends sa fin."],
+  [/^It is not in the model folder\.$/, () => "Il n'est pas dans le dossier des modèles."],
+  [/^Its file is a link out of the model folder: the page leaves it\.$/,
+   () => "Son fichier est un lien hors du dossier des modèles\u00a0: la page n'y touche pas."],
+  [/^The server's config names it: remove it there\.$/, () => "Le fichier de config du serveur le nomme\u00a0: retire-le de là."],
+  [/^(.+) is the model in service: switch to another model, or unload it, first\.$/,
+   (n) => `${n} est le modèle en service\u00a0: passe à un autre modèle, ou décharge-le, d'abord.`],
+  [/^(.+) is loading or a request waits for it: try again when it is idle\.$/,
+   (n) => `${n} se charge, ou une requête l'attend\u00a0: réessaie quand il sera au repos.`],
+  [/^(.+) is the server's first model, which holds the settings the models share\.$/,
+   (n) => `${n} est le premier modèle du serveur, qui porte les réglages communs aux modèles.`],
+  [/^(.+) is the server's only model\.$/, (n) => `${n} est le seul modèle du serveur.`],
+  [/^This server cannot take a model out of its list\.$/, () => "Ce serveur ne sait pas retirer un modèle de sa liste."],
+  [/^Its file could not be deleted: (.*)\.$/, (e) => `Son fichier n'a pas pu être effacé\u00a0: ${e}.`],
 ];
 function trServeur(t) {
   if (LANGUE !== "fr" || !t) return t;

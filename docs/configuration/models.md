@@ -130,15 +130,22 @@ a note when this server has less: the cards it sees are the engine's (`CUDA_VISI
 - **Room**: the disk must hold the peak (for a built pack, its files and the pack at once) and 8 GB more before anything starts.
 - **Stop** keeps what was downloaded: **Resume** goes on from there (the part already there is checked first); **Remove** deletes it.
   Files are downloaded under `.install\` in the model folder and put in place only once they are right.
+- **Remove** on a model of the folder deletes its pack, after asking in its row (or its tile, for a pack the server does not
+  serve). The model leaves the list without a restart, and its tile offers its Download again. The page deletes only a pack of
+  the catalog in the model folder: never a file of your config file or command line (even in that folder), nor a link that points
+  out of it. It refuses the model in service (switch to another model, or unload it, first), a model loading or waited for, and
+  anything while a download runs. Its totals (`--totals-file`) stay on the disk and come back with a later download.
 - `HF_ENDPOINT` (an environment variable) points the downloads at a mirror of Hugging Face.
 
 With several models, a request names the one it wants. A server started for one model on the command line keeps answering a name
 it does not know, or none, with the model in service, as a server of one model does; the packs of its folder answer to their own
 names. With a config file, an unknown name gets a 404, as before.
 
-The API: `GET /api/models` (the catalog, what each model needs, the download and what a stop kept), `POST /api/models/install`
-with `{"model": "<name>", "accept": true}`, `POST /api/models/install/cancel`, and `POST /api/models/install/clear` with
-`{"model": "<name>"}` to delete what a stop kept. The three POSTs come from the server's own page only.
+The API: `GET /api/models` (the catalog, what each model needs, the download and what a stop kept; each row's `removable` and
+`remove_why`), `POST /api/models/install` with `{"model": "<name>", "accept": true}`, `POST /api/models/install/cancel`,
+`POST /api/models/install/clear` with `{"model": "<name>"}` to delete what a stop kept, and `POST /api/models/remove` with
+`{"model": "<name>"}` to delete a pack (`{"removed", "label", "freed"}`, the bytes freed). The four POSTs come from the server's own
+page only.
 
 
 ## Parking models in RAM

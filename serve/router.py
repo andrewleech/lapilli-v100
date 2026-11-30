@@ -85,6 +85,38 @@ class Router:
                 self.services.append(svc)
             self.cv.notify_all()
 
+    def remove(self, svc) -> str:
+        """(Lapilli) About > Models' "Remove": a model downloaded from the page leaves the list before its pack is deleted
+        (serve/models_install.py). Only an idle one: "removed"; "loaded" when it is the model in service or being unloaded;
+        "busy" when a swap goes to it or a request waits for it; "front" for the first model, which holds the settings every
+        model shares; "last" for the only one. A model parked in RAM (the model cache) is ended first, as its Unload would. The park lock before the turn lock, as unload() takes them. The list is
+        replaced, not changed in place: a reader going through the old one (models(), the monitor) finishes it whole."""
+        alive = getattr(getattr(svc, "engine", None), "alive", None)
+        if self.cache is not None and svc not in (self.current, self.front) and svc in self.services:
+            with self.park_lock:
+                parked = svc in self.cache
+            if parked and self.unload(svc) != "unloaded":   # parked in RAM: ended first, as its Unload would
+                return "busy"
+        with self.park_lock:
+            with self.cv:
+                if svc not in self.services:
+                    return "removed"
+                if len(self.services) == 1:
+                    return "last"
+                if svc is self.front:
+                    return "front"
+                if self.current is svc or self._unloading is svc or (self.cache is not None and svc in self.cache):
+                    return "loaded"
+                if (self.swap is not None and self.swap["svc"] is svc) or any(t.svc is svc for t in self.queue):
+                    return "busy"
+                if alive is not None and alive():         # an engine still running, whatever the books say
+                    return "loaded"
+                self.services = [s for s in self.services if s is not svc]
+                self.errors.pop(id(svc), None)
+                self.cv.notify_all()
+        svc.stop()                                      # its idle threads end (Service.stop)
+        return "removed"
+
     def service_for(self, name) -> object | None:
         """The service answering to `name`: a listed name or a model file's name. A request that names no model goes to
         the only one configured; with several configured it names nothing and the request is the caller's 404."""

@@ -17,6 +17,8 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from collections import namedtuple
 from pathlib import Path
 from unittest import mock
@@ -708,6 +710,135 @@ class InstallTest(unittest.TestCase):
             self.assertEqual((j["state"], self.added), ("done", []))
             row = next(r for r in self.folder_obj.state()["models"] if r["id"] == "base")
             self.assertEqual((row["state"], row["unavailable"]), ("installed", "it was measured on two cards; this server sees one"))
+
+    def test_remove_a_pack_of_the_folder(self):
+        """(ModelsFolder.remove) About > Models' "Remove": a catalog pack of the model folder goes from the disk; its row is
+        then absent, and Download brings it back."""
+        self.folder.mkdir(parents=True)
+        pack = self.folder / "Ready.basalt"
+        pack.write_bytes(b"x" * self.catalog["ready"]["pack"]["size"])
+        rows = {r["id"]: r for r in self.folder_obj.state()["models"]}
+        self.assertEqual((rows["ready"]["state"], rows["ready"]["removable"], rows["ready"]["remove_why"]), ("installed", True, None))
+        self.assertEqual((rows["base"]["state"], rows["base"]["removable"], rows["base"]["remove_why"]), ("absent", False, None))
+        out = self.folder_obj.remove("ready")
+        self.assertEqual(out, {"removed": "ready", "label": "Ready", "freed": self.catalog["ready"]["pack"]["size"]})
+        self.assertFalse(pack.exists())
+        rows = {r["id"]: r for r in self.folder_obj.state()["models"]}
+        self.assertEqual((rows["ready"]["state"], rows["ready"]["removable"]), ("absent", False))
+
+    def test_remove_refusals(self):
+        """What the page never deletes: a model it does not know, a pack not in the folder, one the config names, a link at
+        the pack's name out of the folder, anything while a download runs."""
+        self.folder.mkdir(parents=True)
+        pack = self.folder / "Ready.basalt"
+        pack.write_bytes(b"x" * self.catalog["ready"]["pack"]["size"])
+        with self.assertRaisesRegex(ValueError, "Unknown model"):
+            self.folder_obj.remove("nope")
+        with self.assertRaisesRegex(ValueError, "not in the model folder"):
+            self.folder_obj.remove("base")
+        self.folder_obj.configured["ready"] = "my-ready"
+        rows = {r["id"]: r for r in self.folder_obj.state()["models"]}
+        self.assertEqual((rows["ready"]["removable"], rows["ready"]["remove_why"]), (False, None))     # no Remove on the page
+        with self.assertRaisesRegex(ValueError, "config names it"):
+            self.folder_obj.remove("ready")
+        self.folder_obj.configured.clear()
+        # a link at the pack's name, out of the folder: refused, and neither the link nor its target goes
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        target = elsewhere / "Ready.basalt"
+        pack.replace(target)
+        pack.symlink_to(target)
+        with self.assertRaisesRegex(ValueError, "a link out of the model folder"):
+            self.folder_obj.remove("ready")
+        self.assertTrue(pack.is_symlink() and target.exists())
+        pack.unlink()
+        target.replace(pack)
+        with mock.patch.object(self.folder_obj.installer, "running", return_value=True):
+            row = next(r for r in self.folder_obj.state()["models"] if r["id"] == "ready")
+            self.assertEqual((row["removable"], row["remove_why"]), (False, "a download is running: wait for it to end"))
+            with self.assertRaisesRegex(ValueError, "download is running"):
+                self.folder_obj.remove("ready")
+        self.assertTrue(pack.exists())
+
+    def test_remove_asks_the_router_first(self):
+        """A pack the router serves: the router lets go of it before the file goes; when it refuses (here the model in
+        service), the file stays and the model stays served."""
+        self.folder.mkdir(parents=True)
+        pack = self.folder / "Ready.basalt"
+        pack.write_bytes(b"x" * self.catalog["ready"]["pack"]["size"])
+        self.folder_obj.served["ready"] = "ready"
+        asked = []
+
+        def refuse(model):
+            asked.append(model)
+            raise M.InstallError("ready is the model in service: switch to another model, or unload it, first.")
+        self.folder_obj.on_removed = refuse
+        with self.assertRaisesRegex(ValueError, "model in service"):
+            self.folder_obj.remove("ready")
+        self.assertEqual((asked, pack.exists(), self.folder_obj.served), (["ready"], True, {"ready": "ready"}))
+        self.folder_obj.on_removed = asked.append
+        self.assertEqual(self.folder_obj.remove("ready")["removed"], "ready")
+        self.assertEqual((asked, pack.exists(), self.folder_obj.served), (["ready", "ready"], False, {}))
+
+    def test_remove_through_the_route(self):
+        """POST /api/models/remove through the server (serve.handler) and serve.server.remove_from_router: from the server's
+        own page only; the model in service is refused and keeps its file; else the router lets go of the model, its totals
+        file is free again, then its file goes; a second time the server says why not."""
+        from serve.engine.mock import MockEngine
+        from serve.frontend import ChatTemplate
+        from serve.handler import serve
+        from serve.router import Router
+        from serve.server import remove_from_router
+        from serve.service import Service
+        from serve.util.text import ByteTokenizer
+        tok = ByteTokenizer()
+        tpl = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
+        svcs = [Service(MockEngine(tok, ["Hello."], max_context=4096), tok, tpl, model_name=n) for n in ("main", "ready")]
+        router = Router(svcs)
+        router.models_folder = self.folder_obj
+        svcs[1].totals_path = str(self.tmp / "totals-ready.json")
+        owners = {svcs[1].totals_path: "ready"}
+        self.folder_obj.on_removed = lambda model: remove_from_router(router, self.folder_obj, model, owners)
+        self.folder.mkdir(parents=True)
+        pack = self.folder / "Ready.basalt"
+        pack.write_bytes(blob(700_000, 1))
+        self.folder_obj.served["ready"] = "ready"
+        httpd = serve(router, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        def post(body, origin=None):
+            h = {"Content-Type": "application/json", **({"Origin": origin} if origin else {})}
+            r = urllib.request.Request(base + "/api/models/remove", data=json.dumps(body).encode(), headers=h)
+            try:
+                with urllib.request.urlopen(r, timeout=30) as resp:
+                    return resp.status, json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, json.loads(e.read())
+
+        def rows():
+            with urllib.request.urlopen(base + "/api/models", timeout=30) as resp:
+                return {r["id"]: r for r in json.loads(resp.read())["models"]}
+
+        self.assertEqual(post({"model": "ready"}, "http://evil.example")[0], 403)
+        self.assertTrue(pack.exists())
+        router.current = svcs[1]
+        code, body = post({"model": "ready"})
+        self.assertEqual((code, body["error"]["message"]), (400, "ready is the model in service: switch to another model, or unload it, first."))
+        self.assertTrue(pack.exists())
+        router.current = None
+        r = rows()["ready"]
+        self.assertEqual((r["state"], r["name"], r["removable"], r["remove_why"]), ("served", "ready", True, None))
+        code, body = post({"model": "ready"})
+        self.assertEqual((code, body), (200, {"removed": "ready", "label": "Ready", "freed": 700_000}))
+        self.assertFalse(pack.exists())
+        self.assertEqual(([s.model for s in router.services], self.folder_obj.served, owners), (["main"], {}, {}))
+        code, body = post({"model": "ready"})
+        self.assertEqual((code, body["error"]["message"]), (400, "It is not in the model folder."))
+        r = rows()["ready"]
+        self.assertEqual((r["state"], r["removable"], r["remove_why"]), ("absent", False, None))
 
     def test_served_and_configured(self):
         self.folder.mkdir(parents=True)

@@ -432,8 +432,8 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden && Da
 // held until a reading that started after the server's answer agrees, so the card never goes back to an old state. From the
 // click on, this page's messages go to the chosen model: a message to the old one would load it back after the switch.
 let releveNumero = 0;            // the /metrics readings, numbered from their start
-let geste = null;                // {quoi: "use"|"unload"|"load", modele, apres: the reading number once answered, ok}
-let confirmation = null;         // {quoi: "use"|"unload", modele}: the row that asks first
+let geste = null;                // {quoi: "use"|"unload"|"load"|"remove", modele, apres: the reading number once answered, ok}
+let confirmation = null;         // {quoi: "use"|"unload"|"remove", modele}: the row that asks first
 let resultatModeles = null;      // {genre: "ok"|"echec", texte}: the last gesture's result, until closed or the next gesture
 function lectureModeles(m) {
   const liste = Array.isArray(m && m.models) ? m.models : [];
@@ -452,6 +452,9 @@ function modalites(row) {
 function etatModele(row, m) {
   // the state a row shows: the server's, or the one this page's gesture is waiting for
   let v = (row.status || {}).value || "unloaded";
+  // (v0.9) its Remove under way, then done: the row goes at the next reading
+  if (geste && geste.modele === row.id && geste.quoi === "remove" && geste.ok !== false)
+    return geste.apres == null ? {cle: "loading", texte: tr("Removing…", "Suppression…")} : {cle: "unloaded", texte: tr("Removed", "Supprimé")};
   if (geste && geste.modele === row.id && geste.ok !== false) {
     if (geste.apres == null) v = geste.quoi === "unload" ? "unloading" : v === "loaded" ? v : "loading";
     else v = geste.quoi === "unload" ? "unloaded" : "loaded";
@@ -494,10 +497,11 @@ function ligneModele(l, enService) {
     texte.append(er);
   }
   d.append(point, texte);
-  if (l.b && !l.conf) {
+  if ((l.b || l.s) && !l.conf) {
     const a = document.createElement("div");
     a.className = "modele__actions";
-    a.append(boutonModele(l.b.quoi, l.b.libelle, l.b.titre, l.b.interdit));
+    if (l.b) a.append(boutonModele(l.b.quoi, l.b.libelle, l.b.titre, l.b.interdit));
+    if (l.s) a.append(boutonModele("remove", tr("Remove", "Supprimer"), l.s.titre, l.s.interdit));
     d.append(a);
   }
   if (l.conf) {
@@ -508,15 +512,19 @@ function ligneModele(l, enService) {
     const id = l.row.id;
     // (v0.8) "unloads" only when the model in service holds the cards (a lazy server's model is in service, unloaded)
     const charge = enService && enService !== id && l.serviceCharge;
-    q.textContent = l.conf === "unload"
+    q.textContent = l.conf === "remove"
+      ? tr(`Remove ${id}? Its file (${go(l.s && l.s.taille)} GB) is deleted from the model folder; you can download it again below.`,
+        `Supprimer ${id}\u00a0? Son fichier (${go(l.s && l.s.taille)}\u00a0Go) est effacé du dossier des modèles\u00a0; tu pourras le retélécharger plus bas.`)
+      : l.conf === "unload"
       ? tr(`Unload ${id}? Its memory on the GPUs is freed; the next message loads it again.`, `Décharger ${id}\u00a0? Sa mémoire sur les cartes est libérée\u00a0; le prochain message le recharge.`)
       : charge ? tr(`Switch to ${id}? The server unloads ${enService}, then loads ${id}; requests wait meanwhile.`, `Passer à ${id}\u00a0? Le serveur décharge ${enService}, puis charge ${id}\u00a0; les demandes attendent pendant ce temps.`)
         : tr(`Switch to ${id}? The server loads it; requests wait meanwhile.`, `Passer à ${id}\u00a0? Le serveur le charge\u00a0; les demandes attendent pendant ce temps.`);
     const a = document.createElement("div");
     a.className = "modele__actions";
     a.append(boutonModele("annuler", tr("Cancel", "Annuler"), tr("Cancel", "Annuler"), false),
-      boutonModele("confirmer", l.conf === "unload" ? tr("Unload", "Décharger") : tr("Switch", "Changer"),
-        l.conf === "unload" ? tr(`Unload ${id}`, `Décharger ${id}`) : tr(`Switch to ${id}`, `Passer à ${id}`), false, "btn--accent"));
+      boutonModele("confirmer", l.conf === "remove" ? tr("Remove", "Supprimer") : l.conf === "unload" ? tr("Unload", "Décharger") : tr("Switch", "Changer"),
+        l.conf === "remove" ? tr(`Remove ${id}`, `Supprimer ${id}`) : l.conf === "unload" ? tr(`Unload ${id}`, `Décharger ${id}`) : tr(`Switch to ${id}`, `Passer à ${id}`),
+        false, "btn--accent"));
     c.append(q, a);
     d.append(c);
   }
@@ -549,14 +557,24 @@ function dessinerModeles(m) {
     } else if (!actuel && e.cle !== "loading") {
       b = {quoi: "use", libelle: tr("Use", "Utiliser"), interdit: bloque, titre: pourquoi || tr(`Switch to ${row.id}`, `Passer à ${row.id}`)};
     }
-    return {row, e, actuel, b, conf: confirmation && confirmation.modele === row.id ? confirmation.quoi : ""};
+    // (v0.9) Remove: a pack this page may delete (Catalogue.suppression: its model folder's, no config names it), never the
+    // model in service
+    const sup = Catalogue.suppression(row.id);
+    const tient = actuel && ["loaded", "asleep", "loading"].includes(e.cle);
+    const s = !sup ? null : {taille: sup.size, interdit: bloque || tient || !sup.ok,
+      titre: pourquoi || (tient ? tr(`${row.id} is the model in service: switch to another model, or unload it, first.`,
+        `${row.id} est le modèle en service\u00a0: passe à un autre modèle, ou décharge-le, d'abord.`)
+        : !sup.ok ? Catalogue.raison(sup.why) : tr(`Remove ${row.id} from the disk`, `Supprimer ${row.id} du disque`))};
+    const conf = confirmation && confirmation.modele === row.id && !(confirmation.quoi === "remove" && (!s || s.interdit)) ? confirmation.quoi : "";
+    return {row, e, actuel, b, s, conf};
   });
+  if (confirmation && confirmation.quoi === "remove" && !lignes.some((l) => l.conf === "remove")) confirmation = null;
   const enPlace = lignes.find((l) => l.actuel);
   const serviceCharge = !enPlace || ["loaded", "asleep", "loading"].includes(enPlace.e.cle);
   for (const l of lignes) l.serviceCharge = serviceCharge;
   const boite = $("modeles-liste");
   const cle = LANGUE + JSON.stringify([enService, lignes.map((l) => [l.row.id, l.e.cle, l.e.texte, l.e.erreur || "", l.actuel, l.conf,
-    l.b && [l.b.quoi, l.b.interdit, l.b.titre], (l.row.meta || {}).n_ctx, modalites(l.row)])]);
+    l.b && [l.b.quoi, l.b.interdit, l.b.titre], l.s && [l.s.interdit, l.s.titre, l.s.taille], (l.row.meta || {}).n_ctx, modalites(l.row)])]);
   if (boite.dataset.cle !== cle) {
     const ouvre = confirmation && !boite.querySelector(".modele__confirmer");
     boite.dataset.cle = cle;
@@ -571,6 +589,7 @@ function dessinerModeles(m) {
     : tr(`Loading ${bascule.to}…${pctEn}`, `Chargement de ${bascule.to}…${pctFr}`);
   else if (attente) texte = tr(`Waiting for the current response to finish, then switching to ${attente.model}…`, `En attente de la fin de la réponse en cours, puis passage à ${attente.model}…`);
   else if (enAction) texte = geste.quoi === "unload" ? tr(`Unloading ${geste.modele}…`, `Déchargement de ${geste.modele}…`)
+    : geste.quoi === "remove" ? tr(`Removing ${geste.modele}…`, `Suppression de ${geste.modele}…`)
     : geste.quoi === "use" ? tr(`Switching to ${geste.modele}…`, `Passage à ${geste.modele}…`) : tr(`Loading ${geste.modele}…${pctEn}`, `Chargement de ${geste.modele}…${pctFr}`);
   else if (resultatModeles) { texte = resultatModeles.texte; genre = resultatModeles.genre; }
   const etat = $("mo-etat-boite");
@@ -609,6 +628,31 @@ function demanderUtiliser(nom) {
   const b = ligneModele_.querySelector(".modele__confirmer [data-geste='annuler']");
   if (b) b.focus({preventScroll: true});
 }
+// (v0.9) a row's Remove, once confirmed: the pack leaves the server's list, then the disk (Catalogue.demanderSuppression); the
+// state line says what was freed, or why not; the catalog below offers its Download again
+async function supprimerModele(nom) {
+  const s = Catalogue.suppression(nom);
+  confirmation = null;
+  resultatModeles = null;
+  if (!s) return;
+  geste = {quoi: "remove", modele: nom, apres: null, ok: null};
+  if (mesures) dessinerModeles(mesures);
+  let ok = false, texte;
+  try {
+    const j = await Catalogue.demanderSuppression(s.id);
+    ok = true;
+    texte = tr(`${nom} was removed: ${go(j.freed)} GB freed on the disk. You can download it again below.`,
+      `${nom} est supprimé\u00a0: ${go(j.freed)}\u00a0Go rendus sur le disque. Tu peux le retélécharger plus bas.`);
+  } catch (e) {
+    texte = tr(`${nom} was not removed. ${Catalogue.raison(e.detail || e.message)}`, `${nom} n'a pas été supprimé. ${Catalogue.raison(e.detail || e.message)}`);
+  }
+  geste.ok = ok;
+  geste.apres = releveNumero;      // held until a reading that starts after this answer
+  resultatModeles = {genre: ok ? "ok" : "echec", texte};
+  Catalogue.lire();
+  if (mesures) dessinerModeles(mesures);
+  relever();
+}
 async function faireGeste(quoi, modele) {
   confirmation = null;
   resultatModeles = null;
@@ -643,12 +687,16 @@ $("modeles-liste").addEventListener("click", (ev) => {
   if (!b || b.disabled) return;
   const id = (b.closest(".modele") || {}).dataset ? b.closest(".modele").dataset.modele : "";
   const g = b.dataset.geste;
-  if (g === "use" || g === "unload") { confirmation = {quoi: g, modele: id}; resultatModeles = null; }
+  let annule = "";
+  if (g === "use" || g === "unload" || g === "remove") { confirmation = {quoi: g, modele: id}; resultatModeles = null; }
   else if (g === "load") { faireGeste("load", id); return; }
-  else if (g === "annuler") confirmation = null;
-  else if (g === "confirmer" && confirmation) { const c = confirmation; faireGeste(c.quoi, c.modele); return; }
+  else if (g === "annuler") { annule = confirmation ? confirmation.quoi : ""; confirmation = null; }
+  else if (g === "confirmer" && confirmation) { const c = confirmation; if (c.quoi === "remove") supprimerModele(c.modele); else faireGeste(c.quoi, c.modele); return; }
   if (mesures) dessinerModeles(mesures);
-  if (g === "annuler") { const r = $("modeles-liste").querySelector(`.modele[data-modele="${CSS.escape(id)}"] .modele__actions button`); if (r) r.focus(); }
+  if (g === "annuler") {
+    const r = $("modeles-liste").querySelector(`.modele[data-modele="${CSS.escape(id)}"] .modele__actions button${annule === "remove" ? "[data-geste='remove']" : ""}`);
+    if (r) r.focus();
+  }
 });
 $("mo-etat-fermer").onclick = () => { resultatModeles = null; if (mesures) dessinerModeles(mesures); };
 
@@ -743,7 +791,7 @@ function dessinerPastille(m) {
   if (image) { poserPastille(image.etat, image.texte); return; }
   // (v0.7) a gesture of About's Models card: the pill says what the card says, from the click until a reading of the server
   // agrees (the first reading comes up to a second later; the card and the pill differed meanwhile, seen at 390 px)
-  if (geste && geste.ok !== false && !m.swap) {
+  if (geste && geste.ok !== false && !m.swap && geste.quoi !== "remove") {      // (v0.9) a Remove loads nothing
     if (geste.apres == null && geste.quoi === "unload" && live.state !== "unloaded") { poserPastille("attente", tr("Unloading…", "Déchargement…")); return; }
     if (geste.apres == null && geste.quoi !== "unload" && ["idle", "unloaded", "asleep"].includes(live.state)) { poserPastille("chargement", tr("Loading…", "Chargement…")); return; }
     if (geste.apres != null && geste.quoi === "unload" && live.state !== "unloaded") { poserPastille("attente", tr("Model unloaded", "Modèle déchargé")); return; }

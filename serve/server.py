@@ -444,6 +444,31 @@ RAM_FLOOR_BEAT_MIB = 1024    # kept free above the engines' own RAM reserve whil
 RAM_RESERVE_DEFAULT_MIB = 2048
 
 
+def remove_from_router(router: Router, folder, model: str, totals_owner: dict) -> None:
+    """(Lapilli) About > Models' "Remove": the router lets go of a pack of the model folder before its file is deleted
+    (ModelsFolder.remove, whose on_removed this is); InstallError says why not, and then the file stays. What add_model gave the
+    model goes with it: its totals file is free again for a later download (it stays on the disk and is read back then), and its
+    engine's handles close as at shutdown (no engine runs: the router refuses a loaded model)."""
+    from serve.models_install import InstallError
+    name = folder.served.get(model)
+    s = router.service_for(name) if name else None
+    if s is None:
+        return                                       # not in the list (any more): only the file goes
+    why = router.remove(s)
+    if why != "removed":
+        raise InstallError({
+            "loaded": f"{s.model} is the model in service: switch to another model, or unload it, first",
+            "busy": f"{s.model} is loading or a request waits for it: try again when it is idle",
+            "front": f"{s.model} is the server's first model, which holds the settings the models share",
+            "last": f"{s.model} is the server's only model",
+        }.get(why, why) + ".")
+    if s.totals_path and totals_owner.get(s.totals_path) == s.model:
+        del totals_owner[s.totals_path]
+    for close in filter(None, [getattr(s.engine, "close", None), s.vision.close if s.vision else None]):
+        close()
+    print(tagged("models", f"{s.model} removed from the list"), flush=True)
+
+
 def model_cache_plan(a, services: list[Service]) -> tuple[int, int]:
     """The model cache's budget and RAM floor in MiB, from the options and the models' own `ram-reserve-mib`; (0, 0) when
     off. The floor is the highest reserve of any model and a margin, so the cache ends a parked model before the
@@ -693,6 +718,8 @@ def main() -> int:
         folder.unavailable.pop(model, None)
         print(tagged("models", f"{s.model} added: {entry['model']}"), flush=True)
     folder.on_installed = add_model
+
+    folder.on_removed = lambda model: remove_from_router(router, folder, model, totals_owner)
     router.models_folder = folder
     router.lenient = not a.config                    # one model named on the command line: see Router.lenient
 

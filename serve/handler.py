@@ -637,10 +637,11 @@ def make_handler(target: Service | Router):
                         result = "loaded"
                     self._json(200, {"status": result, **target.v1_status()})
                     return
-                if path in ("/api/models/install", "/api/models/install/cancel", "/api/models/install/clear"):
+                if path in ("/api/models/install", "/api/models/install/cancel", "/api/models/install/clear", "/api/models/remove"):
                     # (Lapilli) About > Models' "Download": a model of the catalog (serve/models_catalog.py), never an
-                    # address; the licenses accepted in the request; from this server's page only
-                    if not self._own_page("models can be downloaded"):
+                    # address; the licenses accepted in the request; from this server's page only. "Remove": a catalog
+                    # pack of the model folder that no config names (ModelsFolder.remove), from this server's page only
+                    if not self._own_page("models can be downloaded" if path != "/api/models/remove" else "models can be removed"):
                         return
                     mf = getattr(router, "models_folder", None)
                     if mf is None:
@@ -650,6 +651,8 @@ def make_handler(target: Service | Router):
                         self._json(202, mf.install(str(req.get("model") or ""), req.get("accept")))
                     elif path == "/api/models/install/cancel":
                         self._json(200, mf.cancel() or {})
+                    elif path == "/api/models/remove":
+                        self._json(200, mf.remove(str(req.get("model") or "")))
                     else:
                         self._json(200, {"kept": mf.clear(str(req.get("model") or ""))})
                     return

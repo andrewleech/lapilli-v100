@@ -630,6 +630,8 @@ class ModelsFolder:
         self.configured: dict[str, str] = {}   # catalog model the user's config (or command line) serves -> that name
         self.unavailable: dict[str, str] = {}  # catalog model in the folder that cannot be served here -> why
         self.on_installed = None               # on_installed(model): the server adds it to the router
+        self.on_removed = None                 # on_removed(model): the server takes it out of the router, or raises why not
+        self._gate = threading.Lock()          # an install starts or a pack is removed, one at a time
 
     def present(self) -> list[str]:
         """The catalog's packs in the folder, at their exact name and size."""
@@ -673,7 +675,9 @@ class ModelsFolder:
                          "size": m["pack"]["size"] if m["pack"] else None, "needs": m["needs"], "fits": fits(m, mach),
                          "build": "build" in m,
                          "install": None if plan is None else {x: y for x, y in plan.items() if not x.startswith("_")},
-                         "measured": m["pack"] is not None})
+                         "measured": m["pack"] is not None,
+                         # (Lapilli) About > Models' "Remove": whether the page may delete its pack, else why not
+                         **self._remove_view(k, state)})
         return {"folder": str(self.folder), "free": shutil.disk_usage(self.installer._existing(self.folder)).free,
                 "machine": {"gpus": len(mach["gpus"]), "ram_total": mach["ram_total"]},
                 "models": rows, "install_job": job, "kept": self.installer.kept(), "now": time.time()}
@@ -683,13 +687,63 @@ class ModelsFolder:
             raise InstallError(f"unknown model: {model!r}")
         if model in self.configured or model in self.served:
             raise InstallError(f"{C.MODELS[model]['label']} is already on this server.")
-        return self.installer.start(model, C.MODELS[model]["label"], self.installer.plan(model), accept, done=self._done)
+        with self._gate:            # (Lapilli) never while a pack is being removed: a build may read another model's pack
+            return self.installer.start(model, C.MODELS[model]["label"], self.installer.plan(model), accept, done=self._done)
 
     def cancel(self) -> dict | None:
         return self.installer.cancel()
 
     def clear(self, model: str) -> list[dict]:
         return self.installer.clear(model)
+
+    # (Lapilli) About > Models' "Remove": a catalog pack this model folder holds goes from the disk, after the router lets go of
+    # it. Never a file the user's config names (even in this folder) nor one a link points out of the folder: the page deletes
+    # only what it may have put there. Not while a download runs (its disk counts and its "uses" read the folder).
+    def removable(self, model: str) -> str | None:
+        """Why `model`'s pack cannot be removed from the page, or None. The model in service is the router's to refuse."""
+        m = C.MODELS.get(model)
+        if m is None or not m["pack"]:
+            return f"unknown model: {model!r}"
+        if model in self.configured:
+            return "the server's config names it: remove it there"
+        if not self.installer.installed(model):
+            return "it is not in the model folder"
+        pack = self.installer.pack_path(model)
+        if pack.is_symlink() or pack.resolve().parent != self.folder.resolve():
+            return "its file is a link out of the model folder: the page leaves it"
+        if self.installer.running():
+            return "a download is running: wait for it to end"
+        return None
+
+    def _remove_view(self, model: str, state: str) -> dict:
+        """What a row says of Remove: {"removable", "remove_why"}; both empty for a model the page never deletes (not in the
+        folder, or one the config names): the page offers no Remove there."""
+        if state == "absent" or model in self.configured:
+            return {"removable": False, "remove_why": None}
+        why = self.removable(model)
+        return {"removable": why is None, "remove_why": why}
+
+    def remove(self, model: str) -> dict:
+        """Remove `model`'s pack: the router lets go of it first (on_removed raises InstallError when it is loaded, waited
+        for, the first or the only model), then the file goes. {"removed": model, "label", "freed": bytes}."""
+        with self._gate:
+            why = self.removable(model)
+            if why:
+                raise InstallError(why[0].upper() + why[1:] + ".")
+            pack = self.installer.pack_path(model)
+            if model in self.served:
+                if self.on_removed is None:
+                    raise InstallError("This server cannot take a model out of its list.")
+                self.on_removed(model)
+                self.served.pop(model, None)
+            size = pack.stat().st_size
+            try:
+                pack.unlink()       # the pack only: what a download keeps under .install/ has its own Remove
+            except OSError as e:    # the router let go of it: the row says "In the model folder", with Remove again
+                raise InstallError(f"Its file could not be deleted: {e.strerror or e}.") from None
+            self.unavailable.pop(model, None)
+        print(f"[models] {model} removed: {pack} ({size} bytes)", flush=True)
+        return {"removed": model, "label": C.MODELS[model]["label"], "freed": size}
 
     def _done(self, model: str) -> None:
         if self.on_installed is not None and model not in self.served and model not in self.configured:

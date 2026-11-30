@@ -14,6 +14,8 @@ const Catalogue = (() => {
   let vu = null;                   // the job's state at the last reading: its end is told once
   let ferme = null;                // the `started` of the ended job whose card was closed
   let minuterie = null, enVol = false, encore = false;
+  let aSupprimer = null;           // (v0.9) the tile whose Remove asks first, until it is answered or cancelled
+  let supprimeEnVol = null;        // the model whose Remove the server is answering
 
   const enCours = () => !!(etat && etat.install_job && EN_COURS.includes(etat.install_job.state));
   const ligne = (id) => (etat && etat.models || []).find((m) => m.id === id) || null;
@@ -131,6 +133,44 @@ const Catalogue = (() => {
     }
     lire();
   }
+  // (v0.9) Remove: a pack of the model folder that no config names goes from the disk (POST api/models/remove); the server
+  // refuses the model in service, and anything while a download runs. A tile's Remove (a pack the server does not serve)
+  // asks in the tile; a served model's asks in its row of the list above (lapilli.js), which calls these.
+  async function demanderSuppression(id) {
+    const rep = await fetch("api/models/remove", {method: "POST", headers: entetes(true), body: JSON.stringify({model: id}), signal: delai(60000)});
+    if (!rep.ok) throw await refus(rep);
+    return rep.json();
+  }
+  const raison = (t) => trServeur(phrase(t));
+  // the catalog's row of the model the server serves as `nom`, when the page may delete its pack: {id, label, size, ok, why}
+  function suppression(nom) {
+    const r = etat && etat.models.find((x) => x.state === "served" && x.name === nom);
+    return r && (r.removable || r.remove_why) ? {id: r.id, label: r.label, size: r.size, ok: !!r.removable, why: r.remove_why || ""} : null;
+  }
+  async function supprimerTuile(id) {
+    const r = ligne(id), nom = r ? r.label : id;
+    aSupprimer = null;
+    supprimeEnVol = id;
+    dessiner();
+    try {
+      const j = await demanderSuppression(id);
+      annonce("succes", tr(`${nom} removed`, `${nom} supprimé`), tr(`${go(j.freed)} GB freed on the disk.`, `${go(j.freed)}\u00a0Go rendus sur le disque.`), 5000);
+    } catch (e) {
+      annonce("erreur", tr(`${nom} was not removed`, `${nom} n'a pas été supprimé`), raison(e.detail || e.message), 8000);
+    }
+    supprimeEnVol = null;
+    lire();
+  }
+  function boutonTuile(action, libelle, titre, interdit = false, genre = "btn--doux") {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = `btn ${genre} btn--petit`; b.dataset.action = action; b.textContent = libelle;
+    b.title = titre; b.setAttribute("aria-label", titre); b.disabled = !!interdit;
+    return b;
+  }
+  function focusTuile(id, action) {
+    const b = $("mo-catalogue-liste").querySelector(`.offre[data-modele="${CSS.escape(id)}"] button[data-action="${action}"]`);
+    if (b) b.focus();
+  }
   function utiliser(nom) { if (typeof demanderUtiliser === "function") demanderUtiliser(nom); }
   function fermer() {
     const job = etat && etat.install_job;
@@ -218,12 +258,33 @@ const Catalogue = (() => {
         a.append(x);
       }
       bas.append(a);
+    } else if (r.state === "installed" && (r.removable || r.remove_why)) {
+      // (v0.9) its Remove, which asks first in the tile
+      const a = document.createElement("div");
+      a.className = "offre__actions";
+      if (aSupprimer === r.id) {
+        const c = document.createElement("div");
+        c.className = "offre__confirmer";
+        const q = document.createElement("span");
+        q.textContent = tr(`Remove ${r.label}? Its file (${go(r.size)} GB) is deleted from the model folder; you can download it again here.`,
+          `Supprimer ${r.label}\u00a0? Son fichier (${go(r.size)}\u00a0Go) est effacé du dossier des modèles\u00a0; tu pourras le retélécharger ici.`);
+        a.append(boutonTuile("garder", tr("Cancel", "Annuler"), tr("Cancel", "Annuler")),
+          boutonTuile("confirmer", tr("Remove", "Supprimer"), tr(`Remove ${r.label}`, `Supprimer ${r.label}`), false, "btn--accent"));
+        c.append(q, a);
+        bas.append(c);
+      } else {
+        a.append(boutonTuile("supprimer", supprimeEnVol === r.id ? tr("Removing…", "Suppression…") : tr("Remove", "Supprimer"),
+          r.removable ? tr(`Remove ${r.label} from the disk`, `Supprimer ${r.label} du disque`) : raison(r.remove_why),
+          !r.removable || supprimeEnVol != null));
+        bas.append(a);
+      }
     }
     if (bas.childElementCount) d.append(bas);
     return d;
   }
   function dessinerCatalogue() {
     const sec = $("mo-catalogue"), rows = etat ? etat.models.filter((r) => r.state !== "served") : [];
+    if (aSupprimer && !rows.some((r) => r.id === aSupprimer && r.state === "installed" && r.removable)) aSupprimer = null;
     sec.hidden = !rows.length;
     if (sec.hidden) return;
     $("mo-catalogue-titre").textContent = rows.every((r) => r.state === "installed") ? tr("In the model folder", "Dans le dossier des modèles") : tr("Available to download", "À télécharger");
@@ -231,7 +292,7 @@ const Catalogue = (() => {
     $("mo-dossier").title = etat.folder;
     const liste = $("mo-catalogue-liste");
     const cle = LANGUE + JSON.stringify([rows, etat.kept, etat.install_job && [etat.install_job.model, etat.install_job.state,
-      Math.round(progres(etat.install_job).pct)]]);
+      Math.round(progres(etat.install_job).pct)], aSupprimer, supprimeEnVol]);
     if (liste.dataset.cle === cle) return;
     liste.dataset.cle = cle;
     liste.replaceChildren(...rows.map(tuile));
@@ -434,6 +495,9 @@ const Catalogue = (() => {
       if (!b || b.disabled || !t) return;
       if (b.dataset.action === "ouvrir") ouvrir(t.dataset.modele);
       else if (b.dataset.action === "effacer") effacer(t.dataset.modele);
+      else if (b.dataset.action === "supprimer") { aSupprimer = t.dataset.modele; dessiner(); focusTuile(aSupprimer, "garder"); }
+      else if (b.dataset.action === "garder") { aSupprimer = null; dessiner(); focusTuile(t.dataset.modele, "supprimer"); }
+      else if (b.dataset.action === "confirmer") supprimerTuile(t.dataset.modele);
     });
     $("tl-accord").addEventListener("change", dessiner);
     $("tl-go").onclick = () => {
@@ -450,7 +514,7 @@ const Catalogue = (() => {
     lire();                            // a download another tab started, or one under way before a reload
   }
   return {
-    init, lire, resume, basculer,
+    init, lire, resume, basculer, suppression, demanderSuppression, raison,
     montrer() { lire(); },
     offre: () => (etat ? etat.models.filter((r) => r.state !== "served").length : 0),
     aDesOffres: () => !!(etat && etat.models.some((r) => r.state === "absent")),
