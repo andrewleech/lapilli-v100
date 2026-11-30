@@ -1087,6 +1087,7 @@ const Partage = (() => {
     fusionner(liste, t0);
     actif = true; attente = false; periode = liste.period; rev = liste.rev;
     memoire.ecrire("partage-actif", true);
+    Partage.dessiner();
     if (courante && (!convs.some((c) => c.id === courante) || !(await charger([courante])))) courante = null;
     memoire.ecrire("courante", courante);
     dessinerConvs(); dessinerFil();
@@ -1101,6 +1102,7 @@ const Partage = (() => {
     const etait = actif || attente;
     actif = false; attente = false; periode = null; rev = null; tenus.clear();
     memoire.ecrire("partage-actif", false);
+    Partage.dessiner();
     let l = memoire.lire("conversations", []);
     if (!Array.isArray(l)) l = [];
     if (supprimes.length) {                        // deleted on the server while it kept them: not back here either
@@ -1216,6 +1218,9 @@ const Partage = (() => {
     },
     // About > Page settings: the switch, its question before it goes off, the sentence about what this browser keeps
     dessiner() {
+      // the list's own note says where its conversations are kept
+      $("convs-note").textContent = actif || attente ? tr("Kept by the server, for every device.", "Gardées par le serveur, pour tous les appareils.")
+                                                     : tr("Saved in this browser only.", "Gardées dans ce navigateur seulement.");
       $("ligne-partage").hidden = !etat;
       if (!etat) { $("partage-confirmer").hidden = true; return; }
       const b = $("bascule-partage");
@@ -1246,6 +1251,7 @@ $("bascule-partage").onclick = () => {
 };
 $("partage-garder").onclick = () => { $("partage-confirmer").hidden = true; $("bascule-partage").focus(); };
 $("partage-eteindre").onclick = () => { $("partage-confirmer").hidden = true; $("bascule-partage").focus(); Partage.basculer(false); };
+Partage.dessiner();                                 // from the start: the list's note follows what this browser last knew
 const titreDe = (texte, fichiers) => {
   const t = String(texte || "").replace(/\s+/g, " ").trim();
   return (t || (fichiers && fichiers[0] ? fichiers[0].nom : "Conversation")).slice(0, 80);
