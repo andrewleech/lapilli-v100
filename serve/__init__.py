@@ -2,4 +2,4 @@
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-LAPILLI_VERSION = "0.7.0"   # (Lapilli) this release; the engine reports its own version, Basalt's (BASALT_VERSION)
+LAPILLI_VERSION = "0.8.0"   # (Lapilli) this release; the engine reports its own version, Basalt's (BASALT_VERSION)
