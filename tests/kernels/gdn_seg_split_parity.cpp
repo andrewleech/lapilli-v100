@@ -157,6 +157,18 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) return 77;
+    if (!dec_gdn_clusters()) {
+        // (Lapilli) the reference, dec_gdn_rec_seg, is a cluster of blocks per head: without clusters it refuses (the engine's
+        // own test, dec_gdn_clusters: compute capability 9.0 and up) and the engine runs the split path alone, so the split
+        // path has nothing to be compared with here
+        int dev = 0, major = 0, minor = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess)
+            (void) cudaGetLastError();
+        std::printf("gdn_seg_split_parity: skipped: the reference dec_gdn_rec_seg needs thread-block clusters (compute capability "
+                    "%d.%d here)\n", major, minor);
+        return 77;
+    }
     cudaStreamCreate(&S0);
     const Geo big{5120, 16, 48}, small{2560, 16, 32};
     const std::vector<std::vector<int>> mixes = {{1, 1}, {5, 3}, {8, 8}, {2, 14}, {16}, {4, 4, 4}, {9, 7}};
