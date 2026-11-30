@@ -1080,11 +1080,11 @@ const Imagier = (() => {
     const m = modele(f.modele), propre = !m.fixed;     // steps and guidance said for a model that takes them
     if (f.video) {
       return [m.label, taillePx(f.largeur, f.hauteur), tr(`${nf(secondes(f), secondes(f) % 1 ? 1 : 0)} s at ${nf(f.fps)} fps`, `${nf(secondes(f), secondes(f) % 1 ? 1 : 0)}\u00a0s à ${nf(f.fps)}\u00a0i/s`), f.son ? tr("with sound", "avec le son") : "",
-              propre ? tr(`${nf(f.etapes)} steps`, `${nf(f.etapes)}\u00a0étapes`) : "", propre ? tr(`guidance ${nf(f.guidage, 1)}`, `guidage ${nf(f.guidage, 1)}`) : "", f.graine != null ? tr(`seed ${f.graine}`, `graine ${f.graine}`) : "",
+              propre && f.etapes != null ? tr(`${nf(f.etapes)} steps`, `${nf(f.etapes)}\u00a0étapes`) : "", propre && f.guidage != null ? tr(`guidance ${nf(f.guidage, 1)}`, `guidage ${nf(f.guidage, 1)}`) : "", f.graine != null ? tr(`seed ${f.graine}`, `graine ${f.graine}`) : "",
               f.refs ? tr("from a start image", "à partir d'une image de départ") : "", f.duree ? tr(`made in ${duree(f.duree)}`, `faite en ${duree(f.duree)}`) : ""];
     }
-    return [m.label, taillePx(f.largeur, f.hauteur), propre ? tr(`${nf(f.etapes)} steps`, `${nf(f.etapes)}\u00a0étapes`) : "",
-            propre ? tr(`guidance ${nf(f.guidage, 1)}`, `guidage ${nf(f.guidage, 1)}`) : "", f.graine != null ? tr(`seed ${f.graine}`, `graine ${f.graine}`) : "",
+    return [m.label, taillePx(f.largeur, f.hauteur), propre && f.etapes != null ? tr(`${nf(f.etapes)} steps`, `${nf(f.etapes)}\u00a0étapes`) : "",
+            propre && f.guidage != null ? tr(`guidance ${nf(f.guidage, 1)}`, `guidage ${nf(f.guidage, 1)}`) : "", f.graine != null ? tr(`seed ${f.graine}`, `graine ${f.graine}`) : "",
             f.refs ? tr(`${nf(f.refs)} reference${f.refs > 1 ? "s" : ""}`, `${nf(f.refs)}\u00a0référence${f.refs > 1 ? "s" : ""}`) : "", f.duree ? tr(`made in ${duree(f.duree)}`, `faite en ${duree(f.duree)}`) : ""];
   }
   const actions = (texte = true, f = null) => [["telecharger", "exporter", tr("Download", "Télécharger")], ...(f && f.video ? [] : [["reference", "joindre", tr("Use as reference", "Utiliser comme référence")]]),
