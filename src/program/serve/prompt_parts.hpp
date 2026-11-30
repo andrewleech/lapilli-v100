@@ -24,6 +24,16 @@ inline int64_t root_boundary(const std::vector<int64_t>& ids, int64_t below, int
     return -1;
 }
 
+/// (Lapilli) Where a turn checkpoint goes on the model's prompt grid (ModelSession::prompt_grid): the last point of the
+/// `grid`-row grid counted from the start of its part (`start`) that lies past `start` and not past `turn_at`, or -1 when
+/// there is none (no turn checkpoint: the next turn resumes from an earlier one).  The next turn then reads from a point
+/// where a read from token 0 also cuts, the same chunks after it.  `grid` 0, or no turn checkpoint: `turn_at` as it is.
+inline int64_t turn_on_grid(int64_t turn_at, int64_t start, int64_t grid) {
+    if (turn_at <= 0 || grid <= 0) return turn_at;
+    const int64_t moved = start + (turn_at - start) / grid * grid;
+    return moved > start ? moved : -1;
+}
+
 /// The checkpoints a batch slot keeps at admission, moved out of `checks`: the conversation's shortest (the system prompt,
 /// which other requests may share) and longest (its next turn).  Includes a checkpoint whose length equals `live.size()`,
 /// which is where `in_slot` admissions leave `live` when the turn checkpoint sits at `n - 1` before any decode step runs.

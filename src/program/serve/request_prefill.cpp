@@ -2,7 +2,23 @@
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
+#include <cstdlib>
+
 namespace basalt::program::serve {
+
+namespace {
+// (Lapilli) BASALT_TURN_GRID, read once: unset, the model's prompt grid (Request::prompt_grid); 0, none (the turn
+// checkpoint on the prompt's last token, as before); N, a grid of N rows (to measure)
+int64_t turn_grid_override() {
+    static const int64_t g = [] {
+        const char* e = std::getenv("BASALT_TURN_GRID");
+        if (e == nullptr || *e == '\0') return (int64_t) -1;
+        const long long v = std::atoll(e);
+        return v > 0 ? (int64_t) v : (int64_t) 0;
+    }();
+    return g;
+}
+}   // namespace
 
 Flow Request::read_prompt() {
     yielded_at = -1;   // BYIELD: the read stopped here and its slot holds it
@@ -80,6 +96,13 @@ Flow Request::read_prompt() {
         // at a picture's edge
         if (end > std::max(resume, root_at) && end < last) media_at = end;
     }
+    // (Lapilli) The turn checkpoint moves back onto the model's prompt grid, counted from its part's start, so the next turn
+    // reads from a point where a read from token 0 also cuts, the same chunks after it: a conversation continued from the
+    // cache gives the bits of the same conversation read from the start (measured: on a V100 a chunk cut elsewhere gives its
+    // rows other bits).  The next turn reads again less than a grid more; with no grid point past the part's start, no turn
+    // checkpoint (the next turn resumes from an earlier one).
+    const int64_t grid = turn_grid_override() >= 0 ? turn_grid_override() : prompt_grid();
+    turn_at = turn_on_grid(turn_at, std::max({read_from, root_at, media_at}), grid);
     limit_parts();
     at = read_from;
     // the last window of the last windowed part carries the last prompt token too: the first generated

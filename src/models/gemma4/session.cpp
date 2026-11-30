@@ -527,6 +527,10 @@ public:
     // ---- conversations: the full layers' cells by position (save_cells / restore_cells), the window rings by checkpoint
     // (running_state). A checkpoint at `pos` holds a ring's cells of the window's positions before `pos`, the only ones a
     // row at `pos` or later reads; the ring holds them while the session has not run more than kChunk rows past `pos`.
+    // (Lapilli) A prompt part is read in chunks of kChunk from its start (prefill_chunk), whatever its length: the server
+    // puts a turn checkpoint on that grid, so the next turn reads the chunks of a read from token 0 (on a V100 its window
+    // attention and its MMQ products give a row other bits in another cut: measured, the next turn went on differently).
+    int64_t prompt_grid() const override { return kChunk; }
     size_t ring_bytes(int l) const { return (size_t) caches_[(size_t) l].cap * cell_bytes(l); }
     size_t running_bytes() const override {
         size_t n = 0;

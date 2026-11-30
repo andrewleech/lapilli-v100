@@ -521,6 +521,9 @@ protected:
 
 public:
     int prefill_window_rows() const override { return m_.split || m_.prompt_split ? 0 : kChunk; }
+    // (Lapilli) on one card a prompt part is read in chunks of kChunk from its start (prefill_chunk below), whatever its
+    // length; across the cards a long prompt takes another cut (split_read, prompt_split_read): no grid there
+    int64_t prompt_grid() const override { return m_.split || m_.prompt_split ? 0 : kChunk; }
 
     Result prefill_chunk(const model::PrefillRequest& r) override {
         if (r.n_tokens == 0) return {};

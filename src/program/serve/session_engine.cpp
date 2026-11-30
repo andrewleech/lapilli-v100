@@ -953,6 +953,7 @@ private:
         return Flow::proceed;
     }
     bool turn_checkpoint_at_last_token() const override { return true; }
+    int64_t prompt_grid() const override { return rt_.session().prompt_grid(); }
     DoneCounts done_counts() override {
         const basalt::model::ModelSession::ExpertCounts c = rt_.session().expert_counts();
         DoneCounts dc;

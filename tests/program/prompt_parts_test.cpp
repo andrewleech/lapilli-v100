@@ -90,6 +90,18 @@ int main() {
         check(src.empty() && dst.size() == 4 && dst[2].imgs == std::vector<int32_t>{7} && dst[3].ids.size() == 5,
               "merging idle slot 0 checkpoints back skips exact duplicates and preserves distinct checkpoints");
     }
+    {   // (Lapilli) the turn checkpoint on the model's prompt grid, counted from its part's start
+        using basalt::program::serve::turn_on_grid;
+        check(turn_on_grid(9289, 0, 0) == 9289, "no grid: the turn checkpoint stays on the prompt's last token");
+        check(turn_on_grid(-1, 0, 2048) == -1, "no turn checkpoint: still none");
+        check(turn_on_grid(9289, 0, 2048) == 8192, "a read from token 0: the last point of the 2048 grid before the turn");
+        check(turn_on_grid(9289, 0, 16) == 9280, "a grid of 16 rows");
+        check(turn_on_grid(9333, 8192, 2048) == -1, "a resumed read shorter than a grid: no turn checkpoint");
+        check(turn_on_grid(11000, 8192, 2048) == 10240, "a resumed read longer than a grid: the grid of its own part");
+        check(turn_on_grid(9289, 3002, 4096) == 7098, "the grid counts from the part's start (the system prompt's root)");
+        check(turn_on_grid(4096, 0, 4096) == 4096, "a turn exactly on the grid stays there");
+        check(turn_on_grid(4095, 0, 4096) == -1, "a turn before the first grid point past the start: none");
+    }
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }
