@@ -653,6 +653,17 @@ static bool check_attention_mma(bool reduced) {
     return ok && schedules_ok;
 }
 
+// (Lapilli) whether launch_pdl makes programmatic dependent launches here: pdl.hpp's own test (pdl_kernel_ok: compute
+// capability 9.0 and a kernel built for it), asked of this file's kernel. Without them (a V100) every launch_pdl is a plain
+// launch and pdl_count() stays 0, so the graph's PDL count is checked only where they exist.
+static bool pdl_card() {
+#if defined(PDL_LAUNCH)
+    return basalt::kernels::pdl_kernel_ok((const void*) encode_rows);
+#else
+    return false;
+#endif
+}
+
 // The serving decode chain of a narrow window: the preparation writes the window's rows into the cache, the MMA reader
 // (with programmatic dependent launch it copies its first tile of the proven prefix before it waits) and the merge,
 // captured in a graph and replayed with fresh inputs and the window's cells poisoned (NaN scales) before each replay.
@@ -714,6 +725,15 @@ static bool check_decode_graph(bool reduced) {
               upload_cache(&dv, vp) &&
               alloc(&scratch, ink::attention_decode_scratch(rows, cap)) &&
               check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "graph stream");
+    const bool pdl_on = pdl_card();
+    if (!pdl_on) {
+        int dev = 0, major = 0, minor = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess)
+            (void) cudaGetLastError();
+        std::printf("kv MMA graph: pdl_launches > 0 not checked: no programmatic dependent launch on this card (pdl_kernel_ok; "
+                    "compute capability %d.%d here)\n", major, minor);
+    }
     bool pass = true;
     for (const Shape& shape : shapes) {
         if (!ok) break;
@@ -786,7 +806,7 @@ static bool check_decode_graph(bool reduced) {
         std::printf("kv MMA graph: depth=%d T=%d replays=%d prime_span=%d identical=%d bound=%lld fewest=%lld finite=%d "
                     "pdl_launches=%ld\n", shape.depth, rows, replays, prime_span, identical, (long long) bucket,
                     (long long) fewest, finite, pdl_launches);
-        pass &= identical && finite && pdl_launches > 0;
+        pass &= identical && finite && (pdl_launches > 0 || !pdl_on);   // (Lapilli) no PDL to count without it (pdl_card)
     }
     if (stream) cudaStreamDestroy(stream);
     for (void* p : {(void*) dy, (void*) dtaps, (void*) dqs, (void*) drs, (void*) dkr, (void*) dvr, (void*) dtable, (void*) dq,
