@@ -128,6 +128,9 @@ public:
     /// Waits for the checkpoint save still on its way to the host, if any; a save that failed drops its checkpoint.  Every
     /// reader of a checkpoint's bytes (a restore, a copy, a park) calls it first.
     void ckd_finish();
+    /// (Lapilli) A request's end: a turn checkpoint held through the writing (capture_check's `hold`) starts for the host and
+    /// is not waited for (its next reader waits, ckd_finish); any other save still on its way is waited for, as ckd_finish.
+    void ckd_settle();
     /// Writes the `CONV` line with the RAM tier's figures (a restore adds the tokens it returned and its ms), for
     /// every model after it parks or restores a conversation.
     void report_conversations(long long restored = -1, double restored_ms = 0);
@@ -210,9 +213,10 @@ public:
     /// (check_pool) the least recently used one of every chain.
     void keep_check(ConvCheckpoint&& c);
     /// Session `s`'s running state at `to` (the conversation `ids[0..to)`, its pictures `imgs`) into `c`: snapshotted on
-    /// the device now, it moves to the host while the work goes on (ckd).
+    /// the device now, it moves to the host while the work goes on (ckd). (Lapilli) With `hold`, it moves only from the
+    /// request's end (ckd_settle) or its first reader on: a turn checkpoint taken where the writing begins.
     bool capture_check(basalt::model::ModelSession& s, int64_t to, ConvCheckpoint::Source source, const int32_t* ids,
-                       std::vector<ImgKey> imgs, ConvCheckpoint& c);
+                       std::vector<ImgKey> imgs, ConvCheckpoint& c, bool hold = false);
     /// Past the pool (check_pool x check_bytes, or more checkpoints than the chains hold), the least recently used
     /// checkpoint of every chain goes.
     void trim_check_pool();

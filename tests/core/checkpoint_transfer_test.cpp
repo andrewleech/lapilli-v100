@@ -120,6 +120,40 @@ int main() {
         check(std::equal(b.begin(), b.end(), original.begin()) && std::equal(c.begin(), c.end(), second.begin()),
               "each save holds the state of its own call");
     }
+    {   // (Lapilli) a held save: the snapshot is the state at the call, nothing reaches the host before launch(), and finish()
+        // launches a save still held; a save after a held one lands it first
+        d.fill(1);
+        std::fill(b.begin(), b.end(), 0);
+        check(deferral.save({{b.data(), d.regions()}}, work, b.data(), err, true), "held save");
+        check(deferral.pending() == b.data() && deferral.held(), "the save is held");
+        for (void* p : d.bufs) cuda_check(cudaMemsetAsync(p, 0x5a, 1, work));   // the writing changes the live state
+        cuda_check(cudaStreamSynchronize(work));
+        cuda_check(cudaDeviceSynchronize());
+        check(std::all_of(b.begin(), b.end(), [](uint8_t x) { return x == 0; }), "nothing reaches the host while it is held");
+        check(deferral.launch(err) && !deferral.held() && deferral.pending() == b.data(), "launch starts the copy, not waited for");
+        check(deferral.finish(err) && deferral.pending() == nullptr, "finish the launched save");
+        check(std::equal(b.begin(), b.end(), original.begin()), "the held bytes are the state at the call");
+        check(deferral.launch(err), "launch with nothing held is a no-op");
+        d.fill(1);
+        std::fill(c.begin(), c.end(), 0);
+        check(deferral.save({{c.data(), d.regions()}}, work, c.data(), err, true) && deferral.held(), "held again");
+        for (void* p : d.bufs) cuda_check(cudaMemsetAsync(p, 0x33, 1, work));
+        check(deferral.finish(err) && !deferral.held() && std::equal(c.begin(), c.end(), original.begin()),
+              "finish launches a held save, then waits for it");
+        d.fill(1);
+        check(deferral.save({{b.data(), d.regions()}}, work, b.data(), err, true), "a held save");
+        d.fill(2);
+        const std::vector<uint8_t> second = d.read();
+        check(deferral.save({{c.data(), d.regions()}}, work, c.data(), err), "a save after a held one");
+        check(deferral.finish(err) && std::equal(b.begin(), b.end(), original.begin()) && std::equal(c.begin(), c.end(), second.begin()),
+              "each holds the state of its own call");
+        d.fill(1);
+        check(deferral.save({{b.data(), d.regions()}}, work, b.data(), err, true), "a held save before a restore");
+        d.fill(3);
+        check(deferral.restore({{b.data(), d.regions()}}, work, err), "a restore lands a held save first");
+        cuda_check(cudaDeviceSynchronize());
+        check(d.read() == original && deferral.pending() == nullptr, "the restore wrote back the held state");
+    }
     {   // several segments, one of them ordinary host memory small enough for the bounce buffer
         d.fill(1);
         const std::vector<DeviceRegion> r = d.regions();

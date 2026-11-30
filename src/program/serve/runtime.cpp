@@ -58,6 +58,20 @@ void Runtime::ckd_finish() {
                                 [&](const ConvCheckpoint& k) { return k.state_a.data() == dst; }), checks.end());
 }
 
+void Runtime::ckd_settle() {
+    if (!ckd.held() && !ckd_peer.held()) {
+        ckd_finish();
+        return;
+    }
+    std::string ce;
+    bool ok = ckd.launch(ce);
+    if (ckd_peer.held()) {
+        const basalt::core::OnDevice on(ckd_peer_dev);
+        ok = ckd_peer.launch(ce) && ok;
+    }
+    if (!ok) ckd_finish();   // a copy that cannot start: reported, its checkpoint dropped
+}
+
 bool Runtime::touch_check(int64_t to, ConvCheckpoint::Source source) {
     for (ConvCheckpoint& c : checks)
         if ((int64_t) c.ids.size() == to) {   // a turn end or the root outranks a stride that landed on it
@@ -86,7 +100,7 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
 }
 
 bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvCheckpoint::Source source, const int32_t* ids,
-                            std::vector<ImgKey> imgs, ConvCheckpoint& c) {
+                            std::vector<ImgKey> imgs, ConvCheckpoint& c, bool hold) {
     c.source = source;
     c.ids.assign(ids, ids + to);
     c.imgs = std::move(imgs);
@@ -99,12 +113,12 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
     std::memcpy(c.state_a.data(), rs.head.data(), rs.head.size());
     // each card's part on its own device
     const std::vector<basalt::core::SaveSegment> seg{{c.state_a.data() + rs.head.size(), rs.regions}};
-    if (!ckd.save(seg, (cudaStream_t) rs.stream, c.state_a.data(), err)) return false;
+    if (!ckd.save(seg, (cudaStream_t) rs.stream, c.state_a.data(), err, hold)) return false;
     if (!rs.peer_regions.empty()) {
         const basalt::core::OnDevice on(rs.peer_device);
         ckd_peer_dev = rs.peer_device;
         const std::vector<basalt::core::SaveSegment> ps{{c.state_a.data() + rs.head.size() + rs.regions_bytes(), rs.peer_regions}};
-        if (!ckd_peer.save(ps, (cudaStream_t) rs.peer_stream, c.state_a.data(), err)) return false;
+        if (!ckd_peer.save(ps, (cudaStream_t) rs.peer_stream, c.state_a.data(), err, hold)) return false;
     }
     return true;
 }

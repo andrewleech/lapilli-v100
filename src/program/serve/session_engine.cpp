@@ -473,13 +473,13 @@ public:
     bool slot0_solo() const override { return o.batch > 0; }
 
     /// The running state at `to`, kept in the chain; the oldest goes first past --prompt-cache.
-    bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt) {
+    bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt, bool hold = false) {
         if (o.prompt_cache <= 0 || to < 1) return true;
         ckd_finish();   // the save before this one lands first; one that failed has left the chain
         if (touch_check(to, source)) return true;
         const std::vector<int32_t> ids(prompt.begin(), prompt.begin() + to);
         ConvCheckpoint c;
-        if (!capture_check(session(), to, source, ids.data(), imgs_below(req_imgs, to), c)) return false;
+        if (!capture_check(session(), to, source, ids.data(), imgs_below(req_imgs, to), c, hold)) return false;
         keep_check(std::move(c));
         return true;
     }
@@ -1189,8 +1189,13 @@ Flow SessionRequest::read_to(int64_t to) {
         runtime_.pp_reached = std::max(runtime_.pp_reached, at);
         progress_line("PP", at);
     }
+    // (Lapilli) the turn checkpoint where the writing begins (at most the prompt's last token read after it: the checkpoint on
+    // the prompt's last token, the default) holds its copy to the host until the request ends (ckd_settle): run during the
+    // writing, it slowed a turn's first answer by about 2 % (measured, BASALT_CKD_SYNC); one on the prompt grid
+    // (--exact-resume) goes on as before, during the rest of the read
+    const bool hold = to != root_at && to >= n - 2;
     if (part_checkpoint(to) &&
-        !rt_.checkpoint_at(to, to == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, ids)) {
+        !rt_.checkpoint_at(to, to == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, ids, hold)) {
         std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }

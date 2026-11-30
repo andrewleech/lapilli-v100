@@ -54,7 +54,7 @@ Flow Request::complete() {
         runtime_.live_imgs = runtime_.imgs_below(runtime_.req_imgs, (int64_t) runtime_.live.size());
         runtime_.live_ok = runtime_.o.prompt_cache > 0;
     }
-    runtime_.ckd_finish();
+    runtime_.ckd_settle();   // (Lapilli) a turn checkpoint held through the writing leaves for the host now; its next reader waits
     const DoneCounts dc = done_counts();
     // the prompt tokens this request read - all the fresh ones, or as far as the prompt pass got when a cancel
     // stopped it part-way

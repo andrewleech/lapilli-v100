@@ -105,6 +105,9 @@ void CheckpointDeferral::release() {
     cap_ = 0;
     dst_ = nullptr;
     tail_.clear();
+    plan_.clear();
+    held_ = false;
+    launch_failed_ = cudaSuccess;
 }
 
 bool CheckpointDeferral::reserve(size_t bytes, std::string& error) {
@@ -156,12 +159,11 @@ bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStre
         if (const cudaError_t e = regions_gather(s.regions, spare_ + at, stream); e != cudaSuccess) return fail(error, "snapshot", e);
         at += s.bytes();
     }
-    cudaError_t e = cudaEventRecord(snapshot_, stream);
-    if (e == cudaSuccess) e = cudaStreamWaitEvent(stream_, snapshot_, 0);
-    if (e != cudaSuccess) return fail(error, "snapshot order", e);
+    if (const cudaError_t e = cudaEventRecord(snapshot_, stream); e != cudaSuccess) return fail(error, "snapshot order", e);
     // one host copy per segment; a segment on ordinary memory goes through the bounce buffer and is copied on at finish()
     size_t from = 0, bounced = 0;
     tail_.clear();
+    plan_.clear();
     for (const SaveSegment& s : segments) {
         const size_t n = s.bytes();
         if (n == 0) continue;
@@ -171,18 +173,31 @@ bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStre
             tail_.push_back({s.host, bounce_ + bounced, n});
             bounced += n;
         }
-        if (e = cudaMemcpyAsync(to, spare_ + from, n, cudaMemcpyDeviceToHost, stream_); e != cudaSuccess) {
-            tail_.clear();
-            return fail(error, "copy out", e);
-        }
+        plan_.push_back({to, from, n});
         from += n;
     }
-    if (e = cudaEventRecord(landed_, stream_); e != cudaSuccess) {
-        tail_.clear();
-        return fail(error, "copy out", e);
-    }
     dst_ = key;
-    return true;
+    held_ = true;
+    if (hold || launch(error)) return true;
+    launch_failed_ = cudaSuccess;   // a save that cannot start is no save in flight
+    dst_ = nullptr;
+    return false;
+}
+
+bool CheckpointDeferral::launch(std::string& error) {
+    if (!held_) return true;
+    held_ = false;
+    // after the snapshot on the caller's stream, whenever that was: the spare holds it until this copy has read it
+    cudaError_t e = cudaStreamWaitEvent(stream_, snapshot_, 0);
+    for (size_t i = 0; e == cudaSuccess && i < plan_.size(); ++i)
+        e = cudaMemcpyAsync(plan_[i].to, spare_ + plan_[i].from, plan_[i].bytes, cudaMemcpyDeviceToHost, stream_);
+    if (e == cudaSuccess) e = cudaEventRecord(landed_, stream_);
+    plan_.clear();
+    if (e == cudaSuccess) return true;
+    cudaGetLastError();
+    tail_.clear();
+    launch_failed_ = e;
+    return fail(error, "copy out", e);
 }
 
 bool CheckpointDeferral::restore(const std::vector<RestoreSegment>& segments, cudaStream_t stream, std::string& error) {
@@ -211,6 +226,13 @@ bool CheckpointDeferral::restore(const std::vector<RestoreSegment>& segments, cu
 
 bool CheckpointDeferral::finish(std::string& error) {
     if (!dst_) return true;
+    if (held_) launch(error);   // a held save starts now; one that cannot start is reported just below
+    if (launch_failed_ != cudaSuccess) {
+        const cudaError_t f = launch_failed_;
+        launch_failed_ = cudaSuccess;
+        dst_ = nullptr;
+        return fail(error, "copy out", f);
+    }
     const cudaError_t c = cudaEventSynchronize(landed_);
     if (c == cudaSuccess)
         for (const Bounced& b : tail_) std::memcpy(b.host, b.bounce, b.bytes);

@@ -57,8 +57,17 @@ public:
     /// once.  Regions saved afterwards must lie on this device.
     bool reserve(size_t bytes, std::string& error);
     size_t capacity() const { return cap_; }
-    /// `key` names the save in flight (pending()): the address of the checkpoint's bytes.
-    bool save(const std::vector<SaveSegment>& segments, cudaStream_t stream, const void* key, std::string& error);
+    /// `key` names the save in flight (pending()): the address of the checkpoint's bytes. (Lapilli) With `hold`, the
+    /// snapshot is taken the same way but its copy to the host waits for launch() (finish() launches it first): a checkpoint
+    /// the caller goes on writing right after, whose copy would otherwise run during the writing and slow it (a turn's first
+    /// answer wrote about 2 % slower, measured).
+    bool save(const std::vector<SaveSegment>& segments, cudaStream_t stream, const void* key, std::string& error,
+              bool hold = false);
+    /// (Lapilli) Starts the host copy of a held save and returns without waiting for it; true with nothing held. A copy
+    /// that cannot start is reported by finish().
+    bool launch(std::string& error);
+    /// (Lapilli) Whether a save is snapshotted and its host copy not started yet.
+    bool held() const { return held_; }
     /// The running state's bytes back into its regions through the spare (the save in flight lands first); without a
     /// spare that holds them, a copy per region. Returns once the host bytes are free.
     bool restore(const std::vector<RestoreSegment>& segments, cudaStream_t stream, std::string& error);
@@ -73,7 +82,15 @@ private:
         const uint8_t* bounce;
         size_t bytes;
     };
+    struct Copy {   // one host copy of a save: its bytes at `from` in the spare
+        uint8_t* to;
+        size_t from;
+        size_t bytes;
+    };
     void release();
+    std::vector<Copy> plan_;       // a held save's copies, for launch()
+    bool held_ = false;
+    cudaError_t launch_failed_ = cudaSuccess;
     uint8_t* spare_ = nullptr;
     uint8_t* bounce_ = nullptr;
     size_t cap_ = 0;
