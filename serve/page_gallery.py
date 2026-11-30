@@ -59,7 +59,7 @@ def thumbnail(data: bytes) -> bytes | None:
         from PIL import Image
         with Image.open(io.BytesIO(data)) as im:
             im = im.convert("RGB")
-            im.thumbnail((THUMB, THUMB), Image.LANCZOS)
+            im.thumbnail((THUMB, THUMB), getattr(Image, "Resampling", Image).LANCZOS)   # Pillow 9.1+ and older ones
             out = io.BytesIO()
             im.save(out, "WEBP", quality=86)
             return out.getvalue()
