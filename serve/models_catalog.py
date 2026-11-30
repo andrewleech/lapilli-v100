@@ -611,5 +611,5 @@ LICENSES = {
 CONVERTER = {
     "sha256": "54c29231dbfde6830dfadb5234571ba0458d7b0df231fe6084ed0222ff7b937c",
     "files": 29,
-    "proven": "29/11/2026: DaisyRose, Tinfield and the DeepSeek Coder built by About > Models, byte for byte"
+    "proven": "DaisyRose, Tinfield and the DeepSeek Coder built by About > Models, byte for byte"
 }
