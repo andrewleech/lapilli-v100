@@ -19,8 +19,11 @@ const memoire = {
   lire(k, d) { try { const v = localStorage.getItem("lapilli." + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
   ecrire(k, v) { try { localStorage.setItem("lapilli." + k, JSON.stringify(v)); return true; } catch (e) { return false; } },
 };
-// (v0.9) a size of what the server keeps: MB under a gigabyte, GB beyond (binary units, as Windows shows them)
-const taillePlace = (o, fr = false) => o >= 1073741824 ? `${go(o)}\u00a0${fr ? "Go" : "GB"}` : `${nf(Math.max(o, 0) / 1048576, o < 10485760 ? 1 : 0)}\u00a0${fr ? "Mo" : "MB"}`;
+// (v0.9) a size of what the server keeps, as Windows shows them (binary units): KB under a megabyte (never "0.0 MB" for a few
+// conversations; 1 KB for anything smaller), MB under a gigabyte, GB beyond
+const taillePlace = (o, fr = false) => o >= 1073741824 ? `${go(o)}\u00a0${fr ? "Go" : "GB"}`
+  : o >= 1048576 ? `${nf(o / 1048576, o < 10485760 ? 1 : 0)}\u00a0${fr ? "Mo" : "MB"}`
+  : `${nf(o > 0 ? Math.max(1, Math.round(o / 1024)) : 0)}\u00a0${fr ? "Ko" : "KB"}`;
 const nouvelId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 
 // ------------------------------------------------------------------ toasts (closable, replaced when the state changes)
