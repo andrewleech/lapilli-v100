@@ -585,6 +585,16 @@ void bench_call(const char* name, wg::Format fmt, int64_t rows, int64_t K, bool 
 int main(int argc, char** argv) {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
+    {   // (Lapilli) the window products' F8, NVFP4 and Q8-plane formats are upstream's Blackwell products (FP8 / FP4 and
+        // bf16 multiplies; their first launch fails on a V100); a V100 runs Gemma 4's windows as Q8Blocks, checked by
+        // q8_blocks_window_test
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess) (void) cudaGetLastError();
+        if (major < 10) {
+            std::printf("window_gemm_parity: skipped below compute capability 10.0 (%d.x here): the F8, NVFP4 and Q8-plane window products\n", major);
+            return 77;
+        }
+    }
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
         for (const Shape& sh : kShapes) bench_call(sh.name, sh.fmt, sh.rows, sh.K, false);
         bench_call("FP4 gate+up SwiGLU", wg::Format::Nvfp4, 17408, 5120, true);

@@ -132,6 +132,20 @@ void run(const char* name, std::vector<int64_t> rows, int64_t K, bool add_bf16, 
 }  // namespace
 
 int main() {
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
+        std::printf("no CUDA device: skipped\n");
+        return 77;
+    }
+    {   // (Lapilli) the window gemm on Q8 planes is upstream's Blackwell product (bf16 multiplies; its first launch fails on
+        // a V100); a V100 runs Gemma 4's windows as Q8Blocks, checked by q8_blocks_window_test
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess) (void) cudaGetLastError();
+        if (major < 10) {
+            std::printf("q8_wide_window_test: skipped below compute capability 10.0 (%d.x here): the Q8-plane window product\n", major);
+            return 77;
+        }
+    }
     for (int T : {20, 24, 32}) {
         run("gate_shexp 512 x2048", {512}, 2048, false, T);
         run("down_shexp 2048 x512", {2048}, 512, false, T);

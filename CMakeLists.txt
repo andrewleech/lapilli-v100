@@ -1134,6 +1134,7 @@ set_tests_properties(gdn_seg_split_parity PROPERTIES SKIP_RETURN_CODE 77)
 add_executable(q8_wide_window_test tests/kernels/q8_wide_window_test.cpp)
 target_link_libraries(q8_wide_window_test PRIVATE window_gemm kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME q8_wide_window_test COMMAND q8_wide_window_test)
+set_tests_properties(q8_wide_window_test PROPERTIES SKIP_RETURN_CODE 77)   # (Lapilli) skipped below cc 10.0
 add_executable(window_gemm_parity tests/kernels/window_gemm_parity.cpp)
 target_link_libraries(window_gemm_parity PRIVATE window_gemm kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME window_gemm_parity COMMAND window_gemm_parity)

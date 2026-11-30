@@ -55,6 +55,15 @@ void fill_x(float* d, size_t n, uint64_t seed) {
 int main(int argc, char** argv) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
+    {   // (Lapilli) upstream's FP8 prompt product (prefill::fp8) is a Blackwell kernel: FP8 tensor cores, TMA and more shared
+        // memory than a V100 has (its opt-in fails there); a V100 reads Gemma 4's FP8 matrices as Q8_0 blocks (gemma4 fp8_cores())
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess) (void) cudaGetLastError();
+        if (major < 10) {
+            std::printf("fp8_gemm_test: skipped below compute capability 10.0 (%d.x here): upstream's FP8 prompt product\n", major);
+            return 77;
+        }
+    }
     std::mt19937 rng(3);
     std::normal_distribution<float> nd;
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {

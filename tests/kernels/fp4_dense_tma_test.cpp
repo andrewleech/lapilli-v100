@@ -126,6 +126,15 @@ int bench();
 int main(int argc, char** argv) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
+    {   // (Lapilli) the dense W4A4 product (prefill::fp4_dense) runs on FP4 tensor cores through TMA, which a V100 has not
+        // (its tensor map fails there); a V100 reads NVFP4 planes as ggml's NVFP4 blocks on its dp4a path
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess) (void) cudaGetLastError();
+        if (major < 10) {
+            std::printf("fp4_dense_tma_test: skipped below compute capability 10.0 (%d.x here): the TMA W4A4 product\n", major);
+            return 77;
+        }
+    }
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) return bench();
 
     const int64_t R = 512, K = 1280, T = 1100, T2 = 1000;   // R a multiple of 256: the SwiGLU output is quantized again

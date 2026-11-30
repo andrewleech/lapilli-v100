@@ -62,6 +62,15 @@ void fill_blocks(std::vector<uint8_t>& buf, uint64_t seed) {
 int main(int argc, char** argv) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
+    {   // (Lapilli) the MXFP8 experts' prompt product (prefill::mxfp8) runs on block-scaled tensor cores, which a V100 has
+        // not (its launch fails there); a V100 runs those experts as Q8_0 on its dp4a path
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess) (void) cudaGetLastError();
+        if (major < 10) {
+            std::printf("moe_mxfp8_test: skipped below compute capability 10.0 (%d.x here): MXFP8 tensor cores\n", major);
+            return 77;
+        }
+    }
 
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
         const int E = 2304, F = 1152, n = 128, rows = 4096, k_used = 8, pairs = rows * k_used;
