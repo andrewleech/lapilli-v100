@@ -534,11 +534,17 @@
         </div>
         <div class="bascule-ligne"><span data-fr="Thème sombre">Dark theme</span>
           <button class="bascule" id="bascule-sombre" type="button" role="switch" aria-checked="false" aria-label="Dark theme" data-fr-aria-label="Thème sombre"></button></div>
+        <div class="bascule-ligne" id="ligne-partage" hidden><span data-fr-texte="Garder les conversations sur le serveur">Keep conversations on the server<br><span class="doux petit" data-fr="Tous les appareils qui ouvrent cette page voient alors les mêmes conversations&#8239;; éteint, chaque navigateur garde les siennes.">Every
+          device that opens this page then sees the same conversations; off, each browser keeps its own.</span></span>
+          <button class="bascule" id="bascule-partage" type="button" role="switch" aria-checked="false" aria-label="Keep conversations on the server" data-fr-aria-label="Garder les conversations sur le serveur"></button></div>
+        <div class="offre__confirmer partage__confirmer" id="partage-confirmer" hidden><span data-fr="Éteindre&#8239;? Chaque navigateur retrouve ses propres conversations&#8239;; celles que garde le serveur y restent, et reviennent si tu le rallumes.">Turn
+          it off? Each browser goes back to its own conversations; those the server keeps stay there, and come back if you turn it on again.</span>
+          <div class="offre__actions"><button type="button" class="btn btn--doux btn--petit" id="partage-garder" data-fr-texte="Annuler">Cancel</button><button type="button" class="btn btn--accent btn--petit" id="partage-eteindre" data-fr-texte="Éteindre">Turn off</button></div></div>
         <div class="champ" id="champ-cle" hidden>
           <label class="champ__libelle" for="cle-api" data-fr-texte="Clé d&#x27;API">API key <output data-fr="si le serveur en demande une">the server requires one</output></label>
           <input class="entree" id="cle-api" type="password" autocomplete="off" placeholder="Paste the key here" data-fr-placeholder="Colle la clé ici">
         </div>
-        <p class="doux petit" data-fr="Les conversations, les réglages et la clé restent dans ce navigateur.">Conversations, settings and the key stay in this browser.</p>
+        <p class="doux petit" id="phrase-stockage" data-fr="Les conversations, les réglages et la clé restent dans ce navigateur.">Conversations, settings and the key stay in this browser.</p>
       </div>
       <div class="carte">
         <div class="carte__tete carte__tete--icone"><span class="carte__icone" aria-hidden="true"><svg class="ic"><use href="web/lapilli-icons.svg#i-info"/></svg></span><span class="carte__titre" data-fr="Crédits">Credits</span></div>

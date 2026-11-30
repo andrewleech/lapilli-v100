@@ -637,6 +637,29 @@ def make_handler(target: Service | Router):
                         result = "loaded"
                     self._json(200, {"status": result, **target.v1_status()})
                     return
+                if path.startswith("/api/conversations/"):
+                    # (Lapilli) About > Page settings, "Keep conversations on the server": the page's conversations, kept by
+                    # the server for every device that opens the page (serve/page_conversations.py); from this server's page only
+                    if not self._own_page("conversations can be read or changed"):
+                        return
+                    pc = getattr(router, "page_conversations", None)
+                    if pc is None:
+                        self._json(404, {"error": {"message": "this server does not keep conversations"}})
+                        return
+                    from serve.page_conversations import ConversationError
+                    calls = {"/api/conversations/share": lambda: pc.share(req.get("on")),
+                             "/api/conversations/list": pc.list,
+                             "/api/conversations/get": lambda: pc.get(req.get("ids")),
+                             "/api/conversations/put": lambda: pc.put(req.get("conversation"), req.get("merge", False)),
+                             "/api/conversations/delete": lambda: pc.delete(req.get("id"))}
+                    if path not in calls:
+                        self._json(404, {"error": {"message": "not found"}})
+                        return
+                    try:
+                        self._json(200, calls[path]())
+                    except ConversationError as e:
+                        self._json(e.status, {"error": {"message": str(e)}})
+                    return
                 if path in ("/api/models/install", "/api/models/install/cancel", "/api/models/install/clear", "/api/models/remove"):
                     # (Lapilli) About > Models' "Download": a model of the catalog (serve/models_catalog.py), never an
                     # address; the licenses accepted in the request; from this server's page only. "Remove": a catalog

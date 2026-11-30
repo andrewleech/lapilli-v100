@@ -118,6 +118,16 @@ const SERVEUR_FR = [
   [/^(.+) is the server's only model\.$/, (n) => `${n} est le seul modèle du serveur.`],
   [/^This server cannot take a model out of its list\.$/, () => "Ce serveur ne sait pas retirer un modèle de sa liste."],
   [/^Its file could not be deleted: (.*)\.$/, (e) => `Son fichier n'a pas pu être effacé\u00a0: ${e}.`],
+  // (v0.9) the conversations kept by the server (serve/page_conversations.py)
+  [/^this server does not keep the conversations: each browser keeps its own \(About > Page settings\)$/,
+   () => "ce serveur ne garde pas les conversations\u00a0: chaque navigateur garde les siennes (À propos › Réglages de la page)"],
+  [/^this server does not keep conversations$/, () => "ce serveur ne garde pas de conversations"],
+  [/^the server keeps at most (\d+) conversations: delete some first$/, (n) => `le serveur garde au plus ${n} conversations\u00a0: supprimes-en d'abord`],
+  [/^a conversation holds at most (\d+) MB on the server, its images included$/,
+   (n) => `une conversation tient au plus ${n}\u00a0Mo sur le serveur, ses images comprises`],
+  [/^the conversation could not be written: (.*)$/, (e) => `la conversation n'a pas pu être écrite\u00a0: ${e}`],
+  [/^the conversation could not be deleted: (.*)$/, (e) => `la conversation n'a pas pu être supprimée\u00a0: ${e}`],
+  [/^the server's conversation state could not be written: (.*)$/, (e) => `l'état des conversations du serveur n'a pas pu être écrit\u00a0: ${e}`],
 ];
 function trServeur(t) {
   if (LANGUE !== "fr" || !t) return t;

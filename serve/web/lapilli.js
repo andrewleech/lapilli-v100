@@ -898,6 +898,8 @@ document.addEventListener("click", (e) => {
 
 function dessinerMesures(m) {
   dessinerPastille(m);
+  Partage.mesures(m.conversations);                 // (Lapilli) the conversations kept by the server, or not
+  Partage.dessiner();
   // the Experts tab: only for a model whose server says where its experts are (a mixture of experts)
   const experts = Moniteur.aDesExperts(m);
   $("onglet-experts").hidden = !experts;
@@ -974,10 +976,266 @@ const MAX_CONVS = 60;
 let convs = memoire.lire("conversations", []);
 if (!Array.isArray(convs)) convs = [];
 // a compaction interrupted by a closed page left an empty node: it carries no summary, it goes
-for (const c of convs) if (c && Array.isArray(c.messages)) c.messages = c.messages.filter((m) => !(m.role === "compaction" && m.genre !== "reflexion" && !String(m.texte || "").trim()));
+const nettoyerConv = (c) => {
+  if (c && Array.isArray(c.messages)) c.messages = c.messages.filter((m) => !(m.role === "compaction" && m.genre !== "reflexion" && !String(m.texte || "").trim()));
+  return c;
+};
+for (const c of convs) nettoyerConv(c);
 let courante = memoire.lire("courante", null);
-if (!convs.some((c) => c.id === courante)) courante = null;
+// (Lapilli) the server kept the conversations at this browser's last visit: its list comes with the first reading (Partage,
+// below), and until then this browser's own list is not drawn as if it were the one
+const partageAttendu = memoire.lire("partage-actif", false) === true;
+if (partageAttendu) convs = [];
+else if (!convs.some((c) => c.id === courante)) courante = null;
 const convCourante = () => convs.find((c) => c.id === courante) || null;
+
+// ------------------------------------------------------------------ conversations kept by the server (About > Page settings)
+// (Lapilli) Off by default: each browser keeps its own (localStorage, as above). On, for every page of the server (POST
+// api/conversations/share, serve/page_conversations.py): the server keeps them. The list comes from it, read again as soon as
+// its revision moves (/metrics conversations.rev, every second); only the conversations whose content changed (their
+// `empreinte`) are read again, and a conversation's messages are read when it opens; each change goes to the server.
+// Each browser's own conversations join the server's list once per period (the switch turned on); its own list is left as
+// it was, and comes back when the switch goes off. While a response or a summary is written the page keeps its mode: it
+// follows once that has ended.
+const Partage = (() => {
+  let etat = null;               // /metrics conversations: {shared, period, rev}; null on a server without them
+  let actif = false, attente = partageAttendu, periode = null, rev = null, occupe = false, enVol = false, echec = false;
+  let supprimes = [];            // the ids deleted on the server (its last list): gone from this browser's own list too
+  const tenus = new Map();       // id -> {modifie, empreinte}: the copy the server holds, as this page last sent or read it
+  const envois = new Map();      // id -> {encore}: a send in flight; a change made meanwhile goes after it
+  const derniers = new Map();    // id -> when its last send ended (performance.now()): a list asked before does not undo it
+  const phrase = (t) => { const x = String(t || "").trim(); return x ? x[0].toUpperCase() + x.slice(1) + (/[.!?…]$/.test(x) ? "" : ".") : ""; };
+  const detail = (e) => phrase(trServeur(e.detail || e.message));
+  const ecrite = () => (enCours && enCours.c) || (compactage && compactage.c) || null;   // the one a response or a summary writes
+  const trier = () => convs.sort((a, b) => b.modifie - a.modifie);
+  async function api(chemin, corps = {}) {
+    const r = await fetch(`api/conversations/${chemin}`, {method: "POST", headers: entetes(true), body: JSON.stringify(corps)});
+    if (!r.ok) throw await refus(r);
+    return r.json();
+  }
+  // this browser's own conversations: the ones in memory while it keeps them, else the ones it kept (and one begun while the
+  // server's list had not come yet)
+  function propres() {
+    if (!actif && !attente) return convs.slice();
+    const l = memoire.lire("conversations", []);
+    return (Array.isArray(l) ? l.map(nettoyerConv) : []).concat(attente ? convs.filter((c) => !c.partielle) : []);
+  }
+  // the server's list into `convs`: a conversation whose content changed there (or new) becomes its title and its time
+  // ("partielle") until it opens; the open one is read again at once; one changed here and not sent yet stays, and goes
+  function fusionner(liste, t0) {
+    const ici = new Map(convs.map((c) => [c.id, c]));
+    const ecr = ecrite();
+    const serveur = new Set(liste.conversations.map((r) => r.id));
+    const neuve = [], aLire = [];
+    for (const r of liste.conversations) {
+      const c = ici.get(r.id), t = tenus.get(r.id);
+      const changee = !t || t.empreinte !== r.empreinte;
+      const aEnvoyer = c && !c.partielle && (!t || c.modifie !== t.modifie);
+      if (c && (c === ecr || envois.has(c.id) || aEnvoyer || !changee)) { neuve.push(c); continue; }
+      tenus.set(r.id, {modifie: r.modifie, empreinte: r.empreinte});
+      if (c && !c.partielle && c.id === courante) { neuve.push(c); aLire.push(r.id); continue; }
+      neuve.push({id: r.id, titre: r.titre, modifie: r.modifie, messages: [], partielle: true});
+    }
+    for (const c of convs) {
+      if (serveur.has(c.id)) continue;
+      // here, not there: new here and not sent yet, sent after this list was asked, or being written; else deleted elsewhere
+      if (!tenus.has(c.id) || envois.has(c.id) || (derniers.get(c.id) || 0) > t0 || c === ecr) neuve.push(c);
+      else tenus.delete(c.id);
+    }
+    convs = neuve;
+    trier();
+    supprimes = Array.isArray(liste.deleted) ? liste.deleted : [];
+    return aLire;
+  }
+  // conversations whole from the server, in place of their rows (never the one this page is writing)
+  async function charger(ids) {
+    let r;
+    try { r = await api("get", {ids}); } catch (e) {
+      annonce("erreur", tr("The conversation could not be read", "Impossible de lire la conversation"), detail(e), 8000);
+      return false;
+    }
+    const ecr = ecrite();
+    for (const plein of r.conversations) {
+      if (ecr && ecr.id === plein.id) continue;
+      nettoyerConv(plein);
+      const i = convs.findIndex((c) => c.id === plein.id);
+      if (i >= 0) convs[i] = plein; else convs.push(plein);
+      tenus.set(plein.id, {modifie: plein.modifie, empreinte: (r.empreintes || {})[plein.id] || null});
+    }
+    trier();
+    return ids.every((id) => r.conversations.some((c) => c.id === id));
+  }
+  async function entrer(e) {
+    const depuisLocal = !actif && !attente;
+    let jointes = 0, refus1 = null, refusees = 0;
+    if (memoire.lire("partage-periode", null) !== e.period) {
+      for (const c of propres()) {
+        if (c.partielle) continue;
+        try { if ((await api("put", {conversation: c, merge: true})).kept === "page") jointes++; } catch (err) {
+          if (!err.statut || err.statut >= 500 || err.statut === 409) throw err;   // the server, the network, the switch: all again later
+          refusees++; refus1 = refus1 || err;                                    // this one: the server will not take it
+        }
+      }
+      memoire.ecrire("partage-periode", e.period);
+    }
+    const t0 = performance.now();
+    const liste = await api("list");
+    convs = []; tenus.clear();
+    fusionner(liste, t0);
+    actif = true; attente = false; periode = liste.period; rev = liste.rev;
+    memoire.ecrire("partage-actif", true);
+    if (courante && (!convs.some((c) => c.id === courante) || !(await charger([courante])))) courante = null;
+    memoire.ecrire("courante", courante);
+    dessinerConvs(); dessinerFil();
+    if (depuisLocal || jointes) annonce("succes", tr("Conversations kept on the server", "Conversations gardées sur le serveur"),
+      jointes ? tr(`This browser's ${nf(jointes)} conversation${jointes > 1 ? "s" : ""} joined the list.`,
+                   jointes > 1 ? `Les ${nf(jointes)} conversations de ce navigateur ont rejoint la liste.` : "La conversation de ce navigateur a rejoint la liste.")
+              : tr("Every device that opens this page sees the same list.", "Tous les appareils qui ouvrent cette page voient la même liste."), 6000);
+    if (refusees) annonce("alerte", tr(`${nf(refusees)} conversation${refusees > 1 ? "s" : ""} stayed in this browser only`,
+      refusees > 1 ? `${nf(refusees)} conversations sont restées dans ce navigateur seulement` : "Une conversation est restée dans ce navigateur seulement"), detail(refus1), 10000);
+  }
+  function sortir() {
+    const etait = actif || attente;
+    actif = false; attente = false; periode = null; rev = null; tenus.clear();
+    memoire.ecrire("partage-actif", false);
+    let l = memoire.lire("conversations", []);
+    if (!Array.isArray(l)) l = [];
+    if (supprimes.length) {                        // deleted on the server while it kept them: not back here either
+      const s = new Set(supprimes), n = l.length;
+      l = l.filter((c) => !s.has(c.id));
+      if (l.length !== n) memoire.ecrire("conversations", l);
+    }
+    convs = l.map(nettoyerConv);
+    if (!convs.some((c) => c.id === courante)) courante = null;
+    memoire.ecrire("courante", courante);
+    dessinerConvs(); dessinerFil();
+    if (etait && etat) annonce("info", tr("Conversations kept in each browser", "Conversations gardées dans chaque navigateur"),
+      tr("This browser's own list is back; the server keeps its conversations.", "La liste de ce navigateur est revenue\u00a0; le serveur garde les siennes."), 6000);
+  }
+  async function relire() {
+    const t0 = performance.now();
+    const liste = await api("list");
+    const avant = courante;
+    const aLire = fusionner(liste, t0);
+    rev = liste.rev;
+    if (avant && !convs.some((c) => c.id === avant)) {
+      courante = null; memoire.ecrire("courante", null); dessinerFil();
+      annonce("info", tr("Conversation deleted on another device", "Conversation supprimée sur un autre appareil"), "", 5000);
+    }
+    if (aLire.length && (await charger(aLire)) && aLire.includes(courante)) dessinerFil();
+    dessinerConvs();
+  }
+  async function suivre(f) {
+    occupe = true;
+    try { await f(); echec = false; } catch (e) {
+      // 409: the switch went off meanwhile (another page): the next reading follows it, nothing to say
+      if (e.statut !== 409 && !echec) { echec = true; annonce("erreur", tr("The server's conversations could not be read", "Impossible de lire les conversations du serveur"), detail(e), 8000); }
+    } finally { occupe = false; }
+  }
+  return {
+    actif: () => actif,
+    attente: () => attente,
+    // each reading of /metrics: the mode follows the server's switch; a revision that moved reads the list again
+    mesures(e) {
+      etat = e || null;
+      if (occupe || ecrite()) return;
+      if (!etat) { if (actif || attente) sortir(); return; }   // a server that does not keep them
+      if (etat.shared && (!actif || etat.period !== periode)) suivre(() => entrer(etat));
+      else if (!etat.shared && (actif || attente)) sortir();
+      else if (actif && etat.rev !== rev) suivre(relire);
+    },
+    // garderConvs: what changed goes to the server (the open conversation too: some of its changes keep their time)
+    envoyer() {
+      const ecr = ecrite(), ouverte = convCourante();
+      for (const c of convs) {
+        if (c.partielle) continue;
+        const t = tenus.get(c.id);
+        if (t && t.modifie === c.modifie && c !== ecr && c !== ouverte) continue;
+        const deja = envois.get(c.id);
+        if (deja) { deja.encore = true; continue; }
+        const job = {encore: false};
+        envois.set(c.id, job);
+        (async () => {
+          try {
+            do {
+              job.encore = false;
+              const quand = c.modifie;
+              const r = await api("put", {conversation: c});
+              tenus.set(c.id, {modifie: quand, empreinte: r.empreinte || null});
+              derniers.set(c.id, performance.now());
+            } while (actif && convs.includes(c) && (job.encore || tenus.get(c.id).modifie !== c.modifie));
+            echec = false;
+          } catch (e) {
+            if (!echec) { echec = true; annonce("erreur", tr("Conversation not saved on the server", "Conversation non enregistrée sur le serveur"), detail(e), 9000); }
+          } finally { envois.delete(c.id); }
+        })();
+      }
+    },
+    // a conversation opened from the list: its messages first
+    async ouvrir(id) { if (await charger([id])) choisirConv(id); },
+    async supprimer(id) {
+      const c = convs.find((x) => x.id === id);
+      if (!c) return;
+      let r;
+      try { r = await api("delete", {id}); } catch (e) {
+        annonce("erreur", tr("The conversation could not be deleted", "Impossible de supprimer la conversation"), detail(e), 8000);
+        return;
+      }
+      const i = convs.indexOf(c);
+      if (i >= 0) convs.splice(i, 1);
+      tenus.delete(id);
+      const etaitCourante = courante === id;
+      if (etaitCourante) { courante = null; memoire.ecrire("courante", null); }
+      dessinerConvs();
+      if (etaitCourante) dessinerFil();
+      const entiere = r.deleted;
+      annonce("info", tr("Conversation deleted", "Conversation supprimée"), c.titre, 7000, entiere ? {libelle: tr("Undo", "Annuler"), faire: async () => {
+        let rr;
+        try { rr = await api("put", {conversation: entiere}); } catch (e) {
+          annonce("erreur", tr("The conversation could not be restored", "Impossible de rétablir la conversation"), detail(e), 8000);
+          return;
+        }
+        nettoyerConv(entiere);
+        convs.push(entiere);
+        trier();
+        tenus.set(entiere.id, {modifie: entiere.modifie, empreinte: rr.empreinte || null});
+        if (etaitCourante) { courante = entiere.id; memoire.ecrire("courante", courante); }
+        dessinerConvs();
+        if (etaitCourante) dessinerFil();
+      }} : null);
+    },
+    // About > Page settings: the switch, its question before it goes off, the sentence about what this browser keeps
+    dessiner() {
+      $("ligne-partage").hidden = !etat;
+      if (!etat) { $("partage-confirmer").hidden = true; return; }
+      const b = $("bascule-partage");
+      b.setAttribute("aria-checked", String(!!etat.shared));
+      b.disabled = enVol;
+      if (!etat.shared) $("partage-confirmer").hidden = true;
+      $("phrase-stockage").textContent = etat.shared
+        ? tr("Conversations are kept by the server; settings and the key stay in this browser.", "Les conversations sont gardées par le serveur\u00a0; les réglages et la clé restent dans ce navigateur.")
+        : tr("Conversations, settings and the key stay in this browser.", "Les conversations, les réglages et la clé restent dans ce navigateur.");
+    },
+    async basculer(on) {
+      enVol = true; this.dessiner();
+      try { etat = {...etat, ...(await api("share", {on}))}; } catch (e) {
+        annonce("erreur", tr("The setting could not be changed", "Impossible de changer le réglage"), detail(e), 8000);
+      } finally { enVol = false; this.dessiner(); }
+      this.mesures(etat);                          // this page follows at once; the others at their next reading
+    },
+    supprimesIci: () => supprimes,
+  };
+})();
+$("bascule-partage").onclick = () => {
+  if ($("bascule-partage").getAttribute("aria-checked") === "true") {   // off for every page: it asks first
+    $("partage-confirmer").hidden = false;
+    $("partage-garder").focus();
+    return;
+  }
+  Partage.basculer(true);
+};
+$("partage-garder").onclick = () => { $("partage-confirmer").hidden = true; $("bascule-partage").focus(); };
+$("partage-eteindre").onclick = () => { $("partage-confirmer").hidden = true; $("bascule-partage").focus(); Partage.basculer(false); };
 const titreDe = (texte, fichiers) => {
   const t = String(texte || "").replace(/\s+/g, " ").trim();
   return (t || (fichiers && fichiers[0] ? fichiers[0].nom : "Conversation")).slice(0, 80);
@@ -993,6 +1251,8 @@ function allegerImages() {
 }
 function garderConvs() {
   convs.sort((a, b) => b.modifie - a.modifie);
+  if (Partage.actif()) { Partage.envoyer(); memoire.ecrire("courante", courante); return; }   // the server keeps them (above)
+  if (Partage.attente()) return;                    // its list has not come yet: nothing to keep here
   if (convs.length > MAX_CONVS) convs.length = MAX_CONVS;
   let retirees = 0, imagesRetirees = 0;
   while (!memoire.ecrire("conversations", convs)) {
@@ -1009,6 +1269,7 @@ function garderConvs() {
 }
 function dessinerConvs() {
   const liste = $("convs-liste");
+  if (Partage.attente()) { liste.innerHTML = `<div class="convs__vide">${tr("Reading the conversations…", "Lecture des conversations…")}</div>`; return; }
   if (!convs.length) { liste.innerHTML = `<div class="convs__vide">${tr("No conversations yet.", "Pas encore de conversation.")}</div>`; return; }
   let h = "", avant = null;
   for (const c of convs) {
@@ -1028,6 +1289,7 @@ $("convs-liste").addEventListener("click", (e) => {
   if (o) choisirConv(o.dataset.ouvrir);
 });
 function choisirConv(id) {
+  if (Partage.actif() && (convs.find((x) => x.id === id) || {}).partielle) { Partage.ouvrir(id); return; }   // its messages first
   if (enCours) { annonce("alerte", tr("Lapilli is still writing", "Lapilli écrit encore"), tr("Stop the response before switching conversations.", "Arrête la réponse avant de changer de conversation."), 4000); return; }
   courante = id;
   memoire.ecrire("courante", courante);
@@ -1047,6 +1309,7 @@ function nouvelleConv() {
 }
 function supprimerConv(id) {
   if (enCours && enCours.c.id === id) { annonce("alerte", tr("Lapilli is still writing", "Lapilli écrit encore"), tr("Stop the response before deleting this conversation.", "Arrête la réponse avant de supprimer cette conversation."), 4000); return; }
+  if (Partage.actif()) { Partage.supprimer(id); return; }   // deleted on the server, for every device
   const i = convs.findIndex((c) => c.id === id);
   if (i < 0) return;
   const [retiree] = convs.splice(i, 1);
@@ -1810,7 +2073,7 @@ function dessinerFil() {
   fil.querySelectorAll(".msg").forEach((e) => e.remove());
   const c = convCourante();
   const vide = !c || !c.messages.length;
-  $("accueil").hidden = !vide;
+  $("accueil").hidden = !vide || (Partage.attente() && courante != null);   // the open one comes with the server's list
   if (c) c.messages.forEach((m, i) => fil.appendChild(elementMessage(m, i)));
   descendre(true);
   dessinerJauge();

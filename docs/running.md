@@ -128,6 +128,18 @@ RAM, a session, or at exit. Only the system prompt's and the last three turns' s
 they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first), and a
 write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
 
+## The page's conversations: in each browser, or kept by the server
+
+The page keeps its conversations in the browser that wrote them (its local storage): another browser, or another device,
+that opens the page has its own list. About, **Page settings**, **Keep conversations on the server** changes that for every
+page of the server: the server keeps them, one file per conversation in `~/.cache/basalt/lapilli-conversations/` (on Windows
+`%USERPROFILE%\.cache\basalt\lapilli-conversations\`), and every device that opens the page sees the same list within a
+second and can go on with any of its conversations. Turned on, each browser's own conversations join the list (the newer
+copy of a conversation wins), and a conversation deleted there stays deleted. Turned off, each browser goes back to its own
+list; the server keeps its files, and they come back if it is turned on again. It is off by default. On, anyone who can
+open the page (with the API key, when the server has one) can read the conversations: leave it off on a server other
+people reach. The page's settings and its API key always stay in each browser.
+
 ## Sleep: `--idle-sleep`
 
 After the given seconds without requests, the engine frees its VRAM (the driver moves the GPU state to host memory). The process and its

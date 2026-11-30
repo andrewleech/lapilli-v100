@@ -721,6 +721,11 @@ def main() -> int:
 
     folder.on_removed = lambda model: remove_from_router(router, folder, model, totals_owner)
     router.models_folder = folder
+    # (Lapilli) About > Page settings, "Keep conversations on the server": off until a page turns it on, for every page of
+    # this server (serve/page_conversations.py); kept in the server's folder, beside the page's engine settings
+    from serve.engine.modelfile import cache_root
+    from serve.page_conversations import PageConversations
+    router.page_conversations = PageConversations(cache_root() / "lapilli-conversations")
     router.lenient = not a.config                    # one model named on the command line: see Router.lenient
 
     # the one place the addresses and the APIs are printed: the server listens before the model loads
