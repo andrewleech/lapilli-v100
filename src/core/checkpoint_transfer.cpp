@@ -5,6 +5,7 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/region_copy.hpp"
 
+#include <cstdlib>
 #include <cstring>
 
 namespace basalt::core {
@@ -130,6 +131,13 @@ bool CheckpointDeferral::reserve(size_t bytes, std::string& error) {
 
 bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStream_t stream, const void* key, std::string& error) {
     if (dst_ && !finish(error)) return false;
+    // (Lapilli, to measure) BASALT_CKD_SYNC=1, read once: every save copies out at once, nothing reaches the host while the caller
+    // goes on (a turn checkpoint taken at the prompt's end then lands before the first generated token, not during the writing)
+    static const bool sync = [] {
+        const char* e = std::getenv("BASALT_CKD_SYNC");
+        return e != nullptr && e[0] == '1';
+    }();
+    if (sync) return checkpoint_copy_out(segments, stream, error);
     size_t total = 0, loose = 0;
     for (const SaveSegment& s : segments) {
         const size_t n = s.bytes();
