@@ -1588,5 +1588,5 @@ const Imagier = (() => {
     dessinerGalerie(); dessinerScene();
   }
 
-  return {init, montrer, mesures, pastille, rejoindre, passerDistant, passerLocal};
+  return {init, montrer, mesures, pastille, rejoindre, passerDistant, passerLocal, revConnue: () => revVuG};
 })();

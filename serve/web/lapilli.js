@@ -1103,6 +1103,7 @@ const Partage = (() => {
     if (depuisLocal || morceauxJoints.length) annonce("succes", tr("Conversations and images kept on the server", "Conversations et images gardées sur le serveur"),
       morceauxJoints.length ? tr(`This browser's own, now on the server: ${morceauxJoints.join(", ")}.`, `Celles de ce navigateur, maintenant sur le serveur\u00a0: ${morceauxJoints.join(", ")}.`)
         : tr("Every device that opens this page sees the same conversations and images.", "Tous les appareils qui ouvrent cette page voient les mêmes conversations et images."), 6000);
+    relever();                                       // what the server now keeps, read at once (About's line)
     const refuses = refusees + g.refusees;
     if (refuses) annonce("alerte", tr(`${nf(refuses)} item${refuses > 1 ? "s" : ""} stayed in this browser only`,
       refuses > 1 ? `${nf(refuses)} éléments sont restés dans ce navigateur seulement` : "Un élément est resté dans ce navigateur seulement"), detail(refus1 || g.refus1), 10000);
@@ -1240,15 +1241,19 @@ const Partage = (() => {
       $("phrase-stockage").textContent = etat.shared
         ? tr("Conversations and images are kept by the server; settings and the key stay in this browser.", "Les conversations et les images sont gardées par le serveur\u00a0; les réglages et la clé restent dans ce navigateur.")
         : tr("Conversations, images, settings and the key stay in this browser.", "Les conversations, les images, les réglages et la clé restent dans ce navigateur.");
-      // what the server keeps, while it keeps it: its counts and their bytes, in unbreakable pieces
-      const gal = (mesures && mesures.galerie) || {};
-      const nC = etat.n || 0, nV = gal.videos || 0, nI = Math.max(0, (gal.n || 0) - nV);
-      $("partage-place").hidden = !etat.shared;
-      if (etat.shared) $("partage-place").innerHTML = morceaux([tr("On the server", "Sur le serveur"),
+      // what the server keeps, while it keeps it: its counts and their bytes, in unbreakable pieces, all from ONE reading of
+      // /metrics (the switch's answer has no gallery: drawn from it, the line said "0 images" until the next reading, measured)
+      const conv = (mesures && mesures.conversations) || {}, gal = (mesures && mesures.galerie) || {};
+      const nC = conv.n || 0, nV = gal.videos || 0, nI = Math.max(0, (gal.n || 0) - nV);
+      // once this page has joined, from a reading no older than what it knows (its own sends included): never fewer than held
+      const frais = conv.rev >= revVu && (gal.rev == null || gal.rev >= Imagier.revConnue());
+      const montre = !!(actif && etat.shared && conv.shared && frais);
+      $("partage-place").hidden = !montre;
+      if (montre) $("partage-place").innerHTML = morceaux([tr("On the server", "Sur le serveur"),
         tr(`${nf(nC)} conversation${nC === 1 ? "" : "s"}`, `${nf(nC)}\u00a0conversation${nC > 1 ? "s" : ""}`),
         tr(`${nf(nI)} image${nI === 1 ? "" : "s"}`, `${nf(nI)}\u00a0image${nI > 1 ? "s" : ""}`),
         nV ? tr(`${nf(nV)} video${nV === 1 ? "" : "s"}`, `${nf(nV)}\u00a0vidéo${nV > 1 ? "s" : ""}`) : "",
-        tr(`${taillePlace((etat.octets || 0) + (gal.octets || 0))}`, `${taillePlace((etat.octets || 0) + (gal.octets || 0), true)}`)]);
+        tr(`${taillePlace((conv.octets || 0) + (gal.octets || 0))}`, `${taillePlace((conv.octets || 0) + (gal.octets || 0), true)}`)]);
     },
     async basculer(on) {
       enVol = true; this.dessiner();
