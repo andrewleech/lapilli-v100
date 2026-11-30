@@ -47,25 +47,26 @@ the server keeps Basalt's OpenAI and Anthropic APIs and serves the Lapilli page 
 2.1 Turbo and a video with its sound made by LTX-2.3, in the Images tab; the Monitor and the Experts tab, all 24,576 experts of
 the Flash-Next, while it writes code; the Engine settings card. Screenshots of this build.</sub></p>
 
-> Based on Basalt 0.5.6 and the 29 upstream commits after it (`main` at `bec30528`, November 23, 2026).
+> Based on Basalt 0.6.0 and the 60 upstream commits after it (`main` at `148bc449`, November 28, 2026).
 > Provided as is, without support (see [Support](#support)).
 
 ## The models
 
 | | GPUs | Pack | Writing speed | Prompt reading | Quality against BF16 |
 |---|---|---|---|---|---|
-| **Qwen3.8-27B**<br><sub>dense, NVFP4</sub> | **1 × V100** | 21 GB, the official pack | **86** tokens/s with its drafter on a conversation, 187 on structured output | 994 tokens/s at 16K, 894 at 32K | KLD 0.02297, same top-1 93.37% |
-| **Inkling 2 Mini**<br><sub>26B mixture of experts</sub> | **1 × V100** | 19.7 GB, the official `DQ8` pack | **121** tokens/s with its drafter on a conversation, 214 on structured output | 1,567 tokens/s at 16K, 1,459 at 32K | KLD 0.00295, same top-1 97.77% |
-| **DaisyRose-27B**<br><sub>a fine-tune of the 27B</sub> | **1 × V100** | 23.7 GB, converted (see below) | **85** tokens/s with its drafter on a conversation, 174 on structured output | 835 tokens/s at 16K, 757 at 32K | KLD 0.02467, same top-1 92.17% |
-| **DeepSeek-V4.1-Flash Coder**<br><sub>192 experts, IQ2_XXS</sub> | 2 × V100 | 192 GB, converted (see below) | **98** tokens/s on code, 63 on prose, with its DSpark drafter | | no BF16 reference for this pack ([see below](#measured-details)) |
-| **Qwen3.8-Flash-Next**<br><sub>mixture of experts</sub> | 2 × V100 | 115 GB, `UD-Q4_K_XL` | **137** tokens/s on a long answer with reasoning, 92 on a short one | 1,173 tokens/s at 4K, 1,448 at 16K | KLD 0.04900, same top-1 92.67% |
-| **Tinfield-1**<br><sub>a fine-tune of the Flash-Next</sub> | 2 × V100 | 115 GB, converted (see below) | **135** tokens/s on a long answer with reasoning, 91 on a short one | 1,177 tokens/s at 4K, 1,447 at 16K | against the Flash-Next's BF16: KLD 0.04850, same top-1 92.62% |
-| **Hy4-flash**<br><sub>220B, 12B active</sub> | 2 × V100 | 159 GB, the official pack | **72** tokens/s on a long answer with reasoning, 82 on code | 748 tokens/s at 16K | KLD 0.20614, same top-1 86.26% |
+| **Qwen3.8-27B**<br><sub>dense, NVFP4</sub> | **1 × V100** | 21 GB, the official pack | **86** tokens/s with its drafter on a conversation, 185 on structured output | 974 tokens/s at 16K, 878 at 32K | KLD 0.02297, same top-1 93.37% |
+| **Inkling 2 Mini**<br><sub>26B mixture of experts</sub> | **1 × V100** | 19.7 GB, the official `DQ8` pack | **119** tokens/s with its drafter on a conversation, 212 on structured output | 1,573 tokens/s at 16K, 1,441 at 32K | KLD 0.00288, same top-1 97.78% |
+| **DaisyRose-27B**<br><sub>a fine-tune of the 27B</sub> | **1 × V100** | 23.7 GB, converted (see below) | **84** tokens/s with its drafter on a conversation, 173 on structured output | 817 tokens/s at 16K, 748 at 32K | KLD 0.02467, same top-1 92.17% |
+| **Gemma 4 26B A4B**<br><sub>mixture of experts, image input</sub> | **1 × V100** | 18.4 GB, the official pack | **106** tokens/s with its drafter on a conversation, 109 on structured output | 699 tokens/s at 16K, 552 at 32K | no BF16 reference here ([see below](#measured-details)) |
+| **DeepSeek-V4.1-Flash Coder**<br><sub>192 experts, IQ2_XXS</sub> | 2 × V100 | 192 GB, converted (see below) | **96** tokens/s on code, 64 on prose, with its DSpark drafter | | no BF16 reference for this pack ([see below](#measured-details)) |
+| **Qwen3.8-Flash-Next**<br><sub>mixture of experts</sub> | 2 × V100 | 115 GB, `UD-Q4_K_XL` | **139** tokens/s on a long answer with reasoning, 91 on a short one | 1,171 tokens/s at 4K, 1,448 at 16K | KLD 0.04900, same top-1 92.67% |
+| **Tinfield-1**<br><sub>a fine-tune of the Flash-Next</sub> | 2 × V100 | 115 GB, converted (see below) | **137** tokens/s on a long answer with reasoning, 91 on a short one | 1,172 tokens/s at 4K, 1,446 at 16K | against the Flash-Next's BF16: KLD 0.04850, same top-1 92.62% |
+| **Hy4-flash**<br><sub>220B, 12B active</sub> | 2 × V100 | 159 GB, the official pack | **75** tokens/s on a long answer with reasoning, 80 on code | 812 tokens/s at 16K | KLD 0.21130, same top-1 86.40% |
 
 Measured on one machine: 2 × V100-SXM2 32 GB (on PCIe 3.0 x16 and x4 links, peer-to-peer off: see below), Intel Core
-i9-14900K, 96 GB of RAM, Windows 10, CUDA 12.6, NVIDIA driver 561.17, the packs on an NVMe SSD. Measured on November 27, 2026,
+i9-14900K, 96 GB of RAM, Windows 10, CUDA 12.6, NVIDIA driver 561.17, the packs on an NVMe SSD. Measured on November 29, 2026,
 with the build from this repository. Speeds measured through the server are the median of three runs; `basalt-bench`'s are
-its mean of three runs. Quality is Basalt's own gate (`basalt-bench --quality 100`: 100 chunks through the decode path,
+its mean of three runs. Quality is Basalt's own gate (`basalt-bench --kld 100`: 100 chunks through the decode path,
 against the BF16 reference). Tinfield-1 has no BF16 reference of its own: against the Flash-Next's, its figure measures how
 far it is from the Flash-Next in BF16, its fine-tuning included.
 
@@ -122,6 +123,11 @@ hf download jesdga/Qwen3.8-27B-Basalt Qwen3.8-27B-QUASAR-NVFP4.basalt --local-di
 bin\basalt.exe serve models\Qwen3.8-27B-QUASAR-NVFP4.basalt --gpu 0 --kv int8 --port 8080
 ```
 
+**Continued conversations**: the server keeps each turn's checkpoint where a read from the start cuts a chunk (every 4,096
+tokens, on one card), so a conversation continued from the cache gives the same answer, bit for bit, as the same
+conversation read from the start (measured). A turn reads again up to 4,095 tokens (1.2 s more in the measured case, a turn
+after 9,038 tokens). `BASALT_TURN_GRID=0` puts the checkpoint back on the prompt's last token.
+
 ### Inkling 2 Mini, on one V100
 
 Thinking Machines Lab's mixture of experts: 26.2 billion parameters, 3.4 billion active (128 experts, 8 chosen for each
@@ -162,6 +168,31 @@ bin\basalt.exe serve models\DaisyRose-27B-NVFP4.basalt --gpu 0 --kv int8 --port 
 The finished pack is 23,749,973,433 bytes. There is no BF16 reference for it upstream: the one its quality figure was
 measured against was made the same way as Basalt's, from the BF16 GGUF ([bartowski](https://huggingface.co/bartowski/RadixArk_DaisyRose-27B-GGUF))
 through llama.cpp's `llama-perplexity`.
+
+**Continued conversations**: as for the 27B, the same answer as the same conversation read from the start, bit for bit
+(measured; 1.2 s more in the measured case).
+
+### Gemma 4 26B A4B, on one V100
+
+Google's mixture of experts: 26 billion parameters, 4 billion active, 30 layers (25 of them read a sliding window of 1,024
+tokens), image input, up to 262,144 tokens of context, and a drafter in the pack. A V100 has no FP8: at load its FP8 matrices
+become Q8_0 blocks, and its prompt's experts run on the decode path's kernels.
+
+- **Pack**: `Gemma-4-26B-A4B-it-NVFP4-F8.basalt`, 18.4 GB, the official pack at revision `aec7c37c`.
+- **Download**: [jesdga/Gemma-4-Basalt](https://huggingface.co/jesdga/Gemma-4-Basalt/tree/aec7c37c4ed2c0066d56d8597aa064f0114c81e6) · [direct link](https://huggingface.co/jesdga/Gemma-4-Basalt/resolve/aec7c37c4ed2c0066d56d8597aa064f0114c81e6/Gemma-4-26B-A4B-it-NVFP4-F8.basalt)
+- **Needs**: one V100 32 GB
+
+```bat
+hf download jesdga/Gemma-4-Basalt Gemma-4-26B-A4B-it-NVFP4-F8.basalt --revision aec7c37c4ed2c0066d56d8597aa064f0114c81e6 --local-dir models
+bin\basalt.exe serve models\Gemma-4-26B-A4B-it-NVFP4-F8.basalt --gpu 0 --port 8080
+```
+
+**Continued conversations**: on a V100, a prompt read cut in another place gives some of its rows other bits. So the server
+keeps each turn's checkpoint where a read from the start cuts a chunk (every 2,048 tokens): the next turn reads from there,
+in the same chunks, and a conversation continued from the cache gives the same answer, bit for bit, as the same
+conversation read from the start (measured). The price: a turn reads again up to 2,047 tokens (1.3 s more in the measured
+case, a turn after 9,290 tokens). `BASALT_TURN_GRID=0` puts the checkpoint back on the prompt's last token: shorter turns,
+but the answer can go on differently.
 
 ### DeepSeek-V4.1-Flash Coder, on two V100s
 
@@ -246,6 +277,10 @@ which leaves fewer experts on the card and slows writing by about a third.
 
 ## Measured details
 
+The tables below give v0.6's figures where v0.8 gives the same accuracy to the last digit and speeds within 2 % (the 27B,
+DaisyRose-27B, the Flash-Next, Tinfield-1); Inkling 2 Mini's, the DeepSeek Coder's and Hy4-flash's are v0.8's, and Gemma 4 is
+new.
+
 <details>
 <summary><b>Qwen3.8-27B on one V100</b></summary>
 
@@ -281,16 +316,16 @@ Writing after a long prompt, without a drafter: 33.3 tokens/s after 32K, 29.9 af
 
 | | Lapilli, 1 × V100 | Basalt's figures on an RTX 5090 |
 |---|---|---|
-| Perplexity (BF16: 7.0633) | 7.0731 | 7.0695 |
-| Mean KLD | 0.00295 | 0.00305 |
-| Same top-1 token | 97.77% | 97.76% |
+| Perplexity (BF16: 7.0633) | 7.0756 | 7.0695 |
+| Mean KLD | 0.00288 | 0.00305 |
+| Same top-1 token | 97.78% | 97.76% |
 
 | Writing (`basalt-bench -t conv,struct,prose`, seed 7) | conversation | structured | prose |
 |---|---|---|---|
-| With the DSpark drafter (the default) | 121 | 214 | 103 |
-| Without a drafter (`--spec 0`) | 95 | 92 | 95 |
+| With the DSpark drafter (the default) | 119 | 212 | 105 |
+| Without a drafter (`--spec 0`) | 94 | 91 | 94 |
 
-Prompt reading: 1,567 tokens/s at 16K tokens, 1,459 at 32K, its prompt attention on Volta's tensor cores (WMMA).
+Prompt reading: 1,573 tokens/s at 16K tokens, 1,441 at 32K, its prompt attention on Volta's tensor cores (WMMA).
 On V100 the experts' L2 read-ahead, made for Blackwell's large L2, is off.
 
 </details>
@@ -309,14 +344,33 @@ On V100 the experts' L2 read-ahead, made for Blackwell's large L2, is off.
 </details>
 
 <details>
+<summary><b>Gemma 4 26B A4B on one V100</b></summary>
+
+At load, the pack's FP8 matrices become Q8_0 blocks (229 matrices, 2.79 GiB) and run on the dp4a path; its NVFP4 experts run
+on the decode path's grouped kernels, for the prompt as well. The attention of its window layers and of the prompt runs on
+Volta's tensor cores. Measured on one card, with its fp16 cache (the default).
+
+| Writing (`basalt-bench -t conv,struct,prose`, seed 7) | conversation | structured | prose |
+|---|---|---|---|
+| With its drafter (the default) | 106 | 109 | 94 |
+| Without a drafter (`--spec 0`) | 74 | 60 | 76 |
+
+Prompt reading: 699 tokens/s at 16K tokens, 552 at 32K. No BF16 reference here: the gate's wikitext reference gives this
+instruction model a perplexity of 7,003 in BF16 itself. Upstream measures this pack at KLD 0.0293, same top-1 96.25%, on its
+own conversation suite (RTX 5090). A new test, `q8_blocks_window_test`, checks its window products on a V100 against double
+precision, each row of a window of 16 giving the same bits as alone.
+
+</details>
+
+<details>
 <summary><b>DeepSeek-V4.1-Flash Coder on two V100s</b></summary>
 
-Writing, greedy, through the server (the median of three runs after a warm-up): 98 tokens/s on code (a complete
-Python class, 512 tokens), 63 on prose (256 tokens), with the DSpark drafter.
+Writing, greedy, through the server (the median of three runs after a warm-up): 96 tokens/s on code (a complete
+Python class, 512 tokens), 64 on prose (256 tokens), with the DSpark drafter.
 
 There is no BF16 reference for this pack. Against the one of the full DeepSeek-V4.1-Flash (384 experts, Basalt's
-`dsv41-bf16-base.kld`, base PPL 2.7314), it scores PPL 5.4196, KLD 0.85367 and the same top-1 token 70.27% over
-the 100 chunks of wikitext-2; v0.5, the same night: 0.85386 and 70.30%. These figures measure what half of the
+`dsv41-bf16-base.kld`, base PPL 2.7314), it scores PPL 5.4245, KLD 0.85501 and the same top-1 token 70.32% over
+the 100 chunks of wikitext-2 (v0.6: 5.4196, 0.85367 and 70.27%). These figures measure what half of the
 experts removed and IQ2_XXS cost together on prose, not the pack's own error: the pack is made for code.
 
 This model keeps a faster V100 layout for its Q5_K products, on by default for it alone: with it a row's bits depend on
@@ -347,20 +401,66 @@ the width of its window, but its text already depends on where its experts live 
 
 | | Lapilli, 2 × V100 | Basalt's figures (RTX 5090 and RTX 5060 Ti) |
 |---|---|---|
-| Mean KLD | 0.20614 | 0.201 |
-| Same top-1 token | 86.26% | 86.09% |
+| Mean KLD | 0.21130 | 0.201 |
+| Same top-1 token | 86.40% | 86.09% |
 
-NVFP4 costs this model more than the others, on Blackwell as here. Writing: 72 tokens/s on a long answer with reasoning (1,500
-tokens), 82 on code (a complete Python class, 512 tokens); prompt reading 624 tokens/s at 4K, 748 at 16K. Its prompt attention (MLA) runs on Volta's tensor cores
+NVFP4 costs this model more than the others, on Blackwell as here. Writing: 75 tokens/s on a long answer with reasoning (1,500
+tokens), 80 on code (a complete Python class, 512 tokens); prompt reading 627 tokens/s at 4K, 812 at 16K. With
+upstream's newer budget its main card keeps 143 copies of experts a layer, against 139 in v0.7. Its prompt attention (MLA) runs on Volta's tensor cores
 (WMMA); the second card's expert rows are summed for each token in FP16 before they cross the bus.
 
 </details>
 
-141 of Basalt's 156 GPU parity tests pass on a V100. The others test paths a V100 does not take: Blackwell-only kernels
-(FP8, FP4, TMA), thread-block clusters (the engine uses its cluster-free fallback), more than 96 KB of shared memory per
-block, a bf16 test that sm_70 cannot build, and three DeepSeek fingerprints recorded on Blackwell, whose bits add in
-another order on Volta (their numerical checks pass). For the 27B and the Flash-Next, every row of a product gives the
-same bits whatever the width of its window, so a drafter changes the speed, never the answer.
+On one V100, 132 of the 174 GPU parity tests pass and 31 are skipped; ten of those test paths a V100 does not take and say
+so (Blackwell-only kernels: FP8, FP4, TMA; thread-block clusters; programmatic dependent launch; more than 96 KB of shared
+memory per block). 11 fail: five fingerprints recorded on Blackwell, whose bits add in another order on Volta (their
+numerical checks pass); three of upstream's tolerances, tighter than the V100 paths (by at most 6 × 10⁻⁵); and three
+differences on a V100: Gemma 4's window layers when a prompt read does not start on a multiple of 16 rows (the server keeps
+its turns on whole chunks, so a conversation does not see it: see [Gemma 4 26B A4B](#gemma-4-26b-a4b-on-one-v100)), the GDN
+mixer split between two cards (wrong in one case, and never taken
+with two cards alike), and one fused kernel of Inkling 2 Mini's DFlash 2 drafter (Inkling runs its DSpark drafter). For the
+27B and the Flash-Next, every row of a product gives the same bits whatever the width of its window, so a drafter changes
+the speed, never the answer.
+
+**Continued conversations.** Gemma 4, the 27B and DaisyRose-27B (on one card) cut a prompt in chunks of a fixed size counted
+from its start, and the server keeps each turn's checkpoint on that grid: a conversation continued from the cache gives the
+same answer, bit for bit, as the same conversation read from the start. The five other models choose their chunks from the
+prompt's length (some also from the free memory), and four of them compute some experts on the CPU or the second card
+depending on what their cache holds: a conversation continued from the cache can go on differently. Measured on the second
+turn of an 8,000 to 9,300-token conversation: it differs from the 5th token for the DeepSeek Coder, the 23rd for the
+Flash-Next, the 25th for Tinfield-1 and the 31st for Inkling 2 Mini; Hy4-flash wrote the same words with other bits. For
+all eight models, each way gives the same answer when replayed.
+
+## What's new in v0.8
+
+- **Gemma 4 26B A4B on one V100**, the eighth model: Google's mixture of experts with image input, its full 262,144-token
+  context on one 32 GB card. **106** tokens/s with its drafter on a conversation, 109 on structured output; 699 tokens/s
+  reading 16K. Its FP8 matrices run as Q8_0 blocks (a V100 has no FP8), its window attention and its prompt on Volta paths.
+  See [Gemma 4 26B A4B](#gemma-4-26b-a4b-on-one-v100).
+- **A conversation continued from the cache gives the same answer as read from the start**, bit for bit, for Gemma 4, the
+  27B and DaisyRose-27B: the server keeps each turn's checkpoint where a read from the start cuts a chunk, so a turn reads
+  again up to one chunk (2,048 or 4,096 tokens; about 1.2 s more in the measured case). The other five can still go on
+  differently: see [Measured details](#measured-details).
+- **Download the models from the page.** About, **Models**, lists the eight packs this fork measured. **Download** gets one,
+  builds it when it is made here (DaisyRose-27B, Tinfield-1, the DeepSeek Coder), checks it byte for byte against the pack
+  measured, and adds it to the list without a restart; each step says its speed and the time left. See
+  [Downloading models from the page](docs/configuration/models.md#downloading-models-from-the-page).
+- **The Images API's address** in About, beside the chat API's.
+- **CPUs without AVX2**: the experts' CPU tier runs on a CPU with AVX alone, from Igorxp5's pull request. Not tried here
+  (this machine has AVX2); its tests check every entry point on such a CPU.
+- **Basalt 0.6.0 and after** (`main` at `148bc449`, 437 upstream commits since v0.7's base): the fork follows upstream again,
+  every Volta path kept, with Lapilli v0.7's defaults on two V100s (no `--gpu-mode` needed; the Flash-Next's prompt shares its
+  experts with the second card as in v0.7).
+- **Inkling 2 Mini** refuses `--kv nvfp4` on a V100 at the start: its windows of two rows or more came out non-finite there.
+- **The same results**: the 27B, DaisyRose-27B, the Flash-Next and Tinfield-1 give v0.6's accuracy figures to the last digit;
+  Inkling 2 Mini, Hy4-flash and the DeepSeek Coder move by a few thousandths with upstream's changes. Against v0.7 on the same
+  day, three runs each, the speeds are the same within ±2 %; Inkling 2 Mini writes 1 to 2 % slower.
+- **The parity tests a V100 cannot run say so**: ten of upstream's GPU tests skip there with their reason instead of failing,
+  and a new one checks Gemma 4's window products on a V100 (see [Measured details](#measured-details)).
+- **Lapilli 0.8.0** in About and `/metrics`.
+
+The previous releases, [v0.7.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.7.0-v100.1), [v0.6.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.6.0-v100.1),
+[v0.5.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.5.0-v100.1) and [v0.4.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.4.0-v100.1), stay available.
 
 ## What's new in v0.7
 
@@ -380,9 +480,6 @@ same bits whatever the width of its window, so a drafter changes the speed, neve
   for Volta).
 - **The same engine as v0.6**: the programs in the archive are those of v0.6.0-v100.1, so its accuracy and speed figures
   hold. About and `/metrics` give Lapilli 0.7.0.
-
-The previous releases, [v0.6.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.6.0-v100.1), [v0.5.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.5.0-v100.1)
-and [v0.4.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.4.0-v100.1), stay available.
 
 ## What's new in v0.6
 
@@ -428,7 +525,7 @@ other engines and wrote down what others need to do the same. Every V100 owner b
 
 ## Quick start (Windows)
 
-1. Download `lapilli-v100-v0.7.0-v100.1-windows-x64.zip` from the [releases](https://github.com/chris83-dev/lapilli-v100/releases)
+1. Download `lapilli-v100-v0.8.0-v100.1-windows-x64.zip` from the [releases](https://github.com/chris83-dev/lapilli-v100/releases)
    and unzip it. It holds `bin\` (`basalt`, `basalt-bench`, `basalt-probe`, `basalt-vision`, and `sd-server`, `sd-cli` for
    the Images tab), the server, the page, `data\`,
    `docs\`, `requirements.txt` and the licences, built for the five model families; like Basalt's archives, no CUDA libraries
@@ -502,7 +599,9 @@ Q5_K layout (and `auto` turns it on for the other models).
 
 NVLink with peer access on; the models other than the Flash-Next, and the Images tab, on Linux; packs other than those above
 (and `IQ3_S`, `IQ3_XXS` and fine-tunes of the Flash-Next, run by users); the `MX8` pack of Inkling 2 Mini; Blackwell builds of
-this fork.
+this fork; Gemma 4 26B A4B's accuracy against its BF16 (no reference here); ERNIE-5.5-Flash and upstream's other models
+not listed above; NVFP4 packs of the Flash-Next family; the GDN mixer split between two cards that are not alike; Inkling 2
+Mini's DFlash 2 drafter; a CPU without AVX2 (the AVX1 path, Igorxp5's).
 
 ## Support
 
