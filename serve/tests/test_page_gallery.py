@@ -157,6 +157,51 @@ class GalleryTest(unittest.TestCase):
         self.assertEqual(len(G.PageGallery(self.root, self.sw).list()["items"]), 1)
 
 
+    def test_a_move_windows_refuses_leaves_the_item_whole(self):
+        """A file another program holds open (Windows refuses to move it): delete and restore move all of an item's files or
+        none, the request fails with the reason, and the item stays where it was, whole."""
+        self.sw.share(True)
+        self.g.add_job(image_job(n=1))
+        iid = "img-3-1764540000-0"
+        gal, trash = self.root / "galerie", self.root / "galerie" / ".corbeille"
+        vrai = G.os.replace
+        calls = []
+
+        def second_refused(a, b):
+            calls.append(a)
+            if len(calls) == 2:
+                raise PermissionError(32, "The process cannot access the file because it is being used by another process")
+            return vrai(a, b)
+        with mock.patch.object(G.os, "replace", second_refused):
+            self.assertIn("could not be deleted", self.refused(500, self.g.delete, iid))
+        self.assertEqual([(i["id"], sorted(i["fichiers"])) for i in self.g.list()["items"]], [(iid, ["image", "vignette"])])
+        self.assertEqual(sorted(f.name for f in gal.glob(f"{iid}.*")), [f"{iid}.json", f"{iid}.png", f"{iid}.webp"])
+        self.assertEqual(sorted(f.name for f in trash.glob(f"{iid}.*")), [])        # not even its time
+        self.assertEqual(self.g.list()["deleted"], [])
+        self.assertEqual(G.PageGallery(self.root, self.sw).list()["items"][0]["id"], iid)   # read again from the disk: whole
+        self.g.delete(iid)
+        calls.clear()
+        with mock.patch.object(G.os, "replace", second_refused):
+            self.assertIn("could not come back from the trash", self.refused(500, self.g.restore, iid))
+        self.assertEqual(self.g.list()["items"], [])
+        self.assertEqual(sorted(f.name for f in trash.glob(f"{iid}.*")), [f"{iid}.json", f"{iid}.png", f"{iid}.quand", f"{iid}.webp"])
+        self.assertEqual(self.g.restore(iid)["restored"]["id"], iid)                 # and it comes back once Windows lets go
+
+    def test_a_write_that_fails_leaves_no_file(self):
+        self.sw.share(True)
+        vrai = G._write
+
+        def json_refused(path, body):
+            if path.suffix == ".json" and path.parent.name == "galerie":
+                raise OSError(28, "No space left on device")
+            return vrai(path, body)
+        with mock.patch.object(G, "_write", json_refused):
+            self.assertIn("could not be written", self.refused(500, self.g.put, {"id": "img-9-1764540900-0", "cree": 1764540900000,
+                                                                                "prompt": "x", "modele": "turbo"},
+                                                              {"image": base64.b64encode(png(64, 64)).decode()}))
+        self.assertEqual(sorted(f.name for f in (self.root / "galerie").glob("img-9-*")), [])
+        self.assertEqual(self.g.list()["items"], [])
+
 class ImagesHookTest(unittest.TestCase):
     """Images._finish: a completed job goes to on_completed before it is seen finished; a failure there never fails it."""
 

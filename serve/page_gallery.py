@@ -214,15 +214,16 @@ class PageGallery:
         with self._lock:
             self.switch._need_shared()
             self._purge()
-            row = self._rows().pop(iid, None)
+            rows = self._rows()
+            row = rows.get(iid)
             if row is not None:
-                self.trash.mkdir(parents=True, exist_ok=True)
-                for f in self._files_of(iid):
-                    try:
-                        os.replace(f, self.trash / f.name)
-                    except OSError as e:
-                        raise ConversationError(500, f"the item could not be deleted: {e}") from None
-                _write(self.trash / f"{iid}.quand", str(time.time()).encode())
+                try:
+                    self.trash.mkdir(parents=True, exist_ok=True)
+                    _write(self.trash / f"{iid}.quand", str(time.time()).encode())
+                except OSError as e:
+                    raise ConversationError(500, f"the item could not be deleted: {e}") from None
+                self._move_all(self._files_of(iid), self.trash, "be deleted", self.trash / f"{iid}.quand")
+                rows.pop(iid, None)                 # out of the list once its files are in the trash, not before
             self.deleted[iid] = max(time.time() * 1000, (row or {}).get("cree", 0) + 1)
             if len(self.deleted) > MAX_DELETED:
                 for k in sorted(self.deleted, key=self.deleted.get)[:len(self.deleted) - MAX_DELETED]:
@@ -240,8 +241,8 @@ class PageGallery:
             files = [f for f in self.trash.glob(f"{iid}.*") if f.suffix != ".quand"] if self.trash.is_dir() else []
             if not any(f.name == f"{iid}.json" for f in files):
                 raise ConversationError(404, "this item is no longer in the trash")
-            for f in files:
-                os.replace(f, self.dir / f.name)
+            self.dir.mkdir(parents=True, exist_ok=True)
+            self._move_all(files, self.dir, "come back from the trash")
             try:
                 (self.trash / f"{iid}.quand").unlink()
             except OSError:
@@ -259,15 +260,45 @@ class PageGallery:
             t = thumbnail(source)
             if t:
                 raw = {**raw, "vignette": t}
+        written = []
         try:
             self.dir.mkdir(parents=True, exist_ok=True)
             for k, data in raw.items():
-                _write(self.dir / f"{meta['id']}{KINDS[k][0]}", data)
+                written.append(self.dir / f"{meta['id']}{KINDS[k][0]}")
+                _write(written[-1], data)
             body = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            _write(self.dir / f"{meta['id']}.json", body)
+            written.append(self.dir / f"{meta['id']}.json")
+            _write(written[-1], body)
         except OSError as e:
+            for f in written:                       # no file left without its item (a full disk, say)
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
             raise ConversationError(500, f"the item could not be written: {e}") from None
         self._rows()[meta["id"]] = self._row(meta)
+
+    def _move_all(self, files: list, dest: Path, what: str, also: Path | None = None) -> None:
+        """Every file of an item into dest, or none: Windows refuses to move a file another program holds open (an antivirus
+        reading a new file, say); the ones already moved go back, `also` (the trash's time) is removed, and the request fails
+        with the reason. Never half an item in the gallery and half in the trash."""
+        done = []
+        try:
+            for f in files:
+                os.replace(f, dest / f.name)
+                done.append(f)
+        except OSError as e:
+            for f in reversed(done):
+                try:
+                    os.replace(dest / f.name, f)
+                except OSError:
+                    pass
+            if also is not None:
+                try:
+                    also.unlink()
+                except OSError:
+                    pass
+            raise ConversationError(500, f"the item could not {what}: {e}") from None
 
     def _files_of(self, iid) -> list[Path]:
         return [self.dir / f"{iid}{ext}" for ext, _ in [*KINDS.values(), (".json", "")] if (self.dir / f"{iid}{ext}").is_file()]

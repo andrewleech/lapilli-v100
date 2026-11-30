@@ -129,6 +129,7 @@ const SERVEUR_FR = [
   [/^the server keeps at most (\d+) images and videos: delete some first$/, (n) => `le serveur garde au plus ${n} images et vidéos\u00a0: supprimes-en d'abord`],
   [/^the item could not be written: (.*)$/, (e) => `l'élément n'a pas pu être écrit\u00a0: ${e}`],
   [/^the item could not be deleted: (.*)$/, (e) => `l'élément n'a pas pu être supprimé\u00a0: ${e}`],
+  [/^the item could not come back from the trash: (.*)$/, (e) => `l'élément n'a pas pu revenir de la corbeille\u00a0: ${e}`],
   [/^the gallery's state could not be written: (.*)$/, (e) => `l'état de la galerie n'a pas pu être écrit\u00a0: ${e}`],
   [/^this server does not keep conversations$/, () => "ce serveur ne garde pas de conversations"],
   [/^the server keeps at most (\d+) conversations: delete some first$/, (n) => `le serveur garde au plus ${n} conversations\u00a0: supprimes-en d'abord`],
