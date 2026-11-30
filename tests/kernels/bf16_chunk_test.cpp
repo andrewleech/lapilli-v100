@@ -121,6 +121,14 @@ bool report(const char* what, bool same) {
 int main() {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
+    // (Lapilli) the FP8 and FP4 prompt products (prefill::fp8's gemm, prefill::fp4_dense) are upstream's Blackwell kernels
+    // (FP8 / FP4 tensor cores, TMA, more shared memory than a V100 has: their opt-in fails there): below compute capability
+    // 10.0 their checks are skipped, as the engine's own choice does (gemma4 fp8_cores()); the FP8 rows' norm and quantization,
+    // the GDN and the attention entry points are checked on every card
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess) (void) cudaGetLastError();
+    const bool tc = major >= 10;
+    if (!tc) std::printf("bf16_chunk_test: the FP8 and FP4 prompt products skipped below compute capability 10.0 (%d.x here)\n", major);
     bool ok = true;
     const int64_t T = 300, H = 5120;
     std::vector<uint16_t> xb;
@@ -144,29 +152,31 @@ int main() {
         const auto xn1h = host(xn1, (size_t) T * H * 4), xn2h = host(xn2, (size_t) T * H * 2);
         ok &= report("fp8 rms_norm_quantize BF16 normed rows",
                      all_finite_f32(xn1h) && all_finite_bf16(xn2h) && round_rows(xn1h) == xn2h);
-        const int64_t R = 512;
-        std::vector<uint8_t> w((size_t) R * H);
-        for (auto& c : w) { c = (uint8_t) rng(); if ((c & 0x7f) == 0x7f) c = 0x31; }
-        uint8_t* dw = dev(w);
-        const float sc = 0.02f;
-        float* dsc = dev(std::vector<float>{sc});
-        float* y1 = dev_n<float>((size_t) T * R);
-        uint16_t* y2 = dev_n<uint16_t>((size_t) T * R);
-        fp8::gemm(dw, R, H, dsc, a1, T, y1, R, fp8::Epilogue::Store, nullptr);
-        fp8::gemm(dw, R, H, dsc, a1, T, y2, R, fp8::Epilogue::StoreBf16, nullptr);
-        const auto y1h = host(y1, (size_t) T * R * 4), y2h = host(y2, (size_t) T * R * 2);
-        ok &= report("fp8 StoreBf16", all_finite_f32(y1h) && all_finite_bf16(y2h) && round_rows(y1h) == y2h);
-        std::vector<uint16_t> rb;
-        std::vector<float> rf;
-        pair((size_t) T * R, 1.0f, rb, rf);
-        float* r1 = dev(rf);
-        uint16_t* r2 = dev(rb);
-        fp8::gemm(dw, R, H, dsc, a1, T, r1, R, fp8::Epilogue::Add, nullptr);
-        fp8::gemm(dw, R, H, dsc, a1, T, r2, R, fp8::Epilogue::AddBf16, nullptr);
-        const auto r1h = host(r1, (size_t) T * R * 4), r2h = host(r2, (size_t) T * R * 2);
-        ok &= report("fp8 AddBf16", all_finite_f32(r1h) && all_finite_bf16(r2h) && round_rows(r1h) == r2h);
+        if (tc) {   // the product, its Store, StoreBf16, Add and AddBf16 epilogues
+            const int64_t R = 512;
+            std::vector<uint8_t> w((size_t) R * H);
+            for (auto& c : w) { c = (uint8_t) rng(); if ((c & 0x7f) == 0x7f) c = 0x31; }
+            uint8_t* dw = dev(w);
+            const float sc = 0.02f;
+            float* dsc = dev(std::vector<float>{sc});
+            float* y1 = dev_n<float>((size_t) T * R);
+            uint16_t* y2 = dev_n<uint16_t>((size_t) T * R);
+            fp8::gemm(dw, R, H, dsc, a1, T, y1, R, fp8::Epilogue::Store, nullptr);
+            fp8::gemm(dw, R, H, dsc, a1, T, y2, R, fp8::Epilogue::StoreBf16, nullptr);
+            const auto y1h = host(y1, (size_t) T * R * 4), y2h = host(y2, (size_t) T * R * 2);
+            ok &= report("fp8 StoreBf16", all_finite_f32(y1h) && all_finite_bf16(y2h) && round_rows(y1h) == y2h);
+            std::vector<uint16_t> rb;
+            std::vector<float> rf;
+            pair((size_t) T * R, 1.0f, rb, rf);
+            float* r1 = dev(rf);
+            uint16_t* r2 = dev(rb);
+            fp8::gemm(dw, R, H, dsc, a1, T, r1, R, fp8::Epilogue::Add, nullptr);
+            fp8::gemm(dw, R, H, dsc, a1, T, r2, R, fp8::Epilogue::AddBf16, nullptr);
+            const auto r1h = host(r1, (size_t) T * R * 4), r2h = host(r2, (size_t) T * R * 2);
+            ok &= report("fp8 AddBf16", all_finite_f32(r1h) && all_finite_bf16(r2h) && round_rows(r1h) == r2h);
+        }
     }
-    {   // FP4: norm + quantize, then the down product's Add into a BF16 residual
+    if (tc) {   // FP4: norm + quantize, then the down product's Add into a BF16 residual
         void *a1 = dev_n<uint8_t>(fd::act_bytes(T, H)), *a2 = dev_n<uint8_t>(fd::act_bytes(T, H));
         float *g1 = dev_n<float>(T), *g2 = dev_n<float>(T);
         float* xn1 = dev_n<float>((size_t) T * H);

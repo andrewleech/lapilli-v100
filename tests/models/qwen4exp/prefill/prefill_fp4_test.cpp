@@ -907,6 +907,15 @@ int main(int argc, char** argv) {
         std::printf("no CUDA device: skipped\n");
         return 77;
     }
+    {   // (Lapilli) the prompt path's NVFP4 experts on the FP4 block-scaled tensor cores (moe_fp4.hpp), which a V100 has not
+        // (their launch fails there); the MMQ path they replace, a V100's, is checked by prefill_mmq_nvfp4_test
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess) (void) cudaGetLastError();
+        if (major < 10) {
+            std::printf("prefill_fp4_test: skipped below compute capability 10.0 (%d.x here): FP4 block-scaled tensor cores\n", major);
+            return 77;
+        }
+    }
     bool do_bench = true;
     for (int i = 1; i < argc; ++i) if (std::strcmp(argv[i], "--no-bench") == 0) do_bench = false;
     try {
