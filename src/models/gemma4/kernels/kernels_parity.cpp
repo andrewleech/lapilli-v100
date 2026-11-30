@@ -31,6 +31,44 @@ void expect(bool ok, const char* what, double err) {
     if (!ok) ++failures;
 }
 
+// (Lapilli) Two outputs of the same rows, value by value: how many differ in their bits, how many are NaN, the largest gap
+// between two numbers (absolute, and against the value) and the first that differs. A bitwise check that fails says how far
+// apart the outputs are and where; a NaN no longer hides behind a largest error (std::max skips it).
+struct Diff {
+    size_t differ = 0, nan_got = 0, nan_want = 0;
+    double max_abs = 0, max_rel = 0;
+    long first = -1;
+};
+
+Diff diff_of(const std::vector<float>& got, const std::vector<float>& want) {
+    Diff d;
+    for (size_t i = 0; i < got.size() && i < want.size(); ++i) {
+        uint32_t a, b;
+        std::memcpy(&a, &got[i], 4);
+        std::memcpy(&b, &want[i], 4);
+        const bool na = std::isnan(got[i]), nb = std::isnan(want[i]);
+        d.nan_got += na, d.nan_want += nb;
+        if (a == b) continue;
+        if (d.differ++ == 0) d.first = (long) i;
+        if (na || nb) continue;
+        const double e = std::fabs((double) got[i] - (double) want[i]);
+        d.max_abs = std::max(d.max_abs, e);
+        d.max_rel = std::max(d.max_rel, e / std::max(1e-30, std::fabs((double) want[i])));
+    }
+    return d;
+}
+
+// rows of qd values, heads of hd: a bitwise expectation, and on a failure what differs
+Diff expect_bitwise(const std::vector<float>& got, const std::vector<float>& want, const char* what, int qd, int hd) {
+    const Diff d = diff_of(got, want);
+    expect(d.differ == 0 && got.size() == want.size(), what, d.max_abs);
+    if (d.differ)
+        std::printf("    %zu of %zu values differ (NaN: %zu here, %zu there), largest gap %.3g (%.3g of the value), first at row %ld, "
+                    "head %ld, dim %ld\n",
+                    d.differ, want.size(), d.nan_got, d.nan_want, d.max_abs, d.max_rel, d.first / qd, (d.first % qd) / hd, d.first % hd);
+    return d;
+}
+
 template <class T>
 T* dev(const std::vector<T>& h) {
     T* p = nullptr;
@@ -446,16 +484,30 @@ void prompt_case(const char* name, const LayerShape& sh, int past, int C, KvType
     cudaDeviceSynchronize();
     const std::vector<float> r = host(ref, (size_t) C * qd), o = host(got, (size_t) C * qd);
     double err = 0;
-    for (size_t i = 0; i < r.size(); ++i) err = std::max(err, (double) std::fabs(r[i] - o[i]));
+    for (size_t i = 0; i < r.size(); ++i) {   // (Lapilli) a NaN counts as an infinite error (std::max alone skips it)
+        const double e = std::fabs((double) r[i] - (double) o[i]);
+        err = std::isnan(e) ? INFINITY : std::max(err, e);
+    }
     expect(err < 5e-2, name, err);   // the prompt's single fp16 query and key terms against the decode's two (scores spread ~25)
-    const int c1 = C / 3 + 5;   // two calls: rows [0, c1) and [c1, C)
-    AttnPrompt a1 = ap, a2 = ap;
-    a1.out = ref;
-    a2.q = qp + (size_t) c1 * qd, a2.pos0 = past + c1, a2.out = ref + (size_t) c1 * qd;
-    attn_prompt(a1, c1, nullptr);
-    attn_prompt(a2, C - c1, nullptr);
-    const std::vector<float> split = host(ref, (size_t) C * qd);
-    expect(std::memcmp(split.data(), o.data(), o.size() * 4) == 0, "  split in two calls: bitwise the same", 0.0);
+    const auto split_at = [&](int cs) {   // two calls, rows [0, cs) and [cs, C), into ref
+        AttnPrompt a1 = ap, a2 = ap;
+        a1.out = ref;
+        a2.q = qp + (size_t) cs * qd, a2.pos0 = past + cs, a2.out = ref + (size_t) cs * qd;
+        attn_prompt(a1, cs, nullptr);
+        attn_prompt(a2, C - cs, nullptr);
+        return host(ref, (size_t) C * qd);
+    };
+    const int c1 = C / 3 + 5;
+    if (expect_bitwise(split_at(c1), o, "  split in two calls: bitwise the same", qd, hd).differ) {
+        // (Lapilli) where a split stays bitwise: after one row, at a key tile (16 rows), at a block's rows (a block reads 128
+        // (head, position) rows: 64 positions of a group of 2 heads, 32 of 4), half way, and next to the first split
+        for (const int cs : {1, 16, 32, 64, 128, C / 2, c1 + 1}) {
+            if (cs <= 0 || cs >= C) continue;
+            const Diff d = diff_of(split_at(cs), o);
+            std::printf("    split at row %d: %s (%zu values differ, largest gap %.3g)\n", cs, d.differ ? "differs" : "bitwise", d.differ,
+                        d.max_abs);
+        }
+    }
     if (sh.one) {   // the keys rotated once into fp16 and read in place: bitwise the tiles the attention derives itself
         void *k16 = nullptr, *v16 = nullptr;
         cudaMalloc(&k16, (size_t) cap * kd * 2);
@@ -908,13 +960,25 @@ void experts_mxfp8_checks(std::mt19937& rng) {
         rel_rms = std::sqrt(se / sr);
         return mx / std::sqrt(sr / (double) ((size_t) rows * K * E));
     };
+    // (Lapilli) the prompt product runs on block-scaled tensor cores (compute capability 10.0 and up), which a V100 has not:
+    // it reads Gemma 4's prompt experts on the decode path's grouped kernels (PromptPath::v70_experts); there only the decode
+    // product is checked
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess) (void) cudaGetLastError();
+    const bool tc = major >= 10;
+    if (!tc)
+        std::printf("mxfp8 experts, prompt product: skipped below compute capability 10.0 (%d.x here): block-scaled tensor cores\n",
+                    major);
     // the prompt product
-    const MxRun pr = mx_prompt(m, dw, x, ids, T);
-    double rr = 0, mr = vs_ref(pr.out, T, rr);
-    std::printf("mxfp8 experts, prompt product vs the plain reference: rms err %.3g of the outputs' rms, max %.3g\n", rr, mr);
-    // E4M3 rounding of the rows and of H: each about 3.6% rms of a value
-    expect(rr < 0.06 && mr < 0.5, "mxfp8 experts, prompt product (E4M3 rows) vs plain double", rr);
-    {   // gate/up and down against double on the rows the product read
+    MxRun pr;
+    if (tc) {
+        pr = mx_prompt(m, dw, x, ids, T);
+        double rr = 0, mr = vs_ref(pr.out, T, rr);
+        std::printf("mxfp8 experts, prompt product vs the plain reference: rms err %.3g of the outputs' rms, max %.3g\n", rr, mr);
+        // E4M3 rounding of the rows and of H: each about 3.6% rms of a value
+        expect(rr < 0.06 && mr < 0.5, "mxfp8 experts, prompt product (E4M3 rows) vs plain double", rr);
+    }
+    if (tc) {   // gate/up and down against double on the rows the product read
         double eh = 0, ed = 0;
         bool pad0 = true;
         std::vector<double> xa(E), hd(Fk), o(E);
@@ -948,7 +1012,7 @@ void experts_mxfp8_checks(std::mt19937& rng) {
     std::printf("mxfp8 experts, decode product vs the plain reference: rms err %.3g of the outputs' rms, max %.3g\n", dr, dm);
     // q8_1 rounding of the rows and of H
     expect(dr < 0.02 && dm < 0.1, "mxfp8 experts, decode product (q8_1 rows) vs plain double", dr);
-    {   // prompt against decode on the window's pairs
+    if (tc) {   // prompt against decode on the window's pairs
         double se = 0, sr = 0;
         for (size_t i = 0; i < (size_t) Td * K * E; ++i) se += ((double) pr.out[i] - de[i]) * ((double) pr.out[i] - de[i]), sr += (double) de[i] * de[i];
         std::printf("mxfp8 experts, prompt vs decode product: rms difference %.3g of the outputs' rms\n", std::sqrt(se / sr));
@@ -961,12 +1025,14 @@ void experts_mxfp8_checks(std::mt19937& rng) {
         const std::vector<float> d1 = mx_decode(m, dw, x1, i1, 1);
         const bool same = std::memcmp(d1.data(), de.data() + (size_t) t * K * E, (size_t) K * E * 4) == 0;
         expect(same, "mxfp8 experts, decode: a row alone = in its window (bitwise)", 0);
-        const int t0 = T - 5;
-        const std::vector<float> x5(x.begin() + (size_t) t0 * E, x.end());
-        const std::vector<int32_t> i5(ids.begin() + (size_t) t0 * K, ids.end());
-        const MxRun p5 = mx_prompt(m, dw, x5, i5, T - t0);
-        const bool same5 = std::memcmp(p5.out.data(), pr.out.data() + (size_t) t0 * K * E, (size_t) 5 * K * E * 4) == 0;
-        expect(same5, "mxfp8 experts, prompt: the last 5 rows as a chunk = in the whole chunk (bitwise)", 0);
+        if (tc) {
+            const int t0 = T - 5;
+            const std::vector<float> x5(x.begin() + (size_t) t0 * E, x.end());
+            const std::vector<int32_t> i5(ids.begin() + (size_t) t0 * K, ids.end());
+            const MxRun p5 = mx_prompt(m, dw, x5, i5, T - t0);
+            const bool same5 = std::memcmp(p5.out.data(), pr.out.data() + (size_t) t0 * K * E, (size_t) 5 * K * E * 4) == 0;
+            expect(same5, "mxfp8 experts, prompt: the last 5 rows as a chunk = in the whole chunk (bitwise)", 0);
+        }
     }
     cudaFree(dw);
 }
