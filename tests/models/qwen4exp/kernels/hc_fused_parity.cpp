@@ -68,8 +68,15 @@ int main(int argc, char** argv) {
     const int iters = pos.size() > 0 ? std::atoi(pos[0].c_str()) : 200;
     const int t_lo = pos.size() > 1 ? std::atoi(pos[1].c_str()) : 1, t_hi = pos.size() > 2 ? std::atoi(pos[2].c_str()) : 8;
     if (!K::hc_fused_supported()) {
-        std::printf("hc_fused_parity: the fused read does not run on this device\n");
-        return 1;
+        // (Lapilli) the engine's own test (hc_fused.cu, dev_info: compute capability 12.x and the read's shared memory);
+        // without the fused read the decode keeps the kernels it replaces (verify/record.hpp, dec_hc): skipped, not failed
+        int dev = 0, major = 0, minor = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess)
+            (void) cudaGetLastError();
+        std::printf("hc_fused_parity: skipped: the fused read does not run on this device (hc_fused_supported; compute capability "
+                    "%d.%d here)\n", major, minor);
+        return 77;
     }
     K::fused_gr_check();
     const int N = 2560, HC = 4, D = N * HC, LR = 320, NE = 512, KT = 10, TM = 8;
