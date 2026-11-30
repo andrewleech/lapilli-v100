@@ -1120,7 +1120,9 @@ const Moniteur = (() => {
     }
     const t = ti.tiers, total = tous || ti.layers * ti.per_layer || 1;
     // the Flash-Next's engine copies a share of the RAM experts it needs to GPU 0 over PCIe (pcie_frac of the misses)
-    const ramDit = +eng.pcie_frac > 0 ? tr("the CPU computes them, GPU 0 copies some over PCIe", "le processeur les calcule, la carte\u00a00 en copie certains par PCIe") : tr("the CPU computes them", "le processeur les calcule");
+    // in pieces short enough for one line at phone width: "…, la carte 0 en copie certains par PCIe" in one piece ran past
+    // the card at 390 px in French (as "des copies des experts les plus utilisés, échangées pendant l'écriture" did, measured)
+    const ramDit = [tr("the CPU computes them", "le processeur les calcule"), ...(+eng.pcie_frac > 0 ? [tr("GPU 0 copies some over PCIe", "la carte\u00a00 en copie certains par PCIe")] : [])];
     const parCouche = (tier) => (tier.per_layer == null ? null : tr(`${nf(tier.per_layer)} per layer`, `${nf(tier.per_layer)} par couche`));
     const mots = {experts: (n) => trN(n, "experts", "experts", "expert", "experts"), places: (n) => trN(n, "places", "places", "place", "places")};   // mot: a key
     const ligne = (nom, c, tier, detail, mot = "experts") => `<div class="occ"><div class="occ__tete"><span class="cle" style="--c:${c}">${esc(nom)}</span>` +
@@ -1132,10 +1134,10 @@ const Moniteur = (() => {
       (ti.pool
         ? ligne(tr("GPU 0", "Carte\u00a00"), C.gpu0, t.main, [tr("one pool for every layer", "une réserve commune à toutes les couches"), tr("the experts used most first", "les experts les plus utilisés d'abord"), ex.homes[0] ? tr(`${nf(Math.round(ex.homes[0]))} there now`, `${nf(Math.round(ex.homes[0]))} présents maintenant`) : null], "places")
         : ligne(tr("GPU 0", "Carte\u00a00"), C.gpu0, t.main, ti.main_copies
-          ? [parCouche(t.main), tr("copies of the experts used most, swapped while it writes", "des copies des experts les plus utilisés, échangées pendant l'écriture"), tr(`${nf(Math.round(ex.homes[0]))} ready now`, `${nf(Math.round(ex.homes[0]))} prêtes maintenant`)]
+          ? [parCouche(t.main), tr("copies of the experts used most", "des copies des experts les plus utilisés"), tr("swapped while it writes", "échangées pendant l'écriture"), tr(`${nf(Math.round(ex.homes[0]))} ready now`, `${nf(Math.round(ex.homes[0]))} prêtes maintenant`)]
           : [parCouche(t.main), tr("kept only there", "gardés seulement là")], ti.main_copies ? "places" : "experts")) +
       (t.peer.experts || !ti.pool ? ligne(tr("GPU 1", "Carte\u00a01"), C.gpu1, t.peer, [parCouche(t.peer), tr("it computes them and sends the result over PCIe", "elle les calcule et renvoie le résultat par PCIe")]) : "") +
-      ligne("RAM", C.ram, t.ram, [parCouche(t.ram), ti.main_copies && t.main.experts ? tr(`${nf(Math.round(ex.homes[2]))} only there, ${ramDit}`, `${nf(Math.round(ex.homes[2]))} seulement là, ${ramDit}`) : ramDit]) +
+      ligne("RAM", C.ram, t.ram, [parCouche(t.ram), ...(ti.main_copies && t.main.experts ? [tr(`${nf(Math.round(ex.homes[2]))} only there`, `${nf(Math.round(ex.homes[2]))} seulement là`)] : []), ...ramDit]) +
       (t.file.experts ? ligne("SSD", C.ssd, t.file, [parCouche(t.file), tr("read from the disk when needed", "lus sur le disque au besoin")]) : "");
     $("ex-occ-note").textContent = t.file.experts ? "" : tr("none on the SSD: every expert fits in memory", "aucun sur le SSD\u00a0: tous les experts tiennent en mémoire");
   }
