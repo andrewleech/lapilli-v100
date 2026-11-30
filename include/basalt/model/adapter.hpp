@@ -111,6 +111,7 @@ struct LoadRequest {
     int64_t kv_resident = 0;          ///< --kv-resident: K/V cells per attention layer kept in VRAM (0: all)
     bool kv_pool = true;              ///< --kv-pool: a model with a KV pool backs every session's cells from it (false: each its own, fixed)
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
+    bool exact_resume = false;        ///< (Lapilli) --exact-resume: a prompt read on the model's grid (prompt_grid)
 };
 
 struct DecodeRequest {
@@ -161,6 +162,7 @@ public:
     /// first row, the same chunks and the same paths whatever its length.  The server places a turn checkpoint on it
     /// (prompt_parts.hpp, turn_on_grid), so a conversation continued from the cache reads the same chunks as the same
     /// conversation read from token 0, and gives its bits.  0: no such grid (the checkpoint stays on the last prompt token).
+    /// Used only with --exact-resume (LoadRequest::exact_resume); a model may read on it only then (Inkling 2 Mini).
     virtual int64_t prompt_grid() const { return 0; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }

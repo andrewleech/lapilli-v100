@@ -45,6 +45,11 @@ struct CommonOptions {
     /// Multi-GPU: the VRAM a card after the main one leaves free
     int peer_reserve_mib = 600;
     bool no_prompt_skip = false;  ///< --no-prompt-skip: every prompt row through every layer
+    /// (Lapilli) --exact-resume: a conversation continued from the cache reads the chunks of the same conversation read
+    /// from its start, and gives its bits (the models with a prompt grid: Gemma 4, the dense models on one card, Inkling 2
+    /// Mini on one card); each turn reads up to one chunk again, about a second. Off: the turn checkpoint on the prompt's
+    /// last token and the models' own chunks, the fastest.
+    bool exact_resume = false;
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
     /// --rope-scaling, --rope-scale, --yarn-* ...: taken by the models that extend their context (basalt/model/rope_flags.hpp)
     basalt::model::RopeFlags rope;

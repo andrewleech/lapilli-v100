@@ -7,8 +7,8 @@
 namespace basalt::program::serve {
 
 namespace {
-// (Lapilli) BASALT_TURN_GRID, read once: unset, the model's prompt grid (Request::prompt_grid); 0, none (the turn
-// checkpoint on the prompt's last token, as before); N, a grid of N rows (to measure)
+// (Lapilli) BASALT_TURN_GRID, read once, to measure: unset, the grid --exact-resume chooses (the model's prompt grid with
+// it, none without); 0, none (the turn checkpoint on the prompt's last token); N, a grid of N rows
 int64_t turn_grid_override() {
     static const int64_t g = [] {
         const char* e = std::getenv("BASALT_TURN_GRID");
@@ -101,7 +101,7 @@ Flow Request::read_prompt() {
     // cache gives the bits of the same conversation read from the start (measured: on a V100 a chunk cut elsewhere gives its
     // rows other bits).  The next turn reads again less than a grid more; with no grid point past the part's start, no turn
     // checkpoint (the next turn resumes from an earlier one).
-    const int64_t grid = turn_grid_override() >= 0 ? turn_grid_override() : prompt_grid();
+    const int64_t grid = turn_grid_override() >= 0 ? turn_grid_override() : exact_resume() ? prompt_grid() : 0;
     turn_at = turn_on_grid(turn_at, std::max({read_from, root_at, media_at}), grid);
     limit_parts();
     at = read_from;

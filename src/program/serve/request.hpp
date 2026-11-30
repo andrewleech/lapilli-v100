@@ -183,6 +183,8 @@ protected:
     virtual bool turn_checkpoint_at_last_token() const { return false; }
     /// (Lapilli) The model's prompt grid (ModelSession::prompt_grid) the turn checkpoint moves back onto; 0: none.
     virtual int64_t prompt_grid() const { return 0; }
+    /// (Lapilli) --exact-resume: the turn checkpoint moves onto that grid; off, it stays on the prompt's last token.
+    virtual bool exact_resume() const { return false; }
     // ---- restoring a conversation: what it does to the model's sessions.  Per request.
     virtual bool cvec_wanted() const { return true; }
     virtual void set_cvec() {}

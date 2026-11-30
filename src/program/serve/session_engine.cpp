@@ -121,6 +121,14 @@ public:
         if (o.vision_in_engine && sessions_[0]->reads_patches()) std::printf("%s\n", basalt::vision::video_line().c_str());
         std::printf("INFO %s\n", (identity_words() + sessions_[0]->info_words()).c_str());
         kv_ceiling_note();
+        // (Lapilli) --exact-resume on a model without a prompt grid (two cards, a read that widens, experts placed by use):
+        // it changes nothing there, and says so
+        if (o.exact_resume) {
+            const int64_t grid = sessions_[0]->prompt_grid();
+            if (grid > 0) basalt::log::info("basalt serve", "exact resume: turn checkpoints on the prompt grid of %lld rows", (long long) grid);
+            else basalt::log::warn("basalt serve", "--exact-resume: this model has no prompt grid here; a continued conversation may "
+                                                    "still differ in its last bits from the same one read from its start");
+        }
         std::printf("READY %lld stop\n", (long long) o.max_context);
         std::fflush(stdout);
         return 0;
@@ -954,6 +962,7 @@ private:
     }
     bool turn_checkpoint_at_last_token() const override { return true; }
     int64_t prompt_grid() const override { return rt_.session().prompt_grid(); }
+    bool exact_resume() const override { return runtime_.o.exact_resume; }
     DoneCounts done_counts() override {
         const basalt::model::ModelSession::ExpertCounts c = rt_.session().expert_counts();
         DoneCounts dc;

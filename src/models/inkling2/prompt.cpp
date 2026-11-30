@@ -268,16 +268,17 @@ public:
         return true;
     }
 
-    // (Lapilli) A part read in chunks of kPromptChunk rows from its first row (the last one shorter), not in equal chunks: the
-    // grid the server puts its turn checkpoints on, so a continued conversation reads the chunks of a read from token 0. Not
-    // when the read can widen its chunks (wide_possible: by the free memory of the moment) nor across two cards;
-    // BASALT_INK_EQUAL_CHUNKS=1 (read once) keeps upstream's equal chunks, to measure.
+    // (Lapilli) With --exact-resume, a part read in chunks of kPromptChunk rows from its first row (the last one shorter), not
+    // in equal chunks: the grid the server puts its turn checkpoints on, so a continued conversation reads the chunks of a
+    // read from token 0. Not when the read can widen its chunks (wide_possible: by the free memory of the moment) nor across
+    // two cards. Without it (the default), upstream's equal chunks: a long read's last chunk is not a short one (10,000
+    // tokens read 1.2 % faster, measured). BASALT_INK_EQUAL_CHUNKS=1 (read once) keeps the equal chunks, to measure.
     bool fixed_chunks() const {
         static const bool equal = [] {
             const char* e = std::getenv("BASALT_INK_EQUAL_CHUNKS");
             return e != nullptr && e[0] == '1';
         }();
-        return !equal && !wide_possible() && m_.cards() == 1;
+        return m_.flags().exact_resume && !equal && !wide_possible() && m_.cards() == 1;
     }
     int64_t grid() const override { return fixed_chunks() ? kPromptChunk : 0; }
 
