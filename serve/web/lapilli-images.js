@@ -1352,6 +1352,9 @@ const Imagier = (() => {
       if (j && EN_COURS.includes(j.state)) suivreInstallation();
       else if (fin) suivreInstallation(true);              // once more after its end: the folder as the server sees it now
       lireNote();
+      // an empty gallery's sentence names videos once the server says it makes them (drawn before this answer, it did not:
+      // seen on the bench, a race since v0.8)
+      if (!galerie.length) dessinerGalerie();
       // a job of this page that the server still runs (sent from another tab, or before a reload)
       if (!travail && Array.isArray(etat.jobs)) {
         const garde = memoire.lire("images.travail", null);
