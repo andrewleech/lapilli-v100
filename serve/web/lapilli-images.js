@@ -47,6 +47,49 @@ const Imagier = (() => {
   const vignettes = new Map();     // image id -> object URL of its thumbnail
   let montres = PAR_PAGE;
   let scene = {mode: "", cle: "", url: null, choix: 0};
+  // (v0.9) the gallery kept by the server (serve/page_gallery.py), with the conversations' switch (Partage, lapilli.js). A row
+  // of its list carries no file: its thumbnail is read for the gallery, its image or its video when it is shown or saved
+  let distant = false;                // the server keeps the gallery: its list, not this browser's IndexedDB
+  let attenteG = false;               // it kept it at this browser's last visit: no list is drawn until the server's comes
+  try { attenteG = localStorage.getItem("lapilli.partage-actif") === "true"; } catch (e) { /* none: this browser's own */ }
+  let revG = null, revVuG = 0, supprimesG = [], relectureG = false;
+  const lus = new Map();              // `${id}:${kind}` -> a file read from the server (the thumbnails; the last 4 others)
+  const pleins = [];                  // the keys of the files read whole, oldest first
+  const vignettesEnVol = new Set();
+  const CHAMP = {image: "png", video: "video", affiche: "affiche", vignette: "vignette"};   // a kind -> the fiche's own Blob
+  async function apiG(chemin, corps = {}) {
+    const r = await fetch(`api/galerie/${chemin}`, {method: "POST", headers: entetes(true), body: JSON.stringify(corps)});
+    if (!r.ok) throw await refus(r);
+    if (chemin === "fichier") return r.blob();
+    const j = await r.json();
+    if (j && typeof j.rev === "number" && j.rev > revVuG) revVuG = j.rev;
+    return j;
+  }
+  // an item's file: its own (an item of this browser, or just made here), else the server's
+  async function plein(f, kind) {
+    if (f[CHAMP[kind]] instanceof Blob) return f[CHAMP[kind]];
+    const cle = `${f.id}:${kind}`;
+    if (lus.has(cle)) return lus.get(cle);
+    const b = await apiG("fichier", {id: f.id, kind});
+    lus.set(cle, b);
+    if (kind !== "vignette") {
+      pleins.push(cle);
+      while (pleins.length > 4) lus.delete(pleins.shift());
+    }
+    return b;
+  }
+  const aLui = (f, kind) => f[CHAMP[kind]] instanceof Blob || (f.fichiers || []).includes(kind);
+  const raisonDe = (e) => phrase(trServeur(e && (e.detail || e.message)));
+  // the scene's or the viewer's file: the item's own at once; a server row's when it comes, if it is still the one shown
+  // (`garder` says so, and keeps the URL to release it)
+  function fichierVers(f, kind, garder, poser) {
+    if (f[CHAMP[kind]] instanceof Blob) { const u = URL.createObjectURL(f[CHAMP[kind]]); garder(u); poser(u); return; }
+    plein(f, kind).then((b) => {
+      const u = URL.createObjectURL(b);
+      if (!garder(u)) { URL.revokeObjectURL(u); return; }
+      poser(u);
+    }).catch((e) => annonce("erreur", tr("The file could not be read", "Impossible de lire le fichier"), raisonDe(e), 8000));
+  }
   let resume = null;               // /metrics' "images": the job using the GPUs, whoever sent it
   // (Lapilli) "Install": a model chosen while it is not installed shows its install; the install the server runs
   // is read again every second while it lasts; its end (done, failed, stopped) is told once
@@ -673,6 +716,7 @@ const Imagier = (() => {
   }
   async function garderImages(fiches) {
     galerie = fiches.concat(galerie.filter((g) => !fiches.some((f) => f.id === g.id))).sort(ordre);
+    if (distant || attenteG) return;                 // (v0.9) the server kept them as the job finished
     if (!base) return;
     try {
       await avecDelai(requete("readwrite", (s) => { for (const f of fiches) s.put(f); }), 20000, "the browser's storage");
@@ -683,6 +727,7 @@ const Imagier = (() => {
     }
   }
   async function supprimer(id) {
+    if (distant) return supprimerG(id);
     const i = galerie.findIndex((g) => g.id === id);
     if (i < 0) return;
     const [f] = galerie.splice(i, 1);
@@ -695,22 +740,64 @@ const Imagier = (() => {
       dessinerGalerie(); dessinerScene();
     }});
   }
+  // (v0.9) deleted on the server, for every device; Undo brings it back from its trash
+  async function supprimerG(id) {
+    const f = galerie.find((g) => g.id === id);
+    if (!f) return;
+    try { await apiG("delete", {id}); } catch (e) {
+      annonce("erreur", f.video ? tr("The video could not be deleted", "Impossible de supprimer la vidéo") : tr("The image could not be deleted", "Impossible de supprimer l'image"), raisonDe(e), 8000);
+      return;
+    }
+    galerie = galerie.filter((g) => g.id !== id);
+    dessinerGalerie(); dessinerScene();
+    annonce("info", f.video ? tr("Video deleted", "Vidéo supprimée") : tr("Image deleted", "Image supprimée"), extrait(f.prompt), 7000, {libelle: tr("Undo", "Annuler"), faire: async () => {
+      try { await apiG("restore", {id}); } catch (e) {
+        annonce("erreur", f.video ? tr("The video could not be restored", "Impossible de rétablir la vidéo") : tr("The image could not be restored", "Impossible de rétablir l'image"), raisonDe(e), 8000);
+        return;
+      }
+      galerie = [f].concat(galerie.filter((g) => g.id !== id)).sort(ordre);
+      dessinerGalerie(); dessinerScene();
+    }});
+  }
   const vignette = (f) => {
     let u = vignettes.get(f.id);
-    const source = f.vignette || f.png || f.affiche;
+    const propre = [f.vignette, f.png, f.affiche].find((b) => b instanceof Blob);
+    const source = propre || lus.get(`${f.id}:vignette`);
     if (!u && source) { u = URL.createObjectURL(source); vignettes.set(f.id, u); }
+    if (!u && f.distant) lireVignette(f);
     return u || "";
   };
+  // (v0.9) a server row's thumbnail (its poster, or its image, when it has none), then each <img> that shows it
+  function lireVignette(f) {
+    if (vignettesEnVol.has(f.id)) return;
+    vignettesEnVol.add(f.id);
+    const kind = aLui(f, "vignette") ? "vignette" : f.video ? "affiche" : "image";
+    plein(f, kind).then((b) => {
+      lus.set(`${f.id}:vignette`, b);
+      if (vignettes.has(f.id)) return;
+      const u = URL.createObjectURL(b);
+      vignettes.set(f.id, u);
+      for (const img of document.querySelectorAll("img[data-vignette]")) if (img.dataset.vignette === f.id) img.src = u;
+    }).catch(() => { /* its tile stays empty: the next drawing asks again */ }).finally(() => vignettesEnVol.delete(f.id));
+  }
 
   function dessinerGalerie() {
     const boite = $("im-galerie");
     const n = galerie.length;
     const nv = galerie.filter((g) => g.video).length, ni = n - nv;
     $("im-galerie-note").innerHTML = morceaux([ni ? tr(`${nf(ni)} ${ni > 1 ? "images" : "image"}`, `${nf(ni)}\u00a0${ni > 1 ? "images" : "image"}`) : "", nv ? tr(`${nf(nv)} ${nv > 1 ? "videos" : "video"}`, `${nf(nv)}\u00a0${nv > 1 ? "vidéos" : "vidéo"}`) : "",
-      stockage === "absent" ? tr("not kept: this browser blocks storage for this page", `${n === 1 ? "pas gardée" : "pas gardées"}\u00a0: ce navigateur bloque le stockage pour cette page`) : tr("kept in this browser", n === 1 ? "gardée dans ce navigateur" : "gardées dans ce navigateur")]);
+      distant || attenteG ? tr("kept by the server, for every device", n === 1 ? "gardée par le serveur, pour tous tes appareils" : "gardées par le serveur, pour tous tes appareils")
+      : stockage === "absent" ? tr("not kept: this browser blocks storage for this page", `${n === 1 ? "pas gardée" : "pas gardées"}\u00a0: ce navigateur bloque le stockage pour cette page`) : tr("kept in this browser", n === 1 ? "gardée dans ce navigateur" : "gardées dans ce navigateur")]);
+    if (attenteG) {                                  // (v0.9) the server's gallery has not come yet: never this browser's in its place
+      boite.innerHTML = `<p class="im-galerie__vide doux">${tr("Reading the gallery…", "Lecture de la galerie…")}</p>`;
+      $("im-plus").hidden = true;
+      return;
+    }
     if (!n) {
       const videos = Object.values((etat && etat.models) || {}).some((m) => m.kind === "video" && m.available);
-      boite.innerHTML = `<p class="im-galerie__vide doux">${tr(`The ${videos ? "images and videos" : "images"} you make are kept here, in this browser.`, `Les ${videos ? "images et les vidéos" : "images"} que tu crées sont gardées ici, dans ce navigateur.`)}</p>`;
+      boite.innerHTML = `<p class="im-galerie__vide doux">${distant
+        ? tr(`The ${videos ? "images and videos" : "images"} you make are kept here, by the server, for every device.`, `Les ${videos ? "images et les vidéos" : "images"} que tu crées sont gardées ici, par le serveur, pour tous tes appareils.`)
+        : tr(`The ${videos ? "images and videos" : "images"} you make are kept here, in this browser.`, `Les ${videos ? "images et les vidéos" : "images"} que tu crées sont gardées ici, dans ce navigateur.`)}</p>`;
       $("im-plus").hidden = true;
       return;
     }
@@ -723,6 +810,7 @@ const Imagier = (() => {
       b.setAttribute("aria-label", tr(`${f.video ? "Open the video" : "Open"}: ${f.prompt.slice(0, 120)}`, `${f.video ? "Ouvrir la vidéo" : "Ouvrir"}\u00a0: ${f.prompt.slice(0, 120)}`));
       const img = document.createElement("img");
       img.alt = ""; img.loading = "lazy"; img.decoding = "async";
+      img.dataset.vignette = f.id;                    // (v0.9) a server row's thumbnail lands here when read
       const src = vignette(f);
       if (src) img.src = src;
       b.appendChild(img);
@@ -946,8 +1034,6 @@ const Imagier = (() => {
     if (scene.cle === cle) return;
     lacher();
     scene.mode = "images"; scene.cle = cle;
-    scene.url = URL.createObjectURL(f.video);
-    scene.affiche = f.affiche ? URL.createObjectURL(f.affiche) : null;
     el.innerHTML = `<div class="carte__tete"><span class="carte__titre" role="status">${tr("Last video", "Dernière vidéo")}</span>
         <span class="doux petit">${esc(quand(f.cree))}</span></div>
       <div class="im-cadre im-cadre--video"><video controls loop muted playsinline autoplay preload="auto"></video></div>
@@ -956,8 +1042,8 @@ const Imagier = (() => {
       <div class="carte__pied im-actions">${actions(true, f)}</div>`;
     el.querySelector(".im-cadre").style.setProperty("--ar", ratio(f.largeur, f.hauteur));
     const v = el.querySelector("video");
-    if (scene.affiche) v.poster = scene.affiche;
-    v.src = scene.url;
+    if (aLui(f, "affiche")) fichierVers(f, "affiche", (u) => scene.cle === cle && (scene.affiche = u, true), (u) => { v.poster = u; });
+    fichierVers(f, "video", (u) => scene.cle === cle && (scene.url = u, true), (u) => { v.src = u; });
     v.setAttribute("aria-label", f.prompt);
     el.querySelector(".im-scene__prompt").textContent = f.prompt;
     brancherActions(el, () => f);
@@ -970,19 +1056,20 @@ const Imagier = (() => {
     if (scene.cle === cle) return;
     lacher();
     scene.mode = "images"; scene.cle = cle;
-    scene.url = URL.createObjectURL(f.png);
     const plusieurs = fiches.length > 1;
     el.innerHTML = `<div class="carte__tete"><span class="carte__titre" role="status">${plusieurs ? tr("Last images", "Dernières images") : tr("Last image", "Dernière image")}</span>
         <span class="doux petit">${esc(quand(f.cree))}</span></div>
       <button type="button" class="im-cadre im-cadre--image" data-r="ouvrir" title="${tr("Open in full size", "Ouvrir en taille réelle")}"><img alt=""></button>
       ${plusieurs ? `<div class="im-bande" role="radiogroup" aria-label="${tr("Images of this run", "Images de cette série")}">${fiches.map((x, i) =>
-        `<button type="button" role="radio" class="im-bande__img" aria-checked="${i === scene.choix}" data-i="${i}" aria-label="Image ${i + 1}"><img alt="" src="${vignette(x)}"></button>`).join("")}</div>` : ""}
+        `<button type="button" role="radio" class="im-bande__img" aria-checked="${i === scene.choix}" data-i="${i}" aria-label="Image ${i + 1}"><img alt="" data-vignette="${esc(x.id)}" src="${vignette(x)}"></button>`).join("")}</div>` : ""}
       <p class="im-scene__prompt"></p>
       <p class="petit doux im-scene__infos">${morceaux(infos(f))}</p>
       <div class="carte__pied im-actions">${actions()}</div>`;
     el.querySelector(".im-cadre").style.setProperty("--ar", ratio(f.largeur, f.hauteur));
     const img = el.querySelector(".im-cadre img");
-    img.src = scene.url; img.alt = f.prompt;
+    img.alt = f.prompt;
+    if (!(f.png instanceof Blob) && vignette(f)) img.src = vignette(f);   // (v0.9) a server row: its thumbnail while its image comes
+    fichierVers(f, "image", (u) => scene.cle === cle && (scene.url = u, true), (u) => { img.src = u; });
     el.querySelector(".im-scene__prompt").textContent = f.prompt;
     el.querySelector('[data-r="ouvrir"]').onclick = () => ouvrir(galerie.indexOf(f));
     for (const b of el.querySelectorAll(".im-bande__img")) b.onclick = () => { scene.choix = +b.dataset.i; dessinerScene(); };
@@ -1017,9 +1104,14 @@ const Imagier = (() => {
   }
 
   // ------------------------------------------------------------------ what can be done with an image
-  function telecharger(f) {
+  async function telecharger(f) {
+    let b;
+    try { b = await plein(f, f.video ? "video" : "image"); } catch (e) {
+      annonce("erreur", tr("The file could not be read", "Impossible de lire le fichier"), raisonDe(e), 8000);
+      return;
+    }
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(f.video || f.png);
+    a.href = URL.createObjectURL(b);
     const d = new Date(f.cree), z = (x) => String(x).padStart(2, "0");
     a.download = `lapilli-${d.getFullYear()}${z(d.getMonth() + 1)}${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}${z(d.getSeconds())}` +
       `${f.graine != null ? `-${f.graine}` : ""}${f.nombre > 1 ? `-${f.index + 1}` : ""}.${f.video ? "mp4" : "png"}`;
@@ -1028,7 +1120,12 @@ const Imagier = (() => {
   }
   async function utiliserCommeRef(f) {
     if (iv.index >= 0) fermer();
-    const ok = await ajouterRefs([new File([f.png], `image ${f.graine != null ? f.graine : f.id}.png`, {type: "image/png"})]);
+    let b;
+    try { b = await plein(f, "image"); } catch (e) {
+      annonce("erreur", tr("The file could not be read", "Impossible de lire le fichier"), raisonDe(e), 8000);
+      return;
+    }
+    const ok = await ajouterRefs([new File([b], `image ${f.graine != null ? f.graine : f.id}.png`, {type: "image/png"})]);
     if (ok) {
       annonce("succes", tr("Added as a reference image", "Ajoutée comme image de référence"), tr("Say in the prompt what to change.", "Dis dans la description ce qu'il faut changer."), 4000);
       $("im-prompt").focus();
@@ -1096,6 +1193,7 @@ const Imagier = (() => {
   function fermer() {
     if (iv.index < 0) return;
     iv.index = -1;
+    iv.cle = null;
     $("im-visionneuse").hidden = true;
     lacherVisionneuse();
     if (iv.retour && iv.retour.isConnected) iv.retour.focus();
@@ -1111,16 +1209,19 @@ const Imagier = (() => {
     const f = galerie[iv.index];
     if (!f) { fermer(); return; }
     lacherVisionneuse();
-    iv.url = URL.createObjectURL(f.video || f.png);
+    const cle = iv.cle = `${f.id}:${iv.index}:${Date.now()}`;
     const v = $("iv-video"), video = !!f.video;
     $("iv-img").hidden = video; v.hidden = !video;
     if (video) {
-      if (f.affiche) { iv.affiche = URL.createObjectURL(f.affiche); v.poster = iv.affiche; }
-      v.src = iv.url;
+      if (aLui(f, "affiche")) fichierVers(f, "affiche", (u) => iv.cle === cle && (iv.affiche = u, true), (u) => { v.poster = u; });
       v.setAttribute("aria-label", f.prompt);
-      v.play().catch(() => { /* the browser may wait for a click: its controls are there */ });
+      fichierVers(f, "video", (u) => iv.cle === cle && (iv.url = u, true), (u) => {
+        v.src = u;
+        v.play().catch(() => { /* the browser may wait for a click: its controls are there */ });
+      });
     } else {
-      $("iv-img").src = iv.url;
+      if (!(f.png instanceof Blob) && vignette(f)) $("iv-img").src = vignette(f);   // (v0.9) its thumbnail while its image comes
+      fichierVers(f, "image", (u) => iv.cle === cle && (iv.url = u, true), (u) => { $("iv-img").src = u; });
     }
     $("iv-img").alt = f.prompt;
     const ref = $("iv-actions").querySelector('[data-a="reference"]');
@@ -1368,7 +1469,7 @@ const Imagier = (() => {
     ouvrirBase().then(async (b) => {
       base = b;
       stockage = b ? "ok" : "absent";
-      await chargerGalerie();
+      if (!distant && !attenteG) await chargerGalerie();
       dessinerGalerie(); dessinerScene();
       reprendre();
     });
@@ -1380,7 +1481,7 @@ const Imagier = (() => {
   // the tab is shown: the server's state again, and the gallery as other tabs may have left it
   async function montrer() {
     lireEtat();
-    if (base) { await chargerGalerie(); }
+    if (base && !distant && !attenteG) { await chargerGalerie(); }
     dessinerGalerie(); dessinerScene(); dessinerPied();
   }
   // each /metrics reading: what the GPUs do (another client's image, for the note under the form)
@@ -1390,6 +1491,13 @@ const Imagier = (() => {
     if (resume && !etat && !lectureEtat) { lectureEtat = true; lireEtat(); }    // once: the models and the limits
     // this page's job, if its own polling stopped (a lost timer): followed again
     if (actif() && !enVol && Date.now() - dernierSuivi > 3000) suivre();
+    // (v0.9) the gallery kept by the server: read again when its revision moves; a reading older than what this page knows
+    // (a view drawn again from its last reading) is dropped
+    const g = m && m.galerie;
+    if (distant && g && typeof g.rev === "number" && g.rev >= revVuG) {
+      revVuG = g.rev;
+      if (g.rev !== revG && !relectureG) relireG().catch(() => { /* read again at the next reading */ });
+    }
     if (vue === "images") dessinerPied();
   }
   // the header's status pill while the GPUs make an image, or null (the chat model's state then)
@@ -1412,5 +1520,73 @@ const Imagier = (() => {
       : charge(p) ? tr(`${Q} · loading the model`, `${Q} · chargement du modèle`) : `${Q} · ${phases[p.stage] || tr("preparing", "préparation")}`};
   }
 
-  return {init, montrer, mesures, pastille};
+  // ------------------------------------------------------------------ (v0.9) the gallery kept by the server, from Partage
+  const enBase64 = (blob) => new Promise((ok, ko) => {
+    const r = new FileReader();
+    r.onload = () => ok(String(r.result).replace(/^data:[^,]*,/, ""));
+    r.onerror = () => ko(r.error);
+    r.readAsDataURL(blob);
+  });
+  // this browser's own items join the server's gallery, once per period (the switch turned on); an item the server will not
+  // take stays here (counted, with the first reason); the server or the network failing: everything again at the next reading
+  async function rejoindre(periode) {
+    const res = {images: 0, videos: 0, refusees: 0, refus1: null};
+    let marque = null;
+    try { marque = localStorage.getItem("lapilli.images.partage-periode"); } catch (e) { /* none */ }
+    if (marque === periode) return res;
+    if (!base) base = await ouvrirBase();
+    const propres = base ? ((await requete("readonly", (s) => s.getAll())) || []) : [];
+    for (const f of propres) {
+      const files = {};
+      for (const [kind, champ] of Object.entries(CHAMP)) if (f[champ] instanceof Blob) files[kind] = await enBase64(f[champ]);
+      const item = {};
+      for (const k of ["id", "travail", "index", "nombre", "cree", "prompt", "negatif", "modele", "largeur", "hauteur", "etapes", "guidage",
+                       "graine", "refs", "duree", "images", "fps", "son"]) if (f[k] != null) item[k] = f[k];
+      try {
+        if ((await apiG("put", {item, files})).kept === "page") { if (f.video) res.videos++; else res.images++; }
+      } catch (e) {
+        if (!e.statut || e.statut >= 500 || e.statut === 409) throw e;
+        res.refusees++; res.refus1 = res.refus1 || e;
+      }
+    }
+    try { localStorage.setItem("lapilli.images.partage-periode", periode); } catch (e) { /* asked again next time */ }
+    return res;
+  }
+  async function relireG() {
+    relectureG = true;
+    try {
+      const l = await apiG("list");
+      revG = l.rev;
+      supprimesG = Array.isArray(l.deleted) ? l.deleted : [];
+      const ici = new Map(galerie.map((g) => [g.id, g]));
+      const neuve = l.items.map((r) => {
+        const g = ici.get(r.id);               // made here a moment ago: its files are kept, the server's row is its truth
+        return g && !g.distant ? {...r, distant: true, png: g.png, video: g.video instanceof Blob ? g.video : r.video, affiche: g.affiche, vignette: g.vignette} : (g || {...r, distant: true});
+      });
+      const ids = new Set(neuve.map((g) => g.id));
+      for (const [id, u] of vignettes) if (!ids.has(id)) { URL.revokeObjectURL(u); vignettes.delete(id); }
+      galerie = neuve.sort(ordre);
+      dessinerGalerie(); dessinerScene();
+    } finally { relectureG = false; }
+  }
+  async function passerDistant() {
+    distant = true; attenteG = false;
+    await relireG();
+  }
+  async function passerLocal() {
+    const etait = distant || attenteG;
+    distant = false; attenteG = false; revG = null;
+    if (!etait) return;
+    if (!base) base = await ouvrirBase();
+    // deleted on the server while it kept them: not back here either
+    if (base && supprimesG.length) { try { await requete("readwrite", (s) => { for (const id of supprimesG) s.delete(id); }); } catch (e) { /* they come back */ } }
+    lus.clear(); pleins.length = 0;
+    for (const u of vignettes.values()) URL.revokeObjectURL(u);
+    vignettes.clear();
+    galerie = [];
+    if (base) await chargerGalerie();
+    dessinerGalerie(); dessinerScene();
+  }
+
+  return {init, montrer, mesures, pastille, rejoindre, passerDistant, passerLocal};
 })();

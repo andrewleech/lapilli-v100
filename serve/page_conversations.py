@@ -1,11 +1,13 @@
 """(Lapilli) The conversations of the server's own page, kept by the server when its switch is on (About > Page settings,
-"Keep conversations on the server"): every device that opens the page then sees the same list and can go on with any of its
-conversations. Off, the default, each browser keeps its own (the page's localStorage) and nothing is written here.
+"Keep conversations and images on the server"; the Images tab's gallery follows the same switch, serve/page_gallery.py):
+every device that opens the page then sees the same list and can go on with any of its conversations. Off, the default, each
+browser keeps its own (the page's localStorage) and nothing is written here.
 
 On disk, in the server's folder (serve.engine.modelfile.cache_root(), where the page's engine settings are kept per model):
-  lapilli-conversations/state.json              the switch, the period it was turned on in, the conversations deleted
-  lapilli-conversations/conversations/<id>.json  one file per conversation, as the page keeps it (its messages, the images
-                                                 attached to them)
+  lapilli-page/state.json              the switch, the period it was turned on in, the conversations deleted
+  lapilli-page/conversations/<id>.json  one file per conversation, as the page keeps it (its messages, the images attached
+                                        to them)
+  lapilli-page/galerie/…                the Images tab's gallery (serve/page_gallery.py)
 Turned on, the switch starts a new period: each browser's own conversations join the server's list once in it (the newer
 copy of a conversation wins). A conversation deleted here stays deleted: a browser that still holds it in its own list
 cannot bring it back by sending it again; only a change made after its deletion, or the page's Undo, does. Every change
@@ -79,8 +81,17 @@ class PageConversations:
 
     # ---- the switch
     def view(self) -> dict:
-        """What /metrics publishes: whether the server keeps the conversations, the period, the list's revision."""
-        return {"shared": self.shared, "period": self.period if self.shared else None, "rev": self.rev}
+        """What /metrics publishes: whether the server keeps the conversations, the period, the list's revision; while it
+        keeps them, how many and their bytes (About says it)."""
+        with self._lock:
+            return self._view()
+
+    def _view(self) -> dict:                 # the lock held
+        out = {"shared": self.shared, "period": self.period if self.shared else None, "rev": self.rev}
+        if self.shared:
+            rows = self._rows()
+            out.update(n=len(rows), octets=sum(r["octets"] for r in rows.values()))
+        return out
 
     def share(self, on) -> dict:
         """Turn the switch on or off, for every page of this server. On, a new period: each browser's own list joins once."""
@@ -96,7 +107,7 @@ class PageConversations:
                     self.shared, self.period = before     # not kept on disk: not turned either
                     raise
                 self._bump()
-            return self.view()
+            return self._view()
 
     # ---- the conversations
     def list(self) -> dict:
@@ -104,7 +115,7 @@ class PageConversations:
         with self._lock:
             self._need_shared()
             rows = sorted(self._rows().values(), key=lambda r: (-r["modifie"], r["id"]))
-            return {**self.view(), "conversations": rows, "deleted": sorted(self.deleted)}
+            return {**self._view(), "conversations": rows, "deleted": sorted(self.deleted)}
 
     def get(self, ids) -> dict:
         """The conversations named, whole (those the server does not hold are left out), and the `empreinte` of each."""
@@ -178,8 +189,8 @@ class PageConversations:
     # ---- inside
     def _need_shared(self):
         if not self.shared:
-            raise ConversationError(409, "this server does not keep the conversations: each browser keeps its own "
-                                         "(About > Page settings)")
+            raise ConversationError(409, "this server does not keep the page's conversations and images: each browser keeps "
+                                         "its own (About > Page settings)")
 
     @staticmethod
     def _check(c) -> tuple[str, float]:

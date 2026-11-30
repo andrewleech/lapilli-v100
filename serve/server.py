@@ -721,11 +721,16 @@ def main() -> int:
 
     folder.on_removed = lambda model: remove_from_router(router, folder, model, totals_owner)
     router.models_folder = folder
-    # (Lapilli) About > Page settings, "Keep conversations on the server": off until a page turns it on, for every page of
-    # this server (serve/page_conversations.py); kept in the server's folder, beside the page's engine settings
+    # (Lapilli) About > Page settings, "Keep conversations and images on the server": off until a page turns it on, for every
+    # page of this server (serve/page_conversations.py, serve/page_gallery.py); kept in the server's folder, beside the page's
+    # engine settings; the images the page makes go into the gallery as their jobs finish
     from serve.engine.modelfile import cache_root
     from serve.page_conversations import PageConversations
-    router.page_conversations = PageConversations(cache_root() / "lapilli-conversations")
+    from serve.page_gallery import PageGallery
+    router.page_conversations = PageConversations(cache_root() / "lapilli-page")
+    router.page_gallery = PageGallery(cache_root() / "lapilli-page", router.page_conversations)
+    if router.images is not None:
+        router.images.on_completed = router.page_gallery.add_job
     router.lenient = not a.config                    # one model named on the command line: see Router.lenient
 
     # the one place the addresses and the APIs are printed: the server listens before the model loads

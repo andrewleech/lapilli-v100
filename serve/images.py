@@ -340,6 +340,9 @@ class Images:
         self.wake = threading.Condition(self.lock)
         self.ids = itertools.count(1)
         self.closing = False
+        # (Lapilli) the page's gallery kept by the server (serve/page_gallery.py, PageGallery.add_job): a finished job's images go
+        # in before the job is seen finished, so every device's gallery has them by then
+        self.on_completed = None
         # (Lapilli) the tab's "Install": a model's files from the catalog, into the model folder
         self.installer = Installer(cfg.models, sd_cli_next_to(cfg.server), cap=lambda proc: _cap(proc, cfg.cap_gib, "sd-cli"))
         self.worker = threading.Thread(target=self._work, name="images", daemon=True)
@@ -494,7 +497,13 @@ class Images:
         return job.done.wait(timeout)
 
     def _finish(self, job: Job, state: str, error: str | None = None) -> None:
-        job.state, job.finished = state, time.time()
+        job.finished = time.time()
+        if state == "completed" and self.on_completed is not None:
+            try:
+                self.on_completed(job)
+            except Exception as e:                      # the gallery never fails the job
+                print(f"[server] the gallery could not keep {job.id}: {e}", flush=True)
+        job.state = state
         if error:
             job.error = error
         job.done.set()

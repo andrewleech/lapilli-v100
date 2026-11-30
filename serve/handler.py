@@ -637,6 +637,38 @@ def make_handler(target: Service | Router):
                         result = "loaded"
                     self._json(200, {"status": result, **target.v1_status()})
                     return
+                if path.startswith("/api/galerie/"):
+                    # (Lapilli) the Images tab's gallery kept by the server, with the conversations' switch
+                    # (serve/page_gallery.py); from this server's page only; a file comes back as itself
+                    if not self._own_page("the gallery can be read or changed"):
+                        return
+                    pg = getattr(router, "page_gallery", None)
+                    if pg is None:
+                        self._json(404, {"error": {"message": "this server does not keep a gallery"}})
+                        return
+                    from serve.page_conversations import ConversationError
+                    try:
+                        if path == "/api/galerie/fichier":
+                            data, mime = pg.fichier(req.get("id"), req.get("kind"))
+                            self.send_response(200)
+                            self.send_header("Content-Type", mime)
+                            self._cors()
+                            self.send_header("Content-Length", str(len(data)))
+                            self.send_header("Cache-Control", "private, max-age=3600")
+                            self.end_headers()
+                            self.wfile.write(data)
+                            return
+                        calls = {"/api/galerie/list": pg.list,
+                                 "/api/galerie/put": lambda: pg.put(req.get("item"), req.get("files")),
+                                 "/api/galerie/delete": lambda: pg.delete(req.get("id")),
+                                 "/api/galerie/restore": lambda: pg.restore(req.get("id"))}
+                        if path not in calls:
+                            self._json(404, {"error": {"message": "not found"}})
+                            return
+                        self._json(200, calls[path]())
+                    except ConversationError as e:
+                        self._json(e.status, {"error": {"message": str(e)}})
+                    return
                 if path.startswith("/api/conversations/"):
                     # (Lapilli) About > Page settings, "Keep conversations on the server": the page's conversations, kept by
                     # the server for every device that opens the page (serve/page_conversations.py); from this server's page only

@@ -23,7 +23,7 @@ class StoreTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="lapilli-convs-"))
         self.addCleanup(shutil.rmtree, self.tmp)
-        self.root = self.tmp / "lapilli-conversations"
+        self.root = self.tmp / "lapilli-page"
         self.s = P.PageConversations(self.root)
 
     def refused(self, status, fn, *a):
@@ -78,6 +78,8 @@ class StoreTest(unittest.TestCase):
         r0 = self.s.rev
         self.assertEqual(self.s.put(a)["kept"], "page")
         self.assertEqual(self.s.put(b)["kept"], "page")
+        v = self.s.view()                                  # About says how many the server keeps, and their bytes
+        self.assertEqual((v["n"], v["octets"] > 0), (2, True))
         self.assertNotEqual(self.s.rev, r0)
         rows = self.s.list()["conversations"]
         self.assertEqual([(r["id"], r["titre"], r["modifie"]) for r in rows], [("b2", "Second", 2000), ("a1", "First", 1000)])
@@ -176,7 +178,7 @@ class RouteTest(unittest.TestCase):
         tok = ByteTokenizer()
         tpl = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
         self.router = Router([Service(MockEngine(tok, ["Hello."], max_context=4096), tok, tpl, model_name="main")])
-        self.router.page_conversations = P.PageConversations(self.tmp / "lapilli-conversations")
+        self.router.page_conversations = P.PageConversations(self.tmp / "lapilli-page")
         httpd = serve(self.router, port=0)
         self.addCleanup(httpd.server_close)
         self.addCleanup(httpd.shutdown)

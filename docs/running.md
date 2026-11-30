@@ -128,17 +128,20 @@ RAM, a session, or at exit. Only the system prompt's and the last three turns' s
 they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first), and a
 write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
 
-## The page's conversations: in each browser, or kept by the server
+## The page's conversations and images: in each browser, or kept by the server
 
-The page keeps its conversations in the browser that wrote them (its local storage): another browser, or another device,
-that opens the page has its own list. About, **Page settings**, **Keep conversations on the server** changes that for every
-page of the server: the server keeps them, one file per conversation in `~/.cache/basalt/lapilli-conversations/` (on Windows
-`%USERPROFILE%\.cache\basalt\lapilli-conversations\`), and every device that opens the page sees the same list within a
-second and can go on with any of its conversations. Turned on, each browser's own conversations join the list (the newer
-copy of a conversation wins), and a conversation deleted there stays deleted. Turned off, each browser goes back to its own
-list; the server keeps its files, and they come back if it is turned on again. It is off by default. On, anyone who can
-open the page (with the API key, when the server has one) can read the conversations: leave it off on a server other
-people reach. The page's settings and its API key always stay in each browser.
+The page keeps its conversations, and the Images tab its gallery, in the browser that made them (its local storage): another
+browser, or another device, that opens the page has its own. About, **Page settings**, **Keep conversations and images on the
+server** changes that for every page of the server: the server keeps them in `~/.cache/basalt/lapilli-page/` (on Windows
+`%USERPROFILE%\.cache\basalt\lapilli-page\`), one file per conversation, and for each image or video its file, a thumbnail
+it makes and what the page shows about it. Every device that opens the page then sees the same conversations and images
+within a second, and can go on with any conversation; an image made from the page goes in as its job finishes, even when the
+page that asked for it was closed meanwhile (images made by other clients of the API do not). Turned on, each browser's own
+conversations and images join the server's (the newer copy of a conversation wins), and what is deleted there stays deleted;
+a deleted image stays an hour in the server's trash, for Undo. Turned off, each browser goes back to its own; the server
+keeps its files, and they come back if it is turned on again. About shows what the server keeps (counts and size). It is
+off by default. On, anyone who can open the page (with the API key, when the server has one) can read them: leave it off on a
+server other people reach. The page's settings and its API key always stay in each browser.
 
 ## Sleep: `--idle-sleep`
 

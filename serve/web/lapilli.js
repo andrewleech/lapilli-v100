@@ -19,6 +19,8 @@ const memoire = {
   lire(k, d) { try { const v = localStorage.getItem("lapilli." + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
   ecrire(k, v) { try { localStorage.setItem("lapilli." + k, JSON.stringify(v)); return true; } catch (e) { return false; } },
 };
+// (v0.9) a size of what the server keeps: MB under a gigabyte, GB beyond (binary units, as Windows shows them)
+const taillePlace = (o, fr = false) => o >= 1073741824 ? `${go(o)}\u00a0${fr ? "Go" : "GB"}` : `${nf(Math.max(o, 0) / 1048576, o < 10485760 ? 1 : 0)}\u00a0${fr ? "Mo" : "MB"}`;
 const nouvelId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 
 // ------------------------------------------------------------------ toasts (closable, replaced when the state changes)
@@ -1081,6 +1083,8 @@ const Partage = (() => {
       }
       memoire.ecrire("partage-periode", e.period);
     }
+    // (v0.9) the gallery of the Images tab: this browser's own items join too (once per period, Imagier.rejoindre)
+    const g = await Imagier.rejoindre(e.period);
     const t0 = performance.now();
     const liste = await api("list");
     convs = []; tenus.clear();
@@ -1091,12 +1095,17 @@ const Partage = (() => {
     if (courante && (!convs.some((c) => c.id === courante) || !(await charger([courante])))) courante = null;
     memoire.ecrire("courante", courante);
     dessinerConvs(); dessinerFil();
-    if (depuisLocal || jointes) annonce("succes", tr("Conversations kept on the server", "Conversations gardées sur le serveur"),
-      jointes ? tr(`This browser's ${nf(jointes)} conversation${jointes > 1 ? "s" : ""} joined the list.`,
-                   jointes > 1 ? `Les ${nf(jointes)} conversations de ce navigateur ont rejoint la liste.` : "La conversation de ce navigateur a rejoint la liste.")
-              : tr("Every device that opens this page sees the same list.", "Tous les appareils qui ouvrent cette page voient la même liste."), 6000);
-    if (refusees) annonce("alerte", tr(`${nf(refusees)} conversation${refusees > 1 ? "s" : ""} stayed in this browser only`,
-      refusees > 1 ? `${nf(refusees)} conversations sont restées dans ce navigateur seulement` : "Une conversation est restée dans ce navigateur seulement"), detail(refus1), 10000);
+    await Imagier.passerDistant();
+    // what joined, in counted pieces: "2 conversations, 5 images, 1 video"
+    const morceauxJoints = [jointes ? tr(`${nf(jointes)} conversation${jointes > 1 ? "s" : ""}`, `${nf(jointes)}\u00a0conversation${jointes > 1 ? "s" : ""}`) : "",
+      g.images ? tr(`${nf(g.images)} image${g.images > 1 ? "s" : ""}`, `${nf(g.images)}\u00a0image${g.images > 1 ? "s" : ""}`) : "",
+      g.videos ? tr(`${nf(g.videos)} video${g.videos > 1 ? "s" : ""}`, `${nf(g.videos)}\u00a0vidéo${g.videos > 1 ? "s" : ""}`) : ""].filter(Boolean);
+    if (depuisLocal || morceauxJoints.length) annonce("succes", tr("Conversations and images kept on the server", "Conversations et images gardées sur le serveur"),
+      morceauxJoints.length ? tr(`This browser's own, now on the server: ${morceauxJoints.join(", ")}.`, `Celles de ce navigateur, maintenant sur le serveur\u00a0: ${morceauxJoints.join(", ")}.`)
+        : tr("Every device that opens this page sees the same conversations and images.", "Tous les appareils qui ouvrent cette page voient les mêmes conversations et images."), 6000);
+    const refuses = refusees + g.refusees;
+    if (refuses) annonce("alerte", tr(`${nf(refuses)} item${refuses > 1 ? "s" : ""} stayed in this browser only`,
+      refuses > 1 ? `${nf(refuses)} éléments sont restés dans ce navigateur seulement` : "Un élément est resté dans ce navigateur seulement"), detail(refus1 || g.refus1), 10000);
   }
   function sortir() {
     const etait = actif || attente;
@@ -1114,8 +1123,9 @@ const Partage = (() => {
     if (!convs.some((c) => c.id === courante)) courante = null;
     memoire.ecrire("courante", courante);
     dessinerConvs(); dessinerFil();
-    if (etait && etat) annonce("info", tr("Conversations kept in each browser", "Conversations gardées dans chaque navigateur"),
-      tr("This browser's own list is back; the server keeps its conversations.", "La liste de ce navigateur est revenue\u00a0; le serveur garde les siennes."), 6000);
+    Imagier.passerLocal().catch(() => { /* its own gallery comes back at the tab's next showing */ });
+    if (etait && etat) annonce("info", tr("Conversations and images kept in each browser", "Conversations et images gardées dans chaque navigateur"),
+      tr("This browser's own are back; the server keeps its conversations and images.", "Celles de ce navigateur sont revenues\u00a0; le serveur garde les siennes."), 6000);
   }
   async function relire() {
     const t0 = performance.now();
@@ -1228,8 +1238,17 @@ const Partage = (() => {
       b.disabled = enVol;
       if (!etat.shared) $("partage-confirmer").hidden = true;
       $("phrase-stockage").textContent = etat.shared
-        ? tr("Conversations are kept by the server; settings and the key stay in this browser.", "Les conversations sont gardées par le serveur\u00a0; les réglages et la clé restent dans ce navigateur.")
-        : tr("Conversations, settings and the key stay in this browser.", "Les conversations, les réglages et la clé restent dans ce navigateur.");
+        ? tr("Conversations and images are kept by the server; settings and the key stay in this browser.", "Les conversations et les images sont gardées par le serveur\u00a0; les réglages et la clé restent dans ce navigateur.")
+        : tr("Conversations, images, settings and the key stay in this browser.", "Les conversations, les images, les réglages et la clé restent dans ce navigateur.");
+      // what the server keeps, while it keeps it: its counts and their bytes, in unbreakable pieces
+      const gal = (mesures && mesures.galerie) || {};
+      const nC = etat.n || 0, nV = gal.videos || 0, nI = Math.max(0, (gal.n || 0) - nV);
+      $("partage-place").hidden = !etat.shared;
+      if (etat.shared) $("partage-place").innerHTML = morceaux([tr("On the server", "Sur le serveur"),
+        tr(`${nf(nC)} conversation${nC === 1 ? "" : "s"}`, `${nf(nC)}\u00a0conversation${nC > 1 ? "s" : ""}`),
+        tr(`${nf(nI)} image${nI === 1 ? "" : "s"}`, `${nf(nI)}\u00a0image${nI > 1 ? "s" : ""}`),
+        nV ? tr(`${nf(nV)} video${nV === 1 ? "" : "s"}`, `${nf(nV)}\u00a0vidéo${nV > 1 ? "s" : ""}`) : "",
+        tr(`${taillePlace((etat.octets || 0) + (gal.octets || 0))}`, `${taillePlace((etat.octets || 0) + (gal.octets || 0), true)}`)]);
     },
     async basculer(on) {
       enVol = true; this.dessiner();

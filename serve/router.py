@@ -169,8 +169,10 @@ class Router:
         im = getattr(self, "images", None)          # images beside the chat: what the cards make, for the status pill
         mf = getattr(self, "models_folder", None)   # (Lapilli) About > Models: the catalog changed, read it again (ModelsFolder.rev)
         pc = getattr(self, "page_conversations", None)   # (Lapilli) the page's conversations kept here: the switch, their revision
+        pg = getattr(self, "page_gallery", None)          # (Lapilli) and its gallery: its revision, its items, their bytes
         return {**m, "models": self.models(), "swap": self.swap_status(), **({"images": im.summary()} if im is not None else {}),
-                **({"models_rev": mf.rev} if mf is not None else {}), **({"conversations": pc.view()} if pc is not None else {})}
+                **({"models_rev": mf.rev} if mf is not None else {}), **({"conversations": pc.view()} if pc is not None else {}),
+                **({"galerie": pg.view()} if pg is not None else {})}
 
     def join(self, svc) -> Turn:
         """Take a turn for `svc`: granted at once when its model is loaded and nothing waits, else queued."""
