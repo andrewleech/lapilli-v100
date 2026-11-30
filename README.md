@@ -23,7 +23,7 @@
   <a href="#the-models">Models</a> ·
   <a href="#images-and-video">Images and video</a> ·
   <a href="#recommended-models">Downloads</a> ·
-  <a href="#whats-new-in-v07">What's new</a> ·
+  <a href="#whats-new-in-v09">What's new</a> ·
   <a href="#tested-by-the-community">Community</a> ·
   <a href="#quick-start-windows">Quick start</a> ·
   <a href="#build">Build</a> ·
@@ -41,11 +41,13 @@ the server keeps Basalt's OpenAI and Anthropic APIs and serves the Lapilli page 
 <p align="center"><img src="docs/img/lapilli-chat.png" alt="The Lapilli chat page: a question, the collapsed reasoning and the formatted answer with its table" width="860"></p>
 <p align="center"><img src="docs/img/lapilli-images.png" alt="The Images tab: a picture made by Qwen Image 2.1 Turbo from a prompt" width="390">&nbsp;&nbsp;<img src="docs/img/lapilli-video.png" alt="The Images tab with LTX-2.3 Video: a video with its sound, ready to play" width="462"></p>
 <p align="center"><img src="docs/img/lapilli-monitor.png" alt="The Monitor while the model writes: its status, the writing speed, both V100s and the CPU" width="600">&nbsp;&nbsp;<img src="docs/img/lapilli-phone.png" alt="The chat page on a phone" width="178"></p>
+<p align="center"><img src="docs/img/lapilli-about.png" alt="About: the page's settings with Keep conversations and images on the server turned on, and what the server keeps" width="600"></p>
 <p align="center"><img src="docs/img/lapilli-settings.png" alt="The Engine settings card: the context length and the image input, kept for each model" width="600"></p>
 <p align="center"><img src="docs/img/lapilli-experts.png" alt="The Experts tab: all 24,576 experts of the Flash-Next, by where they are kept and how much they are used" width="860"></p>
 <p align="center"><sub>The chat page and the same page on a phone, with Qwen3.8-Flash-Next on two V100s; a picture made by Qwen Image
 2.1 Turbo and a video with its sound made by LTX-2.3, in the Images tab; the Monitor and the Experts tab, all 24,576 experts of
-the Flash-Next, while it writes code; the Engine settings card. Screenshots of this build.</sub></p>
+the Flash-Next, while it writes code; About, with the conversations and the images kept on the server; the Engine settings card.
+Screenshots of this build.</sub></p>
 
 > Based on Basalt 0.6.0 and the 60 upstream commits after it (`main` at `148bc449`, November 28, 2026).
 > Provided as is, without support (see [Support](#support)).
@@ -123,10 +125,10 @@ hf download jesdga/Qwen3.8-27B-Basalt Qwen3.8-27B-QUASAR-NVFP4.basalt --local-di
 bin\basalt.exe serve models\Qwen3.8-27B-QUASAR-NVFP4.basalt --gpu 0 --kv int8 --port 8080
 ```
 
-**Continued conversations**: the server keeps each turn's checkpoint where a read from the start cuts a chunk (every 4,096
-tokens, on one card), so a conversation continued from the cache gives the same answer, bit for bit, as the same
-conversation read from the start (measured). A turn reads again up to 4,095 tokens (1.2 s more in the measured case, a turn
-after 9,038 tokens). `BASALT_TURN_GRID=0` puts the checkpoint back on the prompt's last token.
+**Continued conversations**: a turn continued from the cache reads only its new tokens (1.6 s for a turn after 9,038
+tokens, 2.7 s in v0.8); its answer can differ in the last bits from the same conversation read from the start. With
+`--exact-resume`, the server keeps each turn's checkpoint where a read from the start cuts a chunk (every 4,096 tokens, on one
+card): the same answer, bit for bit (measured), for up to 4,095 tokens read again (1.2 s more in the measured case).
 
 ### Inkling 2 Mini, on one V100
 
@@ -145,6 +147,11 @@ same text as without it.
 hf download jesdga/Inkling-2-Mini-Basalt Inkling-2-Mini-NVFP4-DQ8.basalt --revision 3d27b47c40f290ecfbf3ae70265bddb65c2635c1 --local-dir models
 bin\basalt.exe serve models\Inkling-2-Mini-NVFP4-DQ8.basalt --gpu 0 --kv fp16 --vram-reserve-mib 700 --port 8080
 ```
+
+**Continued conversations**: a turn continued from the cache reads only its new tokens; its answer can go on differently from
+the same conversation read from the start (from the 31st token in the measured case). With `--exact-resume` (on one card),
+Inkling reads a prompt in fixed chunks of 4,096 tokens counted from its start and the server keeps each turn's checkpoint on
+them: the same answer, bit for bit (measured), for about 0.5 s more a turn, and a 10,000-token prompt read 1.2 % slower.
 
 ### DaisyRose-27B, a fine-tune of the 27B, on one V100
 
@@ -169,8 +176,8 @@ The finished pack is 23,749,973,433 bytes. There is no BF16 reference for it ups
 measured against was made the same way as Basalt's, from the BF16 GGUF ([bartowski](https://huggingface.co/bartowski/RadixArk_DaisyRose-27B-GGUF))
 through llama.cpp's `llama-perplexity`.
 
-**Continued conversations**: as for the 27B, the same answer as the same conversation read from the start, bit for bit
-(measured; 1.2 s more in the measured case).
+**Continued conversations**: as for the 27B: 1.6 s for a turn continued from the cache (2.8 s in v0.8); the same answer, bit
+for bit, with `--exact-resume` (measured; 1.2 s more in the measured case).
 
 ### Gemma 4 26B A4B, on one V100
 
@@ -187,12 +194,12 @@ hf download jesdga/Gemma-4-Basalt Gemma-4-26B-A4B-it-NVFP4-F8.basalt --revision 
 bin\basalt.exe serve models\Gemma-4-26B-A4B-it-NVFP4-F8.basalt --gpu 0 --port 8080
 ```
 
-**Continued conversations**: on a V100, a prompt read cut in another place gives some of its rows other bits. So the server
-keeps each turn's checkpoint where a read from the start cuts a chunk (every 2,048 tokens): the next turn reads from there,
-in the same chunks, and a conversation continued from the cache gives the same answer, bit for bit, as the same
-conversation read from the start (measured). The price: a turn reads again up to 2,047 tokens (1.3 s more in the measured
-case, a turn after 9,290 tokens). `BASALT_TURN_GRID=0` puts the checkpoint back on the prompt's last token: shorter turns,
-but the answer can go on differently.
+**Continued conversations**: on a V100, a prompt read cut in another place gives some of its rows other bits. By default
+a turn continued from the cache reads only its new tokens (1.9 s for a turn after 9,290 tokens, 3.2 s in v0.8), and its answer
+can go on differently from the same conversation read from the start (from the 44th token in the measured case). With
+`--exact-resume`, the server keeps each turn's checkpoint where a read from the start cuts a chunk (every 2,048 tokens): the
+next turn reads from there, in the same chunks, and gives the same answer, bit for bit (measured), for up to 2,047 tokens read
+again (1.3 s more in the measured case).
 
 ### DeepSeek-V4.1-Flash Coder, on two V100s
 
@@ -422,14 +429,46 @@ with two cards alike), and one fused kernel of Inkling 2 Mini's DFlash 2 drafter
 27B and the Flash-Next, every row of a product gives the same bits whatever the width of its window, so a drafter changes
 the speed, never the answer.
 
-**Continued conversations.** Gemma 4, the 27B and DaisyRose-27B (on one card) cut a prompt in chunks of a fixed size counted
-from its start, and the server keeps each turn's checkpoint on that grid: a conversation continued from the cache gives the
-same answer, bit for bit, as the same conversation read from the start. The five other models choose their chunks from the
-prompt's length (some also from the free memory), and four of them compute some experts on the CPU or the second card
-depending on what their cache holds: a conversation continued from the cache can go on differently. Measured on the second
-turn of an 8,000 to 9,300-token conversation: it differs from the 5th token for the DeepSeek Coder, the 23rd for the
-Flash-Next, the 25th for Tinfield-1 and the 31st for Inkling 2 Mini; Hy4-flash wrote the same words with other bits. For
-all eight models, each way gives the same answer when replayed.
+**Continued conversations.** By default a conversation continued from the cache reads only its new tokens, the fastest:
+its answer can differ in the last bits from the same conversation read from its start (a different cut of the prompt into
+chunks rounds differently), and each way gives the same answer when replayed. Measured on the second turn of an 8,000 to
+9,300-token conversation: it differs from the 5th token for the DeepSeek Coder, the 23rd for the Flash-Next, the 25th for
+Tinfield-1, the 31st for Inkling 2 Mini, the 33rd for the 27B and the 44th for Gemma 4; Hy4-flash and DaisyRose-27B wrote the
+same words with other bits. With `--exact-resume`, Gemma 4, the 27B, DaisyRose-27B and Inkling 2 Mini (on one card) cut a
+prompt in chunks of a fixed size counted from its start and the server keeps each turn's checkpoint on that grid: a continued
+conversation then gives the same answer, bit for bit, as the same conversation read from the start (measured), at a cost:
+each turn reads again up to one chunk (measured after about 9,000 tokens: 1.3 s for Gemma 4, 1.2 s for the 27B and
+DaisyRose-27B, 0.5 s for Inkling), and Inkling reads a 10,000-token prompt 1.2 % slower. The flag changes nothing for the
+DeepSeek Coder, Hy4-flash, the Flash-Next and Tinfield-1, and the server says so at start: they keep their most used experts
+on the cards and compute the others on the CPU or the second card, and that placement follows the conversation; the CPU
+rounds differently from the cards. Frozen, that placement would cost them 13 to 43 % of their writing speed depending on the
+model and the task (measured: the Flash-Next -27 % on a long answer, Tinfield-1 -28 %, the DeepSeek Coder and Hy4-flash -43 %
+on structured output), so they keep it.
+
+## What's new in v0.9
+
+- **See your conversations and images on every device.** About, **Page settings**, **Keep conversations and images on the
+  server**: off by default (each browser keeps its own, as before); on, the server keeps the page's conversations and the
+  Images tab's gallery, and the PC, the phone, any device that opens the page sees the same within a second: it can go on with
+  any conversation, and open, save or delete any image or video (the server keeps each one made from the page as its job
+  finishes, with a thumbnail it makes). Each browser's own join the server's when it is turned on; turned off, each browser
+  goes back to its own and the server keeps its files
+  ([docs/running.md](docs/running.md#the-pages-conversations-and-images-in-each-browser-or-kept-by-the-server)).
+- **A continued conversation is fast again by default**: a turn continued from the cache reads only its new tokens, 1.2 to
+  1.4 s faster than v0.8 after about 9,000 tokens (Gemma 4 1.9 s instead of 3.2, the 27B 1.6 s instead of 2.7, DaisyRose-27B
+  1.6 s instead of 2.8); its answer can then differ in the last bits from the same conversation read from the start. v0.8's
+  bit-for-bit resume is an option, `--exact-resume`, now for Inkling 2 Mini too (see [Measured details](#measured-details)).
+- **Remove a model from the page**: About, **Models**, **Remove** deletes a pack of the model folder after asking, once the
+  server has let go of it ([docs/configuration/models.md](docs/configuration/models.md#downloading-models-from-the-page)).
+- **The same speeds**: against v0.8 on the same day, runs alternated, Gemma 4, the 27B, DaisyRose-27B, Hy4-flash and the
+  DeepSeek Coder write their first turn as fast, Inkling 2 Mini 3.5 % faster (the copy of a turn's checkpoint to RAM now waits
+  for the answer's end), and every one reads a full prompt as fast; the Flash-Next and Tinfield-1 keep v0.8's path.
+- **About tells only what the server said**: the image input read "no" for a second at the page's start; it reads
+  "reading…" until the server answers.
+- **Lapilli 0.9.0** in About and `/metrics`.
+
+The previous releases, [v0.8.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.8.0-v100.1), [v0.7.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.7.0-v100.1),
+[v0.6.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.6.0-v100.1), [v0.5.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.5.0-v100.1) and [v0.4.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.4.0-v100.1), stay available.
 
 ## What's new in v0.8
 
@@ -458,9 +497,6 @@ all eight models, each way gives the same answer when replayed.
 - **The parity tests a V100 cannot run say so**: ten of upstream's GPU tests skip there with their reason instead of failing,
   and a new one checks Gemma 4's window products on a V100 (see [Measured details](#measured-details)).
 - **Lapilli 0.8.0** in About and `/metrics`.
-
-The previous releases, [v0.7.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.7.0-v100.1), [v0.6.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.6.0-v100.1),
-[v0.5.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.5.0-v100.1) and [v0.4.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.4.0-v100.1), stay available.
 
 ## What's new in v0.7
 
@@ -525,7 +561,7 @@ other engines and wrote down what others need to do the same. Every V100 owner b
 
 ## Quick start (Windows)
 
-1. Download `lapilli-v100-v0.8.0-v100.1-windows-x64.zip` from the [releases](https://github.com/chris83-dev/lapilli-v100/releases)
+1. Download `lapilli-v100-v0.9.0-v100.1-windows-x64.zip` from the [releases](https://github.com/chris83-dev/lapilli-v100/releases)
    and unzip it. It holds `bin\` (`basalt`, `basalt-bench`, `basalt-probe`, `basalt-vision`, and `sd-server`, `sd-cli` for
    the Images tab), the server, the page, `data\`,
    `docs\`, `requirements.txt` and the licences, built for the five model families; like Basalt's archives, no CUDA libraries
@@ -583,7 +619,8 @@ options (see their reports).
   data. The copies go through the host instead. `BASALT_PEER_NO_P2P=0` turns peer access back on, at your own risk. Two users
   run it on with PCIe pairs after a byte-exact test passed on their boards (see koldfrontier's and nkhaooat's reports): run
   such a test before you turn it on.
-- **Server**: the exact resume of a follow-up turn; the expert map and the slots' figures on `/metrics` and `/slots`; a
+- **Server**: the exact resume of a follow-up turn (`--exact-resume`); the page's conversations and its gallery kept by
+  the server when asked (`/api/conversations/`, `/api/galerie/`); the expert map and the slots' figures on `/metrics` and `/slots`; a
   request's `fit_max_tokens: true` cuts its `max_tokens` to the room the context leaves; a conversation that ends with an
   assistant message continues it; the page's engine settings (`/api/engine-settings`); images and videos through `sd-server`
   (`/api/images`, and `POST /v1/images/generations`).

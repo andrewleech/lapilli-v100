@@ -23,7 +23,7 @@
   <a href="#les-modèles">Modèles</a> ·
   <a href="#images-et-vidéo">Images et vidéo</a> ·
   <a href="#modèles-recommandés">Téléchargements</a> ·
-  <a href="#nouveautés-de-la-v07">Nouveautés</a> ·
+  <a href="#nouveautés-de-la-v09">Nouveautés</a> ·
   <a href="#essayé-par-la-communauté">Communauté</a> ·
   <a href="#démarrage-rapide-windows">Démarrage rapide</a> ·
   <a href="#compiler">Compiler</a> ·
@@ -41,11 +41,13 @@ le `sd-server` de [stable-diffusion.cpp](https://github.com/leejet/stable-diffus
 <p align="center"><img src="docs/img/lapilli-chat.png" alt="La page de discussion de Lapilli : une question, la réflexion repliée et la réponse mise en forme, avec son tableau" width="860"></p>
 <p align="center"><img src="docs/img/lapilli-images.png" alt="L'onglet Images : une image faite par Qwen Image 2.1 Turbo d'après une description" width="390">&nbsp;&nbsp;<img src="docs/img/lapilli-video.png" alt="L'onglet Images avec LTX-2.3 Video : une vidéo avec son son, prête à jouer" width="462"></p>
 <p align="center"><img src="docs/img/lapilli-monitor.png" alt="Le Moniteur pendant l'écriture : l'état du modèle, la vitesse d'écriture, les deux V100 et le processeur" width="600">&nbsp;&nbsp;<img src="docs/img/lapilli-phone.png" alt="La page de discussion sur un téléphone" width="178"></p>
+<p align="center"><img src="docs/img/lapilli-about.png" alt="About : les réglages de la page, Keep conversations and images on the server allumé, et ce que garde le serveur" width="600"></p>
 <p align="center"><img src="docs/img/lapilli-settings.png" alt="La carte Engine settings : la longueur du contexte et la lecture des images, gardées pour chaque modèle" width="600"></p>
 <p align="center"><img src="docs/img/lapilli-experts.png" alt="L'onglet Experts : les 24 576 experts du Flash-Next, selon l'endroit où ils sont gardés et la fréquence de leurs lectures" width="860"></p>
 <p align="center"><sub>La page de discussion et la même page sur un téléphone, avec le Qwen3.8-Flash-Next sur deux V100 ; une image faite par
 Qwen Image 2.1 Turbo et une vidéo avec son son faite par LTX-2.3, dans l'onglet Images ; le Moniteur et l'onglet Experts, les
-24 576 experts du Flash-Next, pendant l'écriture d'un code ; la carte Engine settings. Captures de cette version. La page est
+24 576 experts du Flash-Next, pendant l'écriture d'un code ; About, avec les conversations et les images gardées par le serveur ; la carte Engine
+settings. Captures de cette version. La page est
 en anglais.</sub></p>
 
 > Fondé sur Basalt 0.6.0 et les 60 commits qui le suivent (`main` à `148bc449`, 28 novembre 2026). Fourni tel quel, sans
@@ -124,10 +126,11 @@ hf download jesdga/Qwen3.8-27B-Basalt Qwen3.8-27B-QUASAR-NVFP4.basalt --local-di
 bin\basalt.exe serve models\Qwen3.8-27B-QUASAR-NVFP4.basalt --gpu 0 --kv int8 --port 8080
 ```
 
-**Conversations reprises** : le serveur garde le point de reprise de chaque tour là où une lecture depuis le début coupe un
-morceau (tous les 4 096 jetons, sur une carte) : une conversation reprise de son cache donne la même réponse, au bit près,
-que la même conversation lue depuis le début (mesuré). Un tour relit jusqu'à 4 095 jetons (1,2 s de plus dans le cas mesuré,
-un tour après 9 038 jetons). `BASALT_TURN_GRID=0` remet le point de reprise sur le dernier jeton du message.
+**Conversations reprises** : un tour repris de son cache ne lit que ses nouveaux jetons (1,6 s pour un tour après 9 038
+jetons, 2,7 s en v0.8) ; sa réponse peut différer dans les derniers bits de la même conversation lue depuis le début. Avec
+`--exact-resume`, le serveur garde le point de reprise de chaque tour là où une lecture depuis le début coupe un morceau (tous
+les 4 096 jetons, sur une carte) : la même réponse, au bit près (mesuré), pour jusqu'à 4 095 jetons relus (1,2 s de plus dans
+le cas mesuré).
 
 ### Inkling 2 Mini, sur une seule V100
 
@@ -146,6 +149,12 @@ Blackwell ; Lapilli lui donne un chemin V100, allumé par défaut, avec le même
 hf download jesdga/Inkling-2-Mini-Basalt Inkling-2-Mini-NVFP4-DQ8.basalt --revision 3d27b47c40f290ecfbf3ae70265bddb65c2635c1 --local-dir models
 bin\basalt.exe serve models\Inkling-2-Mini-NVFP4-DQ8.basalt --gpu 0 --kv fp16 --vram-reserve-mib 700 --port 8080
 ```
+
+**Conversations reprises** : un tour repris de son cache ne lit que ses nouveaux jetons ; sa réponse peut continuer autrement
+que la même conversation lue depuis le début (dès le 31e jeton dans le cas mesuré). Avec `--exact-resume` (sur une carte),
+Inkling lit un message en morceaux fixes de 4 096 jetons comptés depuis son début et le serveur garde le point de reprise de
+chaque tour sur eux : la même réponse, au bit près (mesuré), pour environ 0,5 s de plus par tour, et un message de 10 000
+jetons lu 1,2 % moins vite.
 
 ### DaisyRose-27B, le 27B réentraîné, sur une seule V100
 
@@ -170,8 +179,8 @@ Le paquet fini fait 23 749 973 433 octets. Basalt ne publie pas de référence B
 justesse a été faite comme celles de Basalt, depuis le GGUF BF16 ([bartowski](https://huggingface.co/bartowski/RadixArk_DaisyRose-27B-GGUF)),
 par `llama-perplexity` de llama.cpp.
 
-**Conversations reprises** : comme pour le 27B, la même réponse que la même conversation lue depuis le début, au bit près
-(mesuré ; 1,2 s de plus dans le cas mesuré).
+**Conversations reprises** : comme pour le 27B : 1,6 s pour un tour repris de son cache (2,8 s en v0.8) ; la même réponse, au
+bit près, avec `--exact-resume` (mesuré ; 1,2 s de plus dans le cas mesuré).
 
 ### Gemma 4 26B A4B, sur une seule V100
 
@@ -190,11 +199,11 @@ bin\basalt.exe serve models\Gemma-4-26B-A4B-it-NVFP4-F8.basalt --gpu 0 --port 80
 ```
 
 **Conversations reprises** : sur une V100, un message lu coupé à un autre endroit donne à certaines de ses lignes d'autres
-bits. Le serveur garde donc le point de reprise de chaque tour là où une lecture depuis le début coupe un morceau (tous les
-2 048 jetons) : le tour suivant lit à partir de là, dans les mêmes morceaux, et une conversation reprise de son cache donne
-la même réponse, au bit près, que la même conversation lue depuis le début (mesuré). Le prix : un tour relit jusqu'à 2 047
-jetons (1,3 s de plus dans le cas mesuré, un tour après 9 290 jetons). `BASALT_TURN_GRID=0` remet le point de reprise sur le
-dernier jeton du message : des tours plus courts, mais la réponse peut continuer autrement.
+bits. Par défaut, un tour repris de son cache ne lit que ses nouveaux jetons (1,9 s pour un tour après 9 290 jetons, 3,2 s en
+v0.8), et sa réponse peut continuer autrement que la même conversation lue depuis le début (dès le 44e jeton dans le cas
+mesuré). Avec `--exact-resume`, le serveur garde le point de reprise de chaque tour là où une lecture depuis le début coupe un
+morceau (tous les 2 048 jetons) : le tour suivant lit à partir de là, dans les mêmes morceaux, et donne la même réponse, au
+bit près (mesuré), pour jusqu'à 2 047 jetons relus (1,3 s de plus dans le cas mesuré).
 
 ### DeepSeek-V4.1-Flash Coder, sur deux V100
 
@@ -429,14 +438,49 @@ le partage du mélangeur GDN entre deux cartes (faux dans un cas, et jamais pris
 du brouillon DFlash 2 d'Inkling 2 Mini (Inkling prend son brouillon DSpark). Pour le 27B et le Flash-Next, chaque ligne d'un
 produit donne les mêmes bits quelle que soit la largeur de sa fenêtre : un brouillon change la vitesse, jamais la réponse.
 
-**Conversations reprises.** Gemma 4, le 27B et DaisyRose-27B (sur une carte) coupent un message en morceaux de taille fixe
-comptés depuis son début, et le serveur garde le point de reprise de chaque tour sur cette grille : une conversation reprise de
-son cache donne la même réponse, au bit près, que la même conversation lue depuis le début. Les cinq autres modèles
-choisissent leurs morceaux selon la longueur du message (certains aussi selon la mémoire libre), et quatre d'entre eux
-calculent des experts sur le processeur ou la deuxième carte selon ce que tient leur cache : une conversation reprise peut
-continuer autrement. Mesuré au deuxième tour d'une conversation de 8 000 à 9 300 jetons : elle diffère dès le 5e jeton pour
-le DeepSeek Coder, le 23e pour le Flash-Next, le 25e pour Tinfield-1 et le 31e pour Inkling 2 Mini ; Hy4-flash a écrit les
-mêmes mots avec d'autres bits. Pour les huit modèles, chaque façon redonne la même réponse quand on la rejoue.
+**Conversations reprises.** Par défaut, une conversation reprise de son cache ne lit que ses nouveaux jetons, le plus
+rapide : sa réponse peut différer dans les derniers bits de la même conversation lue depuis son début (un message coupé
+autrement en morceaux arrondit autrement), et chaque façon redonne la même réponse quand on la rejoue. Mesuré au deuxième tour
+d'une conversation de 8 000 à 9 300 jetons : elle diffère dès le 5e jeton pour le DeepSeek Coder, le 23e pour le Flash-Next,
+le 25e pour Tinfield-1, le 31e pour Inkling 2 Mini, le 33e pour le 27B et le 44e pour Gemma 4 ; Hy4-flash et DaisyRose-27B
+ont écrit les mêmes mots avec d'autres bits. Avec `--exact-resume`, Gemma 4, le 27B, DaisyRose-27B et Inkling 2 Mini (sur une
+carte) coupent un message en morceaux de taille fixe comptés depuis son début, et le serveur garde le point de reprise de
+chaque tour sur cette grille : une conversation reprise donne alors la même réponse, au bit près, que la même conversation lue
+depuis le début (mesuré), avec un prix : chaque tour relit jusqu'à un morceau (mesuré après environ 9 000 jetons : 1,3 s pour
+Gemma 4, 1,2 s pour le 27B et DaisyRose-27B, 0,5 s pour Inkling), et Inkling lit un message de 10 000 jetons 1,2 % moins vite.
+L'option ne change rien pour le DeepSeek Coder, Hy4-flash, le Flash-Next et Tinfield-1, et le serveur le dit au démarrage :
+ils gardent leurs experts les plus utilisés sur les cartes et calculent les autres sur le processeur ou la deuxième carte, et
+ce placement suit la conversation ; le processeur n'arrondit pas comme les cartes. Figé, ce placement leur coûterait de 13 à
+43 % de leur vitesse d'écriture selon le modèle et la tâche (mesuré : le Flash-Next -27 % sur une longue réponse, Tinfield-1
+-28 %, le DeepSeek Coder et Hy4-flash -43 % sur une sortie structurée) : ils le gardent.
+
+## Nouveautés de la v0.9
+
+- **Vos conversations et vos images sur tous vos appareils.** About, **Page settings**, **Keep conversations and images on
+  the server** : éteint par défaut (chaque navigateur garde les siennes, comme avant) ; allumé, le serveur garde les
+  conversations de la page et la galerie de l'onglet Images, et le PC, le téléphone, tout appareil qui ouvre la page voit les
+  mêmes en une seconde : il peut continuer n'importe quelle conversation, ouvrir, enregistrer ou supprimer n'importe quelle
+  image ou vidéo (le serveur garde chacune de celles faites depuis la page dès la fin de son travail, avec une vignette qu'il
+  fait). Celles de chaque navigateur rejoignent le serveur quand on l'allume ; éteint, chaque navigateur retrouve les siennes
+  et le serveur garde ses fichiers
+  ([docs/running.md](docs/running.md#the-pages-conversations-and-images-in-each-browser-or-kept-by-the-server)).
+- **Une conversation reprise redevient rapide par défaut** : un tour repris de son cache ne lit que ses nouveaux jetons, 1,2 à
+  1,4 s plus vite qu'en v0.8 après environ 9 000 jetons (Gemma 4 1,9 s au lieu de 3,2, le 27B 1,6 s au lieu de 2,7,
+  DaisyRose-27B 1,6 s au lieu de 2,8) ; sa réponse peut alors différer dans les derniers bits de la même conversation lue depuis
+  le début. La reprise au bit près de la v0.8 devient une option, `--exact-resume`, maintenant aussi pour Inkling 2 Mini (voir
+  [Le détail des mesures](#le-détail-des-mesures)).
+- **Retirer un modèle depuis la page** : About, **Models**, **Remove** efface un paquet du dossier des modèles après avoir
+  demandé, une fois que le serveur l'a lâché ([docs/configuration/models.md](docs/configuration/models.md#downloading-models-from-the-page)).
+- **Les mêmes vitesses** : contre la v0.8 le même jour, en passages alternés, Gemma 4, le 27B, DaisyRose-27B, Hy4-flash et le
+  DeepSeek Coder écrivent leur premier tour aussi vite, Inkling 2 Mini 3,5 % plus vite (la copie du point de reprise d'un tour
+  vers la RAM attend maintenant la fin de la réponse), et tous lisent un message complet aussi vite ; le Flash-Next et
+  Tinfield-1 gardent le chemin de la v0.8.
+- **About ne dit que ce que le serveur a dit** : la lecture des images affichait « no » une seconde au démarrage de la page ;
+  elle affiche « reading… » jusqu'à la réponse du serveur.
+- **Lapilli 0.9.0** dans About et `/metrics`.
+
+Les versions précédentes, [v0.8.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.8.0-v100.1), [v0.7.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.7.0-v100.1),
+[v0.6.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.6.0-v100.1), [v0.5.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.5.0-v100.1) et [v0.4.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.4.0-v100.1), restent disponibles.
 
 ## Nouveautés de la v0.8
 
@@ -467,9 +511,6 @@ mêmes mots avec d'autres bits. Pour les huit modèles, chaque façon redonne la
   lieu d'échouer, et un nouvel essai vérifie les produits de fenêtre de Gemma 4 sur une V100 (voir
   [Le détail des mesures](#le-détail-des-mesures)).
 - **Lapilli 0.8.0** dans About et `/metrics`.
-
-Les versions précédentes, [v0.7.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.7.0-v100.1), [v0.6.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.6.0-v100.1),
-[v0.5.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.5.0-v100.1) et [v0.4.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.4.0-v100.1), restent disponibles.
 
 ## Nouveautés de la v0.7
 
@@ -536,7 +577,7 @@ Chaque propriétaire de V100 profite de votre travail.
 
 ## Démarrage rapide (Windows)
 
-1. Télécharger `lapilli-v100-v0.8.0-v100.1-windows-x64.zip` depuis les [versions](https://github.com/chris83-dev/lapilli-v100/releases)
+1. Télécharger `lapilli-v100-v0.9.0-v100.1-windows-x64.zip` depuis les [versions](https://github.com/chris83-dev/lapilli-v100/releases)
    et le décompresser. Il contient `bin\` (`basalt`, `basalt-bench`, `basalt-probe`, `basalt-vision`, et `sd-server`,
    `sd-cli` pour l'onglet Images), le serveur, la page,
    `data\`, `docs\`, `requirements.txt` et les licences, compilés pour les cinq familles de modèles ; comme les archives de
@@ -597,7 +638,8 @@ Linux, des utilisateurs l'ont compilé avec les mêmes options CMake (voir leurs
   rendaient des données fausses. Les copies passent par l'hôte. `BASALT_PEER_NO_P2P=0` rallume l'accès pair à pair, à vos
   risques. Deux utilisateurs l'allument sur des paires PCIe, après un essai exact à l'octet réussi sur leurs cartes mères (voir
   les rapports de koldfrontier et de nkhaooat) : faites un tel essai avant de l'allumer.
-- **Serveur** : la reprise exacte d'un tour suivant ; la carte des experts et les chiffres des créneaux sur `/metrics` et
+- **Serveur** : la reprise exacte d'un tour suivant (`--exact-resume`) ; les conversations de la page et sa galerie
+  gardées par le serveur quand on le demande (`/api/conversations/`, `/api/galerie/`) ; la carte des experts et les chiffres des créneaux sur `/metrics` et
   `/slots` ; `fit_max_tokens: true` dans une requête ramène son `max_tokens` à la place que laisse le contexte ; une
   conversation qui finit par un message de l'assistant le continue ; les réglages du moteur de la page
   (`/api/engine-settings`) ; images et vidéos par `sd-server` (`/api/images`, et `POST /v1/images/generations`).
