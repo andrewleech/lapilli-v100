@@ -406,6 +406,20 @@ void test_top16_and_selector() {
 // and 320 rows. `bench`: us a call at 200064 rows for 4, 64, 256 and 320 draft rows.
 void test_head_screen(bool bench) {
     namespace fd = basalt::prefill::fp4_dense;
+    {   // (Lapilli) fp4_dense is Blackwell's (block-scaled FP4 mma, TMA, and E2M1 conversions that trap below compute
+        // capability 10.0: volta_sm100.hpp); a V100 stopped the process here ("fp4 dense: tensor map of activation codes
+        // failed"). Inkling's other FP4 products run from 10.0 only (dspark.cpp fp4_window_card, prompt.cpp fp4_hardware);
+        // the checks before this one run on every card
+        int dev = 0, major = 0, minor = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess)
+            (void) cudaGetLastError();
+        if (major < 10) {
+            std::printf("  %-44s skipped: FP4 tensor cores and TMA need compute capability 10.0 (%d.%d here)\n",
+                        "head screen (fp4_dense)", major, minor);
+            return;
+        }
+    }
     constexpr int kE = kWidth;
     const int V = 128 * 64, D = 320;
     std::vector<uint8_t> q8((size_t) V * (kE / 32) * 34);
