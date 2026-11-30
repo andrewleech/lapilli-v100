@@ -785,9 +785,10 @@ const Imagier = (() => {
     const boite = $("im-galerie");
     const n = galerie.length;
     const nv = galerie.filter((g) => g.video).length, ni = n - nv;
-    // where they are kept, once: an empty gallery's own sentence says it (never twice, never "kept" where it is not)
+    // where they are kept, once: an empty gallery's own sentence says it (never twice, never "kept" where it is not); short
+    // enough for one line at phone width ("…for this page" made the Images view scroll sideways at 390 px, in French)
     const ou = !n && !attenteG ? "" : distant || attenteG ? tr("kept by the server, for every device", n === 1 ? "gardée par le serveur, pour tous les appareils" : "gardées par le serveur, pour tous les appareils")
-      : stockage === "absent" ? tr("not kept: this browser blocks storage for this page", `${n === 1 ? "pas gardée" : "pas gardées"}\u00a0: ce navigateur bloque le stockage pour cette page`) : tr("kept in this browser", n === 1 ? "gardée dans ce navigateur" : "gardées dans ce navigateur");
+      : stockage === "absent" ? tr("not kept: this browser blocks storage", `${n === 1 ? "pas gardée" : "pas gardées"}\u00a0: ce navigateur bloque le stockage`) : tr("kept in this browser", n === 1 ? "gardée dans ce navigateur" : "gardées dans ce navigateur");
     $("im-galerie-note").innerHTML = morceaux([ni ? tr(`${nf(ni)} ${ni > 1 ? "images" : "image"}`, `${nf(ni)}\u00a0${ni > 1 ? "images" : "image"}`) : "", nv ? tr(`${nf(nv)} ${nv > 1 ? "videos" : "video"}`, `${nf(nv)}\u00a0${nv > 1 ? "vidéos" : "vidéo"}`) : "", ou]);
     if (attenteG) {                                  // (v0.9) the server's gallery has not come yet: never this browser's in its place
       boite.innerHTML = `<p class="im-galerie__vide doux">${tr("Reading the gallery…", "Lecture de la galerie…")}</p>`;
