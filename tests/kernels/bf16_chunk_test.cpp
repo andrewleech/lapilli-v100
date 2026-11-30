@@ -5,6 +5,7 @@
 // attn_gate_e4m3 and attn_gate_bf16.  A BF16 output's row amax is the largest |value| as stored.
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gdn_prompt.hpp"
+#include "basalt/kernels/gdn_window.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/fp8_gemm.hpp"
@@ -222,11 +223,16 @@ int main() {
         float *ddt = dev(dt), *dsa = dev(sa);
         float *ga1 = dev_n<float>((size_t) T * HV), *be1 = dev_n<float>((size_t) T * HV);
         float *ga2 = dev_n<float>((size_t) T * HV), *be2 = dev_n<float>((size_t) T * HV);
-        k::gdn_gating_proj(dxf, dwab, ddt, dsa, ga1, be1, T, HV, H, nullptr);
-        k::gdn_gating_proj(dxb, dwab, ddt, dsa, ga2, be2, T, HV, H, nullptr);
-        const auto ga1h = host(ga1, T * HV * 4), be1h = host(be1, T * HV * 4);
-        ok &= report("gdn_gating_proj of BF16 rows",
-                     all_finite_f32(ga1h) && all_finite_f32(be1h) && ga1h == host(ga2, T * HV * 4) && be1h == host(be2, T * HV * 4));
+        if (k::dec_gdn_clusters()) {   // (Lapilli) the fused gating projection is a cluster kernel: a card without thread-block
+            // clusters (a V100) runs its two launches instead, which dense_ops_parity checks
+            k::gdn_gating_proj(dxf, dwab, ddt, dsa, ga1, be1, T, HV, H, nullptr);
+            k::gdn_gating_proj(dxb, dwab, ddt, dsa, ga2, be2, T, HV, H, nullptr);
+            const auto ga1h = host(ga1, T * HV * 4), be1h = host(be1, T * HV * 4);
+            ok &= report("gdn_gating_proj of BF16 rows",
+                         all_finite_f32(ga1h) && all_finite_f32(be1h) && ga1h == host(ga2, T * HV * 4) && be1h == host(be2, T * HV * 4));
+        } else {
+            std::printf("gdn_gating_proj of BF16 rows: skipped without thread-block clusters (its two launches: dense_ops_parity)\n");
+        }
         std::vector<uint16_t> qb;
         std::vector<float> qf;
         pair((size_t) T * C, 0.5f, qb, qf);
@@ -325,7 +331,11 @@ int main() {
             float* scr = dev_n<float>(sf);
             float* o1 = dev_n<float>((size_t) T * NH * HD);
             uint16_t* o2 = dev_n<uint16_t>((size_t) T * NH * HD);
+            // (Lapilli) on a V100 the float queries' prompt attention takes Volta's tensor-core kernel by default and the BF16
+            // one has the int8 kernel only: the reference takes the int8 kernel too, so the two sides are the same kernel
+            k::gqa_set_prompt_wmma(2);
             k::gqa_prompt_attn(dev(qw), nullptr, nullptr, NH, NKV, 100, T, o1, nullptr, c2, scr, sf);
+            k::gqa_set_prompt_wmma(0);
             k::gqa_prompt_attn_bf16(q2, NH, NKV, 100, T, o2, nullptr, c2, scr, sf);
             const auto o1h = host(o1, (size_t) T * NH * HD * 4), o2h = host(o2, (size_t) T * NH * HD * 2);
             ok &= report("gqa_prompt_attn_bf16", all_finite_f32(o1h) && all_finite_bf16(o2h) && round_rows(o1h) == o2h);
