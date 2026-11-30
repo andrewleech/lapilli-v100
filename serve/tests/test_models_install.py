@@ -780,6 +780,36 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(self.folder_obj.remove("ready")["removed"], "ready")
         self.assertEqual((asked, pack.exists(), self.folder_obj.served), (["ready", "ready"], False, {}))
 
+    def test_the_catalog_number_changes(self):
+        """(ModelsFolder.rev, in /metrics as models_rev) it changes when a download starts, ends, is stopped or its files
+        cleared, and when a pack is removed: every page open on About reads the catalog again then; never with the progress."""
+        seen = [self.folder_obj.rev]
+
+        def changed():
+            self.assertNotEqual(self.folder_obj.rev, seen[-1])
+            seen.append(self.folder_obj.rev)
+        self.folder_obj.install("ready", True)
+        changed()
+        self.wait()
+        changed()                                                   # the end (the model added)
+        self.assertEqual(self.folder_obj.remove("ready")["removed"], "ready")
+        changed()
+        Files.slow = 0.002
+        self.folder_obj.install("built", True)
+        changed()
+        t = time.time() + 10
+        while time.time() < t and (self.folder_obj.installer.view() or {}).get("step", 0) < 2:
+            time.sleep(0.01)
+        during = self.folder_obj.rev
+        time.sleep(0.2)
+        self.assertEqual(self.folder_obj.rev, during)               # the progress alone: no change
+        self.folder_obj.cancel()
+        self.wait()
+        changed()
+        self.folder_obj.clear("built")
+        changed()
+        self.assertEqual(len(set(seen)), len(seen))
+
     def test_remove_through_the_route(self):
         """POST /api/models/remove through the server (serve.handler) and serve.server.remove_from_router: from the server's
         own page only; the model in service is refused and keeps its file; else the router lets go of the model, its totals
@@ -831,8 +861,12 @@ class InstallTest(unittest.TestCase):
         router.current = None
         r = rows()["ready"]
         self.assertEqual((r["state"], r["name"], r["removable"], r["remove_why"]), ("served", "ready", True, None))
+        with urllib.request.urlopen(base + "/metrics", timeout=30) as resp:
+            rev = json.loads(resp.read())["models_rev"]
         code, body = post({"model": "ready"})
         self.assertEqual((code, body), (200, {"removed": "ready", "label": "Ready", "freed": 700_000}))
+        with urllib.request.urlopen(base + "/metrics", timeout=30) as resp:
+            self.assertNotEqual(json.loads(resp.read())["models_rev"], rev)     # every page open on About reads it again
         self.assertFalse(pack.exists())
         self.assertEqual(([s.model for s in router.services], self.folder_obj.served, owners), (["main"], {}, {}))
         code, body = post({"model": "ready"})

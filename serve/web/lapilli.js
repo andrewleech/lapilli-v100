@@ -648,7 +648,7 @@ async function supprimerModele(nom) {
   }
   geste.ok = ok;
   geste.apres = releveNumero;      // held until a reading that starts after this answer
-  resultatModeles = {genre: ok ? "ok" : "echec", texte};
+  resultatModeles = {genre: ok ? "ok" : "echec", texte, ...(ok ? {supprime: nom, apres: releveNumero} : {})};
   Catalogue.lire();
   if (mesures) dessinerModeles(mesures);
   relever();
@@ -702,6 +702,7 @@ $("mo-etat-fermer").onclick = () => { resultatModeles = null; if (mesures) dessi
 
 // ------------------------------------------------------------------ metrics (/metrics), every second
 let mesures = null, echecs = 0, cleAvertie = false, minuterieReleve = null, releveEnVol = false, releverEncore = false;
+let revCatalogue = null;         // (v0.9) the catalog's number in /metrics (models_rev) when About last read it
 async function relever() {
   if (releveEnVol) { releverEncore = true; return; }         // one poll at a time: this one runs again right after
   releveEnVol = true;
@@ -724,6 +725,14 @@ async function relever() {
       if (depuis && depuisServeur && depuis !== depuisServeur) verifierPage();
       if (depuis) depuisServeur = depuis;
       if (geste && geste.apres != null && numero > geste.apres) geste = null;   // (v0.7) a reading after the answer: the server's own state
+      // (v0.9) "X was removed" no longer holds once X is in the list again (downloaded again, here or from another page)
+      if (resultatModeles && resultatModeles.supprime && numero > resultatModeles.apres && (mesures.models || []).some((x) => x && x.id === resultatModeles.supprime)) resultatModeles = null;
+      // (v0.9) the catalog changed (a download started or ended, a pack removed: here or from another page): About reads it
+      // again now, not at its next reading 20 s later (a second window showed a removed model in neither list meanwhile)
+      if (mesures.models_rev != null) {
+        if (revCatalogue != null && mesures.models_rev !== revCatalogue && vue === "apropos") Catalogue.lire();
+        if (vue === "apropos" || revCatalogue == null) revCatalogue = mesures.models_rev;
+      }
       // the engine has just loaded again, serves another context (Engine settings applied, from this page or another), or
       // is another model (v0.7, Models): /health again, for the length steps and the attach button, and the model's own
       // sampling defaults (/props answers once it has loaded: 503 during the load, measured) and engine settings

@@ -22,6 +22,7 @@ a time, in its own thread; the page follows it through GET /api/models.
 from __future__ import annotations
 
 import collections
+import itertools
 import os
 import shutil
 import stat
@@ -632,6 +633,11 @@ class ModelsFolder:
         self.on_installed = None               # on_installed(model): the server adds it to the router
         self.on_removed = None                 # on_removed(model): the server takes it out of the router, or raises why not
         self._gate = threading.Lock()          # an install starts or a pack is removed, one at a time
+        # (Lapilli) a number that changes with what /api/models says beyond a download's progress (one started, ended,
+        # stopped or cleared, a pack removed): /metrics carries it, and every page open on About reads the catalog again at
+        # once, not at its next reading 20 s later (a second window showed a removed model in neither list meanwhile)
+        self._revs = itertools.count(1)
+        self.rev = 0
 
     def present(self) -> list[str]:
         """The catalog's packs in the folder, at their exact name and size."""
@@ -688,13 +694,19 @@ class ModelsFolder:
         if model in self.configured or model in self.served:
             raise InstallError(f"{C.MODELS[model]['label']} is already on this server.")
         with self._gate:            # (Lapilli) never while a pack is being removed: a build may read another model's pack
-            return self.installer.start(model, C.MODELS[model]["label"], self.installer.plan(model), accept, done=self._done)
+            job = self.installer.start(model, C.MODELS[model]["label"], self.installer.plan(model), accept, done=self._done)
+            self.rev = next(self._revs)
+            return job
 
     def cancel(self) -> dict | None:
-        return self.installer.cancel()
+        out = self.installer.cancel()
+        self.rev = next(self._revs)
+        return out
 
     def clear(self, model: str) -> list[dict]:
-        return self.installer.clear(model)
+        out = self.installer.clear(model)
+        self.rev = next(self._revs)
+        return out
 
     # (Lapilli) About > Models' "Remove": a catalog pack this model folder holds goes from the disk, after the router lets go of
     # it. Never a file the user's config names (even in this folder) nor one a link points out of the folder: the page deletes
@@ -742,10 +754,17 @@ class ModelsFolder:
             except OSError as e:    # the router let go of it: the row says "In the model folder", with Remove again
                 raise InstallError(f"Its file could not be deleted: {e.strerror or e}.") from None
             self.unavailable.pop(model, None)
+            self.rev = next(self._revs)
         print(f"[models] {model} removed: {pack} ({size} bytes)", flush=True)
         return {"removed": model, "label": C.MODELS[model]["label"], "freed": size}
 
     def _done(self, model: str) -> None:
+        try:
+            self._add(model)
+        finally:
+            self.rev = next(self._revs)
+
+    def _add(self, model: str) -> None:
         if self.on_installed is not None and model not in self.served and model not in self.configured:
             short = self.short_of_cards(model)          # as at start (server.catalog_models): never asked of the engine
             if short:
