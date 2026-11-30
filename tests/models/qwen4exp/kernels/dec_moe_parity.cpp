@@ -630,6 +630,17 @@ int main(int argc, char** argv) {
     }
     std::mt19937 rng(1234);
     std::normal_distribution<float> nd(0.f, 1.f);
+    // (Lapilli) dec_moe_vram's kind 1, the TMA kernel, is built for compute capability 9.0 and up only (dec_moe.cuh,
+    // dm_vram_tma_kernel): below, the call finds no kernel and stops the process ("dec_moe_vram: formats 40 / 40" on a
+    // V100). Kinds 0, 2 and 3 run on every card.
+    int cc_major = 0, cc_minor = 0;
+    if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess ||
+        cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, 0) != cudaSuccess)
+        (void) cudaGetLastError();
+    const bool tma_vram = cc_major >= 9;
+    if (!tma_vram)
+        std::printf("dec_moe_parity: VRAM kind 1 (the TMA kernel) skipped: it is built for compute capability 9.0 and up (%d.%d here)\n",
+                    cc_major, cc_minor);
 
     for (int l : layers) {
         if (l < 0 || l >= 64 || fmt[l].first < 0) { std::printf("layer %d: no experts\n", l); ++g_fail; continue; }
@@ -1583,6 +1594,7 @@ int main(int argc, char** argv) {
                 for (int kind : {1, 2, 3}) {
                     // the TMA kernel stages 8 gate/up or 32 down rows in 11776 bytes: wider rows have no such kernel
                     if (kind == 1 && (L.gu_row * 8 > 11776 || L.d_row * 32 > 11776)) continue;
+                    if (kind == 1 && !tma_vram) continue;   // (Lapilli) not built below compute capability 9.0 (tma_vram)
                     ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
                     K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_p3, d_vsync, s0, kind, n);
                     ck(cudaStreamSynchronize(s0), "vram kind");
@@ -1611,7 +1623,8 @@ int main(int argc, char** argv) {
                 }) - r0;
                 const double uf = time_us(s0, 200, [&] { route(); K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_parts, d_vsync, s0); }) - r0;
                 // the bulk-copy kernel stages 8 gate/up and 32 down rows: formats with wider rows are not timed (nan)
-                const bool tma_fits = L.gu_row * 8 <= 11776 && L.d_row * 32 <= 11776;
+                // (Lapilli) nor a card below compute capability 9.0, where it is not built (tma_vram)
+                const bool tma_fits = tma_vram && L.gu_row * 8 <= 11776 && L.d_row * 32 <= 11776;
                 const double ut = !tma_fits ? std::nan("") :
                     time_us(s0, 200, [&] { route(); K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_parts, d_vsync, s0, 1); }) - r0;
                 const double u2 = time_us(s0, 200, [&] { route(); K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_parts, d_vsync, s0, 2, n); }) - r0;
