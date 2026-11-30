@@ -1006,6 +1006,11 @@ const Partage = (() => {
   let etat = null;               // /metrics conversations: {shared, period, rev}; null on a server without them
   let actif = false, attente = partageAttendu, periode = null, rev = null, occupe = false, enVol = false, echec = false;
   let revVu = 0;                 // the newest revision this page has seen (a reading older than it is dropped)
+  // the toasts of the last change of mode (on, its refusals; off): replaced by the next change, never two that contradict
+  // each other (a phone showed "kept on the server", 5 s old, under "kept in each browser": seen on the real test)
+  let annoncesMode = [];
+  const annoncerMode = (...x) => { const el = annonce(...x); annoncesMode.push(el); return el; };
+  const oublierMode = () => { for (const el of annoncesMode) el.remove(); annoncesMode = []; };
   let supprimes = [];            // the ids deleted on the server (its last list): gone from this browser's own list too
   const tenus = new Map();       // id -> {modifie, empreinte}: the copy the server holds, as this page last sent or read it
   const envois = new Map();      // id -> {encore}: a send in flight; a change made meanwhile goes after it
@@ -1103,12 +1108,13 @@ const Partage = (() => {
     const morceauxJoints = [jointes ? tr(`${nf(jointes)} conversation${jointes > 1 ? "s" : ""}`, `${nf(jointes)}\u00a0conversation${jointes > 1 ? "s" : ""}`) : "",
       g.images ? tr(`${nf(g.images)} image${g.images > 1 ? "s" : ""}`, `${nf(g.images)}\u00a0image${g.images > 1 ? "s" : ""}`) : "",
       g.videos ? tr(`${nf(g.videos)} video${g.videos > 1 ? "s" : ""}`, `${nf(g.videos)}\u00a0vidéo${g.videos > 1 ? "s" : ""}`) : ""].filter(Boolean);
-    if (depuisLocal || morceauxJoints.length) annonce("succes", tr("Conversations and images kept on the server", "Conversations et images gardées sur le serveur"),
+    oublierMode();
+    if (depuisLocal || morceauxJoints.length) annoncerMode("succes", tr("Conversations and images kept on the server", "Conversations et images gardées sur le serveur"),
       morceauxJoints.length ? tr(`This browser's own, now on the server: ${morceauxJoints.join(", ")}.`, `Celles de ce navigateur, maintenant sur le serveur\u00a0: ${morceauxJoints.join(", ")}.`)
         : tr("Every device that opens this page sees the same conversations and images.", "Tous les appareils qui ouvrent cette page voient les mêmes conversations et images."), 6000);
     relever();                                       // what the server now keeps, read at once (About's line)
     const refuses = refusees + g.refusees;
-    if (refuses) annonce("alerte", tr(`${nf(refuses)} item${refuses > 1 ? "s" : ""} stayed in this browser only`,
+    if (refuses) annoncerMode("alerte", tr(`${nf(refuses)} item${refuses > 1 ? "s" : ""} stayed in this browser only`,
       refuses > 1 ? `${nf(refuses)} éléments sont restés dans ce navigateur seulement` : "Un élément est resté dans ce navigateur seulement"), detail(refus1 || g.refus1), 10000);
   }
   function sortir() {
@@ -1128,7 +1134,8 @@ const Partage = (() => {
     memoire.ecrire("courante", courante);
     dessinerConvs(); dessinerFil();
     Imagier.passerLocal().catch(() => { /* its own gallery comes back at the tab's next showing */ });
-    if (etait && etat) annonce("info", tr("Conversations and images kept in each browser", "Conversations et images gardées dans chaque navigateur"),
+    oublierMode();
+    if (etait && etat) annoncerMode("info", tr("Conversations and images kept in each browser", "Conversations et images gardées dans chaque navigateur"),
       tr("This browser's own are back; the server keeps its conversations and images.", "Celles de ce navigateur sont revenues\u00a0; le serveur garde les siennes."), 6000);
   }
   async function relire() {
