@@ -1572,11 +1572,14 @@ const Imagier = (() => {
       const ids = new Set(neuve.map((g) => g.id));
       for (const [id, u] of vignettes) if (!ids.has(id)) { URL.revokeObjectURL(u); vignettes.delete(id); }
       galerie = neuve.sort(ordre);
+      attenteG = false;                              // the server's gallery is here: it takes the place of "Reading the gallery…"
       dessinerGalerie(); dessinerScene();
     } finally { relectureG = false; }
   }
   async function passerDistant() {
-    distant = true; attenteG = false;
+    // "Reading the gallery…" until the server's list comes, whatever draws the gallery meanwhile (an empty gallery showed for an
+    // instant, seen on the bench); a failed reading stays there, and the next reading of /metrics asks again
+    distant = true; attenteG = true;
     await relireG();
   }
   async function passerLocal() {
