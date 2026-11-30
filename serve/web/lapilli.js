@@ -159,12 +159,16 @@ async function refus(r) {
 }
 
 let sante = {model: "flash-next", max_context: 0, api_key: false, loaded: true};
+// (Lapilli) the first /health answer has come: until then `sante` holds the page's defaults, not this server's (About said
+// "no (vision off)" for a second on a server that reads images)
+let santeLue = false;
 let defautsModele = {temperature: 1, top_p: 0.95, top_k: 20};
 async function lireSante() {
   try {
     const r = await fetch("health", {cache: "no-store"});
     if (!r.ok) throw await refus(r);
     sante = await r.json();
+    santeLue = true;
     chargerTiroir();   // the length steps follow this server's context
     $("champ-cle").hidden = !sante.api_key && !memoire.lire("cle", "");
     // the button says what the server can read
@@ -172,6 +176,7 @@ async function lireSante() {
     $("btn-joindre").title = joindre;
     $("btn-joindre").setAttribute("aria-label", sante.images ? tr("Attach a text file or an image", "Joindre un fichier texte ou une image") : tr("Attach a text file", "Joindre un fichier texte"));
     mesurerGarde();    // whether this model keeps earlier thinking in its context
+    if (mesures && vue === "apropos") dessinerApropos(mesures);   // what it says shows now, not at the next reading
   } catch (e) {
     setTimeout(lireSante, 3000);
   }
@@ -855,12 +860,15 @@ function dessinerApropos(m) {
   // while the engine loads (a restart from Engine settings), /metrics no longer has its facts: the last known stay
   // until it is back, so the cards below do not jump up 63 px and back down (measured at 1280 px)
   const chargeA = m.live && m.live.state === "loading" && $("faits-moteur").childElementCount > 0;
+  // what /health says (the model's name, whether it reads images): "reading…" until its first answer, never a default
+  const lecture = tr("reading…", "lecture…");
+  const nomModele = eng.model || (santeLue ? sante.model : null);
   if (!chargeA) faits($("faits-moteur"), [
     // (v0.7) the engine's name for the pack's format, unless it has none: "unknown" said nothing (the DeepSeek pack, IQ2_XXS)
-    [tr("Model", "Modèle"), `${eng.model || sante.model}${eng.quant && !/^unknown$/i.test(eng.quant) ? ` · ${eng.quant}` : ""}`],
+    [tr("Model", "Modèle"), nomModele ? `${nomModele}${eng.quant && !/^unknown$/i.test(eng.quant) ? ` · ${eng.quant}` : ""}` : lecture],
     [tr("Engine", "Moteur"), tr(`Lapilli${eng.lapilli ? ` ${eng.lapilli}` : ""}, based on Basalt ${eng.version || eng.engine || ""}`, `Lapilli${eng.lapilli ? ` ${eng.lapilli}` : ""}, basé sur Basalt ${eng.version || eng.engine || ""}`).trim()],
     [tr("Context", "Contexte"), eng.max_context ? tr(`${nf(eng.max_context)} tokens`, `${nf(eng.max_context)}\u00a0jetons`) : null],
-    ["Images", sante.images ? tr("supported (vision on)", "prises en charge (vision activée)") : tr("no (vision off)", "non (vision désactivée)")],
+    ["Images", !santeLue ? lecture : sante.images ? tr("supported (vision on)", "prises en charge (vision activée)") : tr("no (vision off)", "non (vision désactivée)")],
     [tr("Context memory", "Mémoire du contexte"), kv ? tr(`${kv}, ${eng.kv_resident ? `${nf(eng.kv_resident)} positions per layer on the GPUs, the rest in RAM` : "all on the GPUs"}`, `${kv}, ${eng.kv_resident ? `${nf(eng.kv_resident)} positions par couche sur les cartes, le reste en RAM` : "tout sur les cartes"}`) : null],
     [tr("Experts on the GPUs", "Experts sur les cartes"), surCartes ? tr(`${nf(surCartes)}${tousExperts ? ` of ${nf(tousExperts)}` : ""} (${go(octetsCartes)} GB)`, `${nf(surCartes)}${tousExperts ? ` sur ${nf(tousExperts)}` : ""} (${go(octetsCartes)}\u00a0Go)`) : null],
     [tr("MTP drafts", "Brouillons MTP"), eng.spec ? tr("enabled", "activés") : null],
@@ -878,7 +886,7 @@ function dessinerApropos(m) {
   faits($("faits-api"), [
     [tr("OpenAI URL", "Adresse OpenAI"), `${base}/v1`, true],
     [tr("Anthropic URL", "Adresse Anthropic"), base, true],
-    [tr("Model name", "Nom du modèle"), eng.model || sante.model, true],
+    [tr("Model name", "Nom du modèle"), nomModele || lecture, !!nomModele],   // nothing to copy before it is known
     // (v0.8) OpenAI's images API, when this server makes images (--images-server)
     [tr("Images URL", "Adresse des images"), m.images ? `${base}/v1/images/generations` : null, true],
   ]);
