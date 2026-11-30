@@ -513,7 +513,7 @@ function ligneModele(l, enService) {
     // (v0.8) "unloads" only when the model in service holds the cards (a lazy server's model is in service, unloaded)
     const charge = enService && enService !== id && l.serviceCharge;
     q.textContent = l.conf === "remove"
-      ? tr(`Remove ${id}? Its file (${go(l.s && l.s.taille)} GB) is deleted from the model folder; you can download it again below.`,
+      ? tr(`Remove ${id}? Its file (${go(l.s && l.s.taille)}\u00a0GB) is deleted from the model folder; you can download it again below.`,
         `Supprimer ${id}\u00a0? Son fichier (${go(l.s && l.s.taille)}\u00a0Go) est effacé du dossier des modèles\u00a0; tu pourras le retélécharger plus bas.`)
       : l.conf === "unload"
       ? tr(`Unload ${id}? Its memory on the GPUs is freed; the next message loads it again.`, `Décharger ${id}\u00a0? Sa mémoire sur les cartes est libérée\u00a0; le prochain message le recharge.`)
@@ -641,7 +641,7 @@ async function supprimerModele(nom) {
   try {
     const j = await Catalogue.demanderSuppression(s.id);
     ok = true;
-    texte = tr(`${nom} was removed: ${go(j.freed)} GB freed on the disk. You can download it again below.`,
+    texte = tr(`${nom} was removed: ${go(j.freed)}\u00a0GB freed on the disk. You can download it again below.`,
       `${nom} est supprimé\u00a0: ${go(j.freed)}\u00a0Go rendus sur le disque. Tu peux le retélécharger plus bas.`);
   } catch (e) {
     texte = tr(`${nom} was not removed. ${Catalogue.raison(e.detail || e.message)}`, `${nom} n'a pas été supprimé. ${Catalogue.raison(e.detail || e.message)}`);

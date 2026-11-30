@@ -154,7 +154,7 @@ const Catalogue = (() => {
     dessiner();
     try {
       const j = await demanderSuppression(id);
-      annonce("succes", tr(`${nom} removed`, `${nom} supprimé`), tr(`${go(j.freed)} GB freed on the disk.`, `${go(j.freed)}\u00a0Go rendus sur le disque.`), 5000);
+      annonce("succes", tr(`${nom} removed`, `${nom} supprimé`), tr(`${go(j.freed)}\u00a0GB freed on the disk.`, `${go(j.freed)}\u00a0Go rendus sur le disque.`), 5000);
     } catch (e) {
       annonce("erreur", tr(`${nom} was not removed`, `${nom} n'a pas été supprimé`), raison(e.detail || e.message), 8000);
     }
@@ -266,7 +266,7 @@ const Catalogue = (() => {
         const c = document.createElement("div");
         c.className = "offre__confirmer";
         const q = document.createElement("span");
-        q.textContent = tr(`Remove ${r.label}? Its file (${go(r.size)} GB) is deleted from the model folder; you can download it again here.`,
+        q.textContent = tr(`Remove ${r.label}? Its file (${go(r.size)}\u00a0GB) is deleted from the model folder; you can download it again here.`,
           `Supprimer ${r.label}\u00a0? Son fichier (${go(r.size)}\u00a0Go) est effacé du dossier des modèles\u00a0; tu pourras le retélécharger ici.`);
         a.append(boutonTuile("garder", tr("Cancel", "Annuler"), tr("Cancel", "Annuler")),
           boutonTuile("confirmer", tr("Remove", "Supprimer"), tr(`Remove ${r.label}`, `Supprimer ${r.label}`), false, "btn--accent"));
