@@ -132,7 +132,8 @@ bool CheckpointDeferral::reserve(size_t bytes, std::string& error) {
     return true;
 }
 
-bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStream_t stream, const void* key, std::string& error) {
+bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStream_t stream, const void* key, std::string& error,
+                              bool hold) {
     if (dst_ && !finish(error)) return false;
     // (Lapilli, to measure) BASALT_CKD_SYNC=1, read once: every save copies out at once, nothing reaches the host while the caller
     // goes on (a turn checkpoint taken at the prompt's end then lands before the first generated token, not during the writing)
