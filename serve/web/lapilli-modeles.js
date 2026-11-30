@@ -295,7 +295,17 @@ const Catalogue = (() => {
       Math.round(progres(etat.install_job).pct)], aSupprimer, supprimeEnVol]);
     if (liste.dataset.cle === cle) return;
     liste.dataset.cle = cle;
+    // (v0.9) a button of these tiles holds the focus (its click, or the keyboard): drawn again, it would go with its tile, and
+    // Chrome then takes About back to its top (measured at 800 px: 390 px to 0 on a tile's Remove); its focus goes first, and
+    // comes back on its twin, without a scroll
+    const f = document.activeElement, t = f && liste.contains(f) && f.closest(".offre");
+    const garde = t ? [t.dataset.modele, f.dataset.action] : null;
+    if (garde) f.blur();
     liste.replaceChildren(...rows.map(tuile));
+    if (garde) {
+      const b = liste.querySelector(`.offre[data-modele="${CSS.escape(garde[0] || "")}"] button[data-action="${CSS.escape(garde[1] || "")}"]`);
+      if (b && !b.disabled) b.focus({preventScroll: true});
+    }
   }
 
   // ------------------------------------------------------------------ the download card
