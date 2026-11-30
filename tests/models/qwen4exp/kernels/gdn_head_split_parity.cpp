@@ -328,6 +328,9 @@ long long check_mapped(const Card& whole, const GdnHeadSlice& g, int T, const st
             dec_gdn_rec_split(a, T, s);
             dec_gdn_rec_norm(a, T, s);
         } else {
+            // (Lapilli) without clusters dec_gdn_rec runs split + norm and needs a.o (gdn_window.hpp), as run_card gives it;
+            // without a.o it stops the process there
+            if (!dec_gdn_clusters()) a.o = o;
             dec_gdn_rec(a, T, s);
         }
         CK(cudaStreamSynchronize(s));
@@ -641,7 +644,7 @@ int main(int argc, char** argv) {
     CK(cudaGetDeviceCount(&ndev));
     cudaDeviceProp p{};
     CK(cudaGetDeviceProperties(&p, 0));
-    // without clusters, dec_gdn_rec runs split + norm (a.o set by run_card)
+    // without clusters, dec_gdn_rec runs split + norm (a.o set by run_card and, in place, by check_mapped)
     if (p.major < 9)
         std::printf("gdn_head_split_parity: no thread-block clusters (compute capability %d.%d): dec_gdn_rec runs split + norm\n", p.major, p.minor);
     g_dev1 = ndev > 1 ? 1 : 0;
