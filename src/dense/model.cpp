@@ -7,6 +7,7 @@
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/fp8_gemm.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -147,8 +148,8 @@ size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_conte
     return f * 4 + 2 * act_slot(g) + q8_slot(g) + (wp + wt + 1) * 4 + W * 4 * 6 + 76 * 256;
 }
 
-size_t chunk_bytes(const Geometry& g) {
-    const size_t T = kChunk, H = (size_t) g.n_embd, AQ = (size_t) g.n_head * g.head_dim, C = (size_t) g.conv_channels();
+size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
+    const size_t H = (size_t) g.n_embd, AQ = (size_t) g.n_head * g.head_dim, C = (size_t) g.conv_channels();
     const size_t VD = (size_t) g.value_width(), HV = (size_t) g.gdn_v_heads;
     const size_t widest = std::max<size_t>({H, (size_t) g.n_ff, VD, AQ});
     const size_t keep = 6 * T * H * 4 + H * 4 +
@@ -325,10 +326,11 @@ bool attach_drafter(Model& m, std::string& err) {
 }
 
 namespace {
-// a cell of one attention layer, K and V: fp16 (format 0), int8 codes with their fp16 scales (1), or NVFP4 codes with their
-// E4M3 scales (2)
+// a cell of one attention layer, K and V: fp16 (format 0), int8 codes with their fp16 scales (1), NVFP4 codes with their
+// E4M3 scales (2), or K8V5's rotated Q8_0 K and Q5_1 V blocks (3)
 uint64_t cell_bytes(const Geometry& g, int kv) {
     const uint64_t hd = (uint64_t) g.head_dim;
+    if (kv == 3) return (uint64_t) g.n_kv * (kernels::kv8_key_bytes(hd) + kernels::kv8_value_bytes(hd));
     return kv == 0 ? (uint64_t) g.n_kv * hd * 2 * 2
                    : (uint64_t) g.n_kv * (kernels::kv_code_bytes(hd, kv == 2) + kernels::kv_scale_bytes(hd, kv == 2)) * 2;
 }
@@ -341,7 +343,7 @@ int64_t resident_cells(int64_t max_context, int64_t kv_resident) {
 uint64_t shared_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident) {
     const uint64_t stage = g.attn_layers() > 0 ? (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * cell_bytes(g, kv) : 0;
     const uint64_t kv8 = g.attn_layers() > 0 && kv == 2 ? (uint64_t) max_context * cell_bytes(g, 1) : 0;
-    return window_bytes(g, BlockDrafter{}, max_context) + chunk_bytes(g) + stage + kv8 + (512ull << 20);
+    return window_bytes(g, BlockDrafter{}, max_context) + chunk_bytes(g, kMinChunk) + stage + kv8 + (512ull << 20);
 }
 
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident) {
@@ -360,7 +362,7 @@ uint64_t session_bytes(const Geometry& g, int64_t max_context, bool mtp, int kv,
     uint64_t b = 64 * 256;
     for (int il = lb; il < (le > 0 ? le : g.n_layers); ++il) b += session_layer_bytes(g, il, max_context, kv, kv_resident);
     if (lb > 0) return b;
-    const uint64_t drafter = mtp ? (uint64_t) max_context * cell_bytes(g, false) + ((uint64_t) (kWindow + 3) * g.n_embd + g.n_vocab + (uint64_t) kWindow * 64) * 4
+    const uint64_t drafter = mtp ? (uint64_t) max_context * cell_bytes(g, false) + ((uint64_t) (kWindow + 3) * g.n_embd + (uint64_t) kWindow * 64) * 4
                                  : 0;
     return b + drafter + (uint64_t) kWindow * g.n_vocab * 4;
 }
@@ -372,7 +374,7 @@ uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd) {
 }
 
 model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDrafter& bd, const std::vector<uint64_t>& layer_weights,
-                            uint64_t main_weights) {
+                            uint64_t main_weights, int n_cards) {
     model::SplitSpec s;
     const bool mtp = o.drafter == Drafter::Mtp;
     const uint64_t slots = (uint64_t) std::max(o.sessions, 1);
@@ -385,8 +387,9 @@ model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDraf
     const uint64_t slot_rest = session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident) - layers +
                                (o.drafter == Drafter::Block ? block_session_bytes(g, bd) : 0);
     const uint64_t scratch = shared_bytes(g, o.max_context, o.kv_format(), o.kv_resident);
-    s.fixed = {main_weights + scratch + slots * slot_rest + stage_main_bytes(g, bd),
-               scratch + 2ull * kChunk * g.n_embd * 2};   // the second card: its own scratch and the landing residuals
+    const uint64_t later = scratch + 2ull * kChunk * g.n_embd * 2;   // a later card: its scratch and the landing residuals
+    s.fixed.assign((size_t) std::max(n_cards, 2), later);
+    s.fixed[0] = main_weights + scratch + slots * slot_rest + stage_main_bytes(g, bd);
     return s;
 }
 
@@ -394,6 +397,9 @@ Model::~Model() {
     if (gate_side) cudaStreamDestroy(gate_side);
     if (gate_fork) cudaEventDestroy(gate_fork);
     if (gate_join) cudaEventDestroy(gate_join);
+    if (ffn_side) cudaStreamDestroy(ffn_side);
+    if (ffn_fork) cudaEventDestroy(ffn_fork);
+    if (ffn_join) cudaEventDestroy(ffn_join);
     if (stage_side) cudaStreamDestroy(stage_side);
     if (stage_free) cudaEventDestroy(stage_free);
     if (stage_ready) cudaEventDestroy(stage_ready);
@@ -467,6 +473,33 @@ bool decode_planes(Model& m, std::string& err) {
     if (m.o.drafter == Drafter::Mtp) {
         conv(m.wd.mtp.fc);
         layer(m.wd.mtp.layer);
+        // the drafter's head rows from the F8 head as NVFP4 planes: the drafts' precision only (every draft is verified
+        // exactly, so the output does not change); a bit over half the bytes each draft step's head reads
+        const Linear& hd = m.w.head;
+        const int64_t nv = mtp_vocab(m);
+        if (hd.type == kTypeF8 && hd.row_scales && nv < m.g.n_vocab && kernels::nvfp4p::fits(nv, hd.cols)) {
+            void *p = nullptr, *sc = nullptr;
+            if (cudaMalloc(&p, kernels::nvfp4p::bytes(nv, hd.cols)) != cudaSuccess || cudaMalloc(&sc, 16) != cudaSuccess) {
+                if (p) cudaFree(p);
+                err = m.o.arch + ": out of device memory for the drafter's head";
+                return false;
+            }
+            m.owned.push_back(p);
+            m.owned.push_back(sc);
+            const void* w = hd.w;
+            const float* rs = hd.row_scales;
+            const int64_t cols = hd.cols;
+            steps.push_back([=](void*) {
+                kernels::nvfp4p::from_f8(w, rs, nv, cols, p, (float*) sc, nullptr);
+                return true;
+            });
+            m.mtp_head = hd;
+            m.mtp_head.w = p;
+            m.mtp_head.rows = nv;
+            m.mtp_head.type = kTypeNvfp4Planes;
+            m.mtp_head.scale = (const float*) sc;
+            m.mtp_head.row_scales = nullptr;
+        }
     }
     // the window gemm's workspace for these calls (each matrix alone and the groups a layer runs together)
     size_t need_p = m.ws.w8.partial_floats, need_t = m.ws.w8.tickets_n;
@@ -494,6 +527,16 @@ bool decode_planes(Model& m, std::string& err) {
     if (m.o.drafter == Drafter::Mtp) {
         need({&m.wd.mtp.fc});
         needs(m.wd.mtp.layer);
+    }
+    if (m.mtp_head.w) {
+        wg::Call c;
+        c.fmt = wg::Format::Nvfp4;
+        c.K = m.mtp_head.cols;
+        c.m[0].rows = m.mtp_head.rows;
+        size_t p, t;
+        wg::workspace_need(c, p, t);
+        need_p = std::max(need_p, p);
+        need_t = std::max(need_t, t);
     }
     if (need_p > m.ws.w8.partial_floats || need_t > m.ws.w8.tickets_n) {
         void *p = nullptr, *t = nullptr;
@@ -544,21 +587,32 @@ bool Model::ready_products(std::string& err) {
         }
         prefill::mmq::load(l->type, l->rows);
     }
-    if (g.moe_experts > 0 && moe.grouped) {   // the routed experts' NVFP4 matrices: gate and up as one, and down
-        prefill::mmq::load(kTypeNvfp4Blocks, 2 * g.moe_ff);
-        prefill::mmq::load(kTypeNvfp4Blocks, g.n_embd);
-    }
     return true;
 }
 
 bool Model::ensure_chunk(std::string& err) {
     if (chunk_ready) return true;
     const Geometry& gg = g;
-    if (!pre_arena.reserve(chunk_bytes(gg))) {
-        err = o.arch + ": out of device memory for the prompt workspaces";
-        return false;
+    // The full chunk, or on one card short of memory a smaller one, halved while its workspaces do not fit or leave less
+    // than kChunkHeadroom for the decode windows' graphs. The layer and prompt splits size their hand-offs by kChunk.
+    int rows = kChunk;
+    for (;;) {
+        const bool fits = pre_arena.reserve(chunk_bytes(gg, (size_t) rows));
+        const bool fixed = split || prompt_split || rows <= kMinChunk;
+        size_t free_b = 0, total_b = 0;
+        if (fits && (fixed || (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= kChunkHeadroom))) break;
+        if (fixed) {
+            err = o.arch + ": out of device memory for the prompt workspaces";
+            return false;
+        }
+        pre_arena.reserve(0);
+        rows /= 2;
     }
-    const size_t T = kChunk, H = (size_t) gg.n_embd, AQ = (size_t) gg.n_head * gg.head_dim, C = (size_t) gg.conv_channels();
+    if (rows < kChunk)
+        basalt::log::info("basalt dense", "%s: prompt chunks of %d tokens (the device is short of memory for %d)", o.arch.c_str(),
+                          rows, kChunk);
+    chunk = rows;
+    const size_t T = (size_t) rows, H = (size_t) gg.n_embd, AQ = (size_t) gg.n_head * gg.head_dim, C = (size_t) gg.conv_channels();
     const size_t VD = (size_t) gg.value_width(), HV = (size_t) gg.gdn_v_heads, KV = (size_t) gg.n_kv * gg.head_dim;
     const size_t widest = std::max<size_t>({H, (size_t) gg.n_ff, VD, AQ});
     ChunkScratch& b = cs;
@@ -620,6 +674,8 @@ bool Model::ensure_chunk(std::string& err) {
 
 ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::string& err) {
     ModelPtr m(new Model());
+    cudaGetDevice(&m->dev);
+    m->home = m->dev;
     m->g = g;
     m->w = w;
     m->o = o;
@@ -632,6 +688,10 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     // the int8 buffers, and streamed cells are only ever read as int8
     if (o.kv_fp4 && (g.head_dim != 256 || !o.kv_int8 || o.kv_resident > 0)) {
         err = o.arch + ": --kv nvfp4 needs 256-wide heads, the int8 buffers (kv_int8) and every cell on the card (no --kv-resident)";
+        return nullptr;
+    }
+    if (o.kv_k8v5 && (g.head_dim != 256 || o.kv_resident > 0)) {
+        err = o.arch + ": --kv k8v5 needs 256-wide heads (the Hadamard transform) and every cell on the card (no --kv-resident)";
         return nullptr;
     }
     if (cudaEventCreateWithFlags(&m->ws_done, cudaEventDisableTiming) != cudaSuccess) {
@@ -674,10 +734,9 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         const size_t R = kMoeTile, E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
         const size_t F = (size_t) g.moe_ff, P = R * K;
         const size_t floats = R * (E + 1) + P + P * F + P * H + P * 2 * F;
-        const bool grouped = prefill::mmq::built() && prefill::mmq::supported(kTypeNvfp4Blocks) &&
-                             prefill::mmq::fits(kTypeNvfp4Blocks, 2 * (int64_t) F) && prefill::mmq::fits(kTypeNvfp4Blocks, (int64_t) H);
-        const size_t mx = grouped ? std::max(prefill::mmq::q8_bytes((int64_t) P, (int64_t) H), prefill::mmq::q8_bytes((int64_t) P, (int64_t) F)) : 0;
-        if (!m->moe_arena.reserve(floats * 4 + 5 * P * 4 + (E + 1) * 4 + R * H + R * H / 4 + mx + 16 * 256)) {
+        const size_t a4x = prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H), a4h = prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E);
+        const size_t gsx = R, gsh = prefill::fp4::scale_count((int64_t) P, (int) E);
+        if (!m->moe_arena.reserve(floats * 4 + 4 * P * 4 + 2 * (E + 1) * 4 + R * H + R * H / 4 + a4x + a4h + (gsx + gsh) * 4 + 16 * 256)) {
             err = o.arch + ": out of device memory for the routed experts' scratch";
             return nullptr;
         }
@@ -689,18 +748,17 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         ms.wgt = m->moe_arena.take<float>(R * K);
         ms.h = m->moe_arena.take<float>(P * F);
         ms.y = m->moe_arena.take<float>(P * H);
-        ms.grouped = grouped;
-        if (grouped) {
-            ms.gu = m->moe_arena.take<float>(P * 2 * F);
-            ms.mx = m->moe_arena.take_bytes(mx);
-            ms.bounds = m->moe_arena.take<int32_t>(E + 1);
-            ms.tok = m->moe_arena.take<int32_t>(P);
-            ms.dst = m->moe_arena.take<int32_t>(P);
-            ms.exp = m->moe_arena.take<int32_t>(P);
-            ms.ident = m->moe_arena.take<int32_t>(P);
-            prefill::mmq::iota(ms.ident, (int64_t) P, nullptr);
-            cudaDeviceSynchronize();
-        }
+        ms.gu = m->moe_arena.take<float>(P * 2 * F);
+        ms.a4x = m->moe_arena.take_bytes(a4x);
+        ms.a4h = m->moe_arena.take_bytes(a4h);
+        ms.gsx = m->moe_arena.take<float>(gsx);
+        ms.gsh = m->moe_arena.take<float>(gsh);
+        ms.bounds = m->moe_arena.take<int32_t>(E + 1);
+        ms.tile_off = m->moe_arena.take<int32_t>(E + 1);
+        ms.blk_off = m->moe_arena.take<int32_t>(E + 1);
+        ms.tok = m->moe_arena.take<int32_t>(P);
+        ms.dst = m->moe_arena.take<int32_t>(P);
+        ms.exp = m->moe_arena.take<int32_t>(P);
     }
     if (!m->dec_arena.reserve(window_bytes(g, o.drafter == Drafter::Block ? w.dflash : BlockDrafter{}, o.max_context))) {
         err = o.arch + ": out of device memory for the decode scratch";
@@ -763,6 +821,13 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
             err = o.arch + ": creating the GDN gate stream failed";
             return nullptr;
         }
+    }
+    if (g.moe_experts > 0 &&
+        (cudaStreamCreateWithFlags(&m->ffn_side, cudaStreamNonBlocking) != cudaSuccess ||
+         cudaEventCreateWithFlags(&m->ffn_fork, cudaEventDisableTiming) != cudaSuccess ||
+         cudaEventCreateWithFlags(&m->ffn_join, cudaEventDisableTiming) != cudaSuccess)) {
+        err = o.arch + ": creating the shared expert stream failed";
+        return nullptr;
     }
     b.btab = a.take<BatchTable>(1);
     if (!b.bounds) {

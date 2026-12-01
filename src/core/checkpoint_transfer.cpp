@@ -7,6 +7,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 namespace basalt::core {
 namespace {
@@ -29,6 +30,26 @@ bool fail(std::string& error, const char* what, cudaError_t status) {
     return false;
 }
 
+template <typename Segment>
+bool validate_segments(const std::vector<Segment>& segments, std::string& error) {
+    for (const Segment& s : segments) {
+        size_t seg_bytes = 0;
+        for (const DeviceRegion& r : s.regions) {
+            if (r.bytes == 0) continue;
+            if (!r.dev || !s.host) {
+                error = "checkpoint transfer: a running-state region has no buffer";
+                return false;
+            }
+            if (r.bytes > std::numeric_limits<size_t>::max() - seg_bytes) {
+                error = "checkpoint transfer: segment byte size overflows";
+                return false;
+            }
+            seg_bytes += r.bytes;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 const HostPin kCheckpointPin = {lock_block, unlock_block};
@@ -43,13 +64,17 @@ bool host_range_pinned(const void* p) {
 }
 
 bool checkpoint_copy_out(const std::vector<SaveSegment>& segments, cudaStream_t stream, std::string& error) {
+    if (!validate_segments(segments, error)) return false;
+    bool queued = false;
     for (const SaveSegment& s : segments) {
         size_t at = 0;
         for (const DeviceRegion& r : s.regions) {
             if (r.bytes == 0) continue;
-            if (!r.dev || !s.host) { error = "checkpoint transfer: a running-state region has no buffer"; return false; }
-            if (const cudaError_t e = cudaMemcpyAsync(s.host + at, r.dev, r.bytes, cudaMemcpyDeviceToHost, stream); e != cudaSuccess)
+            if (const cudaError_t e = cudaMemcpyAsync(s.host + at, r.dev, r.bytes, cudaMemcpyDeviceToHost, stream); e != cudaSuccess) {
+                if (queued) (void) cudaStreamSynchronize(stream);
                 return fail(error, "copy out", e);
+            }
+            queued = true;
             at += r.bytes;
         }
     }
@@ -58,13 +83,17 @@ bool checkpoint_copy_out(const std::vector<SaveSegment>& segments, cudaStream_t 
 }
 
 bool checkpoint_copy_in(const std::vector<RestoreSegment>& segments, cudaStream_t stream, std::string& error) {
+    if (!validate_segments(segments, error)) return false;
+    bool queued = false;
     for (const RestoreSegment& s : segments) {
         size_t at = 0;
         for (const DeviceRegion& r : s.regions) {
             if (r.bytes == 0) continue;
-            if (!r.dev || !s.host) { error = "checkpoint transfer: a running-state region has no buffer"; return false; }
-            if (const cudaError_t e = cudaMemcpyAsync(r.dev, s.host + at, r.bytes, cudaMemcpyHostToDevice, stream); e != cudaSuccess)
+            if (const cudaError_t e = cudaMemcpyAsync(r.dev, s.host + at, r.bytes, cudaMemcpyHostToDevice, stream); e != cudaSuccess) {
+                if (queued) (void) cudaStreamSynchronize(stream);
                 return fail(error, "copy in", e);
+            }
+            queued = true;
             at += r.bytes;
         }
     }
@@ -76,23 +105,44 @@ bool checkpoint_copy_in(const std::vector<RestoreSegment>& segments, cudaStream_
 bool running_copy_out(const RunningState& rs, uint8_t* host, std::string& error) {
     uint8_t* at = host + rs.head.size();
     if (!checkpoint_copy_out({{at, rs.regions}}, (cudaStream_t) rs.stream, error)) return false;
-    if (rs.peer_regions.empty()) return true;
-    const OnDevice on(rs.peer_device);
-    return checkpoint_copy_out({{at + rs.regions_bytes(), rs.peer_regions}}, (cudaStream_t) rs.peer_stream, error);
+    size_t skip = rs.regions_bytes();
+    if (!rs.peer_regions.empty()) {
+        const OnDevice on(rs.peer_device);
+        if (!checkpoint_copy_out({{at + skip, rs.peer_regions}}, (cudaStream_t) rs.peer_stream, error)) return false;
+    }
+    skip += RunningState::sum(rs.peer_regions);
+    for (const RunningState::LaterCard& c : rs.further) {
+        if (c.regions.empty()) continue;
+        const OnDevice on(c.device);
+        if (!checkpoint_copy_out({{at + skip, c.regions}}, (cudaStream_t) c.stream, error)) return false;
+        skip += RunningState::sum(c.regions);
+    }
+    return true;
 }
 
 bool running_copy_in(const RunningState& rs, const uint8_t* host, std::string& error) {
     const uint8_t* at = host + rs.head.size();
     if (!checkpoint_copy_in({{at, rs.regions}}, (cudaStream_t) rs.stream, error)) return false;
-    if (rs.peer_regions.empty()) return true;
-    const OnDevice on(rs.peer_device);
-    return checkpoint_copy_in({{at + rs.regions_bytes(), rs.peer_regions}}, (cudaStream_t) rs.peer_stream, error);
+    size_t skip = rs.regions_bytes();
+    if (!rs.peer_regions.empty()) {
+        const OnDevice on(rs.peer_device);
+        if (!checkpoint_copy_in({{at + skip, rs.peer_regions}}, (cudaStream_t) rs.peer_stream, error)) return false;
+    }
+    skip += RunningState::sum(rs.peer_regions);
+    for (const RunningState::LaterCard& c : rs.further) {
+        if (c.regions.empty()) continue;
+        const OnDevice on(c.device);
+        if (!checkpoint_copy_in({{at + skip, c.regions}}, (cudaStream_t) c.stream, error)) return false;
+        skip += RunningState::sum(c.regions);
+    }
+    return true;
 }
 
 CheckpointDeferral::~CheckpointDeferral() { release(); }
 
 void CheckpointDeferral::release() {
-    if (landed_) cudaEventSynchronize(landed_);
+    const OnDevice on(device_);
+    if (stream_) (void) cudaStreamSynchronize(stream_);
     if (landed_) cudaEventDestroy(landed_);
     if (snapshot_) cudaEventDestroy(snapshot_);
     if (stream_) cudaStreamDestroy(stream_);
@@ -103,6 +153,7 @@ void CheckpointDeferral::release() {
     stream_ = nullptr;
     snapshot_ = landed_ = nullptr;
     cap_ = 0;
+    device_ = -1;
     dst_ = nullptr;
     tail_.clear();
     plan_.clear();
@@ -114,6 +165,12 @@ bool CheckpointDeferral::reserve(size_t bytes, std::string& error) {
     if (bytes <= cap_ || !bytes) return true;
     if (dst_ && !finish(error)) return false;
     release();
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        dev = -1;
+    }
+    device_ = dev;
     if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess ||
         cudaEventCreateWithFlags(&snapshot_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&landed_, cudaEventDisableTiming) != cudaSuccess) {
@@ -142,25 +199,40 @@ bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStre
         return e != nullptr && e[0] == '1';
     }();
     if (sync) return checkpoint_copy_out(segments, stream, error);
+    if (!validate_segments(segments, error)) return false;
     size_t total = 0, loose = 0;
+    bool overflow = false;
     for (const SaveSegment& s : segments) {
         const size_t n = s.bytes();
+        if (n > std::numeric_limits<size_t>::max() - total) {
+            overflow = true;
+            break;
+        }
         total += n;
         if (n && !host_range_pinned(s.host)) loose += n;
     }
     // host bytes the driver would stage itself make the copy wait for the host: more than the bounce buffer holds, and
     // the save is made at once instead
-    if (!spare_ || total > cap_ || !total || loose > kBounceBytes) return checkpoint_copy_out(segments, stream, error);
+    if (overflow || !spare_ || total > cap_ || !total || loose > kBounceBytes) return checkpoint_copy_out(segments, stream, error);
+    const OnDevice on(device_);
     // snapshot: every region into the spare, in the stream's order, so work queued after this call cannot change it (a
     // launch per segment, not a copy per region)
     size_t at = 0;
+    bool d2d_queued = false;
     for (const SaveSegment& s : segments) {
-        for (const DeviceRegion& r : s.regions)
-            if (r.bytes && (!r.dev || !s.host)) { error = "checkpoint transfer: a running-state region has no buffer"; return false; }
-        if (const cudaError_t e = regions_gather(s.regions, spare_ + at, stream); e != cudaSuccess) return fail(error, "snapshot", e);
-        at += s.bytes();
+        const size_t n = s.bytes();
+        if (n == 0) continue;
+        if (const cudaError_t e = regions_gather(s.regions, spare_ + at, stream); e != cudaSuccess) {
+            (void) cudaStreamSynchronize(stream);
+            return fail(error, "snapshot", e);
+        }
+        d2d_queued = true;
+        at += n;
     }
-    if (const cudaError_t e = cudaEventRecord(snapshot_, stream); e != cudaSuccess) return fail(error, "snapshot order", e);
+    if (const cudaError_t e = cudaEventRecord(snapshot_, stream); e != cudaSuccess) {   // (Lapilli) the stream waits in launch()
+        if (d2d_queued) (void) cudaStreamSynchronize(stream);
+        return fail(error, "snapshot order", e);
+    }
     // one host copy per segment; a segment on ordinary memory goes through the bounce buffer and is copied on at finish()
     size_t from = 0, bounced = 0;
     tail_.clear();
@@ -188,6 +260,7 @@ bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStre
 bool CheckpointDeferral::launch(std::string& error) {
     if (!held_) return true;
     held_ = false;
+    const OnDevice on(device_);   // as finish(): this deferral's card, whichever is current (a request's end, ckd_settle)
     // after the snapshot on the caller's stream, whenever that was: the spare holds it until this copy has read it
     cudaError_t e = cudaStreamWaitEvent(stream_, snapshot_, 0);
     for (size_t i = 0; e == cudaSuccess && i < plan_.size(); ++i)
@@ -196,6 +269,7 @@ bool CheckpointDeferral::launch(std::string& error) {
     plan_.clear();
     if (e == cudaSuccess) return true;
     cudaGetLastError();
+    (void) cudaStreamSynchronize(stream_);   // as upstream's save: nothing queued may still land after a failure
     tail_.clear();
     launch_failed_ = e;
     return fail(error, "copy out", e);
@@ -203,21 +277,34 @@ bool CheckpointDeferral::launch(std::string& error) {
 
 bool CheckpointDeferral::restore(const std::vector<RestoreSegment>& segments, cudaStream_t stream, std::string& error) {
     if (!finish(error)) return false;
+    if (!validate_segments(segments, error)) return false;
     size_t total = 0;
+    bool overflow = false;
     for (const RestoreSegment& s : segments) {
-        for (const DeviceRegion& r : s.regions)
-            if (r.bytes && (!r.dev || !s.host)) { error = "checkpoint transfer: a running-state region has no buffer"; return false; }
-        total += s.bytes();
+        const size_t n = s.bytes();
+        if (n > std::numeric_limits<size_t>::max() - total) {
+            overflow = true;
+            break;
+        }
+        total += n;
     }
-    if (!spare_ || total > cap_) return checkpoint_copy_in(segments, stream, error);
+    if (overflow || !spare_ || total > cap_) return checkpoint_copy_in(segments, stream, error);
+    const OnDevice on(device_);
     // one host copy a segment into the spare, then one launch spreads it over the regions
     size_t at = 0;
+    bool queued = false;
     for (const RestoreSegment& s : segments) {
         const size_t n = s.bytes();
         if (n == 0) continue;
-        if (const cudaError_t e = cudaMemcpyAsync(spare_ + at, s.host, n, cudaMemcpyHostToDevice, stream); e != cudaSuccess)
+        if (const cudaError_t e = cudaMemcpyAsync(spare_ + at, s.host, n, cudaMemcpyHostToDevice, stream); e != cudaSuccess) {
+            if (queued) (void) cudaStreamSynchronize(stream);
             return fail(error, "copy in", e);
-        if (const cudaError_t e = regions_scatter(s.regions, spare_ + at, stream); e != cudaSuccess) return fail(error, "copy in", e);
+        }
+        queued = true;
+        if (const cudaError_t e = regions_scatter(s.regions, spare_ + at, stream); e != cudaSuccess) {
+            (void) cudaStreamSynchronize(stream);
+            return fail(error, "copy in", e);
+        }
         at += n;
     }
     // the host bytes are free to move once the copy has left them
@@ -227,6 +314,7 @@ bool CheckpointDeferral::restore(const std::vector<RestoreSegment>& segments, cu
 
 bool CheckpointDeferral::finish(std::string& error) {
     if (!dst_) return true;
+    const OnDevice on(device_);
     if (held_) launch(error);   // a held save starts now; one that cannot start is reported just below
     if (launch_failed_ != cudaSuccess) {
         const cudaError_t f = launch_failed_;

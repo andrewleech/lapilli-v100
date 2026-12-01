@@ -80,6 +80,7 @@ private:
     int64_t wh_elems_ = 0, xh_elems_ = 0;
     bool f16_failed_ = false;
     bool f16_images(int64_t w_elems, int64_t x_elems);
+    int device_ = -1;
 };
 
 
