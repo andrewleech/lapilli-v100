@@ -298,6 +298,10 @@ class ProcessEngine:
             self.slot_cv = threading.Condition()
         if "sleep_lock" not in self.__dict__:            # sleep, wake and close never overlap, across restarts too
             self.sleep_lock = threading.RLock()
+        if "_retry_lock" not in self.__dict__:
+            self._retry_lock = threading.Lock()
+            self._retry_cancel = threading.Event()
+            self._retry_waiting = False
         self.ended, self.unloaded = True, True
         if "loading" not in self.__dict__:               # restart() holds these across its __init__ calls
             self.loading, self.load_status = False, {}
@@ -691,6 +695,14 @@ class ProcessEngine:
 
     RESTART_RETRY_S = 15.0   # between restart() tries, for VRAM to be released
 
+    def cancel_failed_restart(self) -> bool:
+        """Cancel a retry after a failed start, without interrupting a running engine."""
+        with self._retry_lock:
+            if not self._retry_waiting:
+                return False
+            self._retry_cancel.set()
+            return True
+
     def restart(self, tries: int = 3):
         """Start the engine again after it died; a start that exits before READY is retried."""
         info = dict(self.info)
@@ -704,8 +716,8 @@ class ProcessEngine:
                 try:
                     self.__init__(*self.spawn)
                     break
-                except EngineStartError:
-                    if self.proc is None:               # the program could not be started: a retry cannot help
+                except EngineStartError as e:
+                    if self.proc is None or "--model:" in str(e):
                         raise
                     try:
                         self.proc.wait(timeout=60)
@@ -713,9 +725,16 @@ class ProcessEngine:
                         pass
                     if i == tries - 1:
                         raise
+                    with self._retry_lock:
+                        self._retry_cancel.clear()
+                        self._retry_waiting = True
                     print(f"[server] warning: the engine did not start (try {i + 1} of {tries}), retrying in "
                           f"{self.RESTART_RETRY_S:g} s", flush=True)
-                    time.sleep(self.RESTART_RETRY_S)
+                    self._retry_cancel.wait(self.RESTART_RETRY_S)
+                    with self._retry_lock:
+                        self._retry_waiting = False
+                        if self._retry_cancel.is_set():
+                            raise
         finally:
             self.starting = False
             self.loading = False

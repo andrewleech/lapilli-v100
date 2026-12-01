@@ -235,22 +235,34 @@ class Router:
         self.stop_telemetry()
 
     def unload(self, svc, idle_for: float | None = None) -> str:
-        """Unload `svc`: evict a parked model without waking it; else stop its engine and clear `current`."""
+        """Unload `svc`: evict a parked model without waking it; else stop its engine and clear `current`. The swap's own
+        target is only unloaded while its start waits to retry after a failure: the retry is cancelled."""
         if not self.multi:
             return svc.unload(idle_for=idle_for)
         if not hasattr(svc.engine, "unload"):
             return "unsupported"
         claimed = False
+        retrying = False
         with self.cv:
-            if self.swap is not None and (self.swap["svc"] is svc or self.current is svc):
+            if self.swap is not None and self.swap["svc"] is svc and idle_for is None:
+                retrying = True
+            elif self.swap is not None and (self.swap["svc"] is svc or self.current is svc):
                 return "busy"
-            if self._unloading is svc or any(t.svc is svc for t in self.queue):
+            elif self._unloading is svc or any(t.svc is svc for t in self.queue):
                 return "busy"
-            if self.current is svc:
+            elif self.current is svc:
                 if self.running > 0:
                     return "busy"
                 self._unloading = svc
                 claimed = True
+        if retrying:
+            result = svc.unload(retry_only=True)
+            if result != "retry cancelled":
+                return result
+            with self.cv:
+                self.cv.wait_for(lambda: self.swap is None or self.swap["svc"] is not svc)
+                self.errors.pop(id(svc), None)
+            return "unloaded"
         if claimed:
             result = None
             try:
@@ -258,8 +270,10 @@ class Router:
                 return result
             finally:
                 with self.cv:
-                    if result in ("unloaded", "not loaded") and self.current is svc:
-                        self.current = None
+                    if result in ("unloaded", "not loaded"):
+                        self.errors.pop(id(svc), None)
+                        if self.current is svc:
+                            self.current = None
                     self._unloading = None
                     self.cv.notify_all()
         if self.cache is not None:
@@ -276,6 +290,8 @@ class Router:
         with self.cv:
             if (self.swap is not None and self.swap["svc"] is svc) or any(t.svc is svc for t in self.queue):
                 return "busy"
+            if idle_for is None:   # a model whose load failed has nothing to stop: its failure is forgotten
+                self.errors.pop(id(svc), None)
         return "not loaded"
 
     def vram(self, reserve_mib):

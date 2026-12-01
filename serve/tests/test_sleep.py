@@ -90,6 +90,33 @@ class IdleSleep(unittest.TestCase):
         self.assertEqual((self.engine.sleeps, self.engine.wakes), (1, 1))
         self.assertFalse(self.engine.asleep)
 
+    def test_http_sleep_wake_up_and_is_sleeping_drive_it_like_a_vllm_model(self):
+        def call(path, method="POST"):
+            req = urllib.request.Request(self.base + path, method=method, data=b"" if method == "POST" else None)
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status, json.loads(r.read().decode())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read().decode())
+        self.assertEqual(call("/is_sleeping", "GET"), (200, {"is_sleeping": False}))
+        with mock.patch.object(self.svc, "_sleep_fits", return_value=None):
+            self.assertEqual(call("/sleep"), (200, {"status": "asleep"}))
+        self.assertEqual(call("/is_sleeping", "GET"), (200, {"is_sleeping": True}))
+        self.assertEqual(call("/wake_up"), (200, {"status": "awake"}))
+        self.assertEqual(call("/is_sleeping", "GET"), (200, {"is_sleeping": False}))
+        self.assertEqual((self.engine.sleeps, self.engine.wakes), (1, 1))
+
+    def test_http_wake_up_into_a_filled_card_is_refused_and_stays_asleep(self):
+        self.engine.parked = {0: 30000}
+        with mock.patch.object(self.svc, "_sleep_fits", return_value=None):
+            self.svc.sleep()
+        req = urllib.request.Request(self.base + "/wake_up", method="POST", data=b"")
+        with mock.patch.object(self.svc, "_wake_vram_check", return_value="GPU 0 needs 30000 MiB and has 100 MiB free"), \
+                self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(req, timeout=10)
+        self.assertEqual(cm.exception.code, 503)
+        self.assertTrue(self.engine.asleep)
+
     def test_stays_awake_when_the_gpu_state_would_not_fit_in_ram(self):
         with mock.patch.object(self.svc, "used_vram_mib", return_value=40000), \
                 mock.patch("serve.service.available_ram_mib", return_value=44000):

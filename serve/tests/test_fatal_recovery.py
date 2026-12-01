@@ -8,6 +8,7 @@ import time
 import unittest
 import json
 import urllib.request
+import urllib.error
 from serve.frontend import ChatTemplate
 from serve.engine.errors import EngineDied
 from serve.engine.process import ProcessEngine
@@ -20,12 +21,18 @@ import sys
 from pathlib import Path
 state=Path(sys.argv[sys.argv.index('--state')+1])
 mode=sys.argv[sys.argv.index('--mode')+1]
+if state.with_name('bad_model').exists():
+ print('--model: truncated.basalt: not a .basalt model file (too short)',file=sys.stderr,flush=True)
+ sys.exit(1)
 print('READY 4096 stop',flush=True)
 for line in sys.stdin:
  if line.startswith('QUIT'):break
  if line.startswith(('GEN','BGEN')):
   if not state.exists():
    state.write_text('first request was attempted')
+   if mode=='file':
+    print('ERR inkling2: GPU expert staging: layer 6 expert 62: expert file read failed or ended early',flush=True)
+    sys.exit(1)
    if mode=='invalid':print('ERR prompt exceeds context',flush=True)
    else:
     kind='verify batch' if mode=='batch' else 'verify'
@@ -44,8 +51,8 @@ class FatalRecovery(unittest.TestCase):
             self.script.write_text(f'@"{sys.executable}" "{py}" %*\r\n')
         else:
             self.script=py;py.write_text('#!'+sys.executable+'\n'+FAKE);py.chmod(0o700)
-    def engine(self,mode='fatal'):
-        e=ProcessEngine(str(self.script),['--state',str(self.root/'state'),'--mode',mode])
+    def engine(self,mode='fatal',log=None):
+        e=ProcessEngine(str(self.script),['--state',str(self.root/'state'),'--mode',mode],log=log)
         self.addCleanup(e.close);return e
     def service(self,e):
         return Service(e,ByteTokenizer(),ChatTemplate.from_file(Path(__file__).resolve().parents[1] / "chat_template.jinja"))
@@ -79,6 +86,37 @@ class FatalRecovery(unittest.TestCase):
             body['stream']=False
             self.assertEqual(json.loads(post())['usage']['completion_tokens'],1)
             with urllib.request.urlopen(base+'/health',timeout=5) as r:self.assertTrue(json.load(r)['loaded'])
+        finally:
+            http.shutdown();http.server_close();svc.engine.close()
+    def test_bad_model_restart_fails_promptly_and_can_be_reloaded(self):
+        old=self.engine('file',log=str(self.root/'engine.log'));svc=self.service(old);http=serve(svc,port=0)
+        base=f'http://127.0.0.1:{http.server_address[1]}'
+        body={"model":"basalt","messages":[{'role':'user','content':'hi'}],'max_tokens':8,
+              'chat_template_kwargs':{'enable_thinking':False},'stream':True}
+        def post(path,data):
+            req=urllib.request.Request(base+path,data=json.dumps(data).encode(),headers={'Content-Type':'application/json'})
+            with urllib.request.urlopen(req,timeout=5) as r:return json.load(r)
+        try:
+            req=urllib.request.Request(base+'/v1/chat/completions',data=json.dumps(body).encode(),
+                                       headers={'Content-Type':'application/json'})
+            with self.assertRaises(urllib.error.HTTPError) as failure:
+                urllib.request.urlopen(req,timeout=5)
+            self.assertEqual(failure.exception.code,500)
+            self.assertIn('expert file read failed or ended early',failure.exception.read().decode())
+            self.wait_dead(old)
+            bad=self.root/'bad_model';bad.touch()
+            body['stream']=False
+            with self.assertRaises(urllib.error.HTTPError) as failure:
+                post('/v1/chat/completions',body)
+            self.assertEqual(failure.exception.code,503)
+            self.assertIn('too short',failure.exception.read().decode())
+            with urllib.request.urlopen(base+'/health',timeout=5) as r:
+                health=json.load(r)
+            self.assertFalse(health['loaded']);self.assertFalse(health['loading'])
+            self.assertEqual(post('/unload',{})['status'],'unloaded')
+            bad.unlink()
+            self.assertEqual(post('/load',{})['status'],'loaded')
+            self.assertEqual(post('/v1/chat/completions',body)['usage']['completion_tokens'],1)
         finally:
             http.shutdown();http.server_close();svc.engine.close()
     def test_batch_timeout_signature_also_invalidates_engine(self):

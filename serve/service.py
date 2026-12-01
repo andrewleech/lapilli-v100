@@ -90,8 +90,9 @@ class Service:
     def model_entry(self) -> dict:
         """This model's row in /v1/models."""
         value = "loading" if self.loading else "loaded" if self.loaded() else "unloaded"
+        status = {"value": "failed", "error": self.load_error} if value == "unloaded" and self.load_error else {"value": value}
         return {"id": self.model, "object": "model", "created": int(self.started_at), "owned_by": "basalt",
-                "status": {"value": value},
+                "status": status,
                 "asleep": getattr(self.engine, "asleep", False) is True,
                 "meta": {"n_ctx": self.engine.max_context},
                 "architecture": {"input_modalities": ["text", "image"] + (["video"] if self.video_on() else [])
@@ -126,6 +127,7 @@ class Service:
         self.gbnf_grammar = bool(gbnf_grammar and grammar_engine)
         self.sampling_defaults = dict(sampling_defaults or {})   # the model file's sampling defaults
         self.fifo = threading.Lock()
+        self.load_error: str | None = None
         self.vram_cv = threading.Condition()            # guards the queued resize; new requests wait while one is queued
         self.vram_queued: dict | None = None            # POST /v1/vram not yet applied: {"reserve_mib": N | None}
         self.vram_applied: dict | None = None           # the last one applied: {"reserve_mib": ..., "at": ...}
@@ -350,9 +352,11 @@ class Service:
         self.loading = True
         try:
             self._ensure_loaded()
+            self.load_error = None
             if self.on_loaded is not None:
                 self.on_loaded()
         except (EngineDied, GpuBusy) as e:
+            self.load_error = str(e)
             if self.booting:                            # the requests queued behind it get this, not a second try
                 self.boot_error = e if isinstance(e, EngineStartError) else EngineStartError(str(e))
             raise
@@ -970,18 +974,26 @@ class Service:
                     print(f"[server] warning: idle sleep failed ({e})", flush=True)
         threading.Thread(target=loop, daemon=True).start()
 
-    def unload(self, idle_for: float | None = None) -> str:
-        """Stop the engine between requests: "unloaded", "not loaded", "busy" or "unsupported"."""
+    def unload(self, idle_for: float | None = None, retry_only: bool = False) -> str:
+        """Stop the engine between requests; retry_only cancels a failed start without interrupting a load."""
         if not hasattr(self.engine, "unload"):
             return "unsupported"
-        if not self.fifo.acquire(blocking=False):
-            return "busy"
+        acquired = False if retry_only else self.fifo.acquire(blocking=False)
+        cancelled = False
+        if not acquired:
+            with self.status_lock:
+                busy = self.status.get("busy") or self.status.get("queued")
+            cancel = getattr(self.engine, "cancel_failed_restart", None)
+            if idle_for is not None or busy or cancel is None or not cancel():
+                return "busy"
+            cancelled = True
+            self.fifo.acquire()
         ctl = getattr(self.engine, "ctl", None) if getattr(self.engine, "batch", 0) else None
         if ctl is not None and not ctl.acquire(blocking=False):
             self.fifo.release()
             return "busy"
         try:
-            if not self.engine.alive():
+            if not self.engine.alive() and getattr(self.engine, "unloaded", False):
                 return "not loaded"
             with self.status_lock:
                 if self.live_reqs or self.status.get("busy") or self.status.get("queued"):
@@ -989,10 +1001,11 @@ class Service:
             if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
                 return "busy"
             self.engine.unload()                        # a sleeping engine is resumed (or killed) by its close()
+            self.load_error = None
             if self.vision is not None and hasattr(self.vision, "unload"):
                 self.vision.unload()
             print(f"[server] model unloaded{f' after {idle_for:.0f} s idle' if idle_for else ''}, the next request loads it", flush=True)
-            return "unloaded"
+            return "retry cancelled" if cancelled and retry_only else "unloaded"
         finally:
             if ctl is not None:
                 ctl.release()

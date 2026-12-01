@@ -561,6 +561,9 @@ def make_handler(target: Service | Router):
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, {**router.shown().v1_status(), "models": router.models(), "swap": router.swap_status()})
+            elif path == "/is_sleeping":
+                if self._authorized():
+                    self._json(200, {"is_sleeping": router.shown().v1_status()["asleep"]})
             else:
                 self._json(404, {"error": {"message": "not found"}})
 
@@ -592,6 +595,29 @@ def make_handler(target: Service | Router):
                     self._take_turn()
                     self.svc.load()
                     self._json(200, {"status": "loaded"})
+                except (GpuBusy, EngineDied) as e:
+                    self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                except ClientGone:
+                    pass
+                finally:
+                    self._end_request()
+                return
+            if path in ("/sleep", "/wake_up") and (not self._control_body() or not self._same_origin("the model can be slept or woken")):
+                return
+            if path == "/sleep":                             # vLLM-style, for a router: sleep between requests
+                try:
+                    r = router.shown().sleep()
+                except EngineStuck as e:
+                    self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    return
+                self._json(409 if r in ("busy", "no ram") else 200, {"status": r})
+                return
+            if path == "/wake_up":                           # vLLM-style: wake now, not on the next request
+                self.svc = router.shown()
+                try:
+                    self._take_turn()
+                    self.svc.load()
+                    self._json(200, {"status": "awake"})
                 except (GpuBusy, EngineDied) as e:
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                 except ClientGone:
@@ -980,6 +1006,10 @@ def make_handler(target: Service | Router):
             if not self._is_json_content_type():
                 self._json(415, {"error": {"message": "send application/json"}})
                 return False
+            return self._same_origin(what)
+
+        def _same_origin(self, what) -> bool:
+            """No foreign Origin, so another site's page cannot control the model (the body is not needed)."""
             # Origin must be this server's address (http/https) or a trusted origin; proxy-added headers prove nothing
             origin = (self.headers.get("Origin") or "").strip().rstrip("/")
             if origin:

@@ -64,6 +64,9 @@ class SwapEngine(ProcessEngine):
         self.events.append(("end", self.name))
         self.up, self.unloaded, self.asleep = False, True, False
 
+    def cancel_failed_restart(self):
+        return False
+
     def generate(self, *args, **kwargs):
         if not self.up:
             raise EngineDied("the wrong engine was used")
@@ -243,6 +246,55 @@ class Swap(Base):
         t.join(10)
         self.assertIsNone(self.get("/health")[1]["swap"])
         self.assertIsNone(self.get("/health")[1]["percent"])
+
+    def check_unload_during_swap_before_target_load(self, failure=None):
+        self.assertEqual(self.chat("A")[0], 200)
+        self.engines["B"].fail = failure
+        started, release = threading.Event(), threading.Event()
+        real_unload = self.engines["A"].unload
+
+        def held_unload():
+            started.set()
+            release.wait(10)
+            real_unload()
+
+        self.engines["A"].unload = held_unload
+        results = {}
+        def request_unload():
+            try:
+                results["unload"] = self.post("/unload", {})
+            except Exception as e:
+                results["unload_error"] = e
+
+        swap = self.chat_later("B", results, "chat")
+        try:
+            self.assertTrue(started.wait(5))
+            unload = threading.Thread(target=request_unload, daemon=True)
+            unload.start()
+            unload.join(2)
+            self.assertFalse(unload.is_alive(), "unload must not wait for the swap")
+            self.assertNotIn("unload_error", results, str(results.get("unload_error")))
+            self.assertEqual(results["unload"][0], 409)
+            self.assertEqual(json.loads(results["unload"][1])["status"], "busy")
+        finally:
+            release.set()
+            swap.join(10)
+        self.assertFalse(swap.is_alive())
+        row = {m["id"]: m for m in self.get("/v1/models")[1]["data"]}["B"]
+        if failure:
+            self.assertEqual(results["chat"][0], 503)
+            self.assertEqual(row["status"]["value"], "failed")
+            self.assertIn(failure, row["status"]["error"])
+        else:
+            self.assertEqual(results["chat"][0], 200)
+            self.assertEqual(row["status"]["value"], "loaded")
+            self.assertTrue(self.engines["B"].alive())
+
+    def test_unload_during_swap_does_not_report_not_loaded(self):
+        self.check_unload_during_swap_before_target_load()
+
+    def test_unload_during_swap_does_not_clear_load_failure(self):
+        self.check_unload_during_swap_before_target_load("bad model")
 
     def test_a_swap_does_not_show_the_last_load_percent(self):
         self.assertEqual(self.chat("B")[0], 200)

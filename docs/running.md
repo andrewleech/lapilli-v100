@@ -151,6 +151,10 @@ free RAM with 8 GiB to spare. `--idle-unload` ends the process instead.
 
 With several models, [`--model-cache-mib`](configuration/models.md#parking-models-in-ram) keeps a model the router switches away from asleep in RAM in the same way, so its next turn wakes it instead of loading it.
 
+A router can sleep and wake the model without the idle timer, as it does for vLLM: `POST /sleep` answers `200 {"status": "asleep"}`, or `409` with `busy` (a request runs or waits) or `no ram` (the GPU state would not fit in free RAM). `POST /wake_up` wakes it now through the same VRAM check a request makes and answers `200 {"status": "awake"}`, or `503` while the card is full, and the model stays asleep. `GET /is_sleeping` answers `{"is_sleeping": true | false}`. The two POST routes take no body and refuse a request from another site's page.
+
+A load that fails and is retried can be ended with `POST /unload` while it waits to retry, and a model file the engine rejects as invalid is not retried.
+
 ## Lending VRAM: `POST /v1/vram`
 
 With `--vram-elastic`, `POST /v1/vram` with `{"reserve_mib": N}` resizes the expert cache to keep N MiB free (`null`: the start's reserve).
