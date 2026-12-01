@@ -480,7 +480,7 @@ int type_of(std::string name) {
 // the reference and both paths then read NaN ("rel nan" on every k-quant pair). The other types keep random code bytes.
 static bool ggml_writes(int type) {
     switch (type) {
-        case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_Q8_0:   // (this ggml has no Q4_0 / Q4_1)
         case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K: return true;
         default: return false;
     }
