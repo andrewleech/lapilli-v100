@@ -44,6 +44,7 @@
 
 #include <atomic>   // (Lapilli) tc_experts_card
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -51,6 +52,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -153,6 +155,10 @@ inline bool small_l2() {
 inline bool forced(const char* name, bool dflt) {
     const char* e = std::getenv(name);
     return e != nullptr && (e[0] == '0' || e[0] == '1') && e[1] == 0 ? e[0] == '1' : dflt;
+}
+inline bool baseline_on() {
+    static const bool on = forced("BASALT_INK_BASELINE", false);
+    return on;
 }
 inline bool guess_on() {
     static const bool on = forced("BASALT_INK_GUESS", !small_l2());
@@ -298,6 +304,23 @@ struct Lane {
     int32_t* win_ids = nullptr;                 // [visit][kMaxRows][n_used] the last window's routed ids (with copies)
 };
 
+struct VisitTiming {
+    cudaEvent_t attention_begin = nullptr, attention_end = nullptr;
+    cudaEvent_t expert_begin = nullptr, expert_end = nullptr;
+    cudaEvent_t merge_begin = nullptr, merge_end = nullptr;
+};
+
+struct WindowTiming {
+    std::vector<VisitTiming> visits;
+    int64_t pos = 0;
+    int rows = 0;
+    uint64_t cpu = 0;
+    bool batch = false;
+};
+
+constexpr size_t kBaselineWindows = 16;
+constexpr size_t kBaselineGraphVariants = 64;
+
 class Session final : public model::BatchSession, private Scratch {
 public:
     explicit Session(InklingModel& m) : m_(m), g_(m.geo()) {}
@@ -305,6 +328,15 @@ public:
         if (sh_) std::erase(sh_->heat_sessions, this);
         if (stream_) cudaStreamSynchronize(stream_);
         if (lane_[1].stream) cudaStreamSynchronize(lane_[1].stream);
+        graphs_.clear();
+        for (WindowTiming& w : timings_) {
+            for (size_t i = 0; i < w.visits.size(); ++i) {
+                cudaSetDevice(m_.card_device(m_.card_of(g_.visits[i].layer)));
+                VisitTiming& t = w.visits[i];
+                for (cudaEvent_t e : {t.attention_begin, t.attention_end, t.expert_begin, t.expert_end, t.merge_begin, t.merge_end})
+                    if (e) cudaEventDestroy(e);
+            }
+        }
         if (!m_.wedged() && m_.has_spill() && ex_tally_) {   // how decode's lookups fell between the card and RAM
             tally_dirty_ = true;
             if (refresh_tally()) {
@@ -537,6 +569,8 @@ public:
     }
 
     model::Result decode_window(const model::DecodeRequest& r) override {
+        const bool baseline = baseline_on();
+        const auto started = baseline ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (r.n_tokens < 1) return {model::Status::Error, "inkling2: an empty window"};
         if (stale_ && r.pos > 0) return stale();
         if (m_.wedged()) return wedged();
@@ -589,7 +623,13 @@ public:
             if (last && r.logits)
                 cudaMemcpyAsync(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, stream_);
         }
-        if (const model::Result done = end_call("the window failed"); !done.ok()) return done;
+        const model::Result done = end_call("the window failed");
+        if (baseline) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+            basalt::log::info("basalt inkling2", "baseline decode_window: pos=%lld rows=%d host_wall_ms=%.3f (includes sync and any requested sampling)",
+                              (long long) r.pos, r.n_tokens, ms);
+        }
+        if (!done.ok()) return done;
         stale_ = false;
         if (heat_tally_ && !m_.submit_loan(r.pos + kLoanLagRows)) return wedged();
         return {};
@@ -642,6 +682,7 @@ protected:
         }
         return ensure_positions(r.pos + r.n_tokens, err);
     }
+    bool batch_captured() const override { return !baseline_on(); }
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override {
         if (!admit(err)) return false;
         Admitted held{*this};   // passed to the driver (batch_end) once the stage succeeds
@@ -653,6 +694,7 @@ protected:
         const int m_rows = max_seg_rows * (kHeads / kKvHeads);
         key.push_back((uint64_t) (m_rows > 16 ? (m_rows + 31) / 32 : 0));
         key.push_back(cpu_ = cpu_layers());
+        if (baseline_on() && !prepare_timing(v.w.positions[0], v.w.rows, err, true)) return false;
         if (cpu_) sh_->cpu->wake();
         if (!check(err)) return false;
         ++sh_->logits_gen;
@@ -661,7 +703,11 @@ protected:
         return true;
     }
     bool batch_end(std::optional<cudaError_t> synced) override {
-        if (synced) return complete(*synced);
+        if (synced) {
+            const bool ok = complete(*synced);
+            if (baseline_on()) report_timings(ok);
+            return ok;
+        }
         release();
         return false;
     }
@@ -1441,6 +1487,79 @@ public:
 private:
     int64_t expert_pairs() const { return (int64_t) g_.n_layers * g_.n_expert; }
 
+    bool prepare_timing(int64_t pos, int rows, std::string& err, bool batch = false) {
+        if (timing_count_ == kBaselineWindows) {
+            timing_ = nullptr;
+            ++timing_skipped_;
+            return true;
+        }
+        if (timing_count_ == timings_.size()) timings_.emplace_back();
+        WindowTiming& w = timings_[timing_count_];
+        w.visits.resize(g_.visits.size());
+        for (size_t i = 0; i < w.visits.size(); ++i) {
+            cudaSetDevice(m_.card_device(m_.card_of(g_.visits[i].layer)));
+            VisitTiming& t = w.visits[i];
+            for (cudaEvent_t* e : {&t.attention_begin, &t.attention_end, &t.expert_begin, &t.expert_end, &t.merge_begin, &t.merge_end}) {
+                if (!*e && cudaEventCreate(e) != cudaSuccess) {
+                    cudaSetDevice(m_.device());
+                    err = "cannot create baseline timing events";
+                    return false;
+                }
+            }
+        }
+        cudaSetDevice(m_.device());
+        w.pos = pos;
+        w.rows = rows;
+        w.cpu = cpu_;
+        w.batch = batch;
+        timing_ = &w;
+        ++timing_count_;
+        return true;
+    }
+
+    void record_timing(cudaEvent_t event, cudaStream_t stream) {
+        const cudaError_t e = capturing_timing_ ? cudaEventRecordWithFlags(event, stream, cudaEventRecordExternal)
+                                               : cudaEventRecord(event, stream);
+        if (e != cudaSuccess) timing_error_ = true;
+    }
+
+    void report_timings(bool completed) {
+        if (completed && !timing_error_) {
+            for (size_t n = 0; n < timing_count_; ++n) {
+                const WindowTiming& w = timings_[n];
+                for (size_t i = 0; i < w.visits.size(); ++i) {
+                    const Visit& v = g_.visits[i];
+                    const VisitTiming& t = w.visits[i];
+                    const bool cpu = (w.cpu >> v.layer) & 1;
+                    float attention = 0, expert = 0, merge = 0;
+                    cudaSetDevice(m_.card_device(m_.card_of(v.layer)));
+                    if (cudaEventElapsedTime(&attention, t.attention_begin, t.attention_end) != cudaSuccess ||
+                        cudaEventElapsedTime(&expert, t.expert_begin, t.expert_end) != cudaSuccess ||
+                        (cpu && cudaEventElapsedTime(&merge, t.merge_begin, t.merge_end) != cudaSuccess)) {
+                        basalt::log::info("basalt inkling2", "baseline GPU timing unavailable: visit=%zu layer=%d slot=%d", i, v.layer, v.slot);
+                        continue;
+                    }
+                    if (cpu)
+                        basalt::log::info("basalt inkling2", "baseline GPU visit: batch=%d pos=%lld rows=%d visit=%zu layer=%d slot=%d card=%d attention_ms=%.3f expert_ms=%.3f merge_inclusive_ms=%.3f",
+                                          (int) w.batch, (long long) w.pos, w.rows, i, v.layer, v.slot, m_.card_of(v.layer), attention, expert, merge);
+                    else
+                        basalt::log::info("basalt inkling2", "baseline GPU visit: batch=%d pos=%lld rows=%d visit=%zu layer=%d slot=%d card=%d attention_ms=%.3f expert_ms=%.3f merge_inclusive_ms=not_applicable",
+                                          (int) w.batch, (long long) w.pos, w.rows, i, v.layer, v.slot, m_.card_of(v.layer), attention, expert);
+                }
+            }
+            cudaSetDevice(m_.device());
+        } else if (timing_count_) {
+            basalt::log::info("basalt inkling2", "baseline GPU timings unavailable: window or event recording failed");
+        }
+        if (timing_skipped_)
+            basalt::log::info("basalt inkling2", "baseline GPU timings skipped: %zu windows (limit %zu)",
+                              timing_skipped_, kBaselineWindows);
+        timing_ = nullptr;
+        timing_count_ = 0;
+        timing_skipped_ = 0;
+        timing_error_ = false;
+    }
+
     // On the current device.
     void* alloc(size_t bytes, bool& ok) {
         if (!ok) return nullptr;
@@ -1498,6 +1617,9 @@ private:
         const int E = g_.n_embd;
         const size_t RE = (size_t) rows * E;
         VisitCache& c = vc_[(size_t) v.slot];
+        const int vi = (int) (&v - g_.visits.data());
+        VisitTiming* timing = timing_ ? &timing_->visits[(size_t) vi] : nullptr;
+        if (timing) record_timing(timing->attention_begin, k.stream);
         const float* norms[3] = {full ? w.q_norm : w.attn_norm, full ? w.k_norm : w.attn_norm, full ? w.v_norm : w.attn_norm};
         const int n_in = full ? 3 : 1;   // the attention's distinct inputs before the controllers
         // the attention's inputs: the mixes (layer 0's input as it is), normed into q8_1; in the loop's later passes each
@@ -1568,7 +1690,6 @@ private:
         // a window of up to kGuessRows rows: the experts guessed for this visit beside the visit before's router (each row's
         // kGuessExperts / rows best) into L2 on the other side stream, while the attention and the glue before the experts
         // run (it starts once the projections are done)
-        const int vi = (int) (&v - g_.visits.data());
         const bool guess = rows <= kGuessRows && guess_on();   // (Lapilli) BASALT_INK_GUESS: off below 32 MB of L2
         const bool has_prev_guess = guess && k.guess_pf && vi > 0 && m_.card_of(g_.visits[(size_t) vi - 1].layer) == card;
         // On deep full-attention visits (>= 16K keys = 32..535 MB KV), prefetching before attention_window both contends
@@ -1640,6 +1761,7 @@ private:
         attention_window(ap, aa, rows, c.ring ? (int64_t) g_.window : full_keys, x.att_scr_, k.stream);
         if (has_prev_guess && defer_guess) launch_guess_prefetch();
         bk::native_q8_planes_mmvq(w.out, x.xo_, x.o_, kOutRows, E, rows, k.stream);
+        if (timing) record_timing(timing->attention_end, k.stream);
         // a wider window: the experts this visit took in the window before into L2 on the side stream, while the glue
         // before the experts runs (it starts once the output projection is done)
         if (!guess && rows <= kDecodeRows && read_ahead_on()) {
@@ -1722,7 +1844,7 @@ private:
             basalt::kernels::moe_plan(ids, rows, g_.n_used, g_.n_expert, w.blob_table, x.ex_ptr_, x.ex_start_, x.ex_ng_, x.ex_dst_, x.ex_tok_, k.stream,
                      k.ex_tally + (size_t) l * g_.n_expert, k.rec_blobs + (size_t) vi * kAheadExperts, k.rec_n + vi);
         }
-        if (on_cpu) sh_->cpu->start(l, rows, ids, k.stream);
+        if (on_cpu) sh_->cpu->start(l, vi, rows, ids, k.stream);
         ExpertCall ec;
         ec.L = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
         ec.L.gate_softcap = g_.gate_softcap;
@@ -1749,22 +1871,32 @@ private:
         mf.out = out;
         mf.tap = tap;
         const bool fast_experts = tc_experts_card() && (w.gu_type == 40 || w.gu_type == 46) && w.d_type == w.gu_type;
+        if (timing) record_timing(timing->expert_begin, k.stream);
         if (fast_experts) {
             experts_gate_up(ec, k.stream);
             if (on_cpu) {   // the card's rows, the RAM experts' rows beside them, then the finish
                 experts_down_rows(ec, mf, rows, k.stream);
+                if (timing) {
+                    record_timing(timing->expert_end, k.stream);
+                    record_timing(timing->merge_begin, k.stream);
+                }
                 sh_->cpu->finish(l, rows, ids, x.ex_rows_, k.ex_tally + (size_t) l * g_.n_expert, k.stream);
+                if (timing) record_timing(timing->merge_end, k.stream);
                 fork_open_ = false;
                 experts_finish(ec, mf, rows, k.stream);
             } else {
                 experts_down(ec, mf, rows, k.stream);
+                if (timing) record_timing(timing->expert_end, k.stream);
             }
         } else {   // Q8_0 / other native expert formats (e.g. DQ8 packs' layers 20-23)
             bk::native_quantize_q8_1(nrm, x.xq_[0], (int) E, rows, k.stream);
             bk::native_expert_grouped(ec.L, x.ex_ptr_, x.ex_start_, x.ex_ng_, x.ex_dst_, x.ex_tok_,
                                       std::min(ec.pairs, g_.n_expert), ec.pairs, x.xq_[0], x.ex_h_, x.ex_rows_, k.stream);
+            if (timing) record_timing(timing->expert_end, k.stream);
             if (on_cpu) {
+                if (timing) record_timing(timing->merge_begin, k.stream);
                 sh_->cpu->finish(l, rows, ids, x.ex_rows_, k.ex_tally + (size_t) l * g_.n_expert, k.stream);
+                if (timing) record_timing(timing->merge_end, k.stream);
                 fork_open_ = false;
             }
             experts_finish(ec, mf, rows, k.stream);
@@ -1798,6 +1930,7 @@ private:
             return false;
         }
         cpu_ = cpu_layers();
+        if (baseline_on() && !prepare_timing(pos0, rows, err)) return false;
         if (cpu_) sh_->cpu->wake();
         tally_dirty_ = true;
         if (!layers(rows, head, stage(tokens, emb, rows, pos0, nullptr), err, graphed) || !check(err)) return false;
@@ -1862,27 +1995,35 @@ private:
     // window (its first runs direct, outside a capture).
     bool layers(int rows, int head, int64_t full_keys, std::string& err, bool graphed = true) {
         if (!drop_stale_read_ahead(err)) return false;
-        if (!graphed) {
+        if (!graphed || (baseline_on() && !timing_)) {
             window_cold_ = true;
             body(rows, head, full_keys);
             return true;
         }
-        const Shape key{cpu_, ((uint64_t) full_keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows};
+        const Shape key{cpu_, ((uint64_t) full_keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows,
+                        baseline_on() ? timing_count_ : 0};
         auto it = graphs_.find(key);
         if (it != graphs_.end()) {
             window_cold_ = false;
             return it->second.launch(stream_, err);
         }
         window_cold_ = true;
+        if (baseline_on() && direct_.size() >= kBaselineGraphVariants && !direct_.count(key)) {
+            body(rows, head, full_keys);
+            return true;
+        }
         if (direct_.insert(key).second || graphless_.count(key)) {
             body(rows, head, full_keys);
             return true;
         }
         core::CapturedGraph g;
         if (!g.begin(stream_, err)) return false;
+        capturing_timing_ = baseline_on();
         try {
             body(rows, head, full_keys);
+            capturing_timing_ = false;
         } catch (...) {   // the stream leaves the capture before the call's cleanup syncs it
+            capturing_timing_ = false;
             cudaGraph_t dropped = nullptr;
             cudaStreamEndCapture(stream_, &dropped);
             if (dropped) cudaGraphDestroy(dropped);
@@ -2069,12 +2210,16 @@ private:
     }
     // An exit before that sync: the window stream is synchronized first.
     void release() {
-        if (admitted_) complete(cudaStreamSynchronize(stream_));
+        if (admitted_ || timing_count_ || timing_skipped_) {
+            complete(cudaStreamSynchronize(stream_));
+            if (timing_count_ || timing_skipped_) report_timings(false);
+        }
     }
     // The end of a call that took admission: its closing sync, then the abort's verdict on its results.
     model::Result end_call(const char* failed) {
         const cudaError_t synced = cudaStreamSynchronize(stream_);
         const bool kept = complete(synced);
+        if (baseline_on()) report_timings(kept && synced == cudaSuccess);
         if (synced != cudaSuccess) return {model::Status::Error, std::string("inkling2: ") + failed};
         if (!kept) return {model::Status::Error, "inkling2: the CPU experts were stopped"};
         return {};
@@ -2190,10 +2335,16 @@ private:
     DsparkHook dspark_;                      // DSPARK HOOK
     Walk walk_;
     // a window's shape: the layers with experts on the CPU; rows, head rows and the full visits' launch bound
-    using Shape = std::pair<uint64_t, uint64_t>;
+    using Shape = std::tuple<uint64_t, uint64_t, size_t>;
     std::map<Shape, core::CapturedGraph> graphs_;      // by window shape
     std::set<Shape> direct_;                           // the shapes whose first window has run
     std::set<Shape> graphless_;                        // the shapes whose graph found no device memory: always direct
+    std::vector<WindowTiming> timings_;
+    WindowTiming* timing_ = nullptr;
+    size_t timing_count_ = 0;
+    size_t timing_skipped_ = 0;
+    bool capturing_timing_ = false;
+    bool timing_error_ = false;
     uint64_t cpu_ = 0;                                 // the window in flight's layers with experts on the CPU
     bool admitted_ = false;
     bool window_cold_ = false;                            // holds admission to the CPU experts' windows (admit)

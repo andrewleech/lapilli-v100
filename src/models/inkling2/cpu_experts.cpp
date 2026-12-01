@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <mutex>
@@ -35,6 +36,67 @@ namespace {
 constexpr std::chrono::milliseconds kSpin{20}, kNap{1};
 // How long a path that ends the engine waits for the calls in flight to finish after it aborts the bell.
 constexpr int kDrainMs = 5000;
+constexpr size_t kBaselineQueue = 8, kBaselinePairs = 1024;
+
+struct BaselineVisit {
+    uint32_t ticket, visit;
+    int layer, rows, k, cpu_pairs, gpu_pairs, distinct;
+    unsigned long long blob_bytes;
+    double ms;
+    std::array<int, kBaselinePairs> expert;
+    std::array<uint8_t, kBaselinePairs> tier;  // 0 invalid, 1 CPU, 2 GPU
+};
+
+// The process-lifetime writer can remain blocked on the log without holding up a bell or teardown.
+// A full or contended queue drops whole visits.
+struct BaselineWriter {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::array<BaselineVisit, kBaselineQueue> queue;
+    size_t head = 0, count = 0;
+    std::atomic<uint64_t> dropped{0};
+
+    BaselineWriter() {
+        std::thread([this] {
+            for (;;) {
+                BaselineVisit visit;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk, [this] { return count != 0; });
+                    visit = queue[head];
+                    head = (head + 1) % kBaselineQueue;
+                    --count;
+                }
+                for (int p = 0; p < visit.rows * visit.k; ++p)
+                    basalt::log::info("basalt inkling2",
+                                      "baseline route: ticket=%u visit=%u layer=%d row=%d slot=%d expert=%d tier=%s",
+                                      visit.ticket, visit.visit, visit.layer, p / visit.k, p % visit.k, visit.expert[(size_t) p],
+                                      visit.tier[(size_t) p] == 0 ? "invalid" : visit.tier[(size_t) p] == 1 ? "cpu" : "gpu");
+                basalt::log::info("basalt inkling2",
+                                  "baseline cpu-bell: ticket=%u visit=%u layer=%d rows=%d cpu_pairs=%d gpu_pairs=%d distinct=%d blob_bytes=%llu cpu_run_wall_ms=%.3f dropped_visits=%llu",
+                                  visit.ticket, visit.visit, visit.layer, visit.rows, visit.cpu_pairs, visit.gpu_pairs, visit.distinct,
+                                  visit.blob_bytes, visit.ms, (unsigned long long) dropped.load(std::memory_order_relaxed));
+            }
+        }).detach();
+    }
+
+    void submit(const BaselineVisit& visit) {
+        std::unique_lock<std::mutex> lk(mu, std::try_to_lock);
+        if (!lk || count == kBaselineQueue) {
+            dropped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        queue[(head + count) % kBaselineQueue] = visit;
+        ++count;
+        lk.unlock();
+        cv.notify_one();
+    }
+};
+
+BaselineWriter& baseline_writer() {
+    static auto* writer = new BaselineWriter;
+    return *writer;
+}
 
 // A CUDA call that must not fail: a visit that cannot be queued is an error, as a kernel that cannot launch is.
 void must(cudaError_t e, const char* what) {
@@ -78,6 +140,9 @@ struct CpuExperts::Impl {
     std::thread server;                            // the doorbell's thread
     std::atomic<bool> stop{false}, napping{false};
     std::atomic<uint32_t> wakes{0};
+    bool baseline = false;
+    BaselineWriter* baseline_log = nullptr;
+    std::vector<uint8_t> baseline_seen;
     std::mutex nap_mu;
     std::condition_variable nap_cv;
     WindowGate gate;                               // the calls whose windows may wait on `done`
@@ -197,8 +262,39 @@ struct CpuExperts::Impl {
                 const uint32_t pub = ring_rows.load(std::memory_order_relaxed);
                 ring.store(0, std::memory_order_relaxed);
                 take_rows();   // the ring's release covers its rows' publication: one not seen before the ring is seen now
-                run((int) (w >> 8 & 0xffu), (int) (w >> 16), pub != 0 && pub == taken);
-                fin.store(visit, std::memory_order_release);
+                const int layer = (int) (w >> 8 & 0xffu), rows = (int) (w >> 16);
+                const bool quantized = pub != 0 && pub == taken;
+                if (!baseline) {
+                    run(layer, rows, quantized);
+                    fin.store(visit, std::memory_order_release);
+                } else {
+                    BaselineVisit record{};
+                    record.ticket = visit;
+                    record.visit = std::atomic_ref<uint32_t>(bell->visit).load(std::memory_order_relaxed);
+                    record.layer = layer;
+                    record.rows = rows;
+                    record.k = k;
+                    record.blob_bytes = (unsigned long long) model->layer(layer).blob_bytes;
+                    const auto started = std::chrono::steady_clock::now();
+                    run(layer, rows, quantized);
+                    record.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+                    std::fill(baseline_seen.begin(), baseline_seen.end(), 0);
+                    for (int p = 0; p < rows * k; ++p) {
+                        const int e = ids[p];
+                        const bool valid = e >= 0 && e < n_expert;
+                        const bool on_cpu = valid && model->ram_blob(layer, e);
+                        if (valid && !baseline_seen[(size_t) e]) {
+                            baseline_seen[(size_t) e] = 1;
+                            ++record.distinct;
+                        }
+                        if (on_cpu) ++record.cpu_pairs;
+                        else if (valid) ++record.gpu_pairs;
+                        record.expert[(size_t) p] = e;
+                        record.tier[(size_t) p] = !valid ? 0 : on_cpu ? 1 : 2;
+                    }
+                    fin.store(visit, std::memory_order_release);
+                    baseline_log->submit(record);
+                }
                 busy = std::chrono::steady_clock::now();
                 continue;
             }
@@ -246,6 +342,13 @@ std::unique_ptr<CpuExperts> CpuExperts::make(const InklingModel& m, std::string&
     p.model = &m;
     p.n_expert = g.n_expert;
     p.k = g.n_used;
+    const char* baseline = std::getenv("BASALT_INK_BASELINE");
+    p.baseline = baseline && baseline[0] == '1' && baseline[1] == 0;
+    if (p.baseline) {
+        p.baseline_seen.resize((size_t) g.n_expert);
+        basalt::log::info("basalt inkling2", "baseline diagnostics enabled: CPU-bell visits only; visits may be dropped if logging falls behind");
+        p.baseline_log = &baseline_writer();
+    }
     for (int l = 0; l < g.n_layers; ++l) {
         const LayerWeights& w = m.layer(l);
         cpu::NativeFmt f;
@@ -307,13 +410,13 @@ void CpuExperts::rows(int l, int rows, const float* input, cudaStream_t stream) 
     moe_cpu_rows(input, rows, l, p.input_dev, p.bell_dev, p.seq, p.stream);
 }
 
-void CpuExperts::start(int l, int rows, const int32_t* ids, cudaStream_t stream) {
+void CpuExperts::start(int l, int visit, int rows, const int32_t* ids, cudaStream_t stream) {
     Impl& p = *impl_;
     // the ring runs on the visit's stream, after the rows' publication and before the card's experts: those fill every
     // SM, so a ring beside them would wait for their last blocks and the CPU would start late
     must(cudaEventRecord(p.done, p.stream), "join");
     must(cudaStreamWaitEvent(stream, p.done, 0), "join wait");
-    moe_cpu_ring(ids, rows, p.k, p.model->layer(l).blob_table, l, p.ids_dev, p.bell_dev, p.seq, stream);
+    moe_cpu_ring(ids, rows, p.k, p.model->layer(l).blob_table, l, p.ids_dev, p.bell_dev, p.seq, stream, p.baseline ? visit : -1);
 }
 
 void CpuExperts::finish(int l, int rows, const int32_t* ids, float* out, uint32_t* tally, cudaStream_t stream) {

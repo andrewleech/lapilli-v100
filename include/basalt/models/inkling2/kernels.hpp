@@ -220,6 +220,7 @@ struct CpuBell {
     alignas(64) uint32_t ring;
     uint32_t ticket;
     uint32_t ring_rows;
+    uint32_t visit;
     alignas(64) uint32_t done;
     uint32_t abort;
     uint32_t rows_ack;
@@ -237,8 +238,9 @@ void moe_cpu_rows(const float* x, int rows, int layer, float* x_m, CpuBell* bell
 /// with a RAM pair advances seq[0], even after an abort. A live RAM visit publishes its choices to ids_m, its ticket and
 /// its rows' publication (seq[1]; its moe_cpu_rows comes first on the stream) before raising `ring` with `layer` and
 /// `rows`. A visit with no RAM pair touches neither seq[0] nor mapped host memory. rows <= kDecodeRows, rows * k <= 1024.
+/// `visit` >= 0 also publishes the logical visit index in the bell, for diagnostics.
 void moe_cpu_ring(const int32_t* ids, int rows, int k, const unsigned long long* blobs, int layer, int32_t* ids_m, CpuBell* bell,
-                  uint32_t* seq, void* stream);
+                  uint32_t* seq, void* stream, int visit = -1);
 
 /// The CPU's rows of a window's experts (cpu_experts.hpp): pair p = r * k + slot whose expert is not on the card (blobs[e]
 /// 0) takes row p of `cpu` (mapped host memory, the pool's output) into row p of `output`, and adds its lookup to tally[e]

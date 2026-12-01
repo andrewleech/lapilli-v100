@@ -98,3 +98,9 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 - `concur9_logit_hash=1`: print a hash of each accepted row's head logits on stderr.
 - `spec_log=1`: with `--draft-log`, also write each row's target distribution.
 - `host_ev=1`: print GPU time per window's verify, commit and draft, and the idle gap.
+
+## Inkling 2 environment flags
+
+Environment variables read once by the Inkling 2 engine. Off unless set; they affect timing.
+
+- `BASALT_INK_BASELINE=1`: per-visit decode profiling. For the first 16 windows of each request the engine logs the attention, expert and CPU-merge intervals of every visit (CUDA events; the intervals overlap, so do not add them) and the host time of each `decode_window`. For each visit that waits on the CPU experts it also logs the routed experts of every row with their tier (CPU or GPU), the pair counts and the CPU pool's wall time. Visits are dropped when logging falls behind. Decode graphs are captured per timed window, so the first windows run direct.

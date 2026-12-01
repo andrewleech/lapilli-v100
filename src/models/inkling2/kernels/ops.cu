@@ -438,9 +438,10 @@ __global__ void __launch_bounds__(kPostConvThreads)
 constexpr int kRingThreads = 256;
 constexpr int kRingWords = (kBatchRows + 63) / 64;
 static_assert(kRingWords <= 32, "a visit's rows' mask words fit a warp");
+template <bool RecordVisit>
 __global__ void __launch_bounds__(kRingThreads) moe_cpu_ring_kernel(const int32_t* __restrict__ ids, int rows, int k,
                                                                     const unsigned long long* __restrict__ blobs, int layer,
-                                                                    int32_t* ids_m, CpuBell* bell, uint32_t* seq) {
+                                                                    int32_t* ids_m, CpuBell* bell, uint32_t* seq, int visit) {
     __shared__ unsigned long long ram_rows[kRingWords];
     __shared__ uint32_t stopped;
     const int n = rows * k;
@@ -470,6 +471,7 @@ __global__ void __launch_bounds__(kRingThreads) moe_cpu_ring_kernel(const int32_
     if (threadIdx.x == 0) {
         bk::doorbell_store_relaxed(&bell->ticket, ticket);
         bk::doorbell_store_relaxed(&bell->ring_rows, seq[1]);
+        if constexpr (RecordVisit) bk::doorbell_store_relaxed(&bell->visit, (uint32_t) visit);
     }
     __threadfence_system();   // every writer's payload before the barrier, so the release below covers it
     __syncthreads();
@@ -686,11 +688,14 @@ void moe_cpu_rows(const float* x, int rows, int layer, float* x_m, CpuBell* bell
 }
 
 void moe_cpu_ring(const int32_t* ids, int rows, int k, const unsigned long long* blobs, int layer, int32_t* ids_m, CpuBell* bell,
-                  uint32_t* seq, void* stream) {
+                  uint32_t* seq, void* stream, int visit) {
     if (rows <= 0) return;
     if (rows > kBatchRows || rows * k > kMaxPairs || layer < 0 || layer > 0xff)
         throw std::runtime_error("inkling2 moe_cpu_ring: rows, pairs or layer");
-    moe_cpu_ring_kernel<<<1, kRingThreads, 0, (cudaStream_t) stream>>>(ids, rows, k, blobs, layer, ids_m, bell, seq);
+    if (visit >= 0)
+        moe_cpu_ring_kernel<true><<<1, kRingThreads, 0, (cudaStream_t) stream>>>(ids, rows, k, blobs, layer, ids_m, bell, seq, visit);
+    else
+        moe_cpu_ring_kernel<false><<<1, kRingThreads, 0, (cudaStream_t) stream>>>(ids, rows, k, blobs, layer, ids_m, bell, seq, visit);
     check("moe_cpu_ring");
 }
 
