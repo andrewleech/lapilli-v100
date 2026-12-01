@@ -39,6 +39,10 @@ IndexMode index_mode(int il) { return il == 20 ? IndexMode::Level1 : il > 20 ? I
 
 constexpr int kSub = 1024;   // tokens per dense sub-chunk
 constexpr int kMqaT = kSub;  // single fused sparse-attention launch per sub-chunk (zero workspace)
+// (Lapilli) a V100 (sparse_mqa_tc_v70): 64 tokens a launch, each chunk of keys a partial in the workspace, as before upstream's
+// fused kernel
+constexpr int kMqaTV70 = 64;
+constexpr int kMqaChunksV70 = (kWindow + kAttnChunk - 1) / kAttnChunk + (kTopK + kAttnChunk - 1) / kAttnChunk;
 constexpr int kStageSlots = kSub + kWindow;   // staged window ring: a sub-chunk plus the rows before it
 constexpr size_t kIndexBudget = 160u << 20;   // bytes of indexer workspace
 
@@ -59,7 +63,7 @@ Sizes sizes(CacheFormat f) {
     z.oa = S * kAttnGroups * kAttnOutRank * 4;
     z.ident = S * 4;
     z.stage = (size_t) kStageSlots * win_row_bytes(f);
-    z.mws = 256;
+    z.mws = ((size_t) kMqaTV70 * kAttnHeads * kMqaChunksV70 * (kAttnHeadDim + 2) + 64) * 4;   // (Lapilli) the V100's partials
     z.cws = compress_batch_workspace_bytes(kSub);
     z.iws = kIndexBudget;
     z.fixed = (size_t) (kAttnGroups * S + 16) * 4;   // each of the two sub-chunk sizes' index arrays
@@ -355,9 +359,10 @@ private:
         }
         (void) pos_last;
 
-        for (int l0 = 0; l0 < S; l0 += kMqaT) {
+        const int mqa_t = mqa_v70_card() ? kMqaTV70 : kMqaT;   // (Lapilli) a V100: 64 tokens a launch (sparse_mqa_tc_v70)
+        for (int l0 = 0; l0 < S; l0 += mqa_t) {
             MqaArgs a;
-            a.n_tokens = std::min(kMqaT, S - l0);
+            a.n_tokens = std::min(mqa_t, S - l0);
             a.q = q_ + (size_t) l0 * kAttnHeads * kAttnHeadDim;
             a.win = stage_;
             a.win_type = c_.format == CacheFormat::Fp8 ? LatentType::Fp8 : LatentType::F16;

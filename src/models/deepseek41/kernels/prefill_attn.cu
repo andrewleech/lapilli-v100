@@ -46,22 +46,30 @@ constexpr size_t kSmemBytes = (size_t) (kBlockHeads * kLd + kMmaCells * kLd + kB
                               (2 * (size_t) kBlockHeads * kMmaCells + 2 * kBlockHeads) * sizeof(float) +
                               kMmaCells * sizeof(int);
 
+// (Lapilli) ldmatrix and mma.m16n8k16 are sm_75 / sm_80 instructions: on a V100 these helpers and the fused kernel below are
+// compiled empty and never run (sparse_mqa_tc sends a V100 to sparse_mqa_tc_v70, prefill_attn_v70.cu)
 __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"((uint32_t) __cvta_generic_to_shared(p)));
+#endif
 }
 
 __device__ __forceinline__ void ldsm4t(uint32_t (&r)[4], const void* p) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"((uint32_t) __cvta_generic_to_shared(p)));
+#endif
 }
 
 __device__ __forceinline__ void mma16816_hacc(uint32_t (&c)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
                  : "+r"(c[0]), "+r"(c[1])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 __device__ __forceinline__ uint32_t e4m3x2_to_h2(uint32_t codes, __half2 scale) {
@@ -105,6 +113,7 @@ __device__ __forceinline__ void rotate_pair(float& x0, float& x1, float pos, flo
 //   tile (PV), hardware __expf softmax, and fused in-register inverse RoPE on dims 448..511.
 template <bool kPacked>
 __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bool sparse) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     extern __shared__ __align__(128) unsigned char smraw[];
     constexpr int M = kBlockHeads;
     uint16_t* qh = reinterpret_cast<uint16_t*>(smraw);
@@ -365,6 +374,7 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
         *reinterpret_cast<float2*>(a.out + ((size_t) t * kAttnHeads + h0 + row) * kAttnHeadDim + dd) = make_float2(x0, x1);
         *reinterpret_cast<float2*>(a.out + ((size_t) t * kAttnHeads + h0 + row + 8) * kAttnHeadDim + dd) = make_float2(y0, y1);
     }
+#endif
 }
 
 void check(const char* what) {
@@ -388,6 +398,10 @@ void launch_fused(const MqaArgs& a, bool sparse, cudaStream_t s) {
 }  // namespace
 
 void sparse_mqa_tc(const MqaArgs& a, float* workspace, void* stream) {
+    if (mqa_v70_card()) {   // (Lapilli) the V100: Basalt's earlier WMMA kernels and their partials in the workspace
+        sparse_mqa_tc_v70(a, workspace, stream);
+        return;
+    }
     (void) workspace;
     const bool packed = a.win_type == LatentType::Fp8;
     if (a.n_tokens < 1 || a.n_sel > 512 || a.n_sel < 0 || (a.win_type != LatentType::Fp8 && a.win_type != LatentType::F16) ||
