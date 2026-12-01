@@ -587,12 +587,12 @@ public:
         return {};
     }
 
-    void images_done() override {
+    model::Result images_done() override {
         if (image_) {   // the picture's decode and patch rows leave with the request
             std::vector<uint8_t>().swap(image_->picture.rgb);
             std::vector<float>().swap(image_->patches);
         }
-        if (!vis_borrowed_) return;
+        if (!vis_borrowed_) return {};
         vis_borrowed_ = false;
         cudaStreamSynchronize(stream_);
         vis_.reset();
@@ -601,6 +601,7 @@ public:
             if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
             t->grow();
         }
+        return {};
     }
 
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) override {

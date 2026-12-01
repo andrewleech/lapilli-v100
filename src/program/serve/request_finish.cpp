@@ -128,6 +128,8 @@ Flow Request::complete() {
             sl = BSlot{};
             sl.sfx = std::move(sfx);
             sl.active = true;
+            sl.rid = runtime_.admit_rid;
+            sl.generation = runtime_.admit_generation;
             sl.pen_n = req_sp.penalty_last_n;
             slot_init(sl);
             sl.x = x;

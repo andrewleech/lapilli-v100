@@ -840,13 +840,14 @@ public:
             return {model::Status::Error, "hy4flash: the projector's rows are not the model's width"};
         return {};
     }
-    void images_done() override {
+    model::Result images_done() override {
         m_.encoder().release();
-        if (!vis_shrunk_) return;
+        if (!vis_shrunk_) return {};
         std::string e;
         if (vis_lent_ && !tier_->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt hy4flash", "the expert tier stays small: %s", e.c_str());
         tier_->grow();
         vis_lent_ = vis_shrunk_ = false;
+        return {};
     }
     // The rows of a picture block (newline rows included) at positions pos..: chunks of the row pass with the rows as the embeddings.
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) override {

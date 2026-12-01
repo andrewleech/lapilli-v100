@@ -380,7 +380,7 @@ public:
         grid = {};
         return {};
     }
-    void images_done() override { m_.encoder().release(); }
+    model::Result images_done() override { m_.encoder().release(); return {}; }
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) override {
         if (stale_ && pos > 0) return stale();
         if (n_rows < 1 || n_rows > kChunk) return {model::Status::Error, "gemma4: a picture of more rows than a prompt chunk"};

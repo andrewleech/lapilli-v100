@@ -213,6 +213,8 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
             basalt::log::error("basalt generate", "--image-at must rise and stay inside the prompt");
             return 2;
         }
+    }
+    for (size_t i = 0; i < images.size(); ++i) {
         blocks[i].at = image_at[i];
         std::ifstream f(images[i], std::ios::binary);
         const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -220,12 +222,20 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
         const basalt::model::Result er = sess->encode_image(bytes.data(), bytes.size(), blocks[i].rows, blocks[i].n_rows, blocks[i].grid);
         if (!er.ok()) {
             basalt::log::error("basalt generate", "%s: %s", images[i].c_str(), er.message.c_str());
+            const basalt::model::Result released = sess->images_done();
+            if (!released.ok()) basalt::log::error("basalt generate", "%s", released.message.c_str());
             return 1;
         }
         basalt::log::info("basalt generate", "image %s -> %d rows in %.0f ms", images[i].c_str(), blocks[i].n_rows,
                      std::chrono::duration<double, std::milli>(Clock::now() - te).count());
     }
-    if (!images.empty()) sess->images_done();
+    if (!images.empty()) {
+        const basalt::model::Result released = sess->images_done();
+        if (!released.ok()) {
+            basalt::log::error("basalt generate", "%s", released.message.c_str());
+            return 1;
+        }
+    }
     int32_t next = -1;
     int64_t pos = 0;
     AdapterTimes tm;

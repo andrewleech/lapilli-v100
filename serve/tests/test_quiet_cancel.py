@@ -33,6 +33,8 @@ from pathlib import Path
 log = Path(sys.argv[sys.argv.index('--events') + 1])
 batch = int(sys.argv[sys.argv.index('--batch') + 1])
 commands, stop = queue.Queue(), threading.Event()
+identity_lock = threading.Lock()
+current = None
 def note(event):
     with log.open('a') as f:
         f.write(json.dumps({'event': event, 'at': time.monotonic()}) + '\n')
@@ -42,6 +44,12 @@ def reader():
         if line == 'STOP':
             note('stop')
             stop.set()
+        elif line.startswith('BSTOP '):
+            _, slot, rid = line.split()
+            with identity_lock:
+                if current == (int(slot), int(rid)):
+                    note('stop')
+                    stop.set()
         else:
             commands.put(line)
     commands.put('QUIT')
@@ -64,10 +72,15 @@ while True:
     if not line.startswith(('GEN ', 'BGEN ')):
         continue
     count += 1
-    stop.clear()
-    note('request_' + str(count))
     fields = line.split()
     slot = int(fields[1]) if fields[0] == 'BGEN' else None
+    rid = int(fields[2]) if slot is not None else None
+    if slot is not None:
+        int(fields[3])
+    with identity_lock:
+        stop.clear()
+        current = (slot, rid) if slot is not None else None
+    note('request_' + str(count))
     if count == 1:
         # The test's cleanup also sends STOP, so even a failed assertion leaves no long-lived child.
         stop.wait(15)
@@ -77,6 +90,8 @@ while True:
         print('T 90\nDONE 1 20 1 1 stop', flush=True)
     if slot is not None:
         print(f'BADM {slot} 0', flush=True)
+    with identity_lock:
+        current = None
 '''
 
 
@@ -138,7 +153,7 @@ class QuietPromptCancel(unittest.TestCase):
                 deadline = closed + 2.5
                 while not has('stop') and time.monotonic() < deadline:
                     time.sleep(.01)
-                self.assertTrue(has('stop'), 'disconnect must send STOP before a PP line or 10 s heartbeat')
+                self.assertTrue(has('stop'), 'disconnect must send STOP or matching BSTOP before a PP line or 10 s heartbeat')
                 follower.join(timeout=2.5)
                 self.assertFalse(follower.is_alive(), 'the cancelled request did not release the next request')
                 self.assertEqual(errors, [])

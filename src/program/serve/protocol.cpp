@@ -108,6 +108,24 @@ bool Runtime::admit_parking(uint64_t need, uint64_t floor, const char* what, siz
     refuse_parking(a, what, tokens, snapshot_bytes);
     return false;
 }
+bool Runtime::batch_identity(const std::string& text, int& slot, uint64_t& rid, size_t& end) {
+    const size_t start = text.find(' ');
+    if (start == std::string::npos) return false;
+    const size_t a = text.find_first_not_of(' ', start);
+    if (a == std::string::npos) return false;
+    const size_t b = text.find(' ', a);
+    if (b == std::string::npos) return false;
+    const size_t c = text.find_first_not_of(' ', b);
+    if (c == std::string::npos) return false;
+    end = text.find(' ', c);
+    if (end == std::string::npos) end = text.size();
+    const char* base = text.data();
+    const auto s = std::from_chars(base + a, base + b, slot);
+    const auto r = std::from_chars(base + c, base + end, rid);
+    return s.ec == std::errc{} && s.ptr == base + b && slot >= 0 &&
+           r.ec == std::errc{} && r.ptr == base + end;
+}
+
 
 bool Runtime::next_line(std::string& out) {
     std::unique_lock<std::mutex> lk(in_mu);
@@ -130,7 +148,7 @@ int Runtime::next_line_within(std::string& out, int ms) {
 }
 
 bool Runtime::halted() {
-    if (stop_req.load() || stdin_lost.load()) return true;
+    if (stop_req.load() || stdin_lost.load() || (admit_generation && admit_generation->stop.load())) return true;
     if (basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Critical) return false;
     ram_stop.store(true);
     return true;
@@ -231,7 +249,7 @@ int Runtime::init_protocol() {
                 std::istringstream is(head_line);
                 for (std::string w; is >> w;) tk.push_back(w);
             }
-            const size_t lead = tk[0] == "PROMPT" ? 1 : tk[0] == "GENT" ? 2 : 3;   // the command, [the slot,] max_new
+            const size_t lead = tk[0] == "PROMPT" ? 1 : tk[0] == "GENT" ? 2 : tk[0] == "BGENT" ? 4 : 3;
             std::string head = tk[0] == "PROMPT" ? tk[0] : tk[0].substr(0, tk[0].size() - 1);
             long long nbytes = -1;
             std::string plain_text;
@@ -282,6 +300,17 @@ int Runtime::init_protocol() {
         while (getline_fd(l)) {
             if (!l.empty() && l.back() == '\r') l.pop_back();
             if (l == "STOP") { stop_req.store(true); continue; }
+            if (l.rfind("BSTOP", 0) == 0) {
+                int slot = -1;
+                uint64_t rid = 0;
+                size_t end = 0;
+                if (l.rfind("BSTOP ", 0) == 0 && batch_identity(l, slot, rid, end) && slot < o.batch &&
+                    l.find_first_not_of(' ', end) == std::string::npos) {
+                    batch_generations.stop(slot, rid);
+                    continue;
+                }
+                l = "ERR_GENT BSTOP: invalid slot or generation identity";
+            }
             if (l.rfind("PROMPTI", 0) == 0) {
                 take_prompt_ids(l);
                 continue;
@@ -306,6 +335,14 @@ int Runtime::init_protocol() {
                     in_lines.push_back(l);
                     in_cv.notify_one();
                     break;
+                }
+            }
+            if (l.rfind("BGEN ", 0) == 0 || l.rfind("BGENI ", 0) == 0) {
+                int slot = -1;
+                uint64_t rid = 0;
+                size_t end = 0;
+                if (!batch_identity(l, slot, rid, end) || !batch_generations.add(slot, rid)) {
+                    l = "ERR_GENT BGEN: invalid or non-monotonic generation identity";
                 }
             }
             std::lock_guard<std::mutex> lk(in_mu);

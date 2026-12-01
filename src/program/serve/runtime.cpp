@@ -1,6 +1,7 @@
 // src/program/serve/runtime.cpp - lifecycle of the persistent engine.
 #include "state.hpp"
 
+#include "running_access.hpp"
 #include "basalt/core/on_device.hpp"
 
 namespace basalt::program::serve {
@@ -104,21 +105,30 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
     c.source = source;
     c.ids.assign(ids, ids + to);
     c.imgs = std::move(imgs);
-    basalt::core::RunningState rs;
-    if (const basalt::model::Result r = s.running_state(to, true, rs); !r.ok()) {
-        err = r.message;
+    const basalt::model::Result saved = with_running_access(s, [&]() -> basalt::model::Result {
+        basalt::core::RunningState rs;
+        if (const basalt::model::Result r = s.running_state(to, true, rs); !r.ok()) return r;
+        c.state_a.resize(rs.bytes());
+        std::memcpy(c.state_a.data(), rs.head.data(), rs.head.size());
+        if (!s.defer_running_checkpoint()) {   // the regions may not be read after the bracket: the copy lands inside it
+            std::string e;
+            if (!basalt::core::running_copy_out(rs, c.state_a.data(), e)) return {basalt::model::Status::Error, e};
+            return {};
+        }
+        // each card's part on its own device
+        const std::vector<basalt::core::SaveSegment> seg{{c.state_a.data() + rs.head.size(), rs.regions}};
+        if (!ckd.save(seg, (cudaStream_t) rs.stream, c.state_a.data(), err, hold)) return {basalt::model::Status::Error, err};
+        if (!rs.peer_regions.empty()) {
+            const basalt::core::OnDevice on(rs.peer_device);
+            ckd_peer_dev = rs.peer_device;
+            const std::vector<basalt::core::SaveSegment> ps{{c.state_a.data() + rs.head.size() + rs.regions_bytes(), rs.peer_regions}};
+            if (!ckd_peer.save(ps, (cudaStream_t) rs.peer_stream, c.state_a.data(), err, hold)) return {basalt::model::Status::Error, err};
+        }
+        return {};
+    });
+    if (!saved.ok()) {
+        err = saved.message;
         return false;
-    }
-    c.state_a.resize(rs.bytes());
-    std::memcpy(c.state_a.data(), rs.head.data(), rs.head.size());
-    // each card's part on its own device
-    const std::vector<basalt::core::SaveSegment> seg{{c.state_a.data() + rs.head.size(), rs.regions}};
-    if (!ckd.save(seg, (cudaStream_t) rs.stream, c.state_a.data(), err, hold)) return false;
-    if (!rs.peer_regions.empty()) {
-        const basalt::core::OnDevice on(rs.peer_device);
-        ckd_peer_dev = rs.peer_device;
-        const std::vector<basalt::core::SaveSegment> ps{{c.state_a.data() + rs.head.size() + rs.regions_bytes(), rs.peer_regions}};
-        if (!ckd_peer.save(ps, (cudaStream_t) rs.peer_stream, c.state_a.data(), err, hold)) return false;
     }
     return true;
 }

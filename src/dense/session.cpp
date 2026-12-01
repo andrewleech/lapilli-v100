@@ -581,7 +581,7 @@ public:
         return {};
     }
 
-    void images_done() override { m_.vision_detach(); }
+    Result images_done() override { m_.vision_detach(); return {}; }
 
     Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid) override {
         if (n_rows == 0) return {};

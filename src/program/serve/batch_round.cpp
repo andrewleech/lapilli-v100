@@ -88,6 +88,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     (T > 1 ? w.d.row_tokens : w.d.next_token) = w.out.data();
     w.d.sampling = &sp;
     w.d.drawn_drafts = !w.from_sfx && T > 1;
+    w.d.stop = [generation = sl.generation, this] { return (generation && generation->stop.load()) || stdin_lost.load(); };
     if (sl.pen_n > 0) {
         w.history.resize((size_t) T * sl.pen_n);
         basalt::kernels::penalty_rows(sl.ids.data(), (int64_t) sl.ids.size(), w.win.data(), T, sl.pen_n, w.history.data());
@@ -200,7 +201,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         if (sl.sfx) sl.sfx->append(y);
         line += " " + std::to_string(y);
         const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
-        fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new || sl.p + 2 > ctx ? "length" : nullptr;
+        fin = eos ? "stop" : (sl.generation && sl.generation->stop.load()) ? "cancel" : sl.produced >= sl.max_new || sl.p + 2 > ctx ? "length" : nullptr;
     }
     if (grammar_dead) fin = "error";
     w.kept = (int) (sl.produced - sent0);
@@ -249,15 +250,17 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     return true;
 }
 
-void Runtime::end_slot(int b, const char* fin) {
+void Runtime::end_slot(int b, const char* fin, bool keep) {
     BSlot& sl = bs[(size_t) b];
     std::printf("BDONE %d %lld %s %.1f %lld %lld %lld\n", b, (long long) sl.produced, fin,
                 std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count(),
                 (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows);
     sl.active = false;
-    sl.cached = o.prompt_cache > 0;
+    sl.cached = keep && o.prompt_cache > 0;
     sl.idle_busy = busy_now();
     sl.guard.reset();
+    forget_generation(b, sl.rid);
+    sl.generation.reset();
 }
 
 // One window of every ready active slot.  A model that does not batch decodes them one session at a time: the slot's drafts
@@ -266,16 +269,23 @@ void Runtime::end_slot(int b, const char* fin) {
 // weights, a lone window as a solo one; each group's sessions learn the rows they keep, then draft as one pass, and every
 // slot then finishes as above.
 bool Runtime::batch_round() {
+    // a window that was stopped part way leaves the slot's state in doubt: nothing of it is kept
+    const auto cancel = [&](int b) {
+        end_slot(b, "cancel", false);
+        std::fflush(stdout);
+    };
     std::vector<int> act;
     for (int b = 0; b < (int) bs.size(); ++b) {
+        BSlot& sl = bs[(size_t) b];
+        if (!sl.active) continue;
         // a stopped request ends before another window feeds a token: the solo loop ends at the window boundary the same
         // way, so what the slot keeps is the tokens its client saw (the client continues the conversation from there)
-        if (bs[(size_t) b].active && bs[(size_t) b].stop) {
+        if ((sl.generation && sl.generation->stop.load()) || stdin_lost.load()) {
             end_slot(b, "cancel");
             std::fflush(stdout);
-            continue;
+        } else if (slot_ready(b)) {
+            act.push_back(b);
         }
-        if (bs[(size_t) b].active && slot_ready(b)) act.push_back(b);
     }
     if (act.empty()) return true;
     const auto failed = [&](const std::string& m) {
@@ -289,7 +299,11 @@ bool Runtime::batch_round() {
             w.round0 = Clock::now();
             slot_window_begin(b, w, 1 << 20);
             stats_lookups_begin();
-            if (const basalt::model::Result r = slot_session(b).decode_window(w.d); !r.ok()) return failed(r.message);
+            if (const basalt::model::Result r = slot_session(b).decode_window(w.d); !r.ok()) {
+                if (r.status != basalt::model::Status::Cancelled) return failed(r.message);
+                cancel(b);
+                continue;
+            }
             if (!slot_window_finish(b, w)) return false;
             stats_lookups_end();
         }
@@ -346,12 +360,27 @@ bool Runtime::batch_round() {
         stats_lookups_begin();
         std::vector<basalt::model::ModelSession*> ss;
         for (const size_t i : group) ss.push_back(&slot_session(act[i]));
+        basalt::model::Result result;
         if (group.size() == 1) {
-            if (const basalt::model::Result r = ss[0]->decode_window(wins[group[0]].d); !r.ok()) return failed(r.message);
+            result = ss[0]->decode_window(wins[group[0]].d);
         } else {
             std::vector<basalt::model::DecodeRequest> rq;
             for (const size_t i : group) rq.push_back(wins[i].d);
-            if (const basalt::model::Result r = ss[0]->decode_batch(ss.data(), rq.data(), (int) group.size()); !r.ok()) return failed(r.message);
+            result = ss[0]->decode_batch(ss.data(), rq.data(), (int) group.size());
+        }
+        if (!result.ok()) {
+            if (result.status != basalt::model::Status::Cancelled) return failed(result.message);
+            bool cancelled = false;
+            for (const size_t i : group) {
+                const BSlot& sl = bs[(size_t) act[i]];
+                if ((sl.generation && sl.generation->stop.load()) || stdin_lost.load()) {
+                    cancel(act[i]);
+                    cancelled = true;
+                }
+            }
+            if (!cancelled)
+                for (const size_t i : group) cancel(act[i]);
+            continue;
         }
         // every slot's tokens and the rows each keeps, then the group's drafts as one pass, then each slot's tokens out
         // and drafts read

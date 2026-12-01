@@ -2,6 +2,7 @@
 #pragma once
 
 #include "../cli/tokens.hpp"
+#include "batch_generations.hpp"
 #include "batch_plan.hpp"
 #include "console_stats.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
@@ -33,6 +34,7 @@
 #include <thread>
 #include <atomic>
 #include <chrono>
+#include <charconv>
 #include <cerrno>
 #include <cmath>
 #include <condition_variable>
@@ -292,6 +294,14 @@ public:
     std::deque<std::string> in_lines{};
     bool in_eof{};
     std::atomic<bool> ram_stop{};
+    BatchGenerations batch_generations{};
+    std::shared_ptr<BatchGeneration> admit_generation{};
+    uint64_t admit_rid = 0;
+    bool sleeping = false;
+    static bool batch_identity(const std::string& text, int& slot, uint64_t& rid, size_t& end);
+    void forget_generation(int slot, uint64_t rid) {
+        batch_generations.erase(slot, rid);
+    }
     uint64_t guard_floor{};
     uint64_t ready_avail{};
     uint64_t ready_rss{};
@@ -299,7 +309,9 @@ public:
     std::string line{};
     // ---- --batch: the slots of the batch windows
     struct BSlot {
-        bool active = false, stop = false;
+        bool active = false;
+        uint64_t rid = 0;
+        std::shared_ptr<BatchGeneration> generation;
         int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
         int64_t p = 0;                 ///< its position
         int64_t produced = 0, max_new = 0;
@@ -360,8 +372,9 @@ public:
     bool slot_window_finish(int b, SlotWin& w);
     bool slot_window_accept(int b, SlotWin& w);
     bool slot_window_end(int b, SlotWin& w);
-    /// Active slot `b`'s request ends with finish `fin` (BDONE); the slot keeps its conversation for the next turn.
-    void end_slot(int b, const char* fin);
+    /// Active slot `b`'s request ends with finish `fin` (BDONE); the slot keeps its conversation for the next turn unless `keep`
+    /// is false (a window was stopped part way).
+    void end_slot(int b, const char* fin, bool keep = true);
     // ---- idle conversations out of VRAM.  An idle conversation (a cached batch slot's, or the solo session's while
     // no request works there) keeps its KV in VRAM until the work beside it has run kParkAfterBusy seconds: the
     // expert-cache slots its cells hold have then cost that work about what moving it out and back costs, both

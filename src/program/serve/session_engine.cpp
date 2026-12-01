@@ -4,6 +4,7 @@
 
 #include "batch_plan.hpp"
 #include "prompt_window.hpp"
+#include "running_access.hpp"
 #include "decode_loop.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/device.hpp"
@@ -143,7 +144,7 @@ public:
     bool prompt_window_ready() {
         if (halted() || !batch_on()) return false;
         std::lock_guard<std::mutex> lk(in_mu);
-        return prompt_window_queue(in_lines, bs);
+        return in_lines.empty();   // a BSTOP never waits here: the reader thread stops its generation at once
     }
     bool next_batch_window() override;
     bool slot_ready(int b) override { return (size_t) b >= pool_ready_.size() || pool_ready_[(size_t) b]; }
@@ -486,28 +487,36 @@ public:
 
     /// The running state as it is now, into `to`: when this returns it has landed.
     basalt::model::Result save_running_now(basalt::core::CheckpointBytes& to, int64_t pos) {
-        basalt::core::RunningState rs;
-        if (const basalt::model::Result r = session().running_state(pos, true, rs); !r.ok()) return r;
-        to.resize(rs.bytes());
-        std::memcpy(to.data(), rs.head.data(), rs.head.size());
-        std::string e;
-        if (!basalt::core::running_copy_out(rs, to.data(), e)) return {basalt::model::Status::Error, e};
-        return {};
+        return with_running_access(session(), [&]() -> basalt::model::Result {
+            basalt::core::RunningState rs;
+            if (const basalt::model::Result r = session().running_state(pos, true, rs); !r.ok()) return r;
+            to.resize(rs.bytes());
+            std::memcpy(to.data(), rs.head.data(), rs.head.size());
+            std::string e;
+            if (!basalt::core::running_copy_out(rs, to.data(), e)) return {basalt::model::Status::Error, e};
+            return {};
+        });
     }
     /// A checkpoint's or a parked conversation's running state back into the session.
     basalt::model::Result restore_running_from(const basalt::core::CheckpointBytes& from, int64_t pos) {
-        basalt::core::RunningState rs;
-        if (const basalt::model::Result r = session().running_state(pos, false, rs); !r.ok()) return r;
-        if (from.size() != rs.bytes()) return {basalt::model::Status::Error, "a checkpoint's running state has the wrong size"};
-        std::string e;
-        const uint8_t* at = from.data() + rs.head.size();
-        if (!ckd.restore({{at, rs.regions}}, (cudaStream_t) rs.stream, e)) return {basalt::model::Status::Error, e};
-        if (!rs.peer_regions.empty()) {
-            const basalt::core::OnDevice on(rs.peer_device);
-            if (!ckd_peer.restore({{at + rs.regions_bytes(), rs.peer_regions}}, (cudaStream_t) rs.peer_stream, e))
-                return {basalt::model::Status::Error, e};
-        }
-        return session().running_restored(pos, from.data());
+        return with_running_access(session(), [&]() -> basalt::model::Result {
+            basalt::core::RunningState rs;
+            if (const basalt::model::Result r = session().running_state(pos, false, rs); !r.ok()) return r;
+            if (from.size() != rs.bytes()) return {basalt::model::Status::Error, "a checkpoint's running state has the wrong size"};
+            std::string e;
+            if (!session().defer_running_checkpoint()) {
+                if (!basalt::core::running_copy_in(rs, from.data(), e)) return {basalt::model::Status::Error, e};
+                return session().running_restored(pos, from.data());
+            }
+            const uint8_t* at = from.data() + rs.head.size();
+            if (!ckd.restore({{at, rs.regions}}, (cudaStream_t) rs.stream, e)) return {basalt::model::Status::Error, e};
+            if (!rs.peer_regions.empty()) {
+                const basalt::core::OnDevice on(rs.peer_device);
+                if (!ckd_peer.restore({{at + rs.regions_bytes(), rs.peer_regions}}, (cudaStream_t) rs.peer_stream, e))
+                    return {basalt::model::Status::Error, e};
+            }
+            return session().running_restored(pos, from.data());
+        });
     }
 
     /// The pool every chain's checkpoints share (page-locked host blocks, their pages written: what --checkpoint-pool-mib
@@ -531,14 +540,20 @@ public:
         else
             basalt::log::info("basalt serve", "checkpoint pool: %zu checkpoints of %.1f MiB and one for a save, %.0f MiB page-locked",
                               check_pool, (double) bytes / 1048576.0, (double) bytes * (double) (check_pool + 1) / 1048576.0);
+        if (!session().defer_running_checkpoint()) return true;
         if (std::string e; !ckd.reserve(bytes, e)) basalt::log::warn("basalt serve", "deferred checkpoint copy off: %s", e.c_str());
-        basalt::core::RunningState rs;   // a split model's second card keeps a spare of its own part
-        if (session().running_state(0, false, rs).ok() && !rs.peer_regions.empty()) {
-            const basalt::core::OnDevice on(rs.peer_device);
-            ckd_peer_dev = rs.peer_device;
-            if (std::string e; !ckd_peer.reserve(basalt::core::RunningState::sum(rs.peer_regions), e))
-                basalt::log::warn("basalt serve", "deferred checkpoint copy off on the second card: %s", e.c_str());
-        }
+        const basalt::model::Result r = with_running_access(session(), [&]() -> basalt::model::Result {
+            basalt::core::RunningState rs;   // a split model's second card keeps a spare of its own part
+            if (const basalt::model::Result state = session().running_state(0, false, rs); !state.ok()) return state;
+            if (!rs.peer_regions.empty()) {
+                const basalt::core::OnDevice on(rs.peer_device);
+                ckd_peer_dev = rs.peer_device;
+                if (std::string e; !ckd_peer.reserve(basalt::core::RunningState::sum(rs.peer_regions), e))
+                    basalt::log::warn("basalt serve", "deferred checkpoint copy off on the second card: %s", e.c_str());
+            }
+            return {};
+        });
+        if (!r.ok()) basalt::log::warn("basalt serve", "checkpoint state unavailable: %s", r.message.c_str());
         return true;
     }
 
@@ -776,10 +791,15 @@ public:
         d.sampling = &req_sp;
         d.history = hist_n > 0 ? history_.data() + (tail_only ? (size_t) e0 * hist_n : 0) : nullptr;
         d.history_len = hist_n;
+        d.stop = [this] { return runtime_.halted(); };
         req_sp.counter = draws_;
         const basalt::model::Result r = rt_.session().decode_window(d);
         refused_ = r.status == basalt::model::Status::Refused;
         if (refused_) basalt::log::warn("basalt serve", "%s", r.message.c_str());
+        if (r.status == basalt::model::Status::Cancelled) {
+            finish = "cancel";
+            cancelled = first_window;
+        }
         if (!r.ok()) error_ = r.message;
         return r.ok();
     }
@@ -1027,7 +1047,7 @@ bool SessionRuntime::next_batch_window() {
             std::printf("ERR %s\n", r.message.c_str());
             return false;
         }
-        if (sl.stop) {   // a stopped request that cannot run its window ends here
+        if (sl.generation && sl.generation->stop.load()) {   // a stopped request that cannot run its window ends here
             end_slot(b, "cancel");
             continue;
         }
@@ -1165,7 +1185,7 @@ Flow SessionRequest::read_to(int64_t to) {
             const auto start = end < text_end ? Clock::now() : Clock::time_point{};
             r = rt_.session().prefill_chunk(pr);
             if (!runtime_.halted()) {
-                at = end;
+                if (r.ok()) at = end;
                 if (r.ok() && at < text_end) {
                     if (!prompt_decode_windows(start, [&] { return rt_.prompt_window_ready(); },
                                                [&] { return rt_.next_batch_window(); })) return Flow::error;
@@ -1180,6 +1200,7 @@ Flow SessionRequest::read_to(int64_t to) {
             std::printf("ERR %s\n", r.message.c_str());
             return Flow::next;
         }
+        if (r.status == basalt::model::Status::Cancelled) { cancelled = true; return Flow::quit; }
         if (!r.ok()) {
             basalt::log::error("basalt serve", "%s", r.message.c_str());
             std::printf("ERR %s\n", r.message.c_str());
@@ -1295,7 +1316,11 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                               std::to_string(ms_since(te)));
         }
     }
-    session().images_done();
+    const basalt::model::Result released = session().images_done();
+    if (!released.ok()) {
+        if (!fail.empty()) fail += "; ";
+        fail += released.message;
+    }
     if (!fail.empty()) std::printf("ENC ERR %s\n", fail.c_str());
     else for (const std::string& r : replies) std::printf("%s\n", r.c_str());
     std::fflush(stdout);

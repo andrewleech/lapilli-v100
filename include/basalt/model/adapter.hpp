@@ -71,8 +71,8 @@ struct TokenizerSpec {
 
 /// Outcome of a model operation.
 /// Refused: the request cannot run (no room for its positions) and the session holds what it held before it; the engine
-/// answers ERR and serves the next request. Error: the session cannot go on.
-enum class Status { Ok, NotImplemented, Error, Refused };
+/// answers ERR and serves the next request. Error: the session cannot go on. Cancelled: the operation was stopped.
+enum class Status { Ok, NotImplemented, Error, Refused, Cancelled };
 
 struct Result {
     Status status = Status::Ok;
@@ -129,6 +129,7 @@ struct DecodeRequest {
     /// Rows 1 .. n_tokens-1 are the drafts the session's own drafter left last (draft_end), in order. A sampled window may
     /// then keep each by the drafter's proposal (speculative sampling) instead of comparing it with its own draw.
     bool drawn_drafts = false;
+    std::function<bool()> stop;       ///< optional: true requests cancellation
 };
 
 struct PrefillRequest {
@@ -237,6 +238,14 @@ public:
     /// What the session leaves free on the main card from now on (`mib` < 0: the start's reserve), through prompts and
     /// images too; its VRAM use is resized to that now. The slots it holds now.
     virtual Result set_vram_reserve(int64_t mib, int64_t& expert_slots) { (void) mib; (void) expert_slots; return {Status::NotImplemented, "this model cannot give VRAM back"}; }
+    /// Bracket access to running-state regions, including any queued copies and running_restored.
+    /// After a successful begin, end must run even on failure, before freeing any copy buffers.
+    /// Models that refuse deferral drain submitted work in end; an end error means the regions
+    /// or buffers may not be reusable. Other models retain their normal deferral contract.
+    virtual Result running_access_begin() { return {}; }
+    virtual Result running_access_end() { return {}; }
+    /// False requires checkpoint saves to complete inside the access bracket.
+    virtual bool defer_running_checkpoint() const { return true; }
     /// The running state at position `pos`: what cannot be rewound. Positional state stays valid below it.  Its size, which
     /// a checkpoint's host buffer takes, and the device regions it lives in (packed in this order into the checkpoint's
     /// bytes, the same list whatever the position) with the stream the session works on: the shared engine copies them
@@ -313,7 +322,7 @@ public:
     }
     virtual bool reads_patches() const { return false; }
     /// A request's pictures are encoded: the encoder gives its memory back.
-    virtual void images_done() {}
+    virtual Result images_done() { return {}; }
     /// Feeds `n_rows` embedding rows (from encode_image) at positions pos.. instead of token embeddings; `grid` as
     /// encode_image gave it.
     virtual Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, ImageGrid grid) {

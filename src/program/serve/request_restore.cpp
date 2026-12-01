@@ -204,15 +204,18 @@ Flow Request::restore() {
             auto waited = [&] {
                 return (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - w0).count();
             };
-            while (!runtime_.stop_req.load() && !runtime_.stdin_lost.load() &&
-                   basalt::platform::ram_admit_waits(basalt::platform::ram_guard_level(), waited())) {
+            const auto stopped = [&] {
+                return runtime_.stop_req.load() || runtime_.stdin_lost.load() ||
+                       (runtime_.admit_generation && runtime_.admit_generation->stop.load());
+            };
+            while (!stopped() && basalt::platform::ram_admit_waits(basalt::platform::ram_guard_level(), waited())) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 basalt::core::progress_beat();
             }
             // a STOP during the wait ends the request here, before anything moves for it: the conversation it
             // would continue goes back to the cache, the live one stays as it is (a batch slot's request ends
             // in its prompt read, which hands the slot back)
-            if ((runtime_.stop_req.load() || runtime_.stdin_lost.load()) && !in_slot && runtime_.admit_slot < 0) {
+            if (stopped() && !in_slot && runtime_.admit_slot < 0) {
                 if (incoming && incoming->from_slot) runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size());
                 else if (incoming) (void) runtime_.conversations->put(std::move(*incoming));
                 basalt::log::info("basalt serve", "RAM wait: the request was stopped after %.1f s",
@@ -228,7 +231,7 @@ Flow Request::restore() {
             if (level == basalt::platform::RamLevel::Ok)
                 basalt::log::info("basalt serve", "RAM back after %.1f s (%llu MiB free): the request starts",
                                   waited() / 1000.0, (unsigned long long) (avail >> 20));
-            else if (!runtime_.stop_req.load() && !runtime_.stdin_lost.load())
+            else if (!stopped())
                 basalt::log::warn("basalt serve", "RAM still low after %.1f s (%llu MiB free < %llu MiB guard): "
                                   "the request starts", waited() / 1000.0, (unsigned long long) (avail >> 20),
                                   (unsigned long long) (floor >> 20));

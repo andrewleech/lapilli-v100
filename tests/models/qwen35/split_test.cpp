@@ -234,7 +234,7 @@ std::vector<uint64_t> vision_run(const model::ModelAdapter& a, const std::string
     model::ImageGrid grid;
     if (const model::Result e = s->encode_image(image.data(), image.size(), rows, n_rows, grid); !e.ok()) die("encode", e.message);
     if (const model::Result e = s->prefill_embeddings(rows.data(), n_rows, p.n_tokens, grid); !e.ok()) die("image", e.message);
-    s->images_done();
+    if (const model::Result e = s->images_done(); !e.ok()) die("image release", e.message);
     Out o;
     int32_t tok = 1000;
     for (int i = 0; i < 8; ++i) tok = window(*s, &tok, 1, p.n_tokens + n_rows + i, o);

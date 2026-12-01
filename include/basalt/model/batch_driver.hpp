@@ -70,6 +70,17 @@ public:
         std::string err;
         if (!w.build(reqs, n, batch_rows(), batch_context(), err)) return {Status::Error, who + ": " + err};
         const cudaStream_t st = batch_stream();
+        if (Result r = batch_admit(reqs, n); !r.ok()) return {r.status, who + ": " + r.message};
+        struct Admission {
+            BatchSession& leader;
+            const std::vector<BatchSession*>& sessions;
+            bool drained = false;
+            ~Admission() {
+                if (!drained)
+                    for (BatchSession* s : sessions) cudaStreamSynchronize(s->batch_stream());
+                leader.batch_release();
+            }
+        } admission{*this, ss};
         // every session readies first (what each queues on its own stream runs side by side), then the shared scratch and
         // the caches are the leader's stream's: whatever another session queued has run
         for (int i = 0; i < n; ++i)
@@ -88,7 +99,10 @@ public:
             BatchSession& s;
             bool open = true;
             ~End() {
-                if (open) s.batch_end(std::nullopt);
+                if (open) {
+                    cudaStreamSynchronize(s.batch_stream());
+                    s.batch_end(std::nullopt);
+                }
             }
         } end{*this};
         if (batch_key_per_seg()) {
@@ -162,6 +176,7 @@ public:
         end.open = false;
         if (!batch_end(synced) || synced != cudaSuccess)
             return {Status::Error, who + (synced == cudaSuccess ? ": the window was stopped" : ": the batch window failed")};
+        admission.drained = true;
         for (int i = 0; i < n; ++i) {
             const DecodeRequest& r = reqs[i];
             const int h = head[(size_t) i];
@@ -183,6 +198,11 @@ protected:
     virtual BatchShared& batch_shared() = 0;
     /// The stream this session's work runs on; a batch runs on its leader's.
     virtual cudaStream_t batch_stream() const = 0;
+    /// On the leader, admit a batch before any session reserves shared resources. Requests and their stop callbacks may
+    /// only be used during this call. Cancellation of one request must not cancel a batch with an active peer.
+    virtual Result batch_admit(const DecodeRequest*, int) { return {}; }
+    /// Release a successful admission after the batch and its GPU work have ended.
+    virtual void batch_release() {}
     /// Room for the request's positions in this session's caches, and whatever the session queues on its own stream before
     /// a window (the last window's commit); every session's runs before the driver waits on any (false: the batch is
     /// refused).

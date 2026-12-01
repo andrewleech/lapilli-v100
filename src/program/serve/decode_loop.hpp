@@ -80,6 +80,10 @@ Flow Request::decode_loop(B& b) {
         bool held_run = false;
         if constexpr (kSpec) held_run = b.take_held(T);
         if (!ran || b.window_failed()) {
+            if (!ran && std::strcmp(finish, "cancel") == 0) {
+                runtime_.stats_lookups_end();
+                break;
+            }
             std::printf("ERR %s\n", b.window_error());
             return b.window_refused() ? Flow::next : Flow::error;   // refused: the session holds what it held, the engine serves on
         }

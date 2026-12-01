@@ -84,13 +84,13 @@ Flow Runtime::dispatch() {
             return Flow::next;
         }
     } else {
-        kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
+        if (!sleeping) kv_ceiling_note();
         // idle: once no line has come for a second (a client's next turn usually comes sooner), what a crash would
         // lose goes to disk, then the idle conversations whose time is up leave VRAM, one at a time while no line
         // waits
         bool got = false, parking = true;
         std::string pe;
-        while (!got && (disk.enabled() || parking)) {
+        while (!sleeping && !got && (disk.enabled() || parking)) {
             const int r = next_line_within(line, 1000);
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             got = r == 1;
@@ -102,11 +102,16 @@ Flow Runtime::dispatch() {
         }
         if (!got && !next_line(line)) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
     }
-    // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
-    // request's prompt and first token as a GEN 1, then continues it in that slot
-    if (line.rfind("BSTOP ", 0) == 0) {
-        const int b = std::atoi(line.c_str() + 6);
-        if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+    if (sleeping && line == "QUIT") return Flow::quit;
+    if (sleeping && line == "STATS") { stats.on = true; return Flow::next; }
+    if (sleeping && line != "WAKE" && line != "QUIT") {
+        int b = -1;
+        uint64_t rid = 0;
+        size_t end = 0;
+        if ((line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) &&
+            batch_identity(line, b, rid, end)) forget_generation(b, rid);
+        std::printf("ERR engine is asleep\n");
+        std::fflush(stdout);
         return Flow::next;
     }
     if (line.rfind("BYIELD", 0) == 0) return Flow::next;   // for a prompt read that has ended meanwhile
@@ -145,15 +150,25 @@ Flow Runtime::dispatch() {
         if (batch_on()) {
             verr = line + ": not while batch slots are decoding";
         } else {
+            struct SleepTransition {
+                bool& state;
+                bool previous;
+                bool committed = false;
+                ~SleepTransition() { if (!committed) state = previous; }
+            } transition{sleeping, sleeping};
+            if (down) sleeping = true;
             sleep_command(down, verr);
+            if (verr.empty()) transition.committed = true;
         }
         // asleep, the driver holds the engine's GPU state in RAM until the wake: the RAM guard judges no reading
         // then (no shed, no admission wait from it), and judges a fresh one at the wake
-        if (down && verr.empty()) basalt::platform::ram_guard_pause(true);
-        if (!down) basalt::platform::ram_guard_pause(false);
+        if (verr.empty()) {
+            sleeping = down;
+            basalt::platform::ram_guard_pause(down);
+        }
         if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
         std::fflush(stdout);
-        stats_tick(true);
+        if (!sleeping && (!down || !verr.empty())) stats_tick(true);
         return Flow::next;
     }
     if (line == "STATS") {   // the server's console: XSLOT and XMAP lines from now on (console_stats.hpp)
@@ -187,16 +202,32 @@ Flow Runtime::dispatch() {
     }
     if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
         const bool bimg = line.rfind("BGENI ", 0) == 0;
-        char* e1 = nullptr;
-        const long b = std::strtol(line.c_str() + (bimg ? 6 : 5), &e1, 10);
+        int b = -1;
+        uint64_t rid = 0;
+        size_t end = 0;
+        if (!batch_identity(line, b, rid, end)) {
+            std::printf("ERR BGEN: invalid slot or generation identity\n");
+            std::fflush(stdout);
+            return Flow::next;
+        }
         char* e2 = nullptr;
-        const long long mn = std::strtoll(e1, &e2, 10);
-        if (bs.empty() || b < 0 || b >= (long) bs.size() || bs[(size_t) b].active || mn < 1 || e2 == e1) {
+        const char* max_start = line.c_str() + end;
+        const long long mn = std::strtoll(max_start, &e2, 10);
+        if (bs.empty() || b >= (int) bs.size() || bs[(size_t) b].active || mn < 1 || e2 == max_start ||
+            (*e2 != '\0' && *e2 != ' ')) {
+            forget_generation(b, rid);
             std::printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", o.batch);
             std::fflush(stdout);
             return Flow::next;
         }
-        admit_slot = (int) b;
+        admit_generation = batch_generations.get(b, rid);
+        if (!admit_generation) {
+            std::printf("ERR BGEN: unknown generation identity\n");
+            std::fflush(stdout);
+            return Flow::next;
+        }
+        admit_slot = b;
+        admit_rid = rid;
         admit_max_new = mn;
         std::string rest(e2);
         const size_t more = rest.find(" more=1");
@@ -212,7 +243,14 @@ Flow Runtime::dispatch() {
         ~BusyScope() { basalt::core::progress().busy.store(false); basalt::core::progress_at("idle"); }
     } busy_scope;
     const BusyClock busy(busy_s, busy_on, busy_from);
-    return run_request();
+    const int admitted = admit_slot;
+    const Flow result = run_request();
+    if (admitted >= 0) {
+        if (!bs[(size_t) admitted].active || bs[(size_t) admitted].rid != admit_rid)
+            forget_generation(admitted, admit_rid);
+        admit_generation.reset();
+    }
+    return result;
 }
 
 }  // namespace basalt::program::serve

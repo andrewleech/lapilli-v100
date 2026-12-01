@@ -782,9 +782,10 @@ public:
             return {model::Status::Error, "inkling2: the projector's rows are not the model's width"};
         return {};
     }
-    void images_done() override {
+    model::Result images_done() override {
         for (Session* o : sh_->heat_sessions) o->settle_hits();   // the refill places copies again
         m_.encoder().release();
+        return {};
     }
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) override {
         if (stale_ && pos > 0) return stale();

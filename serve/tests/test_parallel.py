@@ -42,6 +42,7 @@ MULTI = int(args[args.index("--multi") + 1]) if "--multi" in args else 3
 nopp = "--nopp" in args               # no PP lines while a prompt is read: a read beside the windows reports none
 bwait = int(args[args.index("--bwait") + 1]) if "--bwait" in args else 0   # admissions beside a running slot answered BWAIT
 STEP = 0.02
+manual = "--manual-windows" in args
 s0 = "--slot0solo" in args           # slot 0 is the solo session: GEN copies the best slot's conversation over slot 0
 CH = 4096 if s0 else 32
 sstore = {}                           # slot -> the stream its storage holds (s0 only)
@@ -105,7 +106,7 @@ def reply(ids):            # the rest of the reply after what the prompt already
     R = list(b"ok, " + b"la " * 15 + b"done." if long_one else b"ok, done.") + [257]
     k = max(k for k in range(len(R)) if k == 0 or ids[-k:] == R[:k])
     return R[k:]
-active = {}          # slot -> [tokens left, max_new, produced, the prompt's ids, every token it will answer]
+active = {}          # slot -> [tokens left, max_new, produced, prompt ids, reply tokens, rid]
 held_slot = {}       # slot -> the ids its idle conversation holds
 def match(b, ids):   # what a slot's idle conversation continues of a prompt: its whole stream when that starts the
     # prompt, else 0 - a shared head alone is another conversation, as the engine reports it
@@ -152,7 +153,7 @@ def window():        # one batch window: every active slot one token
 log = open(args[args.index("--log") + 1], "a") if "--log" in args else None
 while True:
     try:
-        line = lines.get(timeout=STEP if active else None)
+        line = lines.get(timeout=STEP if active and not manual else None)
     except queue.Empty:
         line = ""
     if line is None or line == "QUIT":
@@ -161,9 +162,13 @@ while True:
         continue                              # too late: the read it was for has ended
     if line == "STATS":
         continue                              # the console's figures: this stub sends none
+    if line == "WINDOW":
+        window()
+        continue
     if line.startswith("BSTOP "):
-        b = int(line.split()[1])
-        if b in active:
+        _, slot, rid = line.split()
+        b, rid = int(slot), int(rid)
+        if b in active and active[b][5] == rid:
             active[b][1] = 0
             stopped.add(b)
         continue
@@ -180,7 +185,8 @@ while True:
     if line.startswith(("GEN ", "BGEN ", "SGEN ")):
         f = line.split()
         slot = int(f[1]) if f[0] in ("BGEN", "SGEN") else None
-        max_new = int(f[2] if slot is not None else f[1])
+        rid = int(f[2]) if f[0] == "BGEN" else None
+        max_new = int(f[3] if rid is not None else f[2] if slot is not None else f[1])
         bslot = slot if f[0] == "BGEN" else None      # SGEN: a solo run on that slot's own state
         ids = f[-1].split(",")
         if f[-1].startswith("#"):                 # a held prompt, then the ids this run adds after it
@@ -273,7 +279,7 @@ while True:
         if bslot is not None:
             cont = fin == "length" and max_new > 1
             if cont:
-                active[slot] = [toks[1:], max_new, 1, [int(x) for x in ids], toks]
+                active[slot] = [toks[1:], max_new, 1, [int(x) for x in ids], toks, rid]
             else:
                 held_slot[slot] = [int(x) for x in ids] + toks[:out][:-1]
             print(f"BADM {slot} {1 if cont else 0}", flush=True)
@@ -285,6 +291,27 @@ while True:
 sys.stdout.flush()
 os._exit(0)
 '''
+
+
+class BatchIdentity(unittest.TestCase):
+    def test_stale_stop_after_slot_reuse_does_not_cancel_new_run(self):
+        commands = "\n".join([
+            "BGEN 0 10 2 65", "WINDOW",
+            "BGEN 0 11 64 65", "BGEN 1 12 64 66",
+            "BSTOP 0 10", "BSTOP 1 12",
+            "WINDOW", "WINDOW", "WINDOW", "WINDOW", "QUIT", "",
+        ])
+        result = subprocess.run(
+            [sys.executable, "-u", "-c", FAKE_BATCH, "--batch", "2", "--manual-windows"],
+            input=commands, text=True, capture_output=True, timeout=10, check=True,
+        )
+        lines = result.stdout.splitlines()
+        done = [line.split() for line in lines if line.startswith("BDONE ")]
+        self.assertEqual([(row[1], row[3]) for row in done],
+                         [("0", "length"), ("1", "cancel"), ("0", "stop")])
+        tokens = [int(token) for line in lines if line.startswith("BT 0 ")
+                  for token in line.split()[2:]]
+        self.assertEqual(tokens[-9:], list(b"k, done.") + [257])
 
 
 class PickSlot(unittest.TestCase):
@@ -1425,6 +1452,7 @@ class RestartRaces(unittest.TestCase):
         e.slot_held = [0]
         e.slot_epoch = [0]
         e.slot_drafts = [None]
+        e.gen = 1
         e._send = lambda line: None
         e.alive = lambda: True
 
@@ -1435,7 +1463,7 @@ class RestartRaces(unittest.TestCase):
         t = threading.Thread(target=send_bdone)
         t.start()
         cancel = threading.Event()
-        f = e._release_slot_when_done(0, stream=42, wait_s=0.02, cancel=cancel)
+        f = e._release_slot_when_done(0, 1, stream=42, wait_s=0.02, cancel=cancel)
         t.join(5)
         self.assertIsNotNone(f)
         self.assertFalse(e.slot_busy[0])
