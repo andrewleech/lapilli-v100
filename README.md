@@ -30,7 +30,7 @@
   <a href="README.fr.md">Français</a>
 </p>
 
-Upstream Basalt targets Blackwell (sm_120) only. Lapilli adds sm_70 and keeps the Blackwell build as it was. One
+Upstream Basalt targets Blackwell (sm_120) only. Lapilli is for V100 cards only (sm_70): for a Blackwell card, use Basalt. One
 `basalt.exe` runs six of Basalt's eight model families on V100 cards, and fine-tunes of them made with Basalt's own converter;
 the server keeps Basalt's OpenAI and Anthropic APIs and serves the Lapilli page at `/` (Basalt's dashboard moves to
 `/dashboard`). The page's **Images** tab draws, edits and films, with sound, through
@@ -639,8 +639,8 @@ Q5_K layout (and `auto` turns it on for the other models).
 ## Not tested
 
 NVLink with peer access on; the models other than the Flash-Next, and the Images tab, on Linux; packs other than those above
-(and `IQ3_S`, `IQ3_XXS` and fine-tunes of the Flash-Next, run by users); the `MX8` pack of Inkling 2 Mini; Blackwell builds of
-this fork; Gemma 4 26B A4B's accuracy against its BF16 (no reference here); ERNIE-5.5-Flash and upstream's other models
+(and `IQ3_S`, `IQ3_XXS` and fine-tunes of the Flash-Next, run by users); the `MX8` pack of Inkling 2 Mini;
+Gemma 4 26B A4B's accuracy against its BF16 (no reference here); ERNIE-5.5-Flash and upstream's other models
 not listed above; NVFP4 packs of the Flash-Next family; the GDN mixer split between two cards that are not alike; Inkling 2
 Mini's DFlash 2 drafter; a CPU without AVX2 (the AVX1 path, Igorxp5's).
 

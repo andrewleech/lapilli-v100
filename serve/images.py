@@ -682,6 +682,11 @@ class Images:
 
     def _start(self) -> None:
         """sd-server on 127.0.0.1, one card, no peer access, its working set capped from its start (Windows)."""
+        # (Lapilli) for V100 cards only, as the engine (src/core/device.cu): sd-server itself would run on any card
+        cap = card_compute_cap(self.cfg.card)
+        if cap is not None and cap != "7.0":
+            self.server_state = "stopped"
+            raise RuntimeError(f"Lapilli is for V100 cards only (compute capability 7.0): card {self.cfg.card} reports {cap}")
         env = dict(os.environ)
         env.pop("GGML_CUDA_P2P", None)
         env["CUDA_VISIBLE_DEVICES"] = str(self.cfg.card)
@@ -785,6 +790,19 @@ def _read_bytes(proc) -> int | None:
     except (OSError, ValueError, AttributeError):
         return None
     return None
+
+
+def card_compute_cap(index: int) -> str | None:
+    """(Lapilli) A card's compute capability ("7.0" for a V100) from one nvidia-smi query, as it numbers the cards; None when
+    nvidia-smi cannot tell (absent, or a driver older than the field): sd-server then decides alone, as before."""
+    try:
+        out = subprocess.run(["nvidia-smi", "-i", str(index), "--query-gpu=compute_cap", "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lines = out.stdout.strip().splitlines() if out.returncode == 0 else []
+    cap = lines[0].strip() if lines else ""
+    return cap if re.fullmatch(r"\d+\.\d+", cap) else None
 
 
 def _cap(proc, gib: int, what: str = "image server") -> None:

@@ -19,7 +19,8 @@ from pathlib import Path
 
 from serve.frontend import ChatTemplate
 from serve.handler import serve
-from serve.images import AREA_MAX, Images, ImagesConfig, ImagesError, check, openai_params
+from serve.images import AREA_MAX, Images, ImagesConfig, ImagesError, card_compute_cap, check, openai_params
+import serve.images as images_mod
 from serve.router import Router
 from serve.service import Service
 from serve.tests.test_lifecycle import ResidentEngine
@@ -107,6 +108,31 @@ class Checks(unittest.TestCase):
             openai_params({"prompt": "a", "size": "big"})
 
 
+class CardComputeCap(unittest.TestCase):
+    """(Lapilli) The card check before sd-server: nvidia-smi's compute_cap, or None when it cannot tell."""
+
+    def run_with(self, **kw):
+        with mock.patch.object(images_mod.subprocess, "run", **kw) as run:
+            cap = card_compute_cap(1)
+        return cap, run
+
+    def test_a_v100(self):
+        cap, run = self.run_with(return_value=subprocess.CompletedProcess([], 0, stdout="7.0\n", stderr=""))
+        self.assertEqual(cap, "7.0")
+        self.assertEqual(run.call_args.args[0], ["nvidia-smi", "-i", "1", "--query-gpu=compute_cap", "--format=csv,noheader"])
+
+    def test_another_card(self):
+        self.assertEqual(self.run_with(return_value=subprocess.CompletedProcess([], 0, stdout="12.0\n", stderr=""))[0], "12.0")
+
+    def test_nothing_known(self):
+        for kw in ({"return_value": subprocess.CompletedProcess([], 6, stdout="", stderr="No devices were found")},
+                   {"return_value": subprocess.CompletedProcess([], 0, stdout="[N/A]\n", stderr="")},
+                   {"return_value": subprocess.CompletedProcess([], 0, stdout="", stderr="")},
+                   {"side_effect": FileNotFoundError("nvidia-smi")},
+                   {"side_effect": subprocess.TimeoutExpired("nvidia-smi", 5)}):
+            self.assertIsNone(self.run_with(**kw)[0], kw)
+
+
 class Switch(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -146,6 +172,20 @@ class Switch(unittest.TestCase):
         job = self.images.submit(check({"prompt": "a fox", **req}))
         self.assertTrue(self.images.wait(job, 60), job.view(with_images=False))
         return job
+
+    def test_lapilli_starts_the_image_server_on_a_v100_only(self):
+        # (Lapilli) a card that reports another compute capability is refused before sd-server starts; a V100 starts it
+        with mock.patch.object(images_mod, "card_compute_cap", return_value="8.9") as asked:
+            job = self.run_job()
+        self.assertEqual(job.state, "failed")
+        self.assertIn("V100 cards only", job.error)
+        self.assertIn("card 1 reports 8.9", job.error)
+        asked.assert_called_with(1)
+        self.assertFalse(any("argv" in n for n in self.notes()))     # sd-server never started
+        self.assertFalse(self.images._alive())
+        with mock.patch.object(images_mod, "card_compute_cap", return_value="7.0"):
+            job = self.run_job()
+        self.assertEqual(job.state, "completed", job.error)
 
     def test_a_job_unloads_the_chat_then_a_chat_load_stops_the_image_server(self):
         self.assertTrue(self.engine.alive())

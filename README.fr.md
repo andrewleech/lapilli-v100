@@ -30,7 +30,8 @@
   <a href="README.md">English</a>
 </p>
 
-Basalt ne vise que Blackwell (sm_120). Lapilli ajoute sm_70 et garde la compilation Blackwell telle quelle. Un seul
+Basalt ne vise que Blackwell (sm_120). Lapilli est pour les cartes V100 seulement (sm_70) : pour une carte Blackwell, prenez
+Basalt. Un seul
 `basalt.exe` fait tourner six des huit familles de modèles de Basalt sur des cartes V100, et leurs versions réentraînées passées
 par le convertisseur de Basalt ; le serveur garde les API OpenAI et Anthropic de Basalt et sert la page de Lapilli à `/` (le
 tableau de bord de Basalt passe à `/dashboard`). L'onglet **Images** de la page dessine, retouche et filme, avec le son, par
@@ -658,7 +659,7 @@ se comporte mal sur votre carte ; `BASALT_DENSE_HGEMM=0` remet les longs message
 
 NVLink avec l'accès pair à pair allumé ; les modèles autres que le Flash-Next, et l'onglet Images, sous Linux ; d'autres
 paquets que ceux ci-dessus (et `IQ3_S`, `IQ3_XXS` et des versions réentraînées du Flash-Next, lancés par des utilisateurs) ; le
-paquet `MX8` d'Inkling 2 Mini ; les compilations Blackwell de ce fork ; la justesse de Gemma 4 26B A4B contre son BF16 (pas de
+paquet `MX8` d'Inkling 2 Mini ; la justesse de Gemma 4 26B A4B contre son BF16 (pas de
 référence ici) ; ERNIE-5.5-Flash et les autres modèles de l'amont absents ci-dessus ; les paquets NVFP4 de la famille du
 Flash-Next ; le partage du mélangeur GDN entre deux cartes qui ne sont pas pareilles ; le brouillon DFlash 2 d'Inkling 2 Mini ;
 un processeur sans AVX2 (le chemin AVX1, celui d'Igorxp5).
