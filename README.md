@@ -599,7 +599,8 @@ py -3 -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
 ```
 
-The executables land in `bin\`, built for the six model families that run on V100. `-DBASALT_MODELS` is required since
+The executables land in `bin\`, built for the six model families of the eight models in [The models](#the-models)
+(DaisyRose-27B and Tinfield-1 are fine-tunes of the 27B and the Flash-Next). `-DBASALT_MODELS` is required since
 Basalt 0.6.0: a shorter list such as `qwen4exp;qwen35` builds fewer, and `all` also builds Qwen3.8-35B-A3B and
 ERNIE-5.5-Flash, not tested on V100. A full build of the six model families, tests included, took 53 minutes on a 24-core
 i9-14900K with 6 parallel jobs. `-DCMAKE_CUDA_RUNTIME_LIBRARY=Shared` avoids a duplicate `cudart` at link time on Windows.
