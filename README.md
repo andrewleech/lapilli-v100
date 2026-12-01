@@ -31,7 +31,7 @@
 </p>
 
 Upstream Basalt targets Blackwell (sm_120) only. Lapilli adds sm_70 and keeps the Blackwell build as it was. One
-`basalt.exe` runs all five of Basalt's model families on V100 cards, and fine-tunes of them made with Basalt's own converter;
+`basalt.exe` runs six of Basalt's eight model families on V100 cards, and fine-tunes of them made with Basalt's own converter;
 the server keeps Basalt's OpenAI and Anthropic APIs and serves the Lapilli page at `/` (Basalt's dashboard moves to
 `/dashboard`). The page's **Images** tab draws, edits and films, with sound, through
 [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)'s `sd-server`, on the same cards.
@@ -564,7 +564,7 @@ other engines and wrote down what others need to do the same. Every V100 owner b
 1. Download `lapilli-v100-v0.9.0-v100.1-windows-x64.zip` from the [releases](https://github.com/chris83-dev/lapilli-v100/releases)
    and unzip it. It holds `bin\` (`basalt`, `basalt-bench`, `basalt-probe`, `basalt-vision`, and `sd-server`, `sd-cli` for
    the Images tab), the server, the page, `data\`,
-   `docs\`, `requirements.txt` and the licences, built for the five model families; like Basalt's archives, no CUDA libraries
+   `docs\`, `requirements.txt` and the licences, built for the six model families; like Basalt's archives, no CUDA libraries
    and no Python environment.
 2. Install an NVIDIA driver that supports CUDA 12.6 (tested: 561.17), the CUDA 12 runtime libraries on the `PATH`
    (`cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`: the CUDA Toolkit 12.6 to 12.9 installs them) and the Microsoft
@@ -592,14 +592,17 @@ From an *x64 Native Tools Command Prompt for VS 2022*:
 
 ```bat
 git clone https://github.com/chris83-dev/lapilli-v100 lapilli && cd lapilli
-cmake -S . -B build70 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70 -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared
+cmake -S . -B build70 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70 -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared ^
+  "-DBASALT_MODELS=qwen4exp;deepseek41;qwen35;hy4flash;inkling2;gemma4"
 cmake --build build70
 py -3 -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
 ```
 
-The executables land in `bin\`, built for the five model families (`-DBASALT_MODELS=` with a list such as `qwen4exp;qwen35`
-builds fewer). A full build of the five model families, tests included, took 50 minutes on a 24-core i9-14900K with 6 parallel jobs. `-DCMAKE_CUDA_RUNTIME_LIBRARY=Shared` avoids a duplicate `cudart` at link time on Windows.
+The executables land in `bin\`, built for the six model families that run on V100. `-DBASALT_MODELS` is required since
+Basalt 0.6.0: a shorter list such as `qwen4exp;qwen35` builds fewer, and `all` also builds Qwen3.8-35B-A3B and
+ERNIE-5.5-Flash, not tested on V100. A full build of the six model families, tests included, took 53 minutes on a 24-core
+i9-14900K with 6 parallel jobs. `-DCMAKE_CUDA_RUNTIME_LIBRARY=Shared` avoids a duplicate `cudart` at link time on Windows.
 `-DBUILD_TESTING=ON` adds the parity tests (`ctest --test-dir build70 -L gpu`). On Linux, users built it with the same CMake
 options (see their reports).
 
@@ -649,7 +652,7 @@ may be read, but may not get an answer.
 
 MIT, like Basalt ([LICENSE](LICENSE)). Lapilli stands on the work of others:
 
-- [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo (MIT): the engine, its five model families and the expert
+- [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo (MIT): the engine, its model families and the expert
   map's console.
 - [Strata](https://github.com/Niko1221/Strata) by Niko1221 and the Strata contributors (MIT): Basalt's origin, and the V100
   prompt-attention kernel used here.
