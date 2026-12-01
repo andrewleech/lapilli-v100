@@ -966,7 +966,8 @@ static bool check_decode_graph(bool reduced) {
                  check_cuda(cudaStreamSynchronize(stream), "graph plan");
         }
         // the shared ring takes its narrow form at two rows, which primes
-        const bool primed = plan != ink::Int8MmaPlan::SharedRing || info.prime_span > 0;
+        // (Lapilli) a register plan (stages 0: what a V100 takes for the shared-ring request) has no ring to prime
+        const bool primed = plan != ink::Int8MmaPlan::SharedRing || info.stages == 0 || info.prime_span > 0;
         std::printf("kv MMA graph: depth=%d T=%d %s plan=%s replays=%d prime_span=%d identical=%d bound=%lld fewest=%lld "
                     "finite=%d pdl_launches=%ld\n", shape.depth, rows, mma_plan_name(plan),
                     info.stages == 0 ? (info.ping_pong ? "registers-ping-pong" : "registers") : mma_ring_name(info), replays,

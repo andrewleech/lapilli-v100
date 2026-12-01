@@ -1777,6 +1777,7 @@ add_executable(dense_kv_k8v5_parity tests/kernels/dense_kv_k8v5_parity.cpp)
 target_include_directories(dense_kv_k8v5_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(dense_kv_k8v5_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME dense_kv_k8v5_parity COMMAND dense_kv_k8v5_parity)
+set_tests_properties(dense_kv_k8v5_parity PROPERTIES SKIP_RETURN_CODE 77)   # (Lapilli) skipped on a V100
 # the K8V5 KV (rotated Q8_0 K + rotated Q5_1 V) vs host references (GPU, synthetic, no model).
 add_executable(kv_k8v5_parity tests/models/qwen4exp/kernels/kv_k8v5_parity.cpp)
 target_include_directories(kv_k8v5_parity PRIVATE ${_gpu_include_directories})

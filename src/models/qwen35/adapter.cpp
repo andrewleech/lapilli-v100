@@ -1,5 +1,6 @@
 // src/models/qwen35/adapter.cpp - the Qwen3.5-family dense hybrid (Qwen3.8-27B): registers the architecture, reads its
 // pack into the shared dense stack and hands out its sessions.
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "models/qwen35/adapter.hpp"
 
@@ -950,6 +951,11 @@ public:
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (!o.kv.empty() && o.kv != "fp16" && o.kv != "int8" && o.kv != "nvfp4" && o.kv != "k8v5") {
             basalt::log::error("basalt qwen35", "--kv %s: fp16 (the default), int8, nvfp4 or k8v5", o.kv.c_str());
+            return 2;
+        }
+        // (Lapilli, V100) K8V5 is upstream's newer cache, not ported to the V100 (dense_kv_k8v5_parity: an illegal memory access)
+        if (basalt::core::kCudaCC == 70 && o.kv == "k8v5") {
+            basalt::log::error("basalt qwen35", "--kv k8v5 is not ported to the V100: use fp16 (the default), int8 or nvfp4");
             return 2;
         }
         if ((o.kv == "nvfp4" || o.kv == "k8v5") && o.kv_resident > 0) {

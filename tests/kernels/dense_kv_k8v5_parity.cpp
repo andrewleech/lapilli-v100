@@ -50,6 +50,14 @@ float deq_v(const k::block_q5_1_kv& b, int e) {
 
 int main(int argc, char** argv) {
     std::printf("=== Running dense_kv_k8v5_parity test ===\n");
+    {   // (Lapilli) the engine refuses --kv k8v5 on a V100 (not ported: here, an illegal memory access in its first step)
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess) (void) cudaGetLastError();
+        if (major == 7) {
+            std::printf("dense_kv_k8v5_parity: skipped on a V100 (compute capability 7.x): --kv k8v5 is refused there\n");
+            return 77;
+        }
+    }
     const int HD = 256;
     const int NH = argc > 2 ? std::atoi(argv[1]) : 24, NKV = argc > 2 ? std::atoi(argv[2]) : 4;
     const int T = argc > 3 ? std::atoi(argv[3]) : 8, CELLS = T;

@@ -2,6 +2,7 @@
 #include "options.hpp"
 #include "../../../program/cli/help.hpp"
 
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -84,6 +85,13 @@ std::optional<int> prepare_input_options(Options& o) {
     if (o.kv == "q4") o.kv = "q4_0";
     if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "nvfp4" && o.kv != "k8v4" && o.kv != "k8v5") {
         basalt::log::error("basalt generate", "--kv must be fp16, int8, q4_0, nvfp4, k8v4 or k8v5");
+        return 2;
+    }
+    // (Lapilli, V100) the NVFP4 cache (E2M1 codes) and K8V5 are upstream's newer formats, not ported to the V100: their attention
+    // goes through paths written for newer cards (dense_kv_k8v5_parity: an illegal memory access on a V100)
+    if (basalt::core::kCudaCC == 70 && (o.kv == "nvfp4" || o.kv == "k8v5")) {
+        basalt::log::error("basalt generate", "--kv %s is not ported to the V100: use fp16 (the default), int8, q4_0 or k8v4",
+                           o.kv.c_str());
         return 2;
     }
     return std::nullopt;
