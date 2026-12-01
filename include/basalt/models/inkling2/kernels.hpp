@@ -149,6 +149,19 @@ struct AttnArgs {
     Segments seg;                      ///< a batch window's: each segment's caches
     int64_t min_full_keys = 0;          ///< proven lower bound for all rows, or zero; skips the shallow split launch
 };
+/// The key slices of a decode row: whole passes of kDecodeSpanUnit keys, at most kDecodeMaxSplits slices, from the row's own key
+/// count alone (attn.cu's kUnit and kMaxSplits; the scalar decode kernels and attn_prompt.cu's tensor-core ones slice by them).
+constexpr int kDecodeSpanUnit = 128;
+constexpr int kDecodeMaxSplits = 64;
+/// Windows of up to this many rows run attn_decode_v70s_kernel (the three heads of each row as the rows of one product); a row's
+/// bits are the same alone or in any such window. Larger windows run another tensor-core kernel, so their bits differ.
+constexpr int kDecodeSmallRows = 5;
+/// (Lapilli, V100) BASALT_INK_DECODE_V70=1 (read once): a decode window of up to 16 rows over a full INT8 visit of one
+/// conversation runs its slices on the tensor cores (attn_prompt.cu), so a row's bits do not depend on the window's rows.
+/// Not for batch windows (segments), which keep the scalar kernels.
+bool attention_decode_v70_applies(const AttnArgs& a, int rows);
+/// Writes the slices' (m, l) and acc as attn_split_kernel does (for attn_combine_kernel); false (nothing written) unless applies.
+bool attention_decode_partials_v70(const AttnArgs& a, int rows, int z, float* part_ml, float* part_acc, void* stream);
 /// The kernels' shared-memory opt-ins are per device (a layer split runs them on two cards): the current device's index
 /// into their flags, below kOptInDevices.
 constexpr int kOptInDevices = 64;

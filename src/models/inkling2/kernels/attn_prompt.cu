@@ -10,7 +10,9 @@
 // position comes from the chunk's own buffer (a full layer's cache, a sliding-window layer's stage), an earlier one from
 // the cache (a window ring or the full cache).
 #include "basalt/kernels/kv_fp4.cuh"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/volta_compat.cuh"
+#include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/models/inkling2/prompt_kernels.hpp"
 #include "attn_mma.cuh"
 
@@ -23,6 +25,8 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+
+namespace bk = basalt::kernels;
 
 namespace basalt::models::inkling2 {
 namespace {
@@ -970,6 +974,551 @@ bool prompt_int8_v70() {
     return on;
 }
 
+// ---------------------------------------------------------------- (Lapilli, V100) a decode window on the tensor cores
+// attn_decode_v70_kernel: a decode window's rows (up to 16, one conversation, a full INT8 visit) over one slice of the keys
+// and one key/value head, for attn_combine_kernel. The slices are attn.cu's (a row's own key count fixes its slice size);
+// a block reads the tiles of kKeys keys any of its rows has in its slice once, in shared memory as fp16 (a code times its
+// scale, rounded once, as the prompt's tiles), and warp w scores the group's head w for every row: S = Q K^T on WMMA 16x16x16
+// (the rows the 16-row tile, fp16 q, fp32 accumulation), the relative bias in fp32 from the table for the tiles within
+// kExtent of a row, the online softmax in base 2, O += P V with fp16 P. A row's keys outside its own slice (or past its
+// position) are -inf, so a row's bits are those it has alone: each product row stands apart and a tile none of its keys
+// is in adds exact zeros. (m, l) go out in natural log, the combine kernel's.
+constexpr int kDecRows = 16;
+constexpr int kDecThreads = 128;   // the tile is loaded by all four warps, scored by the first three (one a head)
+
+__device__ __forceinline__ int dec_span_of(int n) {
+    const int units = (n + kDecodeSpanUnit * kDecodeMaxSplits - 1) / (kDecodeSpanUnit * kDecodeMaxSplits);
+    return (units > 1 ? units : 1) * kDecodeSpanUnit;
+}
+
+struct alignas(32) SmemDec {
+    alignas(32) __half q[3][kDecRows][kLd];
+    alignas(32) KvTile t;
+    alignas(32) __half p[3][kDecRows][kPLd70];
+    float rs[3][kDecRows][kRel];
+    int64_t rlo[kDecRows], rhi[kDecRows];   // each row's keys in this slice (rhi < rlo: none)
+};
+
+// A tile's raw cache pieces for one thread: 4 pieces of 16 INT8 codes (K, V, K, V: items tid and tid + 128 of a tile's 256 K
+// and 256 V pieces) and their fp16 scales, fetched a tile ahead of their use (the registers hide the global latency).
+struct DecPre {
+    uint4 u[4];
+    __half sc[4];
+    bool ok[4];
+};
+constexpr int kDecPieces = kKeys * kHeadDim / 16;   // 16-code pieces of a tile's K (or V)
+
+__device__ __forceinline__ void dec_fetch(const AttnPromptArgs& pa, DecPre& pre, int kvh, int64_t k0, int64_t lo, int64_t hi, int tid) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int c = tid + (i >> 1) * kDecThreads, isv = i & 1;   // pieces c of K (i = 0), c of V (1), c + 128 of K (2), of V (3)
+        const int j = c / (kHeadDim / 16), col = (c % (kHeadDim / 16)) * 16;
+        const int64_t key = k0 + j;
+        pre.ok[i] = key >= lo && key <= hi;
+        pre.u[i] = make_uint4(0u, 0u, 0u, 0u);
+        pre.sc[i] = __float2half(1.f);
+        if (pre.ok[i]) {
+            const uint8_t* base = static_cast<const uint8_t*>(isv ? pa.v_cache : pa.k_cache);
+            const size_t row = ((size_t) (key >= pa.cap ? key % pa.cap : key) * kKvHeads + kvh) * kKvInt8RowBytes;
+            pre.u[i] = *reinterpret_cast<const uint4*>(base + row + col);
+            pre.sc[i] = reinterpret_cast<const __half*>(base + row + kHeadDim)[col / 64];
+        }
+    }
+}
+// the pieces as fp16 in the tile: a code times its scale, rounded once (as load_tile's INT8 tiles)
+__device__ __forceinline__ void dec_store(const DecPre& pre, KvTile& t, int tid) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int c = tid + (i >> 1) * kDecThreads, isv = i & 1;
+        const int j = c / (kHeadDim / 16), col = (c % (kHeadDim / 16)) * 16;
+        const uint32_t w[4] = {pre.u[i].x ^ 0x80808080u, pre.u[i].y ^ 0x80808080u, pre.u[i].z ^ 0x80808080u, pre.u[i].w ^ 0x80808080u};
+        const __half2 bias = __half2half2(__ushort_as_half(0x6480u)), s2 = __half2half2(pre.sc[i]);   // 1152
+        uint32_t h[8];
+#pragma unroll
+        for (int q = 0; q < 4; ++q)
+#pragma unroll
+            for (int x = 0; x < 2; ++x) {
+                const uint32_t b = __byte_perm(w[q], 0x64646464u, x ? 0x7362u : 0x5140u);
+                const __half2 v = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&b), bias), s2);
+                h[2 * q + x] = *reinterpret_cast<const uint32_t*>(&v);
+            }
+        __half* dst = isv ? &t.v[j][col] : &t.k[j][col];
+        *reinterpret_cast<uint4*>(dst) = make_uint4(h[0], h[1], h[2], h[3]);
+        *reinterpret_cast<uint4*>(dst + 8) = make_uint4(h[4], h[5], h[6], h[7]);
+    }
+}
+static_assert(2 * kDecPieces == 4 * kDecThreads, "four pieces a thread cover a tile's K and V");
+
+__global__ void __launch_bounds__(kDecThreads, 2) attn_decode_v70_kernel(const AttnPromptArgs pa, const AttnArgs d, const int rows, const int z,
+                                                                          float* __restrict__ part_ml, float* __restrict__ part_acc) {
+    using namespace nvcuda;
+    extern __shared__ __align__(32) unsigned char smem_raw[];
+    SmemDec& sm = *reinterpret_cast<SmemDec*>(smem_raw);
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    const int s = blockIdx.x, kvh = blockIdx.y;
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    // the keys any row has in this slice
+    int64_t ulo = INT64_MAX, uhi = -1, pmin = INT64_MAX;
+    for (int i = 0; i < rows; ++i) {
+        const int p = d.pos[i], n = p + 1, span = dec_span_of(n);
+        pmin = min(pmin, (int64_t) p);
+        if ((int64_t) s * span < n) {
+            const int64_t slo = (int64_t) s * span, shi = min((int64_t) p, slo + span - 1);
+            ulo = min(ulo, slo);
+            uhi = max(uhi, shi);
+        }
+    }
+    if (uhi < 0) return;
+    for (int idx = tid; idx < 3 * kDecRows * kHeadDim / 2; idx += kDecThreads) {
+        const int rr = idx / (kHeadDim / 2), c = (idx % (kHeadDim / 2)) * 2, hh = rr / kDecRows, i = rr % kDecRows;
+        float2 x = make_float2(0.f, 0.f);
+        if (i < rows) x = *reinterpret_cast<const float2*>(d.q + ((size_t) i * kHeads + kvh * 3 + hh) * kHeadDim + c);
+        *reinterpret_cast<__half2*>(&sm.q[hh][i][c]) = __floats2half2_rn(x.x, x.y);
+    }
+    for (int idx = tid; idx < 3 * kDecRows * kRel; idx += kDecThreads) {
+        const int hh = idx / (kDecRows * kRel), i = (idx / kRel) % kDecRows, t = idx % kRel;
+        sm.rs[hh][i][t] = i < rows ? d.r[((size_t) i * kHeads + kvh * 3 + hh) * kRel + t] : 0.f;
+    }
+    if (tid < kDecRows) {
+        int64_t lo = 0, hi = -1;
+        if (tid < rows) {
+            const int p = d.pos[tid], n = p + 1, span = dec_span_of(n);
+            if ((int64_t) s * span < n) {
+                lo = (int64_t) s * span;
+                hi = min((int64_t) p, lo + span - 1);
+            }
+        }
+        sm.rlo[tid] = lo;
+        sm.rhi[tid] = hi;
+    }
+    const int r0 = (lane & 1) + 8 * ((lane >> 2) & 1) + 4 * ((lane >> 4) & 1);   // the lane's rows: r0 (a) and r0 + 2 (b)
+    int64_t pos_[2] = {-1, -1}, slo_[2] = {0, 0}, shi_[2] = {-1, -1};
+#pragma unroll
+    for (int x = 0; x < 2; ++x) {
+        const int i = r0 + 2 * x;
+        if (i < rows) {
+            const int p = d.pos[i], n = p + 1, span = dec_span_of(n);
+            pos_[x] = p;
+            if ((int64_t) s * span < n) {
+                slo_[x] = (int64_t) s * span;
+                shi_[x] = min((int64_t) p, slo_[x] + span - 1);
+            }
+        }
+    }
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> fo[kHeadDim / 16];
+#pragma unroll
+    for (int n = 0; n < kHeadDim / 16; ++n) wmma::fill_fragment(fo[n], 0.0f);
+    float m_a = -INFINITY, m_b = -INFINITY, l_a = 0.f, l_b = 0.f;
+    const float scale2 = d.scale * kLog2e;
+    __half(*pw)[kPLd70] = sm.p[w < 3 ? w : 0];
+    __syncthreads();   // the queries and the rows' slices are written
+    // the next tile some row has keys in (every thread agrees)
+    const auto next_tile = [&](int64_t k) {
+        for (; k <= uhi; k += kKeys) {
+            bool any = false;
+            for (int i = 0; i < rows; ++i) any = any || (k + kKeys - 1 >= sm.rlo[i] && k <= sm.rhi[i]);
+            if (any) break;
+        }
+        return k;
+    };
+    int64_t k0 = next_tile(ulo / kKeys * kKeys);
+    DecPre pre;
+    if (k0 <= uhi) dec_fetch(pa, pre, kvh, k0, ulo, uhi, tid);
+    while (k0 <= uhi) {
+        __syncthreads();   // the previous tile is done with
+        dec_store(pre, sm.t, tid);
+        __syncthreads();
+        const int64_t kn = next_tile(k0 + kKeys);
+        if (kn <= uhi) dec_fetch(pa, pre, kvh, kn, ulo, uhi, tid);   // in flight while this tile is worked
+        if (w < 3) {
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> fs[kKeys / 16];
+#pragma unroll
+        for (int ct = 0; ct < kKeys / 16; ++ct) wmma::fill_fragment(fs[ct], 0.0f);
+#pragma unroll
+        for (int kk = 0; kk < kHeadDim; kk += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+            wmma::load_matrix_sync(fa, &sm.q[w][0][kk], kLd);
+#pragma unroll
+            for (int ct = 0; ct < kKeys / 16; ++ct) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+                wmma::load_matrix_sync(fb, &sm.t.k[ct * 16][kk], kLd);
+                wmma::mma_sync(fs[ct], fa, fb, fs[ct]);
+            }
+        }
+        const bool near = pmin - (k0 + kKeys - 1) < kExtent;   // some row's keys here are within the bias's reach (its smallest position is nearest)
+#pragma unroll
+        for (int ct = 0; ct < kKeys / 16; ++ct)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int x = (e & 2) ? 1 : 0, j = r0 + (e & 2);
+                const int64_t key = k0 + 16 * ct + acc_col70(lane, e);
+                float v = fs[ct].x[e] * scale2;
+                if (near) {
+                    const int64_t dist = pos_[x] - key;
+                    if (dist >= 0 && dist < kExtent) {
+                        float b = 0.f;
+#pragma unroll
+                        for (int t = 0; t < kRel; ++t) b = fmaf(sm.rs[w][j][t], __ldg(d.rel_table + (size_t) t * kExtent + dist), b);
+                        v = fmaf(b, kLog2e, v);
+                    }
+                }
+                fs[ct].x[e] = (key < slo_[x] || key > shi_[x]) ? -INFINITY : v;
+            }
+        float mx_a = m_a, mx_b = m_b;
+#pragma unroll
+        for (int ct = 0; ct < kKeys / 16; ++ct)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                if (e & 2) mx_b = fmaxf(mx_b, fs[ct].x[e]);
+                else mx_a = fmaxf(mx_a, fs[ct].x[e]);
+            }
+        mx_a = fmaxf(mx_a, __shfl_xor_sync(0xffffffffu, mx_a, 2));
+        mx_a = fmaxf(mx_a, __shfl_xor_sync(0xffffffffu, mx_a, 8));
+        mx_b = fmaxf(mx_b, __shfl_xor_sync(0xffffffffu, mx_b, 2));
+        mx_b = fmaxf(mx_b, __shfl_xor_sync(0xffffffffu, mx_b, 8));
+        const float ca = mx_a == -INFINITY ? 1.f : exp2f(m_a - mx_a), cb = mx_b == -INFINITY ? 1.f : exp2f(m_b - mx_b);
+        m_a = mx_a;
+        m_b = mx_b;
+        __syncwarp();   // the previous tile's P is read
+        float ps_a = 0.f, ps_b = 0.f;
+#pragma unroll
+        for (int ct = 0; ct < kKeys / 16; ++ct)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const float v = fs[ct].x[e];
+                const float pr = v == -INFINITY ? 0.f : exp2f(v - ((e & 2) ? m_b : m_a));
+                if (e & 2) ps_b += pr;
+                else ps_a += pr;
+                pw[r0 + (e & 2)][16 * ct + acc_col70(lane, e)] = __float2half_rn(pr);
+            }
+        l_a = l_a * ca + ps_a;
+        l_b = l_b * cb + ps_b;
+#pragma unroll
+        for (int n = 0; n < kHeadDim / 16; ++n)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) fo[n].x[e] *= (e & 2) ? cb : ca;
+        __syncwarp();
+#pragma unroll
+        for (int ks = 0; ks < kKeys; ks += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fp;
+            wmma::load_matrix_sync(fp, &pw[0][ks], kPLd70);
+#pragma unroll
+            for (int n = 0; n < kHeadDim / 16; ++n) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fv;
+                wmma::load_matrix_sync(fv, &sm.t.v[ks][n * 16], kLd);
+                wmma::mma_sync(fo[n], fp, fv, fo[n]);
+            }
+        }
+        }
+        k0 = kn;
+    }
+    if (w >= 3) return;
+    l_a += __shfl_xor_sync(0xffffffffu, l_a, 2);
+    l_a += __shfl_xor_sync(0xffffffffu, l_a, 8);
+    l_b += __shfl_xor_sync(0xffffffffu, l_b, 2);
+    l_b += __shfl_xor_sync(0xffffffffu, l_b, 8);
+    const int head = kvh * 3 + w;
+    const bool first = (lane & 2) == 0 && ((lane >> 3) & 1) == 0;   // one of a row's four lanes writes its (m, l)
+#pragma unroll
+    for (int x = 0; x < 2; ++x) {
+        const int i = r0 + 2 * x;
+        if (i >= rows || shi_[x] < 0) continue;
+        const size_t slot = ((size_t) i * kHeads + head) * z + s;
+        if (first) {
+            part_ml[slot * 2] = (x ? m_b : m_a) * 0.6931471805599453f;
+            part_ml[slot * 2 + 1] = x ? l_b : l_a;
+        }
+#pragma unroll
+        for (int n = 0; n < kHeadDim / 16; ++n)
+#pragma unroll
+            for (int e = 2 * x; e < 8; e += 4) {
+                const int col = 16 * n + acc_col70(lane, e);
+                *reinterpret_cast<float2*>(part_acc + slot * kHeadDim + col) = make_float2(fo[n].x[e], fo[n].x[e + 1]);
+            }
+    }
+}
+
+
+// ---- (Lapilli, V100) a small decode window as one product ------------------------------------------------------------------
+// attn_decode_v70_kernel gives each of a group's three heads its own warp and a 16-row tile, so a window of up to five rows
+// pays three times the tensor-core work, softmax and shared-memory traffic it needs. Here the three heads of up to five rows
+// are the 16 rows of one product (row 3 i + h: head h of window row i), and a block's four warps score 16 keys each of a
+// 64-key round with one key tile in shared memory. The softmax state (m, l) and the output are per product row, so a row's
+// bits do not depend on its neighbours: a row has the same bits alone as in any window of up to five rows. The four warps'
+// parts of a slice merge in warp order at the end. Windows of 6 to 16 rows keep attn_decode_v70_kernel.
+constexpr int kSmWarps = 4;
+constexpr int kSmThreads = kSmWarps * 32;
+constexpr int kSmKeys = kSmWarps * 16;                           // keys a round
+constexpr int kSmPieces = kSmKeys * kHeadDim / 16;               // 16-code pieces of a round's K (or V)
+constexpr int kSmPer = 2 * kSmPieces / kSmThreads;               // pieces a thread (K and V)
+constexpr int kSmPLd = 16 + 8;                                   // halves a row of a warp's P
+static_assert(3 * kDecodeSmallRows <= 16, "the product has 16 rows");
+
+struct alignas(32) SmemSm {
+    union {
+        struct {
+            __half k[kSmKeys][kLd];
+            __half v[kSmKeys][kLd];
+        } t;
+        struct {   // after the rounds: each warp's part of the slice
+            float acc[kSmWarps][16][kHeadDim];
+            float m[kSmWarps][16], l[kSmWarps][16];
+        } mg;
+    };
+    alignas(32) __half q[16][kLd];
+    alignas(32) __half p[kSmWarps][16][kSmPLd];
+    float rs[16][kRel];
+    int64_t rlo[kDecodeSmallRows], rhi[kDecodeSmallRows];   // each row's keys in this slice (rhi < rlo: none)
+};
+
+struct SmPre {
+    uint4 u[kSmPer];
+    __half sc[kSmPer];
+    bool ok[kSmPer];
+};
+
+__device__ __forceinline__ void sm_fetch(const AttnPromptArgs& pa, SmPre& pre, int kvh, int64_t k0, int64_t lo, int64_t hi, int tid) {
+#pragma unroll
+    for (int i = 0; i < kSmPer; ++i) {
+        const int c = tid + (i >> 1) * kSmThreads, isv = i & 1;   // K pieces for even i, V for odd
+        const int j = c / (kHeadDim / 16), col = (c % (kHeadDim / 16)) * 16;
+        const int64_t key = k0 + j;
+        pre.ok[i] = key >= lo && key <= hi;
+        pre.u[i] = make_uint4(0u, 0u, 0u, 0u);
+        pre.sc[i] = __float2half(1.f);
+        if (pre.ok[i]) {
+            const uint8_t* base = static_cast<const uint8_t*>(isv ? pa.v_cache : pa.k_cache);
+            const size_t row = ((size_t) (key >= pa.cap ? key % pa.cap : key) * kKvHeads + kvh) * kKvInt8RowBytes;
+            pre.u[i] = *reinterpret_cast<const uint4*>(base + row + col);
+            pre.sc[i] = reinterpret_cast<const __half*>(base + row + kHeadDim)[col / 64];
+        }
+    }
+}
+__device__ __forceinline__ void sm_store(const SmPre& pre, SmemSm& sm, int tid) {
+#pragma unroll
+    for (int i = 0; i < kSmPer; ++i) {
+        const int c = tid + (i >> 1) * kSmThreads, isv = i & 1;
+        const int j = c / (kHeadDim / 16), col = (c % (kHeadDim / 16)) * 16;
+        const uint32_t w[4] = {pre.u[i].x ^ 0x80808080u, pre.u[i].y ^ 0x80808080u, pre.u[i].z ^ 0x80808080u, pre.u[i].w ^ 0x80808080u};
+        const __half2 bias = __half2half2(__ushort_as_half(0x6480u)), s2 = __half2half2(pre.sc[i]);   // 1152
+        uint32_t h[8];
+#pragma unroll
+        for (int q = 0; q < 4; ++q)
+#pragma unroll
+            for (int x = 0; x < 2; ++x) {
+                const uint32_t b = __byte_perm(w[q], 0x64646464u, x ? 0x7362u : 0x5140u);
+                const __half2 v = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&b), bias), s2);
+                h[2 * q + x] = *reinterpret_cast<const uint32_t*>(&v);
+            }
+        __half* dst = isv ? &sm.t.v[j][col] : &sm.t.k[j][col];
+        *reinterpret_cast<uint4*>(dst) = make_uint4(h[0], h[1], h[2], h[3]);
+        *reinterpret_cast<uint4*>(dst + 8) = make_uint4(h[4], h[5], h[6], h[7]);
+    }
+}
+static_assert(2 * kSmPieces % kSmThreads == 0 && kSmPer % 2 == 0, "a thread's pieces alternate K and V");
+
+__global__ void __launch_bounds__(kSmThreads, 2) attn_decode_v70s_kernel(const AttnPromptArgs pa, const AttnArgs d, const int rows, const int z,
+                                                                          float* __restrict__ part_ml, float* __restrict__ part_acc) {
+    using namespace nvcuda;
+    extern __shared__ __align__(32) unsigned char smem_raw[];
+    SmemSm& sm = *reinterpret_cast<SmemSm*>(smem_raw);
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    const int kvh = blockIdx.x, s = blockIdx.y;   // the eight heads of a slice side by side: they read the same rows
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    int64_t ulo = INT64_MAX, uhi = -1, pmin = INT64_MAX;
+    for (int i = 0; i < rows; ++i) {
+        const int p = d.pos[i], n = p + 1, span = dec_span_of(n);
+        pmin = min(pmin, (int64_t) p);
+        if ((int64_t) s * span < n) {
+            const int64_t slo = (int64_t) s * span, shi = min((int64_t) p, slo + span - 1);
+            ulo = min(ulo, slo);
+            uhi = max(uhi, shi);
+        }
+    }
+    if (uhi < 0) return;
+    for (int idx = tid; idx < 16 * kHeadDim / 2; idx += kSmThreads) {
+        const int m = idx / (kHeadDim / 2), c = (idx % (kHeadDim / 2)) * 2, i = m / 3, hh = m % 3;
+        float2 x = make_float2(0.f, 0.f);
+        if (i < rows) x = *reinterpret_cast<const float2*>(d.q + ((size_t) i * kHeads + kvh * 3 + hh) * kHeadDim + c);
+        *reinterpret_cast<__half2*>(&sm.q[m][c]) = __floats2half2_rn(x.x, x.y);
+    }
+    for (int idx = tid; idx < 16 * kRel; idx += kSmThreads) {
+        const int m = idx / kRel, t = idx % kRel, i = m / 3, hh = m % 3;
+        sm.rs[m][t] = i < rows ? d.r[((size_t) i * kHeads + kvh * 3 + hh) * kRel + t] : 0.f;
+    }
+    if (tid < kDecodeSmallRows) {
+        int64_t lo = 0, hi = -1;
+        if (tid < rows) {
+            const int p = d.pos[tid], n = p + 1, span = dec_span_of(n);
+            if ((int64_t) s * span < n) {
+                lo = (int64_t) s * span;
+                hi = min((int64_t) p, lo + span - 1);
+            }
+        }
+        sm.rlo[tid] = lo;
+        sm.rhi[tid] = hi;
+    }
+    const int r0 = (lane & 1) + 8 * ((lane >> 2) & 1) + 4 * ((lane >> 4) & 1);   // the lane's product rows: r0 (a) and r0 + 2 (b)
+    int64_t pos_[2] = {-1, -1}, slo_[2] = {0, 0}, shi_[2] = {-1, -1};
+#pragma unroll
+    for (int x = 0; x < 2; ++x) {
+        const int i = (r0 + 2 * x) / 3;
+        if (i < rows) {
+            const int p = d.pos[i], n = p + 1, span = dec_span_of(n);
+            pos_[x] = p;
+            if ((int64_t) s * span < n) {
+                slo_[x] = (int64_t) s * span;
+                shi_[x] = min((int64_t) p, slo_[x] + span - 1);
+            }
+        }
+    }
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> fo[kHeadDim / 16];
+#pragma unroll
+    for (int n = 0; n < kHeadDim / 16; ++n) wmma::fill_fragment(fo[n], 0.0f);
+    float m_a = -INFINITY, m_b = -INFINITY, l_a = 0.f, l_b = 0.f;
+    const float scale2 = d.scale * kLog2e;
+    __half(*pw)[kSmPLd] = sm.p[w];
+    __syncthreads();   // the queries and the rows' slices are written
+    const auto next_round = [&](int64_t k) {
+        for (; k <= uhi; k += kSmKeys) {
+            bool any = false;
+            for (int i = 0; i < rows; ++i) any = any || (k + kSmKeys - 1 >= sm.rlo[i] && k <= sm.rhi[i]);
+            if (any) break;
+        }
+        return k;
+    };
+    int64_t k0 = next_round(ulo / kSmKeys * kSmKeys);
+    SmPre pre;
+    if (k0 <= uhi) sm_fetch(pa, pre, kvh, k0, ulo, uhi, tid);
+    while (k0 <= uhi) {
+        __syncthreads();   // the previous round is done with
+        sm_store(pre, sm, tid);
+        __syncthreads();
+        const int64_t kn = next_round(k0 + kSmKeys);
+        if (kn <= uhi) sm_fetch(pa, pre, kvh, kn, ulo, uhi, tid);   // in flight while this round is worked
+        const int64_t wk0 = k0 + 16 * w;   // the warp's 16 keys
+        bool live = false;
+        for (int i = 0; i < rows; ++i) live = live || (wk0 + 15 >= sm.rlo[i] && wk0 <= sm.rhi[i]);
+        if (live) {
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> fs, fs1;
+            wmma::fill_fragment(fs, 0.0f);
+            wmma::fill_fragment(fs1, 0.0f);
+#pragma unroll
+            for (int kk = 0; kk < kHeadDim; kk += 32) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa, fa1;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb, fb1;
+                wmma::load_matrix_sync(fa, &sm.q[0][kk], kLd);
+                wmma::load_matrix_sync(fb, &sm.t.k[16 * w][kk], kLd);
+                wmma::load_matrix_sync(fa1, &sm.q[0][kk + 16], kLd);
+                wmma::load_matrix_sync(fb1, &sm.t.k[16 * w][kk + 16], kLd);
+                wmma::mma_sync(fs, fa, fb, fs);
+                wmma::mma_sync(fs1, fa1, fb1, fs1);
+            }
+            const bool near = pmin - (wk0 + 15) < kExtent;   // some row's keys here are within the bias's reach (its smallest position is nearest)
+            float mx_a = m_a, mx_b = m_b;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int x = (e & 2) ? 1 : 0, j = r0 + (e & 2);
+                const int64_t key = wk0 + acc_col70(lane, e);
+                float v = (fs.x[e] + fs1.x[e]) * scale2;
+                if (near) {
+                    const int64_t dist = pos_[x] - key;
+                    if (dist >= 0 && dist < kExtent) {
+                        float b = 0.f;
+#pragma unroll
+                        for (int t = 0; t < kRel; ++t) b = fmaf(sm.rs[j][t], __ldg(d.rel_table + (size_t) t * kExtent + dist), b);
+                        v = fmaf(b, kLog2e, v);
+                    }
+                }
+                v = (key < slo_[x] || key > shi_[x]) ? -INFINITY : v;
+                fs.x[e] = v;
+                if (x) mx_b = fmaxf(mx_b, v);
+                else mx_a = fmaxf(mx_a, v);
+            }
+            mx_a = fmaxf(mx_a, __shfl_xor_sync(0xffffffffu, mx_a, 2));
+            mx_a = fmaxf(mx_a, __shfl_xor_sync(0xffffffffu, mx_a, 8));
+            mx_b = fmaxf(mx_b, __shfl_xor_sync(0xffffffffu, mx_b, 2));
+            mx_b = fmaxf(mx_b, __shfl_xor_sync(0xffffffffu, mx_b, 8));
+            const float ca = mx_a == -INFINITY ? 1.f : exp2f(m_a - mx_a), cb = mx_b == -INFINITY ? 1.f : exp2f(m_b - mx_b);
+            m_a = mx_a;
+            m_b = mx_b;
+            __syncwarp();   // the previous round's P is read
+            float ps_a = 0.f, ps_b = 0.f;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const float v = fs.x[e];
+                const float pr = v == -INFINITY ? 0.f : exp2f(v - ((e & 2) ? m_b : m_a));
+                if (e & 2) ps_b += pr;
+                else ps_a += pr;
+                pw[r0 + (e & 2)][acc_col70(lane, e)] = __float2half_rn(pr);
+            }
+            l_a = l_a * ca + ps_a;
+            l_b = l_b * cb + ps_b;
+            if (__any_sync(0xffffffffu, ca != 1.f || cb != 1.f)) {   // a multiply by one changes no bit
+#pragma unroll
+                for (int n = 0; n < kHeadDim / 16; ++n)
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) fo[n].x[e] *= (e & 2) ? cb : ca;
+            }
+            __syncwarp();
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fp;
+            wmma::load_matrix_sync(fp, &pw[0][0], kSmPLd);
+#pragma unroll
+            for (int n = 0; n < kHeadDim / 16; ++n) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fv;
+                wmma::load_matrix_sync(fv, &sm.t.v[16 * w][n * 16], kLd);
+                wmma::mma_sync(fo[n], fp, fv, fo[n]);
+            }
+        }
+        k0 = kn;
+    }
+    // the warps' parts of the slice, merged in warp order
+    l_a += __shfl_xor_sync(0xffffffffu, l_a, 2);
+    l_a += __shfl_xor_sync(0xffffffffu, l_a, 8);
+    l_b += __shfl_xor_sync(0xffffffffu, l_b, 2);
+    l_b += __shfl_xor_sync(0xffffffffu, l_b, 8);
+    __syncthreads();   // the rounds are done with the tiles: the merge takes their place
+#pragma unroll
+    for (int n = 0; n < kHeadDim / 16; ++n) wmma::store_matrix_sync(&sm.mg.acc[w][0][n * 16], fo[n], kHeadDim, wmma::mem_row_major);
+    if ((lane & 2) == 0 && ((lane >> 3) & 1) == 0) {
+        sm.mg.m[w][r0] = m_a;
+        sm.mg.m[w][r0 + 2] = m_b;
+        sm.mg.l[w][r0] = l_a;
+        sm.mg.l[w][r0 + 2] = l_b;
+    }
+    __syncthreads();
+    for (int t = tid; t < 3 * rows * kHeadDim; t += kSmThreads) {
+        const int m = t / kHeadDim, dd = t % kHeadDim, i = m / 3, hh = m % 3;
+        if (sm.rhi[i] < sm.rlo[i]) continue;
+        float mm = -INFINITY;
+        for (int ww = 0; ww < kSmWarps; ++ww) mm = fmaxf(mm, sm.mg.m[ww][m]);
+        float ll = 0.f, aa = 0.f;
+        for (int ww = 0; ww < kSmWarps; ++ww) {
+            if (sm.mg.m[ww][m] == -INFINITY) continue;
+            const float f = exp2f(sm.mg.m[ww][m] - mm);
+            ll = fmaf(sm.mg.l[ww][m], f, ll);
+            aa = fmaf(sm.mg.acc[ww][m][dd], f, aa);
+        }
+        const size_t slot = ((size_t) i * kHeads + kvh * 3 + hh) * z + s;
+        part_acc[slot * kHeadDim + dd] = aa;
+        if (dd == 0) {
+            part_ml[slot * 2] = mm * 0.6931471805599453f;
+            part_ml[slot * 2 + 1] = ll;
+        }
+    }
+}
+
+// (Lapilli) BASALT_INK_DECODE_V70=1 (read once)
+bool decode_v70_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_INK_DECODE_V70");
+        return e != nullptr && e[0] == '1' && e[1] == 0;
+    }();
+    return on;
+}
+
 }  // namespace
 
 void attention_prompt(const AttnPromptArgs& a, int rows, float* out, void* stream) {
@@ -1004,6 +1553,43 @@ void attention_prompt(const AttnPromptArgs& a, int rows, float* out, void* strea
     else if (a.fp8) attn_prompt_kernel<KvKind::Fp8><<<grid, kThreads, sizeof(Smem<KvKind::Fp8>), s>>>(a, rows, out);
     else attn_prompt_kernel<KvKind::F16><<<grid, kThreads, sizeof(Smem<KvKind::F16>), s>>>(a, rows, out);
     check("attention_prompt");
+}
+
+bool attention_decode_v70_applies(const AttnArgs& a, int rows) {
+    return decode_v70_on() && prompt_v70() && a.int8 && a.window == 0 && a.seg.at.n == 0 && a.seg.at_d == nullptr && rows > 0 && rows <= kDecRows;
+}
+
+bool attention_decode_partials_v70(const AttnArgs& a, int rows, int z, float* part_ml, float* part_acc, void* stream) {
+    if (!attention_decode_v70_applies(a, rows)) return false;
+    AttnPromptArgs pa;
+    pa.k_cache = a.k_cache;
+    pa.v_cache = a.v_cache;
+    pa.cap = a.cap;
+    pa.k_chunk = a.k_cache;
+    pa.v_chunk = a.v_cache;
+    pa.chunk_cap = a.cap;
+    pa.pos0 = INT64_MAX;   // every key comes from the cache
+    pa.int8 = true;
+    static bool sized[kOptInDevices] = {};
+    if (bool& done = sized[opt_in_device()]; !done) {
+        cudaFuncSetAttribute(attn_decode_v70_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(SmemDec));
+        cudaFuncSetAttribute(attn_decode_v70s_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(SmemSm));
+        cudaFuncSetAttribute(attn_decode_v70s_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, (int) cudaSharedmemCarveoutMaxShared);
+        cudaFuncSetAttribute(attn_decode_v70_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, (int) cudaSharedmemCarveoutMaxShared);
+        done = true;
+    }
+    static const bool small_ok = [] {   // BASALT_INK_DECODE_V70_SMALL=0 (read once): attn_decode_v70_kernel for every window (to compare)
+        const char* e = std::getenv("BASALT_INK_DECODE_V70_SMALL");
+        return !(e != nullptr && e[0] == '0' && e[1] == 0);
+    }();
+    if (small_ok && rows <= kDecodeSmallRows)
+        bk::launch_pdl(attn_decode_v70s_kernel, dim3(kKvHeads, (unsigned) z), dim3(kSmThreads), sizeof(SmemSm), (cudaStream_t) stream, pa, a, rows, z,
+                       part_ml, part_acc);
+    else
+        bk::launch_pdl(attn_decode_v70_kernel, dim3((unsigned) z, kKvHeads), dim3(kDecThreads), sizeof(SmemDec), (cudaStream_t) stream, pa, a, rows, z,
+                       part_ml, part_acc);
+    check("attention_decode (V100 tensor cores)");
+    return true;
 }
 
 }  // namespace basalt::models::inkling2
