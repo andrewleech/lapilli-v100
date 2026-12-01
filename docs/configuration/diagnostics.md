@@ -104,3 +104,4 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 Environment variables read once by the Inkling 2 engine. Off unless set; they affect timing.
 
 - `BASALT_INK_BASELINE=1`: per-visit decode profiling. For the first 16 windows of each request the engine logs the attention, expert and CPU-merge intervals of every visit (CUDA events; the intervals overlap, so do not add them) and the host time of each `decode_window`. For each visit that waits on the CPU experts it also logs the routed experts of every row with their tier (CPU or GPU), the pair counts and the CPU pool's wall time. Visits are dropped when logging falls behind. Decode graphs are captured per timed window, so the first windows run direct.
+- `BASALT_INK_PROMPT_INT8_V70=0`: on a V100, return the INT8 KV prompt (`--kv int8`) to the emulated attention kernel. By default it runs on the same WMMA tensor-core kernel as the fp16 and fp8 caches, dequantising each tile to fp16.
