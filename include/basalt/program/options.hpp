@@ -46,8 +46,8 @@ struct CommonOptions {
     int peer_reserve_mib = 600;
     bool no_prompt_skip = false;  ///< --no-prompt-skip: every prompt row through every layer
     /// (Lapilli) --exact-resume: a conversation continued from the cache reads the chunks of the same conversation read
-    /// from its start, and gives its bits (the models with a prompt grid: Gemma 4, the dense models on one card, Inkling 2
-    /// Mini on one card); each turn reads up to one chunk again, about a second. Off: the turn checkpoint on the prompt's
+    /// from its start, and gives its bits (the models with a prompt grid, ModelSession::prompt_grid, on one card); each turn
+    /// reads up to one chunk again, about a second. Off: the turn checkpoint on the prompt's
     /// last token and the models' own chunks, the fastest.
     bool exact_resume = false;
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)

@@ -885,8 +885,8 @@ void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64
 void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N, int64_t K, void* stream) {
     if (T <= 0) return;
     if (K % FD_K != 0) { basalt::log::error("basalt", "f32_rows_dot: K %lld", (long long) K); std::exit(1); }
-    // (Lapilli) a V100 keeps the plain kernel (Lapilli v0.7's): the cp.async ones run emulated there, 2.4x slower (Inkling 2
-    // Mini's prompt router: 129 against 53 ms for 15,806 tokens); both sum each output in k order, the same bits
+    // (Lapilli) a V100 keeps the plain kernel (Lapilli v0.7's): the cp.async ones run emulated there, 2.4x slower (a
+    // mixture-of-experts prompt router: 129 against 53 ms for 15,806 tokens); both sum each output in k order, the same bits
     const int mode = g_f32_rows_dot_mode.load(std::memory_order_relaxed);
     const bool plain = mode == 2 || (mode == 0 && volta_card());
     if (!plain && K % 32 == 0 && (((uintptr_t) x | (uintptr_t) w) & 15) == 0) {

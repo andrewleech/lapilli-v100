@@ -2774,8 +2774,8 @@ void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Bl
     // (Lapilli, V100) native_q8p_chain_kernel's body is int8 MMA (sm_80+), compiled EMPTY for a V100: on a card without it
     // every column goes through the dp4a kernel, up to kGemvColsV70 of them a launch (as many as Lapilli v0.7's Q8-plane
     // kernels took). A column's sums are its own, in the same order whatever the columns beside it: the bits of one column
-    // alone. (Three at a time read each matrix three times for a verify window of 8 rows: on Inkling 2 Mini, 2x V100,
-    // 9.2 ms a window in these products against v0.7's 4.8.)
+    // alone. (Three at a time read each matrix three times for a verify window of 8 rows: on 2x V100, 9.2 ms a window in
+    // these products against v0.7's 4.8.)
     const bool gemv = ncols <= 3 || mmvq_mma_sms() == 0;
     if (gemv && ncols > kGemvColsV70) {
         const int nb = n_in / 32;
