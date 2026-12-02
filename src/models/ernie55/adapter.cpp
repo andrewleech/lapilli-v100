@@ -78,6 +78,7 @@ public:
         }
         if (a == "--suffix-draft") {
             o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
+            o.suffix_draft_given = true;
             return true;
         }
         if (a == "--draft-log") {

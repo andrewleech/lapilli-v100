@@ -1617,6 +1617,7 @@ bool dspark_parse_flag(const std::string& a, model::FlagArgs& args, program::Com
         o.spec_given = true;
     } else if (a == "--suffix-draft") {
         o.suffix_draft = std::atoi(args.next("--suffix-draft"));
+        o.suffix_draft_given = true;
     } else if (a == "--draft-log") {
         core::diagnostics().draft_log = args.next("--draft-log");
     } else if (a == "--draft-vocab") {

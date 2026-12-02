@@ -83,7 +83,10 @@ public:
         if (model::parse_route_flag(a, args, o.route, code)) {}
         else if (a == "--no-prompt-skip") o.no_prompt_skip = true;
         else if (a == "--spec") { o.spec = std::atoi(args.next("--spec")); o.spec_given = true; }
-        else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
+        else if (a == "--suffix-draft") {
+            o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
+            o.suffix_draft_given = true;
+        }
         else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
         else if (a == "--kv") o.kv = args.next("--kv");
         else if (a == "--ple-io") o.ple_io = args.next("--ple-io");

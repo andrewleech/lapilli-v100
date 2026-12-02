@@ -167,7 +167,10 @@ bool dfly_parse_flag(const std::string& a, model::FlagArgs& args, program::Commo
     if (a == "--spec") {
         o.spec = std::atoi(args.next("--spec"));
         o.spec_given = true;
-    } else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
+    } else if (a == "--suffix-draft") {
+        o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
+        o.suffix_draft_given = true;
+    }
     else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
     else if (a == "--diag-teacher") o.diag_teacher = true;
     else if (a == "--draft-log") core::diagnostics().draft_log = args.next("--draft-log");
@@ -176,6 +179,10 @@ bool dfly_parse_flag(const std::string& a, model::FlagArgs& args, program::Commo
 }
 
 void dfly_finish_flags(program::CommonOptions& o) {
+    // (Lapilli, V100) Hy4-flash keeps the drafting of Lapilli v0.9 unless --suffix-draft is given: the prompt lookup Basalt
+    // 28549e3c turned on here (copy drafts, a window of kDflyMaxWindow rows instead of kDflyBlock) made code 2.9 % and a long
+    // answer 3.9 % slower in a same-session A/B on V100s (prose equal; 9 passes a side, 2026-12-02).
+    if (!o.suffix_draft_given) o.suffix_draft = 0;
     core::ModelFile file;
     std::string err;
     const bool opened = !o.model.empty() && file.open(o.model, err);

@@ -211,9 +211,10 @@ void test_flags() {
     CHECK(dfly_parse_flag("--draft-log", args, o));
     CHECK(dfly_parse_flag("--diag-teacher", args, o) && o.diag_teacher);
     i = 8;
-    CHECK(dfly_parse_flag("--suffix-draft", args, o) && o.suffix_draft == 0 && i == 9);
+    CHECK(dfly_parse_flag("--suffix-draft", args, o) && o.suffix_draft == 0 && o.suffix_draft_given && i == 9);
     CHECK(!dfly_parse_flag("--unknown", args, o));
-    // no pack: with --suffix-draft 0 a given --spec without an oracle is dropped, none stays 0; with prompt lookup on it opens at kDflyMaxWindow
+    // no pack: with --suffix-draft 0 a given --spec without an oracle is dropped, none stays 0; with prompt lookup on it opens
+    // at kDflyMaxWindow; (Lapilli) without --suffix-draft the lookup stays off (plain decode without a pack)
     program::CommonOptions p;
     p.spec = 6;
     p.spec_given = true;
@@ -226,7 +227,12 @@ void test_flags() {
     CHECK(q.spec == 0);
     program::CommonOptions s;
     dfly_finish_flags(s);
-    CHECK(s.spec == kDflyMaxWindow);
+    CHECK(s.spec == 0 && s.suffix_draft == 0);
+    program::CommonOptions u;
+    u.suffix_draft = 3;
+    u.suffix_draft_given = true;
+    dfly_finish_flags(u);
+    CHECK(u.spec == kDflyMaxWindow && u.suffix_draft == 3);
     program::CommonOptions r;
     r.spec = 6;
     r.spec_given = true;
