@@ -156,9 +156,8 @@ constexpr int kDecodeMaxSplits = 64;
 /// Windows of up to this many rows run attn_decode_v70s_kernel (the three heads of each row as the rows of one product); a row's
 /// bits are the same alone or in any such window. Larger windows run another tensor-core kernel, so their bits differ.
 constexpr int kDecodeSmallRows = 5;
-/// (Lapilli, V100) BASALT_INK_DECODE_V70=1 (read once): a decode window of up to 16 rows over a full INT8 visit of one
-/// conversation runs its slices on the tensor cores (attn_prompt.cu), so a row's bits do not depend on the window's rows.
-/// Not for batch windows (segments), which keep the scalar kernels.
+/// (Lapilli, V100) A decode window of up to 16 rows over a full INT8 visit of one conversation runs its slices on the tensor
+/// cores (attn_prompt.cu). BASALT_INK_DECODE_V70=0 disables this path. Batch windows (segments) keep the scalar kernels.
 bool attention_decode_v70_applies(const AttnArgs& a, int rows);
 /// Writes the slices' (m, l) and acc as attn_split_kernel does (for attn_combine_kernel); false (nothing written) unless applies.
 bool attention_decode_partials_v70(const AttnArgs& a, int rows, int z, float* part_ml, float* part_acc, void* stream);

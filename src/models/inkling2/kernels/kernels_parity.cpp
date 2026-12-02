@@ -696,8 +696,8 @@ void test_attention() {
 // (attn_split_kernel): the fp32 output and the gated q8_1 blocks bitwise, for windows of 2 to 8 rows at a short context,
 // mid-tile, across a slice-size step (every 8192 keys: two classes of rows in one block) and at 64K keys, fp16, E4M3 and
 // INT8 caches; a row's bits under a larger launch bound; then a window's time at 64K keys against its rows one by one.
-// With BASALT_INK_DECODE_V70=1 the INT8 windows run the tensor-core decode kernels: up to kDecodeSmallRows rows are
-// bitwise the same as each row alone; a larger window runs another kernel and is compared within 2e-3 of the largest value.
+// On V100 the INT8 windows run the tensor-core decode kernels by default: up to kDecodeSmallRows rows are bitwise the same as
+// each row alone; a larger window runs another kernel and is compared within 2e-3 of the largest value.
 void test_attention_rows() {
     struct Case { int p0, R; };
     const Case cases[] = {{3, 2}, {40, 5}, {2995, 4}, {8189, 4}, {8190, 8}, {16380, 6}, {65530, 8}, {65532, 4},
@@ -2537,8 +2537,7 @@ void test_batch_window() {
             attention_window(pb, ab, R, mkb, zeros<uint8_t>(attention_decode_scratch(R, mkb)), nullptr);
             cudaDeviceSynchronize();
             bool same = true;
-            // BASALT_INK_DECODE_V70=1: a conversation's own window runs the tensor-core kernels and the batch window the scalar
-            // ones, which round differently; the cells and rings must still match
+            // A solo V70 window and a scalar batch window round differently; the cells and rings must still match.
             const bool v70_solo = kv == kI8 && attention_decode_v70_applies(as[0], segs[0].T);
             const std::vector<uint8_t> q8b = host((uint8_t*) ab.q8, (size_t) R * q8_row);
             for (int i = 0; i < S; ++i) {

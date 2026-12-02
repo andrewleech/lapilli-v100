@@ -1510,11 +1510,11 @@ __global__ void __launch_bounds__(kSmThreads, 2) attn_decode_v70s_kernel(const A
     }
 }
 
-// (Lapilli) BASALT_INK_DECODE_V70=1 (read once)
+// (Lapilli) BASALT_INK_DECODE_V70=0 disables tensor-core decode (read once)
 bool decode_v70_on() {
     static const bool on = [] {
         const char* e = std::getenv("BASALT_INK_DECODE_V70");
-        return e != nullptr && e[0] == '1' && e[1] == 0;
+        return !(e != nullptr && e[0] == '0' && e[1] == 0);
     }();
     return on;
 }
