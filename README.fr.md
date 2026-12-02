@@ -67,12 +67,13 @@ en anglais.</sub></p>
 | **Tinfield-1**<br><sub>le Flash-Next réentraîné</sub> | 2 × V100 | 115 Go, converti (voir plus bas) | **137** jetons/s sur une longue réponse avec réflexion, 91 sur une courte | 1 172 jetons/s à 4K, 1 446 à 16K | contre le BF16 du Flash-Next : KLD 0,04850, même 1er choix 92,62 % |
 | **Hy4-flash**<br><sub>220B, dont 12B actifs</sub> | 2 × V100 | 159 Go, le paquet officiel | **75** jetons/s sur une longue réponse avec réflexion, 80 sur du code | 812 jetons/s à 16K | KLD 0,21130, même 1er choix 86,40 % |
 
-Mesuré sur une seule machine : 2 × V100-SXM2 32 Go (sur des liens PCIe 3.0 x16 et x4, pair à pair coupé : voir plus bas),
-Intel Core i9-14900K, 96 Go de mémoire, Windows 10, CUDA 12.6, pilote NVIDIA 561.17, les paquets sur un SSD NVMe. Mesuré le
-29 novembre 2026, avec la version de ce dépôt. Les vitesses mesurées par le serveur sont la médiane de trois passages ; celles
-de `basalt-bench` sont sa moyenne de trois passages. La justesse est la porte de Basalt (`basalt-bench --kld 100` : 100
-morceaux par le chemin de décodage, contre la référence BF16). Tinfield-1 n'a pas de référence BF16 à lui : contre celle du
-Flash-Next, son chiffre mesure son écart au Flash-Next en BF16, réentraînement compris.
+Mesuré sur une seule machine : 2 × V100-SXM2 32 Go à leur limite de puissance d'origine, 300 W (sur des liens PCIe 3.0 x16 et
+x4, pair à pair coupé : voir plus bas), Intel Core i9-14900K, 96 Go de mémoire, Windows 10, CUDA 12.6, pilote NVIDIA 561.17,
+les paquets sur un SSD NVMe. Mesuré le 29 novembre 2026, avec la version de ce dépôt. Les vitesses mesurées par le serveur
+sont la médiane de trois passages ; celles de `basalt-bench` sont sa moyenne de trois passages. La justesse est la porte de
+Basalt (`basalt-bench --kld 100` : 100 morceaux par le chemin de décodage, contre la référence BF16). Tinfield-1 n'a pas de
+référence BF16 à lui : contre celle du Flash-Next, son chiffre mesure son écart au Flash-Next en BF16, réentraînement
+compris.
 
 ## Images et vidéo
 
@@ -620,7 +621,7 @@ py -3 -m venv .venv
 Les exécutables arrivent dans `bin\`, compilés pour les six familles des huit modèles de [Les modèles](#les-modèles)
 (DaisyRose-27B et Tinfield-1 sont le 27B et le Flash-Next réentraînés). `-DBASALT_MODELS` est
 obligatoire depuis Basalt 0.6.0 : une liste plus courte comme `qwen4exp;qwen35` en compile moins, et `all` compile en plus
-Qwen3.8-35B-A3B et ERNIE-5.5-Flash, pas essayés sur V100. Une compilation complète des six familles de modèles, essais
+Qwen3.6-35B-A3B et ERNIE-5.5-Flash, pas essayés sur V100. Une compilation complète des six familles de modèles, essais
 compris, a pris 53 minutes sur un i9-14900K de 24 cœurs avec 6 travaux en parallèle. `-DCMAKE_CUDA_RUNTIME_LIBRARY=Shared` évite un `cudart` en double à
 l'édition des liens sous Windows. `-DBUILD_TESTING=ON` ajoute les essais de parité (`ctest --test-dir build70 -L gpu`). Sous
 Linux, des utilisateurs l'ont compilé avec les mêmes options CMake (voir leurs rapports).

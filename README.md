@@ -65,12 +65,12 @@ Screenshots of this build.</sub></p>
 | **Tinfield-1**<br><sub>a fine-tune of the Flash-Next</sub> | 2 × V100 | 115 GB, converted (see below) | **137** tokens/s on a long answer with reasoning, 91 on a short one | 1,172 tokens/s at 4K, 1,446 at 16K | against the Flash-Next's BF16: KLD 0.04850, same top-1 92.62% |
 | **Hy4-flash**<br><sub>220B, 12B active</sub> | 2 × V100 | 159 GB, the official pack | **75** tokens/s on a long answer with reasoning, 80 on code | 812 tokens/s at 16K | KLD 0.21130, same top-1 86.40% |
 
-Measured on one machine: 2 × V100-SXM2 32 GB (on PCIe 3.0 x16 and x4 links, peer-to-peer off: see below), Intel Core
-i9-14900K, 96 GB of RAM, Windows 10, CUDA 12.6, NVIDIA driver 561.17, the packs on an NVMe SSD. Measured on November 29, 2026,
-with the build from this repository. Speeds measured through the server are the median of three runs; `basalt-bench`'s are
-its mean of three runs. Quality is Basalt's own gate (`basalt-bench --kld 100`: 100 chunks through the decode path,
-against the BF16 reference). Tinfield-1 has no BF16 reference of its own: against the Flash-Next's, its figure measures how
-far it is from the Flash-Next in BF16, its fine-tuning included.
+Measured on one machine: 2 × V100-SXM2 32 GB at their default 300 W power limit (on PCIe 3.0 x16 and x4 links, peer-to-peer
+off: see below), Intel Core i9-14900K, 96 GB of RAM, Windows 10, CUDA 12.6, NVIDIA driver 561.17, the packs on an NVMe SSD.
+Measured on November 29, 2026, with the build from this repository. Speeds measured through the server are the median of
+three runs; `basalt-bench`'s are its mean of three runs. Quality is Basalt's own gate (`basalt-bench --kld 100`: 100 chunks
+through the decode path, against the BF16 reference). Tinfield-1 has no BF16 reference of its own: against the Flash-Next's,
+its figure measures how far it is from the Flash-Next in BF16, its fine-tuning included.
 
 ## Images and video
 
@@ -601,7 +601,7 @@ py -3 -m venv .venv
 
 The executables land in `bin\`, built for the six model families of the eight models in [The models](#the-models)
 (DaisyRose-27B and Tinfield-1 are fine-tunes of the 27B and the Flash-Next). `-DBASALT_MODELS` is required since
-Basalt 0.6.0: a shorter list such as `qwen4exp;qwen35` builds fewer, and `all` also builds Qwen3.8-35B-A3B and
+Basalt 0.6.0: a shorter list such as `qwen4exp;qwen35` builds fewer, and `all` also builds Qwen3.6-35B-A3B and
 ERNIE-5.5-Flash, not tested on V100. A full build of the six model families, tests included, took 53 minutes on a 24-core
 i9-14900K with 6 parallel jobs. `-DCMAKE_CUDA_RUNTIME_LIBRARY=Shared` avoids a duplicate `cudart` at link time on Windows.
 `-DBUILD_TESTING=ON` adds the parity tests (`ctest --test-dir build70 -L gpu`). On Linux, users built it with the same CMake
