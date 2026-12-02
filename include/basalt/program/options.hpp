@@ -96,6 +96,8 @@ struct CommonOptions {
     std::string gpu, gpu_mode, gpu_share;
     basalt::model::GpuCards gpus;      ///< the cards chosen, main first, with their mode and shares (set by cli::select_gpus)
     bool gpu_plan = false;
+    bool module_loading_given = false; ///< the caller set CUDA_MODULE_LOADING (startup.cpp): it wins over the engine's choice
+    std::vector<std::string> argv;     ///< the command line, to start this engine again with another environment (cli::select_gpus)
     std::string arch;                  ///< the --model file's architecture
     std::string ppl_base, ppl_out;     ///< --ppl-base, --ppl-out
     std::string model_name;            ///< the adapter's community-row name, for --gpu-plan

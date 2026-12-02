@@ -7,11 +7,15 @@
 #include "basalt/log.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/file.hpp"
+#include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/program/options.hpp"
 
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <cuda_runtime.h>
 #include <string>
 
@@ -56,6 +60,19 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
         return choice.error.empty() ? 0 : 2;
     }
     if (!choice.error.empty()) { basalt::log::error("basalt", "%s", choice.error.c_str()); return 2; }
+    // The second card's kernels launch from the doorbell's thread while the main card's window kernel waits for them. A
+    // kernel the main thread loads lazily meanwhile synchronizes the context, and the doorbell's thread then waits on the
+    // load (cudaSetDevice): both wait for each other. As for batched serving (startup.cpp), every kernel loads up front.
+    // The CUDA runtime reads CUDA_MODULE_LOADING when the program starts (its kernels register before main), so only a new
+    // process takes it: this one is started again with the variable set, before anything is printed.
+    if (choice.mode == bp::GpuMode::Peer && choice.cards.size() > 1 && !o.module_loading_given && o.argv.size() > 0) {
+        basalt::platform::set_env("CUDA_MODULE_LOADING", "EAGER");
+        std::vector<std::string> again = o.argv;
+        if (const std::string self = basalt::platform::module_path(); !self.empty()) again[0] = self;
+        basalt::platform::exec_replacing(again);
+        basalt::log::warn("basalt", "gpu-mode peer: could not start again with CUDA_MODULE_LOADING=EAGER (%s): kernels load lazily and a long prompt may stall",
+                          std::strerror(errno));
+    }
     for (const std::string& s : choice.notes) basalt::log::info("basalt", "%s", s.c_str());
     if (!choice.warning.empty()) basalt::log::warn("basalt", "%s", choice.warning.c_str());
     bp::apply_gpus(visible, choice.cards);

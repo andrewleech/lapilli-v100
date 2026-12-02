@@ -39,6 +39,9 @@ the shares, and checks the model's modes without loading it.
 
 - **peer:** the main card runs every layer and decodes; the other cards help. What they do depends on the model: hold and compute
   experts of a mixture of experts, read the last layers of a long prompt, or both.
+  A peer run starts itself again with `CUDA_MODULE_LOADING=EAGER` (the runtime reads it at program start), unless the environment sets it: a kernel loaded lazily on the
+  main card's thread would wait for the peer card's work, which the doorbell's thread cannot launch during the load. Every kernel
+  then takes device memory at start.
 - **split:** the layers are divided between the cards in order; each card holds its layers' weights and their KV cache and
   recurrent state, and a window or prompt chunk crosses from one card to the next. The cut follows the shares.
 - **tensor:** every layer sharded across the cards. The name is reserved; no model runs it.

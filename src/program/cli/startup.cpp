@@ -112,6 +112,8 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     if (const auto code = find_model(argc, argv, adapter, model_name, community_quant)) return *code;
     out = adapter != nullptr ? adapter->make_options() : std::make_unique<CommonOptions>();
     CommonOptions& o = *out;
+    o.module_loading_given = module_loading_set;
+    o.argv.assign(argv, argv + argc);
     if (adapter != nullptr) {
         o.arch = adapter->arch();
         o.model_name = model_name;
