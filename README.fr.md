@@ -650,7 +650,7 @@ Les exécutables arrivent dans `bin\`, compilés pour les six familles des huit 
 (DaisyRose-27B et Tinfield-1 sont le 27B et le Flash-Next réentraînés). `-DBASALT_MODELS` est
 obligatoire depuis Basalt 0.6.0 : une liste plus courte comme `qwen4exp;qwen35` en compile moins, et `all` compile en plus
 Qwen3.6-35B-A3B et ERNIE-5.5-Flash, pas essayés sur V100. Une compilation complète des six familles de modèles, essais
-compris, a pris 53 minutes sur un i9-14900K de 24 cœurs avec 6 travaux en parallèle. `-DCMAKE_CUDA_RUNTIME_LIBRARY=Shared` évite un `cudart` en double à
+compris, a pris 1 h 18 min sur un i9-14900K de 24 cœurs avec 8 travaux en parallèle. `-DCMAKE_CUDA_RUNTIME_LIBRARY=Shared` évite un `cudart` en double à
 l'édition des liens sous Windows. `-DBUILD_TESTING=ON` ajoute les essais de parité (`ctest --test-dir build70 -L gpu`). Sous
 Linux, des utilisateurs l'ont compilé avec les mêmes options CMake (voir leurs rapports).
 
