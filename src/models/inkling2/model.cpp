@@ -92,10 +92,11 @@ const char* const kStreamNames[kStreams] = {"q", "k", "v", "ffn"};
 // management; a card without it (a V100 under Windows) runs as --kv-pool off: each session holds its whole context, each
 // cache one allocation (core::ElasticArray's plain mode), as Lapilli v0.7's sessions did
 bool kv_pool_on(const model::LoadRequest& req) { return req.kv_pool && core::vmm::supported(); }
-// A blob's stride on the card: whole blocks of its gate/up type and of its down type, and 16 bytes, so a kernel can read
-// each expert's blocks in place (a layer's two types may differ: IQ gate/up over Q2_0 or IQ4_NL down).
-uint64_t expert_stride(int gu_type, int d_type, uint64_t blob) {
-    uint64_t unit = 16;
+// A blob's stride on the card: whole blocks of its gate/up type and of its down type, and `align` bytes (16 on the main
+// card), so a kernel can read each expert's blocks in place (a layer's two types may differ: IQ gate/up over Q2_0 or IQ4_NL
+// down).
+uint64_t expert_stride(int gu_type, int d_type, uint64_t blob, uint64_t align = 16) {
+    uint64_t unit = align;
     for (int t : {gu_type, d_type}) unit = std::lcm(unit, (uint64_t) ggml_type_size((ggml_type) t));
     return (blob + unit - 1) / unit * unit;
 }
@@ -922,10 +923,16 @@ constexpr uint64_t kPeerSpare = 1ull << 30;
 
 uint64_t InklingModel::peer_room(size_t) const { return peer_->room(); }
 
+uint64_t InklingModel::peer_stride(int l) const {
+    const LayerWeights& w = layers_[(size_t) l];
+    // the cache starts each slot on 256 bytes; whole blocks of both of the layer's types, as the main card's stride
+    return expert_stride(w.gu_type, w.d_type, w.expert_stride, 256);
+}
+
 model::PeerSpec InklingModel::peer_spec() const {
     model::PeerSpec s;
     s.deal = model::PeerDeal::Experts;
-    for (const auto& [l, e] : spill_.ram) s.unit.push_back((layers_[(size_t) l].expert_stride + 255) / 256 * 256);
+    for (const auto& [l, e] : spill_.ram) s.unit.push_back(peer_stride(l));
     s.reserve = prompt_bytes(pack_.geo) + kPeerSpare;
     return s;
 }
