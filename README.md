@@ -23,7 +23,7 @@
   <a href="#the-models">Models</a> ·
   <a href="#images-and-video">Images and video</a> ·
   <a href="#recommended-models">Downloads</a> ·
-  <a href="#whats-new-in-v09">What's new</a> ·
+  <a href="#whats-new-in-v010">What's new</a> ·
   <a href="#tested-by-the-community">Community</a> ·
   <a href="#quick-start-windows">Quick start</a> ·
   <a href="#build">Build</a> ·
@@ -49,7 +49,7 @@ the server keeps Basalt's OpenAI and Anthropic APIs and serves the Lapilli page 
 the Flash-Next, while it writes code; About, with the conversations and the images kept on the server; the Engine settings card.
 Screenshots of this build.</sub></p>
 
-> Based on Basalt 0.6.0 and the 60 upstream commits after it (`main` at `148bc449`, November 28, 2026).
+> Based on Basalt 0.6.0 and the 469 upstream commits after it (`main` at `c4556f21`, November 30, 2026).
 > Provided as is, without support (see [Support](#support)).
 
 ## The models
@@ -63,7 +63,7 @@ Screenshots of this build.</sub></p>
 | **DeepSeek-V4.1-Flash Coder**<br><sub>192 experts, IQ2_XXS</sub> | 2 × V100 | 192 GB, converted (see below) | **96** tokens/s on code, 64 on prose, with its DSpark drafter | | no BF16 reference for this pack ([see below](#measured-details)) |
 | **Qwen3.8-Flash-Next**<br><sub>mixture of experts</sub> | 2 × V100 | 115 GB, `UD-Q4_K_XL` | **139** tokens/s on a long answer with reasoning, 91 on a short one | 1,171 tokens/s at 4K, 1,448 at 16K | KLD 0.04900, same top-1 92.67% |
 | **Tinfield-1**<br><sub>a fine-tune of the Flash-Next</sub> | 2 × V100 | 115 GB, converted (see below) | **137** tokens/s on a long answer with reasoning, 91 on a short one | 1,172 tokens/s at 4K, 1,446 at 16K | against the Flash-Next's BF16: KLD 0.04850, same top-1 92.62% |
-| **Hy4-flash**<br><sub>220B, 12B active</sub> | 2 × V100 | 159 GB, the official pack | **75** tokens/s on a long answer with reasoning, 80 on code | 812 tokens/s at 16K | KLD 0.21130, same top-1 86.40% |
+| **Hy4-flash**<br><sub>220B, 12B active</sub> | 2 × V100 | 159 GB, the official pack | **75** tokens/s on a long answer with reasoning, 80 on code | 812 tokens/s at 16K | KLD 0.20753, same top-1 86.01% |
 
 Measured on one machine: 2 × V100-SXM2 32 GB at their default 300 W power limit (on PCIe 3.0 x16 and x4 links, peer-to-peer
 off: see below), Intel Core i9-14900K, 96 GB of RAM, Windows 10, CUDA 12.6, NVIDIA driver 561.17, the packs on an NVMe SSD.
@@ -408,8 +408,8 @@ the width of its window, but its text already depends on where its experts live 
 
 | | Lapilli, 2 × V100 | Basalt's figures (RTX 5090 and RTX 5060 Ti) |
 |---|---|---|
-| Mean KLD | 0.21130 | 0.201 |
-| Same top-1 token | 86.40% | 86.09% |
+| Mean KLD | 0.20753 | 0.201 |
+| Same top-1 token | 86.01% | 86.09% |
 
 NVFP4 costs this model more than the others, on Blackwell as here. Writing: 75 tokens/s on a long answer with reasoning (1,500
 tokens), 80 on code (a complete Python class, 512 tokens); prompt reading 627 tokens/s at 4K, 812 at 16K. With
@@ -418,9 +418,10 @@ upstream's newer budget its main card keeps 143 copies of experts a layer, again
 
 </details>
 
-On one V100, 132 of the 174 GPU parity tests pass and 31 are skipped; ten of those test paths a V100 does not take and say
-so (Blackwell-only kernels: FP8, FP4, TMA; thread-block clusters; programmatic dependent launch; more than 96 KB of shared
-memory per block). 11 fail: five fingerprints recorded on Blackwell, whose bits add in another order on Volta (their
+On one V100, 141 of the 185 GPU parity tests pass and 33 are skipped; 19 of those test paths a V100 does not take and say
+so (Blackwell's and Hopper's kernels: FP8, FP4, TMA, block-scaled tensor cores; thread-block clusters; int8 tensor cores; a
+fused read the V100 does not run; the caches it refuses), the others want a model pack or a second card the run did not give
+them, or the driver's virtual memory management. 11 fail: five fingerprints recorded on Blackwell, whose bits add in another order on Volta (their
 numerical checks pass); three of upstream's tolerances, tighter than the V100 paths (by at most 6 × 10⁻⁵); and three
 differences on a V100: Gemma 4's window layers when a prompt read does not start on a multiple of 16 rows (the server keeps
 its turns on whole chunks, so a conversation does not see it: see [Gemma 4 26B A4B](#gemma-4-26b-a4b-on-one-v100)), the GDN
@@ -445,6 +446,34 @@ rounds differently from the cards. Frozen, that placement would cost them 13 to 
 model and the task (measured: the Flash-Next -27 % on a long answer, Tinfield-1 -28 %, the DeepSeek Coder and Hy4-flash -43 %
 on structured output), so they keep it.
 
+## What's new in v0.10
+
+- **Basalt of November 30** (`main` at `c4556f21`): the 409 upstream commits since v0.9's base, among them fixes for the
+  models split over two cards (Hy4-flash and the Flash-Next: bounds, leaks, races), Hy4-flash's pre-tokenizer and the grammar
+  of its tool calls; in the server, a reasoning that reaches its budget wraps up, a tool call written inside the reasoning
+  ends it, and sleep and wake controls; and copy drafts for the DeepSeek Coder, which reuses spans already in the
+  conversation (`--suffix-draft`).
+- **Lapilli is for V100 cards only**: the build targets compute capability 7.0 and refuses any other with a pointer to
+  Basalt, which runs on Blackwell; the server checks the card before it starts the image server.
+- **The same speeds**: against v0.9 on the same machine, runs alternated (nine a side where it was close), the 27B,
+  DaisyRose-27B, Gemma 4, Inkling 2 Mini, the Flash-Next, Tinfield-1 and the DeepSeek Coder write and read as fast (within
+  1 %, or faster), and Hy4-flash writes its long answers 4 % faster. Two of Basalt's new defaults cost on the V100 and stay
+  off:
+  - Basalt reads a long prompt in chunks of up to 65,536 tokens: for the Flash-Next and Tinfield-1 the larger chunk keeps
+    about 7 GB more of RAM locked, for a prompt read only 1.4 % faster past 32,768 tokens. Lapilli keeps 32,768;
+    `--prefill auto:65536` asks for the larger chunk.
+  - Hy4-flash keeps v0.9's drafting: without Basalt's copy drafts it writes code 2.9 % and long answers 3.9 % faster;
+    `--suffix-draft 3` turns them on. The DeepSeek Coder keeps them: they do not slow it.
+- **The same answers**: Basalt's quality gate (100 chunks against the BF16 reference) gives v0.9's figures to the last digit
+  for the 27B, DaisyRose-27B, Gemma 4, Inkling 2 Mini, the Flash-Next and Tinfield-1; Hy4-flash a mean KLD of 0.20753
+  instead of 0.21130 (same top-1 token 86.01 % instead of 86.40 %); the DeepSeek Coder within its spread from one run to the
+  next.
+- **Caches not ported to the V100 are refused** at start: Basalt's new `--kv k8v5` (the 27B and DaisyRose-27B, the
+  Flash-Next and Tinfield-1) and the Flash-Next's new `--kv nvfp4`. Neither the page nor the server offers them.
+- **Lapilli 0.10.0** in About and `/metrics`.
+
+The previous releases, [v0.9.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.9.0-v100.1), [v0.8.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.8.0-v100.1), [v0.7.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.7.0-v100.1), [v0.6.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.6.0-v100.1), [v0.5.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.5.0-v100.1) and [v0.4.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.4.0-v100.1), stay available.
+
 ## What's new in v0.9
 
 - **See your conversations and images on every device.** About, **Page settings**, **Keep conversations and images on the
@@ -466,9 +495,6 @@ on structured output), so they keep it.
 - **About tells only what the server said**: the image input read "no" for a second at the page's start; it reads
   "reading…" until the server answers.
 - **Lapilli 0.9.0** in About and `/metrics`.
-
-The previous releases, [v0.8.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.8.0-v100.1), [v0.7.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.7.0-v100.1),
-[v0.6.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.6.0-v100.1), [v0.5.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.5.0-v100.1) and [v0.4.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.4.0-v100.1), stay available.
 
 ## What's new in v0.8
 
@@ -561,7 +587,7 @@ other engines and wrote down what others need to do the same. Every V100 owner b
 
 ## Quick start (Windows)
 
-1. Download `lapilli-v100-v0.9.0-v100.1-windows-x64.zip` from the [releases](https://github.com/chris83-dev/lapilli-v100/releases)
+1. Download `lapilli-v100-v0.10.0-v100.1-windows-x64.zip` from the [releases](https://github.com/chris83-dev/lapilli-v100/releases)
    and unzip it. It holds `bin\` (`basalt`, `basalt-bench`, `basalt-probe`, `basalt-vision`, and `sd-server`, `sd-cli` for
    the Images tab), the server, the page, `data\`,
    `docs\`, `requirements.txt` and the licences, built for the six model families; like Basalt's archives, no CUDA libraries
@@ -609,7 +635,8 @@ options (see their reports).
 
 ## What changed from Basalt
 
-- **Build**: compute capability 7.0 is accepted next to 12.0, with CUDA 12.6 or newer.
+- **Build**: compute capability 7.0 only, the default (any other is refused, with a pointer to Basalt), with CUDA 12.6
+  to 12.9 (CUDA 13 dropped the V100).
 - **A compatibility layer** (`include/basalt/kernels/volta_compat.cuh`): the newer PTX instructions the engine uses
   (`cp.async`, `ldmatrix`, the `mma` shapes of Turing and Ampere, tf32 and bf16 conversions) get a correct sm_70 equivalent,
   and `griddepcontrol` and the L2 prefetch become no-ops, so the kernels compile and run right on a V100. The kernels that

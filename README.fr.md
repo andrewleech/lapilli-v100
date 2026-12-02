@@ -23,7 +23,7 @@
   <a href="#les-modèles">Modèles</a> ·
   <a href="#images-et-vidéo">Images et vidéo</a> ·
   <a href="#modèles-recommandés">Téléchargements</a> ·
-  <a href="#nouveautés-de-la-v09">Nouveautés</a> ·
+  <a href="#nouveautés-de-la-v010">Nouveautés</a> ·
   <a href="#essayé-par-la-communauté">Communauté</a> ·
   <a href="#démarrage-rapide-windows">Démarrage rapide</a> ·
   <a href="#compiler">Compiler</a> ·
@@ -51,7 +51,7 @@ Qwen Image 2.1 Turbo et une vidéo avec son son faite par LTX-2.3, dans l'onglet
 settings. Captures de cette version. La page est
 en anglais.</sub></p>
 
-> Fondé sur Basalt 0.6.0 et les 60 commits qui le suivent (`main` à `148bc449`, 28 novembre 2026). Fourni tel quel, sans
+> Fondé sur Basalt 0.6.0 et les 469 commits qui le suivent (`main` à `c4556f21`, 30 novembre 2026). Fourni tel quel, sans
 > assistance (voir [Assistance](#assistance)).
 
 ## Les modèles
@@ -65,7 +65,7 @@ en anglais.</sub></p>
 | **DeepSeek-V4.1-Flash Coder**<br><sub>192 experts, IQ2_XXS</sub> | 2 × V100 | 192 Go, converti (voir plus bas) | **96** jetons/s sur du code, 64 sur du texte, avec son brouillon DSpark | | pas de référence BF16 pour ce paquet ([voir plus bas](#le-détail-des-mesures)) |
 | **Qwen3.8-Flash-Next**<br><sub>mélange d'experts</sub> | 2 × V100 | 115 Go, `UD-Q4_K_XL` | **139** jetons/s sur une longue réponse avec réflexion, 91 sur une courte | 1 171 jetons/s à 4K, 1 448 à 16K | KLD 0,04900, même 1er choix 92,67 % |
 | **Tinfield-1**<br><sub>le Flash-Next réentraîné</sub> | 2 × V100 | 115 Go, converti (voir plus bas) | **137** jetons/s sur une longue réponse avec réflexion, 91 sur une courte | 1 172 jetons/s à 4K, 1 446 à 16K | contre le BF16 du Flash-Next : KLD 0,04850, même 1er choix 92,62 % |
-| **Hy4-flash**<br><sub>220B, dont 12B actifs</sub> | 2 × V100 | 159 Go, le paquet officiel | **75** jetons/s sur une longue réponse avec réflexion, 80 sur du code | 812 jetons/s à 16K | KLD 0,21130, même 1er choix 86,40 % |
+| **Hy4-flash**<br><sub>220B, dont 12B actifs</sub> | 2 × V100 | 159 Go, le paquet officiel | **75** jetons/s sur une longue réponse avec réflexion, 80 sur du code | 812 jetons/s à 16K | KLD 0,20753, même 1er choix 86,01 % |
 
 Mesuré sur une seule machine : 2 × V100-SXM2 32 Go à leur limite de puissance d'origine, 300 W (sur des liens PCIe 3.0 x16 et
 x4, pair à pair coupé : voir plus bas), Intel Core i9-14900K, 96 Go de mémoire, Windows 10, CUDA 12.6, pilote NVIDIA 561.17,
@@ -418,8 +418,8 @@ experts (sur une carte ou en mémoire), d'un passage à l'autre. `BASALT_MULTI_V
 
 | | Lapilli, 2 × V100 | Chiffres de Basalt (RTX 5090 et RTX 5060 Ti) |
 |---|---|---|
-| KLD moyenne | 0,21130 | 0,201 |
-| Même 1er choix | 86,40 % | 86,09 % |
+| KLD moyenne | 0,20753 | 0,201 |
+| Même 1er choix | 86,01 % | 86,09 % |
 
 Le NVFP4 coûte plus à ce modèle qu'aux autres, sur Blackwell comme ici. Écriture : 75 jetons/s sur une longue réponse avec
 réflexion (1 500 jetons), 80 sur du code (une classe Python complète, 512 jetons) ; lecture du message 627 jetons/s à 4K, 812 à 16K. Avec
@@ -429,9 +429,11 @@ de passer le bus.
 
 </details>
 
-Sur une V100, 132 des 174 essais de parité GPU passent et 31 sont sautés ; dix d'entre eux essaient des chemins que la V100 ne
-prend pas, et le disent (des noyaux propres à Blackwell : FP8, FP4, TMA ; des groupes de blocs ; le lancement dépendant
-programmé ; plus de 96 Ko de mémoire partagée par bloc). 11 échouent : cinq empreintes relevées sur Blackwell, dont les bits
+Sur une V100, 141 des 185 essais de parité GPU passent et 33 sont sautés ; 19 d'entre eux essaient des chemins que la V100 ne
+prend pas, et le disent (des noyaux de Blackwell et de Hopper : FP8, FP4, TMA, cœurs tenseurs à échelles par blocs ; des
+groupes de blocs ; les cœurs tenseurs int8 ; une lecture fusionnée que la V100 ne fait pas ; les caches qu'elle refuse), les
+autres veulent un paquet de modèle ou une 2e carte que la séance ne leur donnait pas, ou la mémoire virtuelle du pilote.
+11 échouent : cinq empreintes relevées sur Blackwell, dont les bits
 s'additionnent dans un autre ordre sur Volta (leurs contrôles numériques passent) ; trois tolérances de l'amont, plus serrées
 que les chemins de la V100 (de 6 × 10⁻⁵ au plus) ; et trois différences sur une V100 : les couches à fenêtre de Gemma 4 quand
 une lecture du message ne commence pas sur un multiple de 16 lignes (le serveur garde ses tours sur des morceaux entiers, une
@@ -455,6 +457,35 @@ ils gardent leurs experts les plus utilisés sur les cartes et calculent les aut
 ce placement suit la conversation ; le processeur n'arrondit pas comme les cartes. Figé, ce placement leur coûterait de 13 à
 43 % de leur vitesse d'écriture selon le modèle et la tâche (mesuré : le Flash-Next -27 % sur une longue réponse, Tinfield-1
 -28 %, le DeepSeek Coder et Hy4-flash -43 % sur une sortie structurée) : ils le gardent.
+
+## Nouveautés de la v0.10
+
+- **Basalt du 30 novembre** (`main` à `c4556f21`) : les 409 commits de l'amont depuis la base de la v0.9, dont des
+  corrections pour les modèles partagés entre deux cartes (Hy4-flash et le Flash-Next : bornes, fuites, courses), le
+  pré-découpage de Hy4-flash et la grammaire de ses appels d'outils ; dans le serveur, une réflexion qui atteint son budget se
+  conclut, un appel d'outil écrit dans la réflexion y met fin, et des commandes de veille et de réveil ; et le brouillon par
+  recopie pour le DeepSeek Coder, qui reprend des passages déjà présents dans la conversation (`--suffix-draft`).
+- **Lapilli est pour les cartes V100 seulement** : la compilation vise la compute capability 7.0 et refuse toute autre en
+  renvoyant vers Basalt, qui tourne sur Blackwell ; le serveur vérifie la carte avant de lancer le serveur d'images.
+- **Les mêmes vitesses** : contre la v0.9 sur la même machine, en passages alternés (neuf de chaque côté quand c'était serré),
+  le 27B, DaisyRose-27B, Gemma 4, Inkling 2 Mini, le Flash-Next, Tinfield-1 et le DeepSeek Coder écrivent et lisent aussi vite
+  (à 1 % près, ou plus vite), et Hy4-flash écrit ses longues réponses 4 % plus vite. Deux nouveaux défauts de Basalt coûtent
+  sur la V100 et restent éteints :
+  - Basalt lit un long message par morceaux de 65 536 jetons au plus : pour le Flash-Next et Tinfield-1, le plus grand
+    morceau garde environ 7 Go de mémoire verrouillée en plus, pour une lecture plus rapide de 1,4 % seulement au-delà de
+    32 768 jetons. Lapilli garde 32 768 ; `--prefill auto:65536` demande le plus grand morceau.
+  - Hy4-flash garde le brouillon de la v0.9 : sans le brouillon par recopie de Basalt, il écrit le code 2,9 % et les longues
+    réponses 3,9 % plus vite ; `--suffix-draft 3` l'allume. Le DeepSeek Coder le garde : il ne le ralentit pas.
+- **Les mêmes réponses** : la porte de justesse de Basalt (100 morceaux contre la référence BF16) redonne les chiffres de la
+  v0.9 au dernier chiffre près pour le 27B, DaisyRose-27B, Gemma 4, Inkling 2 Mini, le Flash-Next et Tinfield-1 ; Hy4-flash
+  une KLD moyenne de 0,20753 au lieu de 0,21130 (même 1er choix 86,01 % au lieu de 86,40 %) ; le DeepSeek Coder reste dans
+  son écart d'un passage à l'autre.
+- **Les caches que la V100 n'a pas reçus sont refusés** au démarrage : le nouveau `--kv k8v5` de Basalt (le 27B et
+  DaisyRose-27B, le Flash-Next et Tinfield-1) et le nouveau `--kv nvfp4` du Flash-Next. Ni la page ni le serveur ne les
+  proposent.
+- **Lapilli 0.10.0** dans About et `/metrics`.
+
+Les versions précédentes, [v0.9.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.9.0-v100.1), [v0.8.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.8.0-v100.1), [v0.7.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.7.0-v100.1), [v0.6.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.6.0-v100.1), [v0.5.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.5.0-v100.1) et [v0.4.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.4.0-v100.1), restent disponibles.
 
 ## Nouveautés de la v0.9
 
@@ -480,9 +511,6 @@ ce placement suit la conversation ; le processeur n'arrondit pas comme les carte
 - **About ne dit que ce que le serveur a dit** : la lecture des images affichait « no » une seconde au démarrage de la page ;
   elle affiche « reading… » jusqu'à la réponse du serveur.
 - **Lapilli 0.9.0** dans About et `/metrics`.
-
-Les versions précédentes, [v0.8.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.8.0-v100.1), [v0.7.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.7.0-v100.1),
-[v0.6.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.6.0-v100.1), [v0.5.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.5.0-v100.1) et [v0.4.0-v100.1](https://github.com/chris83-dev/lapilli-v100/releases/tag/v0.4.0-v100.1), restent disponibles.
 
 ## Nouveautés de la v0.8
 
@@ -579,7 +607,7 @@ Chaque propriétaire de V100 profite de votre travail.
 
 ## Démarrage rapide (Windows)
 
-1. Télécharger `lapilli-v100-v0.9.0-v100.1-windows-x64.zip` depuis les [versions](https://github.com/chris83-dev/lapilli-v100/releases)
+1. Télécharger `lapilli-v100-v0.10.0-v100.1-windows-x64.zip` depuis les [versions](https://github.com/chris83-dev/lapilli-v100/releases)
    et le décompresser. Il contient `bin\` (`basalt`, `basalt-bench`, `basalt-probe`, `basalt-vision`, et `sd-server`,
    `sd-cli` pour l'onglet Images), le serveur, la page,
    `data\`, `docs\`, `requirements.txt` et les licences, compilés pour les six familles de modèles ; comme les archives de
@@ -628,7 +656,8 @@ Linux, des utilisateurs l'ont compilé avec les mêmes options CMake (voir leurs
 
 ## Ce qui change par rapport à Basalt
 
-- **Compilation** : la compute capability 7.0 est acceptée à côté de 12.0, avec CUDA 12.6 ou plus récent.
+- **Compilation** : la compute capability 7.0 seulement, par défaut (toute autre est refusée, avec un renvoi vers
+  Basalt), avec CUDA 12.6 à 12.9 (CUDA 13 a laissé tomber la V100).
 - **Une couche de compatibilité** (`include/basalt/kernels/volta_compat.cuh`) : les instructions PTX récentes utilisées par le
   moteur (`cp.async`, `ldmatrix`, les formes `mma` de Turing et d'Ampere, conversions tf32 et bf16) ont un équivalent juste en
   sm_70, et `griddepcontrol` et la lecture à l'avance dans le L2 ne font rien, donc les noyaux compilent et tournent juste sur
