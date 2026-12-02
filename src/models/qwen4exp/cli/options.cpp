@@ -38,7 +38,13 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
     if (!o.spec_given && !o.mtp.empty()) o.spec = 8;
     if (!o.prefill_given) {
         o.prefill_auto = o.prefill_auto_fit = true;
-        o.prefill_auto_max = 65536;
+        // (Lapilli, V100) 32768, the ceiling before Basalt f8b7db5b raised it to 65536 for its NVFP4 prompt path.  On the
+        // Flash-Next Q4_K pack the larger chunk (55,552 tokens) lends the prompt path 6,226 cache slots instead of 3,896 and
+        // keeps their experts page-locked in RAM: 39.25 GiB instead of 32.45.  Under a 40 GB working-set cap (a machine
+        // whose RAM is shared) the decode then keeps losing its pages: 8,500 to 12,800 page faults a second, the long
+        // answer 6.7 % slower, the short one 2.7 %; the larger chunk reads a 48K-token prompt only 1.4 % faster (and a
+        // prompt under 32768 tokens no faster).  --prefill auto:65536 still asks for it.
+        o.prefill_auto_max = 32768;
         o.prefill_chunk = o.prefill_auto_max;
     }
     if (!o.mmap_experts && !o.resident_cpu_experts && o.shared_expert_arena.empty() && !o.expert_profile.empty()) {
