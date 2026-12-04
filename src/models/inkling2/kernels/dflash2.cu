@@ -220,7 +220,7 @@ __global__ void __launch_bounds__(kThreads) conv2_pack_kernel(const float* __res
     const float* dr = dyn + (int64_t) r * ld_dyn;
     const float* zr = z + (int64_t) r * kWidth;
     const float* zp = zr - kWidth;
-    uint16_t* ar = act_bf16 + (int64_t) r * kWidth;
+    uint16_t* ar = act_bf16 ? act_bf16 + (int64_t) r * kWidth : nullptr;   // (Lapilli) null: the fp32 rows alone
     float* yr = y_opt ? y_opt + (int64_t) r * kWidth : nullptr;
 #pragma unroll
     for (int i = 0; i < kPer; ++i) {
@@ -228,7 +228,7 @@ __global__ void __launch_bounds__(kThreads) conv2_pack_kernel(const float* __res
         const int g = c / kDf2ConvGroup;
         float acc = (base[c] + dr[g]) * zr[c];
         if (t > 0) acc += (base[kWidth + c] + dr[kDf2ConvGroups + g]) * zp[c];
-        ar[c] = f2bf16(acc);
+        if (ar) ar[c] = f2bf16(acc);
         if (yr) yr[c] = acc;
     }
 }
@@ -309,6 +309,103 @@ __global__ void __launch_bounds__(512) conv2_add_norm_pack_kernel(const float* _
             ar[c] = f2bf16(v);
         }
     }
+}
+
+// ---- (Lapilli, V100) the same rows as dense_mmvq's activations -------------------------------------------------------
+
+// v (the warp holds the 32 values of a q8_1 block) at column c of row r of dense_mmvq's layout: chunk c / 512 of the `rows`
+// rows, each 512 int8 and their 16 fp16 scales
+constexpr int kDenseChunkBytes = 512 + 16 * 2;
+constexpr int kDensePer = kDf2Cols / 512;   // values a thread of 512
+__device__ __forceinline__ void store_dense(float v, uint8_t* __restrict__ act, int rows, int r, int c) {
+    const float amax = warp_max(fabsf(v));
+    const float d = q8_1_finite(amax / 127.0f);
+    uint8_t* p = act + ((size_t) (c >> 9) * rows + (size_t) r) * kDenseChunkBytes;
+    ((int8_t*) p)[c & 511] = q8_1_quant(v, d, amax);
+    if ((c & 31) == 0) ((__half*) (p + 512))[(c & 511) >> 5] = __float2half(q8_1_finite(d));
+}
+
+__global__ void __launch_bounds__(512) conv2_dense_kernel(const float* __restrict__ z, const float* __restrict__ dyn, int64_t ld_dyn,
+                                                          const float* __restrict__ base, int block, int rows,
+                                                          uint8_t* __restrict__ act) {
+    const int r = (int) blockIdx.x, t = r % block, tid = (int) threadIdx.x;
+    const float* dr = dyn + (int64_t) r * ld_dyn;
+    const float* zr = z + (int64_t) r * kWidth;
+    float v[kDensePer];
+#pragma unroll
+    for (int j = 0; j < kDensePer; ++j) {
+        const int c = tid + 512 * j;
+        v[j] = 0.f;
+        if (c < kWidth) {
+            const int g = c / kDf2ConvGroup;
+            v[j] = (base[c] + dr[g]) * zr[c];
+            if (t > 0) v[j] += (base[kWidth + c] + dr[kDf2ConvGroups + g]) * zr[c - kWidth];
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < kDensePer; ++j) store_dense(v[j], act, rows, r, tid + 512 * j);
+}
+
+__global__ void __launch_bounds__(512) add_norm_dense_kernel(const float* __restrict__ z, const float* __restrict__ dyn, int64_t ld_dyn,
+                                                             const float* __restrict__ base, int block, int rows,
+                                                             float* __restrict__ x, const float* __restrict__ norm_w, float eps,
+                                                             uint8_t* __restrict__ act, float* __restrict__ xn) {
+    __shared__ float red[16];
+    const int r = (int) blockIdx.x, t = r % block, tid = (int) threadIdx.x;
+    float* xr = x + (int64_t) r * kWidth;
+    float xv[kDensePer], wv[kDensePer], ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < kDensePer; ++j) {
+        const int c = tid + 512 * j;
+        xv[j] = c < kWidth ? xr[c] : 0.f;
+        wv[j] = c < kWidth ? norm_w[c] : 0.f;
+    }
+    if (z) {
+        const float* dr = dyn + (int64_t) r * ld_dyn + 2 * kDf2ConvGroups;
+        const float* b2 = base + 2 * kWidth;
+        const float* zr = z + (int64_t) r * kWidth;
+        float a[kDensePer];
+#pragma unroll
+        for (int j = 0; j < kDensePer; ++j) {
+            const int c = tid + 512 * j;
+            a[j] = 0.f;
+            if (c < kWidth) {
+                const int g = c / kDf2ConvGroup;
+                a[j] = (b2[c] + dr[g]) * zr[c];
+                if (t > 0) a[j] += (b2[kWidth + c] + dr[kDf2ConvGroups + g]) * zr[c - kWidth];
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < kDensePer; ++j) {
+            const int c = tid + 512 * j;
+            xv[j] += a[j];
+            if (c < kWidth) xr[c] = xv[j];
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < kDensePer; ++j) ss = fmaf(xv[j], xv[j], ss);
+    const float inv = rsqrtf(block_sum512(ss, red) / (float) kWidth + eps);
+    float* yr = xn + (int64_t) r * kWidth;
+#pragma unroll
+    for (int j = 0; j < kDensePer; ++j) {
+        const int c = tid + 512 * j;
+        const float v = xv[j] * inv * wv[j];
+        if (c < kWidth) yr[c] = v;
+        store_dense(v, act, rows, r, c);
+    }
+}
+
+__global__ void __launch_bounds__(512) rows_dense_kernel(const float* __restrict__ x, int rows, uint8_t* __restrict__ act) {
+    const int r = (int) blockIdx.x, tid = (int) threadIdx.x;
+    const float* xr = x + (int64_t) r * kWidth;
+    float v[kDensePer];
+#pragma unroll
+    for (int j = 0; j < kDensePer; ++j) {
+        const int c = tid + 512 * j;
+        v[j] = c < kWidth ? xr[c] : 0.f;
+    }
+#pragma unroll
+    for (int j = 0; j < kDensePer; ++j) store_dense(v[j], act, rows, r, tid + 512 * j);
 }
 
 // ---- block QK RMSNorm + NeoX RoPE + ring KV write (32 Q heads, 8 KV heads, dim 128) ---------------------------------
@@ -898,6 +995,33 @@ void dflash2_conv2_add_norm_pack(const float* z, const float* dyn, int64_t ld_dy
                base, block, x, norm_w, eps, static_cast<uint16_t*>(act_bf16), xn_out);
     if (!stream) cudaDeviceSynchronize();
     check("conv2_add_norm_pack");
+}
+
+void dflash2_conv2_dense(const float* z, const float* dyn, int64_t ld_dyn, const float* base, int block, int count, void* act,
+                         void* stream) {
+    const int rows = count * block;
+    if (rows <= 0) return;
+    launch_pdl(conv2_dense_kernel, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream, z, dyn, ld_dyn, base, block, rows,
+               static_cast<uint8_t*>(act));
+    if (!stream) cudaDeviceSynchronize();
+    check("conv2_dense");
+}
+
+void dflash2_add_norm_dense(const float* z, const float* dyn, int64_t ld_dyn, const float* base, int block, int count, float* x,
+                            const float* norm_w, float eps, void* act, float* xn, void* stream) {
+    const int rows = count * block;
+    if (rows <= 0) return;
+    launch_pdl(add_norm_dense_kernel, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream, z, dyn, ld_dyn, base, block, rows,
+               x, norm_w, eps, static_cast<uint8_t*>(act), xn);
+    if (!stream) cudaDeviceSynchronize();
+    check("add_norm_dense");
+}
+
+void dflash2_rows_dense(const float* x, int rows, void* act, void* stream) {
+    if (rows <= 0) return;
+    launch_pdl(rows_dense_kernel, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream, x, rows, static_cast<uint8_t*>(act));
+    if (!stream) cudaDeviceSynchronize();
+    check("rows_dense");
 }
 
 void dflash2_block_qk_prep_batch(const float* q, const float* kb, const float* vb, const float* q_norm, const float* k_norm,

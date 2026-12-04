@@ -3,6 +3,7 @@
 #include "models/inkling2/draft_vocab.hpp"
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/kernels/dense_mmvq.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -43,6 +44,30 @@ constexpr int kRingExtra = 64;
 constexpr int kFp4Mats = 7;   // q, k, v, o, gate, up, down
 
 uint64_t q8_bytes(uint64_t rows, uint64_t n_in) { return rows * (n_in / 32) * 34; }
+// (Lapilli, V100) the block's nine products (Dflash2Layer::blk), each matrix's rows and columns padded to what dense_mmvq and the
+// NVFP4 planes take (128 rows, 512 columns; 512 rows for the SwiGLU's halves): a product padded in columns reads rows padded with
+// zeros, one padded in rows writes zeros past its own
+enum Blk { kBlkConvA, kBlkQ, kBlkK, kBlkV, kBlkO, kBlkConvF, kBlkGate, kBlkUp, kBlkDown, kBlks };
+struct BlkDims {
+    int64_t rows, cols, R, C;   // the matrix's, the padded ones
+};
+int64_t pad_to(int64_t n, int64_t m) { return (n + m - 1) / m * m; }
+BlkDims blk_dims(int b, int64_t n_ff) {
+    const int64_t rows[kBlks] = {kDf2Dyn, kDf2Q, kDf2KV, kDf2KV, kE, kDf2Dyn, n_ff, n_ff, kE};
+    const int64_t cols[kBlks] = {kE, kE, kE, kE, kDf2Q, kE, kE, kE, n_ff};
+    return {rows[b], cols[b], pad_to(rows[b], b == kBlkGate || b == kBlkUp ? 512 : 128), pad_to(cols[b], 512)};
+}
+constexpr int kDynPad = (kDf2Dyn + 127) / 128 * 128;   // conv_a's and conv_f's padded rows
+
+// (Lapilli) the card runs the window gemm's FP4 products (compute capability 10.0 and later), as dspark.cpp's fp4_window_card
+bool fp4_window_device(int device) {
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return major >= 10;
+}
 
 int64_t ring_cells(const Dflash2Geometry& d) { return (int64_t) d.window + kRingExtra; }
 
@@ -105,11 +130,14 @@ namespace {
 
 // The drafter's token shortlist: --draft-vocab FILE, else the engine's data/draft-vocab/inkling2-dflash2.txt when it ships
 // one (a shipped list for another vocabulary is skipped); "none" or no file scores the whole vocabulary.
-model::Result load_draft_vocab(int n_vocab, std::vector<int32_t>& ids) {
+// (Lapilli) On a V100 (`v70`) the shipped list is left out: its 32,768 tokens are English's and code's, and the whole
+// vocabulary's screen costs a block a third of a millisecond there (measured on one, greedy, kept drafts with the list / with every
+// token: French 51 / 68 %, Chinese 38 / 58 %, where 102 and 89 tok/s became 122 and 107; English, code and JSON alike).
+model::Result load_draft_vocab(int n_vocab, bool v70, std::vector<int32_t>& ids) {
     ids.clear();
     std::string path = dflash2_vocab_file();
     const bool given = !path.empty();
-    if (path == "none") return {};
+    if (path == "none" || (v70 && !given)) return {};
     if (!given) path = basalt::platform::install_root() + "/data/draft-vocab/inkling2-dflash2.txt";
     std::string note;
     const std::string err = inkling2::read_draft_vocab(path, given, n_vocab, kDf2TopChunk, kDf2Rescore, ids, note);
@@ -153,6 +181,8 @@ model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, in
     w->geo = d;
     w->n_vocab = g.n_vocab;
     w->target_eps = g.rms_eps;
+    w->v70 = !fp4_window_device(device);   // (Lapilli)
+    w->ff_pad = (d.n_ff + 511) / 512 * 512;
     bool ok = true;
     std::string err;
 
@@ -199,8 +229,10 @@ model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, in
         L.wq = q8(b + "attn_q.weight", kDf2Q, kE);
         L.wk_q8 = q8(b + "attn_k.weight", kDf2KV, kE);
         L.wv_q8 = q8(b + "attn_v.weight", kDf2KV, kE);
-        L.wk = w->dev(bk::nvfp4p::bytes(kDf2KV, kE), ok);
-        L.wv = w->dev(bk::nvfp4p::bytes(kDf2KV, kE), ok);
+        if (!w->v70) {
+            L.wk = w->dev(bk::nvfp4p::bytes(kDf2KV, kE), ok);
+            L.wv = w->dev(bk::nvfp4p::bytes(kDf2KV, kE), ok);
+        }
         L.wo = q8(b + "attn_output.weight", kE, kDf2Q);
         L.gate = q8(b + "ffn_gate.weight", (uint64_t) d.n_ff, kE);
         L.up = q8(b + "ffn_up.weight", (uint64_t) d.n_ff, kE);
@@ -216,11 +248,23 @@ model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, in
         L.fp4_scale = (float*) w->dev(kFp4Mats * 4, ok);
     }
 
-    if (model::Result r = load_draft_vocab(g.n_vocab, w->head_ids); !r.ok()) return r;
+    if (model::Result r = load_draft_vocab(g.n_vocab, w->v70, w->head_ids); !r.ok()) return r;
     w->head_cols = w->head_ids.empty() ? g.n_vocab : (int) w->head_ids.size();
     w->head_rows = ((int64_t) w->head_cols + 127) / 128 * 128;
-    w->head_fp4 = w->dev(bk::nvfp4p::bytes(w->head_rows, kE), ok);
-    w->head_fp4_scale = (float*) w->dev(4, ok);
+    if (w->v70) {   // (Lapilli, V100) the head's scored rows and the block's products as NVFP4 blocks
+        w->head_blk = w->dev(bk::nvfp4p::bytes(w->head_rows, kDf2Cols), ok);
+        w->head_blk_scale = (float*) w->dev(4, ok);
+        for (Dflash2Layer& L : w->layer) {
+            for (int i = 0; i < kBlks; ++i) {
+                const BlkDims b = blk_dims(i, d.n_ff);
+                L.blk[i] = w->dev(bk::nvfp4p::bytes(b.R, b.C), ok);
+            }
+            L.blk_scale = (float*) w->dev(kBlks * 4, ok);
+        }
+    } else {
+        w->head_fp4 = w->dev(bk::nvfp4p::bytes(w->head_rows, kE), ok);
+        w->head_fp4_scale = (float*) w->dev(4, ok);
+    }
     if (!w->head_ids.empty()) w->head_map = (int32_t*) w->dev(w->head_ids.size() * 4, ok);
     if (w->head_ids.empty()) {
         w->pred = bf16("dflash2.selector.pred", (uint64_t) g.n_vocab * kDf2Rank);
@@ -268,9 +312,10 @@ model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, in
 
     basalt::log::info("basalt inkling2",
                       "drafter: DFlash 2, %d non-causal sliding-window layers (window %d) reading target visits %d, %d, %d, "
-                      "%.2f GiB on the GPU (NVFP4 block/head/KV planes, Q8 convs & fc, rank-%d selector)",
+                      "%.2f GiB on the GPU (%s, rank-%d selector)",
                       d.n_layers, d.window, d.targets[0], d.targets[1], d.targets[2],
-                      (double) w->bytes() / (double) (1ull << 30), d.selector_rank);
+                      (double) w->bytes() / (double) (1ull << 30),
+                      w->v70 ? "NVFP4 block and head, Q8_0 context and fc" : "NVFP4 block/head/KV planes, Q8 convs & fc", d.selector_rank);
     out = std::move(w);
     return {};
 }
@@ -304,7 +349,12 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
         void* const tmp = scratch.p;
 
         // fc_p gets Q8 planes [2304][9216] for Tensor Core wgemm; fc_q8 becomes 4 [2304][2304] Q8_0 slices for prompt MMQ.
-        bk::wgemm::q8_planes(fc_q8, kE, (int64_t) kDf2Targets * kE, fc_p, s);
+        // (Lapilli, V100: fc_p the whole matrix in Q8_0, for native_q8_0_mmvq)
+        if (v70)
+            check(cudaMemcpyAsync(fc_p, fc_q8, q8_bytes(kE, (uint64_t) kDf2Targets * kE), cudaMemcpyDeviceToDevice, s),
+                  "copying the DFlash 2 fc");
+        else
+            bk::wgemm::q8_planes(fc_q8, kE, (int64_t) kDf2Targets * kE, fc_p, s);
         check(cudaMemcpyAsync(tmp, fc_q8, q8_bytes(kE, (uint64_t) kDf2Targets * kE), cudaMemcpyDeviceToDevice, s),
               "converting DFlash 2 planes");
         dflash2_split_fc_q8(tmp, fc_q8, s);
@@ -351,10 +401,59 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
                 }
                 check(cudaMemcpy(col_of, col.data(), col.size() * 4, cudaMemcpyHostToDevice), "copying the DFlash 2 selector map");
             }
-            void* dpad = nullptr;
-            check(cudaHostGetDevicePointer(&dpad, padded.p, 0), "mapping the DFlash 2 head copy");
-            bk::nvfp4p::from_q8(dpad, head_rows, kE, head_fp4, head_fp4_scale, s);
+            if (v70) {   // (Lapilli, V100) its rows padded to whole chunks of columns, as NVFP4 blocks
+                Scratch q8p{nullptr, s}, planes{nullptr, s};
+                const size_t rp = q8_bytes(1, kDf2Cols);
+                check(cudaMalloc(&q8p.p, rp * (size_t) head_rows), "out of device memory converting the DFlash 2 head");
+                check(cudaMalloc(&planes.p, bk::nvfp4p::bytes(head_rows, kDf2Cols)), "out of device memory converting the DFlash 2 head");
+                check(cudaMemsetAsync(q8p.p, 0, rp * (size_t) head_rows, s), "converting the DFlash 2 head");
+                check(cudaMemcpy2DAsync(q8p.p, rp, padded.p, rb, rb, (size_t) head_rows, cudaMemcpyHostToDevice, s),
+                      "copying the DFlash 2 head's rows");
+                bk::nvfp4p::from_q8(q8p.p, head_rows, kDf2Cols, planes.p, head_blk_scale, s);
+                bk::nvfp4p::to_blocks(planes.p, head_rows, kDf2Cols, head_blk, s);
+                check(cudaStreamSynchronize(s), "converting the DFlash 2 head");
+            } else {
+                void* dpad = nullptr;
+                check(cudaHostGetDevicePointer(&dpad, padded.p, 0), "mapping the DFlash 2 head copy");
+                bk::nvfp4p::from_q8(dpad, head_rows, kE, head_fp4, head_fp4_scale, s);
+            }
             check(cudaStreamSynchronize(s), "converting the DFlash 2 head");
+        }
+        if (v70) {   // (Lapilli, V100) the block's matrices as NVFP4 blocks; k and v keep their Q8_0 too (the context's commit)
+            size_t q8_max = 0, planes_max = 0;
+            for (int i = 0; i < kBlks; ++i) {
+                const BlkDims b = blk_dims(i, geo.n_ff);
+                q8_max = std::max(q8_max, (size_t) q8_bytes((uint64_t) b.R, (uint64_t) b.C));
+                planes_max = std::max(planes_max, bk::nvfp4p::bytes(b.R, b.C));
+            }
+            Scratch q8p{nullptr, s}, planes{nullptr, s};
+            check(cudaMalloc(&q8p.p, q8_max), "out of device memory converting DFlash 2 blocks");
+            check(cudaMalloc(&planes.p, planes_max), "out of device memory converting DFlash 2 blocks");
+            uint64_t freed = 0;
+            for (Dflash2Layer& L : layer) {
+                void** const src[kBlks] = {&L.conv_a, &L.wq, &L.wk_q8, &L.wv_q8, &L.wo, &L.conv_f, &L.gate, &L.up, &L.down};
+                for (int i = 0; i < kBlks; ++i) {
+                    const BlkDims b = blk_dims(i, geo.n_ff);
+                    const size_t from = q8_bytes(1, (uint64_t) b.cols), to = q8_bytes(1, (uint64_t) b.C);
+                    check(cudaMemsetAsync(q8p.p, 0, to * (size_t) b.R, s), "converting DFlash 2 blocks");
+                    check(cudaMemcpy2DAsync(q8p.p, to, *src[i], from, from, (size_t) b.rows, cudaMemcpyDeviceToDevice, s),
+                          "converting DFlash 2 blocks");
+                    bk::nvfp4p::from_q8(q8p.p, b.R, b.C, planes.p, L.blk_scale + i, s);
+                    bk::nvfp4p::to_blocks(planes.p, b.R, b.C, L.blk[i], s);
+                    check(cudaStreamSynchronize(s), "converting DFlash 2 blocks");
+                    if (i == kBlkK || i == kBlkV) continue;
+                    const uint64_t q8_b = q8_bytes((uint64_t) b.rows, (uint64_t) b.cols);
+                    allocs_.erase(std::find(allocs_.begin(), allocs_.end(), *src[i]));
+                    cudaFree(*src[i]);
+                    *src[i] = nullptr;
+                    bytes_ -= q8_b;
+                    freed += q8_b;
+                }
+            }
+            basalt::log::info("basalt inkling2", "drafter: DFlash 2 block products in NVFP4 blocks (dense_mmvq), %.1f MiB of Q8_0 freed",
+                              (double) freed / (double) (1ull << 20));
+            finished_ = true;
+            return {};
         }
 
         // the block products' NVFP4 planes in allocations of their own size, one at a time; each one's loaded Q8_0 is freed
@@ -462,6 +561,17 @@ const Dflash2Weights::SharedScratch* Dflash2Weights::ensure_shared_scratch(std::
     s.hd = f(D * E);   // the head's screen: the draft rows as NVFP4 against the NVFP4 head
     s.head_gs = f(D);
     s.head_act = alloc_z(bp::fp4_dense::act_bytes((int) D, kE));
+    if (v70) {   // (Lapilli, V100) dense_mmvq's activations, the SwiGLU's padded halves; the context's rows as q8_1
+        s.d_a = alloc_z(bk::dense_q8_bytes(kDf2Cols, (int64_t) R));
+        s.d_q = alloc_z(bk::dense_q8_bytes(kDf2Q, (int64_t) R));
+        s.d_h = alloc_z(bk::dense_q8_bytes(ff_pad, (int64_t) R));
+        s.d_g = f(R * (size_t) ff_pad);
+        s.d_u = f(R * (size_t) ff_pad);
+        s.dyn = f(R * kDynPad);   // (the padded products write kDynPad values a row)
+        s.c_fc = alloc_z(bk::native_q8_1_bytes(kDf2Targets * kE, kSlice));
+        s.c_a = alloc_z(bk::native_q8_1_bytes(kE, kSlice));
+        s.c_n = f((size_t) kSlice * E);
+    }
 
     if (!ok) {
         err = "out of device memory for the shared DFlash 2 scratch";
@@ -551,6 +661,26 @@ void Dflash2Hook::commit(const int32_t* pos_d, int rows, void* stream, int row0)
     const auto mat = [](const void* p, int64_t r, const float* scale, float* y, int64_t ld_y) {
         return wg::Matrix{(const uint8_t*) p, r, scale, y, ld_y};
     };
+    if (w_->v70) {   // (Lapilli, V100) the same products in Q8_0, kSlice rows at a time
+        for (int r0 = 0; r0 < rows; r0 += kSlice) {
+            const int n = std::min(kSlice, rows - r0);
+            dflash2_pack_tap_q8_1(tap_ + (size_t) (row0 + r0) * kE, (int64_t) tap_rows_ * kE, n, s.c_fc, stream);
+            bk::native_q8_0_mmvq(w_->fc_p, s.c_fc, s.c_raw, kDf2Targets * kE, kE, n, stream);
+            bk::rms_norm_rows(s.c_raw, w_->hidden_norm, n, kE, d.rms_eps, s.c_n, stream);
+            bk::native_quantize_q8_1(s.c_n, s.c_a, kE, n, stream);
+            for (int l = 0; l < d.n_layers; ++l) {
+                const Dflash2Layer& L = w_->layer[(size_t) l];
+                const Cache& c = cache_[(size_t) l];
+                bk::native_q8_0_mmvq(L.wk_q8, s.c_a, s.kb, kE, kDf2KV, n, stream);
+                bk::native_q8_0_mmvq(L.wv_q8, s.c_a, s.vb, kE, kDf2KV, n, stream);
+                DsCommitSegs segs;
+                segs.k[0] = c.k;
+                segs.v[0] = c.v;
+                dspark_kv_commit_batch(s.kb, s.vb, L.k_norm, d.rms_eps, d.rope_base, pos_d + r0, n, segs, c.cap, stream);
+            }
+        }
+        return;
+    }
 
     for (int r0 = 0; r0 < rows; r0 += kSoloCommitMax) {
         const int n = std::min(kSoloCommitMax, rows - r0);
@@ -659,8 +789,81 @@ void Dflash2Hook::note(int64_t pos0, int rows) {
     hi_ = end;
 }
 
+// (Lapilli, V100) The block's stage k on NVFP4 blocks and dense_mmvq, the steps of stage() below: a step that makes a product's rows
+// leaves them as its activations (the convolutions, the norms, the SwiGLU), q, k and v share a launch, gate and up too.  The head is
+// screened the same way and its best rescored on the target's Q8 head (dflash2_top16).  The drafts' precision only: every draft is
+// verified by the target.
+void Dflash2Hook::stage_v70(int k, int n, void* stream) {
+    const Dflash2Weights& w = *w_;
+    const Dflash2Geometry& d = w.geo;
+    const auto& s = w.shared_scr_;
+    constexpr int B = kDf2Block;
+    constexpr int kNvfp4 = 40;   // ggml's type
+    const auto seg = [&](const Dflash2Layer& L, int b, float* y, bool scaled = true) {
+        return bk::DenseSeg{L.blk[b], (int) blk_dims(b, d.n_ff).R, scaled ? L.blk_scale + b : nullptr, y};
+    };
+    if (k == 0) {
+        dflash2_block_inputs_batch(w.embedding, meta_d_, w.embed_norm, w.target_eps, w.mask, B, 1, s.x, stream);
+        dflash2_add_norm_dense(nullptr, nullptr, kDynPad, nullptr, B, 1, s.x, w.layer[0].attn_norm, d.rms_eps, s.d_a, s.xn, stream);
+    }
+    if (k > 0) {   // after layer k - 1's attention: its output product, then the MLP between its convolutions
+        const Dflash2Layer& L = w.layer[(size_t) k - 1];
+        bk::dense_quantize_q8(s.attn, B, kDf2Q, s.d_q, stream);
+        const bk::DenseSeg o = seg(L, kBlkO, s.z);
+        bk::dense_mmvq_segs(kNvfp4, &o, 1, s.d_q, kDf2Q, B, stream);
+        dflash2_add_norm_dense(s.z, s.dyn, kDynPad, L.base_a, B, 1, s.x, L.post_norm, d.rms_eps, s.d_a, s.xn, stream);
+        const bk::DenseSeg cf = seg(L, kBlkConvF, s.dyn);
+        bk::dense_mmvq_segs(kNvfp4, &cf, 1, s.d_a, kDf2Cols, B, stream);
+        dflash2_conv2_dense(s.xn, s.dyn, kDynPad, L.base_f, B, 1, s.d_a, stream);
+        const bk::DenseSeg gu[2] = {seg(L, kBlkGate, s.d_g, false), seg(L, kBlkUp, s.d_u, false)};
+        bk::dense_mmvq_segs(kNvfp4, gu, 2, s.d_a, kDf2Cols, B, stream);
+        bk::dense_swiglu_quantize(s.d_g, s.d_u, L.blk_scale + kBlkGate, L.blk_scale + kBlkUp, B, w.ff_pad, s.d_h, stream);
+        const bk::DenseSeg dn = seg(L, kBlkDown, s.z);
+        bk::dense_mmvq_segs(kNvfp4, &dn, 1, s.d_h, w.ff_pad, B, stream);
+        if (k < d.n_layers)
+            dflash2_add_norm_dense(s.z, s.dyn, kDynPad, L.base_f, B, 1, s.x, w.layer[(size_t) k].attn_norm, d.rms_eps, s.d_a, s.xn, stream);
+        else
+            dflash2_conv2_add(s.z, s.dyn, kDynPad, L.base_f, B, 1, s.x, stream);
+    }
+    if (k < d.n_layers) {   // layer k up to its attention
+        const Dflash2Layer& L = w.layer[(size_t) k];
+        const Cache& c = cache_[(size_t) k];
+        const bk::DenseSeg ca = seg(L, kBlkConvA, s.dyn);
+        bk::dense_mmvq_segs(kNvfp4, &ca, 1, s.d_a, kDf2Cols, B, stream);
+        dflash2_conv2_dense(s.xn, s.dyn, kDynPad, L.base_a, B, 1, s.d_a, stream);
+        const bk::DenseSeg qkv[3] = {seg(L, kBlkQ, s.q), seg(L, kBlkK, s.kb), seg(L, kBlkV, s.vb)};
+        bk::dense_mmvq_segs(kNvfp4, qkv, 3, s.d_a, kDf2Cols, B, stream);
+        DsBatchKv kv;
+        kv.k[0] = c.k;
+        kv.v[0] = c.v;
+        dflash2_block_qk_prep_batch(s.q, s.kb, s.vb, L.q_norm, L.k_norm, d.rms_eps, d.rope_base, meta_d_, B, 1, s.qr, kv, c.cap,
+                                    stream);
+        return;
+    }
+    dflash2_norm_draft_pack(s.x, w.norm, d.rms_eps, B, 1, n, s.act_a, s.hq, s.hd, stream);
+    dflash2_rows_dense(s.hd, n, s.d_a, stream);
+    const bk::DenseSeg hd{w.head_blk, (int) w.head_rows, w.head_blk_scale, s.logits};
+    bk::dense_mmvq_segs(kNvfp4, &hd, 1, s.d_a, kDf2Cols, n, stream);
+    namespace wg = bk::wgemm;
+    wg::Call sc_call;
+    sc_call.fmt = wg::Format::Bf16;
+    sc_call.K = kE;
+    sc_call.m[0] = wg::Matrix{(const uint8_t*) w.sel_h, kDf2Rank, nullptr, s.g, kDf2Rank};
+    wg::gemm(sc_call, s.act_a, n, s.ws, stream);
+    dflash2_top16(s.logits, w.head, true, s.hq, n, w.n_vocab, w.head_rows, d.logit_softcap, s.top_scr, s.cand, s.tail_lse, stream,
+                  w.head_map, w.head_cols);
+    dflash2_select(meta_d_, 2, s.cand, s.tail_lse, s.g, w.pred, w.succ, 1, n, d.logit_softcap, ids_d_, kDf2Block, conf_d_,
+                   kDf2Block, stream, w.col_of, w.pred_all, w.succ_all);
+    cudaMemcpyAsync(ids_h_, ids_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+    cudaMemcpyAsync(conf_h_, conf_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+}
+
 void Dflash2Hook::stage(int k, int n, void* stream) {
     bk::PdlScope pdl(true);
+    if (w_->v70) {
+        stage_v70(k, n, stream);
+        return;
+    }
     const Dflash2Weights& w = *w_;
     const Dflash2Geometry& d = w.geo;
     const auto& s = w.shared_scr_;
@@ -808,10 +1011,16 @@ model::Result Dflash2Hook::draft_begin(int32_t anchor, int64_t pos, int n, void*
                 int64_t win = d.window;
                 bool block_win = false;
                 window_range(d, pos, lo_, win, block_win);
+                if (w_->v70) {   // (Lapilli, V100) the splits of the cells the block reads (a short context runs few)
+                    const int64_t cells = pos + kDf2Block - std::max<int64_t>(0, pos - win + 1) + 64;
+                    bk::gqa_window_attn(s.qr, c.k, c.v, kDf2Heads, kDf2KvHeads, kDf2HeadDim, pos, kDf2Block, pos + kDf2Block, win,
+                                        c.cap, s.att_scr, std::min(s.att_cells, cells), s.attn, stream, block_win);
+                } else {
                 // the ring's cells set the splits, so a block rounds alike at any depth and in any batch
                 const bk::GqaWindowSeg seg = {c.k, c.v, pos, kDf2Block, pos + kDf2Block, win, c.cap, block_win};
                 bk::gqa_window_attn_segs(s.qr, kDf2Heads, kDf2KvHeads, kDf2HeadDim, &seg, 1, s.att_scr, s.att_cells,
                                          s.attn, stream, true);
+                }
             }
             if (!graphs_ || !stage_graph(k, n, stream)) {
                 graphs_ = false;
@@ -822,6 +1031,7 @@ model::Result Dflash2Hook::draft_begin(int32_t anchor, int64_t pos, int n, void*
         return {model::Status::Error, std::string("inkling2: dflash2 drafter: ") + e.what()};
     }
     pending_ = n;
+    draft_stream_ = stream;
     return {};
 }
 
@@ -837,7 +1047,8 @@ model::Result Dflash2Hook::draft_end(int32_t* ids, float* conf, int max_n, int& 
         pending_ = 0;
         return owner->take(slot, pend, ids, conf, max_n, n);
     }
-    if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess)
+    // (Lapilli) the stream the block ran on: another session's when several draft in turn
+    if (cudaStreamSynchronize((cudaStream_t) (draft_stream_ ? draft_stream_ : stream)) != cudaSuccess)
         return {model::Status::Error, std::string("inkling2: dflash2 drafter: ") + cudaGetErrorString(cudaGetLastError())};
     const int lim = std::min(pending_, max_n);
     // the drafts end at the first id that is no token

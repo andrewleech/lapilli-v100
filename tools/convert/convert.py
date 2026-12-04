@@ -14,6 +14,7 @@
         [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint QWEN35_DIR --out MODEL.basalt [--drafter DFLASH2_DIR] [--head nvfp4] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint INKLING2_DIR --out MODEL.basalt [--dflash2 DFLASH2_DIR] [--name NAME] [--workers N] [--force]
+    python3 tools/convert/convert.py --sections-from INKLING2.basalt --dflash2 DFLASH2_DIR --out MODEL.basalt [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint ERNIE55_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
 
 Inputs
@@ -80,7 +81,8 @@ From an Inkling 2 checkpoint (no --sections-from; tools/convert/checkpoint_inkli
   --checkpoint DIR   Thinking Machines' Inkling 2 checkpoint (NVFP4 / MXFP8 experts, BF16 dense projections and vision
                      tower, mtp.safetensors beside the shards)
   --dflash2 DIR      a DFlash 2 block drafter for Inkling 2 (incoai/Inkling-2-Mini-DFlash2), embedded as dflash2.*
-                     tensors in place of dspark.*
+                     tensors in place of dspark.*; with --sections-from (Lapilli, tools/convert/dflash2_graft.py): that
+                     Inkling 2 pack as a new file with the drafter added, every section it has as it is
 
 From an ERNIE-5.5-Flash checkpoint (no --sections-from; tools/convert/checkpoint_ernie55.py)
   --checkpoint DIR   Baidu's ERNIE-5.5-Flash-Preview checkpoint (baidu/ERNIE-5.5-Flash-Preview): MXFP4 routed experts
@@ -973,6 +975,13 @@ def main():
         if a.sections_from or a.gguf or a.dense_q8_0 or a.dry_run or a.dflash2:
             ap.error("--requant-dense-q6k takes only --checkpoint, --out, --workers and --force")
         requant_dense(a)
+        return
+    if a.sections_from and a.dflash2 and not a.checkpoint:   # (Lapilli)
+        if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dry_run or a.drafter or a.head or a.name or a.dense_q8_0 \
+                or a.stream_shards or a.no_vision:
+            ap.error("--dflash2 with --sections-from takes only --out, --workers and --force")
+        from dflash2_graft import copy_with
+        copy_with(Path(a.dflash2), Path(a.sections_from), Path(a.out), a.workers, a.force)
         return
     if a.sections_from and a.checkpoint:
         if a.gguf or a.mmproj or a.mtp_source or a.draft_vocab or a.dry_run or a.dflash2:

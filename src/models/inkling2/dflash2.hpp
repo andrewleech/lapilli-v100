@@ -38,6 +38,10 @@ struct Dflash2Layer {
     float* fp4_scale = nullptr;                                                ///< [7]: q, k, v, o, gate, up, down
     void *wk_q8 = nullptr, *wv_q8 = nullptr;                                   ///< Q8_0 (prompt MMQ)
     void *conv_a = nullptr, *conv_f = nullptr;                                 ///< Q8 planes [576][2304]
+    /// (Lapilli, V100) the block's products as ggml NVFP4 blocks for dense_mmvq, rows and columns padded with zeros to what it
+    /// takes (Dflash2Weights::dense): conv_a, q, k, v, o, conv_f, gate, up, down, and their tensor scales
+    void* blk[9] = {};
+    float* blk_scale = nullptr;                                                ///< [9]
     float *base_a = nullptr, *base_f = nullptr;                                ///< F32 [2][2][2304]
     float *attn_norm = nullptr, *post_norm = nullptr;                          ///< F32 [2304]
     float *q_norm = nullptr, *k_norm = nullptr;                                ///< F32 [128]
@@ -69,6 +73,12 @@ public:
     const void* head = nullptr;          ///< target's Q8 head (q8_planes at runtime after InklingModel::finish)
     const uint16_t* embedding = nullptr; ///< target's BF16 embedding rows (mapped host memory)
     const float* embed_norm = nullptr;   ///< target's F32 embedding RMSNorm weights
+    /// (Lapilli) a card without FP4 window gemms (a V100): the block's products and the head's screen in NVFP4 blocks on
+    /// dense_mmvq (Dflash2Layer::blk), the context's in Q8_0 (finish(): fc_p is then the whole fc as Q8_0)
+    bool v70 = false;
+    int ff_pad = 0;                      ///< n_ff padded to whole chunks of 512
+    void* head_blk = nullptr;            ///< the scored rows as NVFP4 blocks [head_rows][kDf2Cols], rows past head_cols zero
+    float* head_blk_scale = nullptr;
 
     struct SharedScratch {
         int64_t att_cells = 0;
@@ -84,6 +94,12 @@ public:
         int32_t* cand = nullptr;
         float *hd = nullptr, *head_gs = nullptr;   ///< with a shortlist: the normed draft rows (fp32) and their NVFP4 scales
         void* head_act = nullptr;                  ///< with a shortlist: the draft rows as NVFP4 activations
+        // (Lapilli, V100) dense_mmvq's activations of kDf2Cols, kDf2Q and ff_pad columns, the SwiGLU's halves; the context's taps,
+        // normed rows and their q8_1 rows
+        void *d_a = nullptr, *d_q = nullptr, *d_h = nullptr;
+        float *d_g = nullptr, *d_u = nullptr;
+        void *c_fc = nullptr, *c_a = nullptr;
+        float* c_n = nullptr;
     };
     const SharedScratch* ensure_shared_scratch(std::string& err) const;
 
@@ -154,6 +170,7 @@ private:
     };
     void* dev(size_t bytes, bool& ok);
     void stage(int k, int n, void* stream);
+    void stage_v70(int k, int n, void* stream);   // (Lapilli)
     bool stage_graph(int k, int n, void* stream);
 
     const Dflash2Weights* w_ = nullptr;
@@ -177,6 +194,7 @@ private:
 
     int64_t lo_ = 0, hi_ = 0;
     int pending_ = 0;
+    void* draft_stream_ = nullptr;   // (Lapilli) the stream of the pending block
     Dflash2Batch* batch_owner_ = nullptr;
     int batch_slot_ = -1;
 };

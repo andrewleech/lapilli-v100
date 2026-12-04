@@ -1315,6 +1315,10 @@ bool DsparkBatch::init(const DsparkWeights* w, int max_sessions, int max_rows, i
                        std::string& err) {
     if (!w || max_sessions <= 1) return true;
     if (w->df2) {
+        if (w->df2->v70) {   // (Lapilli) a V100: its products are the solo block's (the batch's are FP4 ones)
+            solo_ = true;
+            return true;
+        }
         df2_ = std::make_unique<Dflash2Batch>();
         return df2_->init(w->df2.get(), max_sessions, max_rows, tap_rows, tap, err);
     }
@@ -1425,6 +1429,12 @@ void DsparkBatch::commit(DsparkHook* const* hooks, int n_seg, const bk::WindowSe
 
 model::Result DsparkBatch::draft(DsparkHook* const* hooks, const int32_t* anchors, const int64_t* pos, const int* n,
                                  int count, void* stream) {
+    if (solo_ || (w_ && w_->q8_products)) {   // (Lapilli) a V100: the block's products there are the solo block's, in turn on this
+        // stream (the batch's are the window gemm's FP4 ones, which read the V100's Q8_0 matrices as another format)
+        for (int i = 0; i < count; ++i)
+            if (model::Result r = hooks[i]->draft_begin(anchors[i], pos[i], n[i], stream); !r.ok()) return r;
+        return {};
+    }
     if (df2_) {
         if (count <= 0) return {};
         if (count > (int) bk::kWindowSegsMax) {
@@ -1641,7 +1651,7 @@ void dspark_finish_flags(program::CommonOptions& o) {
         o.spec = 0;
     }
     // (Lapilli) the drafter's products are Blackwell window gemms (NVFP4 planes): with a visible card below compute
-    // capability 10.0 (a V100) they go through its Q8_0 path instead (v70_drafter_on), or the drafter stays off with
+    // capability 10.0 (a V100) they go through its own path instead (v70_drafter_on), or the drafter stays off with
     // BASALT_INK_DSPARK_V70=0. Decoding gives the same tokens without it; only the speed differs.
     if (o.spec >= 2) {
         int n = 0, oldest = 0;
@@ -1658,8 +1668,10 @@ void dspark_finish_flags(program::CommonOptions& o) {
             if (oldest == 0 || major < oldest) oldest = major;
         }
         if (oldest > 0 && oldest < 10 && v70_drafter_on()) {
-            basalt::log::info("basalt inkling2", "--spec %d: the DSpark drafter's V100 path (Q8_0 block products through "
-                              "native_q8_0_mmvq; BASALT_INK_DSPARK_V70=0 turns it off)", o.spec);
+            const bool df2 = kv->get("inkling2.dflash2.block_count") != nullptr;   // (a pack with both runs this one)
+            basalt::log::info("basalt inkling2", "--spec %d: the %s drafter's V100 path (%s; BASALT_INK_DSPARK_V70=0 turns it off)", o.spec,
+                              df2 ? "DFlash 2" : "DSpark",
+                              df2 ? "NVFP4 block products through dense_mmvq" : "Q8_0 block products through native_q8_0_mmvq");
         } else if (oldest > 0 && oldest < 10) {
             basalt::log::info("basalt inkling2", "--spec %d off: BASALT_INK_DSPARK_V70=0 (a card here is %d.x)", o.spec, oldest);
             o.spec = 0;

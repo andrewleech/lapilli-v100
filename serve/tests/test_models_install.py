@@ -165,7 +165,7 @@ class CatalogTest(unittest.TestCase):
     """The real catalog: what the page offers and the server serves must be whole and consistent."""
 
     def test_models_are_whole(self):
-        self.assertEqual(len(C.MODELS), 8)
+        self.assertEqual(len(C.MODELS), 10)
         ap = build_parser()
         for k, m in C.MODELS.items():
             with self.subTest(model=k):
@@ -221,6 +221,10 @@ class CatalogTest(unittest.TestCase):
         self.assertIn("--compat-bf16", tf)
         self.assertEqual(tf[tf.index("--sections-from") + 1], "{pack:flash-next}")
         self.assertEqual(C.MODELS["tinfield-1"]["build"]["uses"], ["flash-next"])
+        d2 = C.MODELS["inkling-2-mini-dflash2"]["build"]   # the drafter's folder name goes into the pack's meta
+        self.assertEqual(d2["uses"], ["inkling-2-mini"])
+        self.assertEqual(d2["steps"][0]["args"][:6], ["--sections-from", "{pack:inkling-2-mini}", "--dflash2", "{src:dflash2}", "--out", "{pack}"])
+        self.assertEqual(C.MODELS["inkling-2-mini-dflash2"]["settings"], C.MODELS["inkling-2-mini"]["settings"])
 
     def test_built_packs_were_proven_with_this_converter(self):
         """A built pack's SHA-256 holds for the converter that made it: upstream's b5984918 (#740) writes the same meta in

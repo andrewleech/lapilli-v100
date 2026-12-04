@@ -1,6 +1,8 @@
 // src/models/inkling2/kernels/dflash2_parity.cpp - CPU vs GPU parity & solo/batched bit-identity tests for Inkling 2's
 // DFlash 2 block-diffusion drafter kernels (dflash2_kernels.hpp), both plain and inside PdlScope. Exit 77 without a GPU.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/kernels/dense_mmvq.hpp"
+#include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -154,6 +156,66 @@ void test_pack_tap_and_split_fc() {
     cudaFree(sp_d);
 }
 
+// (Lapilli) the rows a V100's block leaves as dense_mmvq's activations, against the steps each kernel replaces: the same fp32 rows,
+// padded with zeros to kDf2Cols columns and rounded by dense_quantize_q8 (the residual and xn themselves within a rounding: the sums'
+// multiply-adds and their order are the fused kernel's).
+void test_dense_rows() {
+    namespace bk = basalt::kernels;
+    const int count = 2, B = kDf2Block, R = count * B, ld = kDf2Dyn + 64;
+    auto z_h = randn((size_t) R * E);
+    auto dyn_h = randn((size_t) R * ld, 0.2f);
+    auto base_h = randn(4 * E, 0.5f);
+    auto x_h = randn((size_t) R * E);
+    auto nw_h = randn(E, 0.4f);
+    float *z_d = dev(z_h), *dyn_d = dev(dyn_h), *base_d = dev(base_h), *x_d = dev(x_h), *x2_d = dev(x_h), *nw_d = dev(nw_h);
+    float *y_d = zeros<float>((size_t) R * E), *xn_d = zeros<float>((size_t) R * E), *xn2_d = zeros<float>((size_t) R * E);
+    const size_t bytes = bk::dense_q8_bytes(kDf2Cols, R);
+    uint8_t *got_d = zeros<uint8_t>(bytes), *ref_d = zeros<uint8_t>(bytes);
+    uint16_t* act_d = zeros<uint16_t>((size_t) R * E);
+    const auto padded = [&](const std::vector<float>& v) {
+        std::vector<float> o((size_t) R * kDf2Cols, 0.f);
+        for (int r = 0; r < R; ++r) std::memcpy(&o[(size_t) r * kDf2Cols], &v[(size_t) r * E], E * 4);
+        return o;
+    };
+    const auto same_as = [&](const char* what, const std::vector<float>& rows) {
+        float* p = dev(padded(rows));
+        cudaMemset(ref_d, 0x33, bytes);
+        bk::dense_quantize_q8(p, R, kDf2Cols, ref_d, nullptr);
+        const bool ok = host(got_d, bytes) == host(ref_d, bytes);
+        std::printf("  %-44s %s\n", what, ok ? "bitwise PASS" : "FAIL");
+        if (!ok) ++failures;
+        cudaFree(p);
+    };
+    dflash2_conv2_pack(z_d, dyn_d, ld, base_d, B, count, act_d, y_d, nullptr);
+    cudaMemset(got_d, 0x55, bytes);
+    dflash2_conv2_dense(z_d, dyn_d, ld, base_d, B, count, got_d, nullptr);
+    same_as("conv2_dense vs conv2_pack, quantized", host(y_d, (size_t) R * E));
+    dflash2_conv2_pack(z_d, dyn_d, ld, base_d, B, count, nullptr, xn_d, nullptr);   // without its bf16 rows
+    const bool no_act = host(xn_d, (size_t) R * E) == host(y_d, (size_t) R * E);
+    std::printf("  %-44s %s\n", "conv2_pack without bf16 rows", no_act ? "bitwise PASS" : "FAIL");
+    if (!no_act) ++failures;
+    for (const bool conv : {true, false}) {
+        basalt::core::device_copy(x_d, x_h.data(), x_h.size() * 4, cudaMemcpyHostToDevice);
+        basalt::core::device_copy(x2_d, x_h.data(), x_h.size() * 4, cudaMemcpyHostToDevice);
+        if (conv) dflash2_conv2_add(z_d, dyn_d, ld, base_d, B, count, x_d, nullptr);
+        bk::rms_norm_rows(x_d, nw_d, R, E, 1e-6f, xn_d, nullptr);
+        cudaMemset(got_d, 0x55, bytes);
+        dflash2_add_norm_dense(conv ? z_d : nullptr, dyn_d, ld, base_d, B, count, x2_d, nw_d, 1e-6f, got_d, xn2_d, nullptr);
+        const auto sum = host(x_d, (size_t) R * E);
+        check_close(conv ? "add_norm_dense: the residual" : "add_norm_dense without a convolution", host(x2_d, (size_t) R * E),
+                    std::vector<double>(sum.begin(), sum.end()), 1e-6);
+        const auto want = host(xn_d, (size_t) R * E);
+        check_close("add_norm_dense: xn", host(xn2_d, (size_t) R * E), std::vector<double>(want.begin(), want.end()), 1e-6);
+        same_as("add_norm_dense: xn, quantized", host(xn2_d, (size_t) R * E));
+    }
+    cudaMemset(got_d, 0x55, bytes);
+    dflash2_rows_dense(z_d, R, got_d, nullptr);
+    same_as("rows_dense", z_h);
+    for (void* p : {(void*) z_d, (void*) dyn_d, (void*) base_d, (void*) x_d, (void*) x2_d, (void*) nw_d, (void*) y_d, (void*) xn_d,
+                    (void*) xn2_d, (void*) got_d, (void*) ref_d, (void*) act_d})
+        cudaFree(p);
+}
+
 void test_conv2_and_qk_prep() {
     const int count = 3, B = kDf2Block, R = count * B;
     auto z_h = randn((size_t) R * E);
@@ -202,8 +264,10 @@ void test_conv2_and_qk_prep() {
     const bool fus_ok = (host(x_d, (size_t) R * E) == host(x2_d, (size_t) R * E)) &&
                         (host(xn_sep_d, (size_t) R * E) == host(xn_fus_d, (size_t) R * E)) &&
                         (host(act_sep_d, (size_t) R * E) == host(act_fus_d, (size_t) R * E));
-    std::printf("  %-44s %s\n", "conv2_add_norm_pack bitwise vs unfused", fus_ok ? "PASS" : "FAIL");
-    if (!fus_ok) ++failures;
+    int major = 0;   // (Lapilli) a V100 runs conv2_add and add_norm_dense (below), never this kernel
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
+    std::printf("  %-44s %s\n", "conv2_add_norm_pack bitwise vs unfused", fus_ok ? "PASS" : major < 10 ? "not run on this card" : "FAIL");
+    if (!fus_ok && major >= 10) ++failures;
 
     const auto got_bf16 = host(act_d, (size_t) R * E);
     bool bf_ok = true;
@@ -1080,6 +1144,7 @@ int main(int argc, char** argv) {
     }
     std::printf("inkling2_dflash2_parity:\n");
     test_pack_tap_and_split_fc();
+    test_dense_rows();
     test_conv2_and_qk_prep();
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
     test_top16_and_selector();

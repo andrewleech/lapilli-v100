@@ -440,5 +440,91 @@ class DFlash2ConvertTest(unittest.TestCase):
             np.testing.assert_array_equal(got, self.dv[src][:len(TOKENS)])
 
 
+class DFlash2GraftTest(unittest.TestCase):
+    """(Lapilli) dflash2_graft.py: the drafter added to a pack that exists is the one the checkpoint converter writes, the pack's
+    own sections stay as they are, the roll-back gives the file back, and convert.py's form writes the same file beside it."""
+
+    @classmethod
+    def setUpClass(cls):
+        DFlash2ConvertTest.setUpClass()
+        cls.built = DFlash2ConvertTest
+        cls.dir = Path(DFlash2ConvertTest.tmp.name)
+        cls.pack = cls.dir / "dspark.basalt"
+        cls.run_tool("checkpoint_inkling2.py", "--checkpoint", cls.dir / "ckpt", "--out", cls.pack, "--workers", "2")
+        cls.before = cls.pack.read_bytes()
+
+    @classmethod
+    def tearDownClass(cls):
+        DFlash2ConvertTest.tearDownClass()
+
+    @staticmethod
+    def run_tool(*args, fails: bool = False) -> str:
+        r = subprocess.run([sys.executable, str(HERE / args[0]), *map(str, args[1:])], capture_output=True, text=True)
+        if (r.returncode != 0) != fails:
+            raise AssertionError(r.stdout + r.stderr)
+        return r.stdout + r.stderr
+
+    def graft(self, into, undo, **kw):
+        return self.run_tool("dflash2_graft.py", "--drafter", self.dir / "dflash2", "--into", into, "--undo-dir", undo, "--workers", "2", **kw)
+
+    def test_the_drafter_is_the_converters_and_the_pack_stays(self):
+        pack = self.dir / "in_place.basalt"
+        pack.write_bytes(self.before)
+        self.graft(pack, self.dir / "undo-a")
+        was, now = ModelFile(str(self.pack)), ModelFile(str(pack))
+        for name in was.names():
+            if name != "meta":
+                self.assertEqual(now.sections[name], was.sections[name], name)   # same place, same size, same SHA-256
+                self.assertTrue(now.verify(name))
+        self.assertEqual(sorted(set(now.names()) - set(was.names())), ["dflash2/weights"])
+        meta, want = json.loads(now.read("meta")), self.built.meta
+        blob = now.read("dflash2/weights")
+        mine = {k: v for k, v in meta["tensors"].items() if k.startswith("dflash2.")}
+        theirs = {k: v for k, v in want["tensors"].items() if k.startswith("dflash2.")}
+        self.assertEqual(sorted(mine), sorted(theirs))
+        for name, e in mine.items():
+            o = theirs[name]
+            self.assertEqual((e["type"], e["shape"], e["bytes"], e["section"]), (o["type"], o["shape"], o["bytes"], "dflash2/weights"))
+            self.assertEqual(e["offset"] % 4096, 0)
+            self.assertEqual(blob[e["offset"]:e["offset"] + e["bytes"]], self.built.gguf[o["offset"]:o["offset"] + o["bytes"]], name)
+        kv = meta["gguf_kv"]
+        self.assertEqual({k: v for k, v in kv.items() if k.startswith("inkling2.dflash2.")},
+                         {k: v for k, v in want["gguf_kv"].items() if k.startswith("inkling2.dflash2.")})
+        old = json.loads(was.read("meta"))
+        self.assertEqual({k: v for k, v in meta["tensors"].items() if not k.startswith("dflash2.")}, old["tensors"])   # DSpark too
+        self.assertTrue(any(k.startswith("dspark.") for k in old["tensors"]))
+        self.assertEqual(meta["sources"][:len(old["sources"])], old["sources"])
+        out = self.graft(pack, self.dir / "undo-b", fails=True)
+        self.assertIn("already carries", out)
+        self.run_tool("dflash2_graft.py", "--roll-back", "--into", pack, "--undo-dir", self.dir / "undo-a")
+        self.assertEqual(pack.read_bytes(), self.before)
+
+    def test_convert_py_writes_the_same_file_beside_it(self):
+        pack, out = self.dir / "in_place_2.basalt", self.dir / "beside.basalt"
+        pack.write_bytes(self.before)
+        self.graft(pack, self.dir / "undo-c")
+        args = ("convert.py", "--sections-from", self.pack, "--dflash2", self.dir / "dflash2", "--out", out, "--workers", "2")
+        self.run_tool(*args)
+        self.assertEqual(out.read_bytes(), pack.read_bytes())
+        self.assertEqual(self.pack.read_bytes(), self.before)
+        self.assertEqual([p.name for p in self.dir.iterdir() if p.name.endswith(".partial") or p.name.startswith("basalt_dflash2")], [])
+        self.assertIn("--force", self.run_tool(*args, fails=True))
+        self.run_tool(*args, "--force")
+        self.assertIn("in place", self.run_tool("convert.py", "--sections-from", self.pack, "--dflash2", self.dir / "dflash2",
+                                                "--out", self.pack, "--force", fails=True))
+        self.assertIn("takes only", self.run_tool(*args, "--name", "x", "--force", fails=True))
+
+    def test_a_drafter_of_another_model_is_refused_and_nothing_is_left(self):
+        other = self.dir / "other"
+        other.mkdir()
+        cfg = json.loads((self.dir / "dflash2" / "config.json").read_text())
+        cfg["vocab_size"] += 1
+        (other / "config.json").write_text(json.dumps(cfg))
+        out = self.dir / "refused.basalt"
+        self.assertIn("vocabulary differs", self.run_tool("convert.py", "--sections-from", self.pack, "--dflash2", other, "--out", out,
+                                                          fails=True))
+        self.assertEqual([p.name for p in self.dir.iterdir() if p.name.startswith("refused")], [])
+
+
 if __name__ == "__main__":
     unittest.main()

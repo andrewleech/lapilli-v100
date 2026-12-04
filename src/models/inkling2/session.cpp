@@ -2119,7 +2119,7 @@ private:
             }
             if (!view_) {
                 dspark_.commit(pos_d_, rows, cst);
-            } else if (view_->n > 1 && sh_->ds_batch && sh_->ds_batch->on()) {
+            } else if (view_->n > 1 && sh_->ds_batch && sh_->ds_batch->on() && sh_->ds_batch->commits()) {
                 DsparkHook* hooks[bk::kWindowSegsMax] = {};
                 for (int i = 0; i < view_->n; ++i) hooks[i] = &static_cast<Session*>(view_->ss[i])->dspark_;
                 sh_->ds_batch->commit(hooks, view_->n, at_d_, pos_d_, rows, cst);

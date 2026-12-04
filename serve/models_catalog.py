@@ -49,6 +49,32 @@ MODELS = {
             "apache-2.0"
         ]
     },
+    "qwen3.6-35b-a3b": {
+        "label": "Qwen3.6-35B-A3B",
+        "description": "A mixture of experts: 35 billion parameters, 3 billion active, with thinking and tools, image input; its drafter writes several tokens at a time.",
+        "pack": {
+            "name": "Qwen3.6-35B-A3B-NVFP4.basalt",
+            "size": 22642604981,
+            "sha256": "57fca1e920fce077e917c5a9d3b9e9f7052a2d94c627d67a8c26ef6472bbd536"
+        },
+        "source": {
+            "repo": "jesdga/Qwen3.6-35B-A3B-Basalt",
+            "rev": "8ff4fb88119f0206ffe041d8da178a95c7c3d085",
+            "path": "Qwen3.6-35B-A3B-NVFP4.basalt",
+            "size": 22642604981,
+            "sha256": "57fca1e920fce077e917c5a9d3b9e9f7052a2d94c627d67a8c26ef6472bbd536"
+        },
+        "needs": {
+            "gpus": 1,
+            "ram_gib": 0
+        },
+        "settings": {
+            "gpu": "0"
+        },
+        "licenses": [
+            "apache-2.0"
+        ]
+    },
     "inkling-2-mini": {
         "label": "Inkling 2 Mini",
         "description": "Thinking Machines Lab's mixture of experts: 26.2 billion parameters, 3.4 billion active, image input.",
@@ -63,6 +89,73 @@ MODELS = {
             "path": "Inkling-2-Mini-NVFP4-DQ8.basalt",
             "size": 19734300551,
             "sha256": "f7b4e5f8e17681c4735a7dfc51ffd8e805c44184fad4e1778b13187d79dc3787"
+        },
+        "needs": {
+            "gpus": 1,
+            "ram_gib": 0
+        },
+        "settings": {
+            "gpu": "0",
+            "kv": "fp16",
+            "vram-reserve-mib": 700
+        },
+        "licenses": [
+            "apache-2.0"
+        ]
+    },
+    "inkling-2-mini-dflash2": {
+        "label": "Inkling 2 Mini, DFlash 2",
+        "description": "The same model with incoai's block drafter, which writes faster than its own on most texts; made here from the Inkling 2 Mini pack.",
+        "pack": {
+            "name": "Inkling-2-Mini-NVFP4-DQ8-DF2.basalt",
+            "size": 20367652805,
+            "sha256": "7c3b6e5ab742555e6b5c4b2fb704156e83750c8809057978e5787953dd3ce1c4"
+        },
+        "build": {
+            "sources": [
+                {
+                    "repo": "incoai/Inkling-2-Mini-DFlash2",
+                    "rev": "4f9088ea66c21f2b99ed657d1941c306b03e84d2",
+                    "path": "README.md",
+                    "size": 4660,
+                    "sha256": "e809da60c54b754707657585ef479981925cfc9a14d3d4fe5223189b354a8a91",
+                    "dir": "dflash2"
+                },
+                {
+                    "repo": "incoai/Inkling-2-Mini-DFlash2",
+                    "rev": "4f9088ea66c21f2b99ed657d1941c306b03e84d2",
+                    "path": "config.json",
+                    "size": 1311,
+                    "sha256": "d094e435eb939e01fca6297f637c5af35e3da4b552f8e1ab0a181cd278a1cefa",
+                    "dir": "dflash2"
+                },
+                {
+                    "repo": "incoai/Inkling-2-Mini-DFlash2",
+                    "rev": "4f9088ea66c21f2b99ed657d1941c306b03e84d2",
+                    "path": "model.safetensors",
+                    "size": 989975616,
+                    "sha256": "217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee",
+                    "dir": "dflash2"
+                }
+            ],
+            "uses": [
+                "inkling-2-mini"
+            ],
+            "steps": [
+                {
+                    "what": "pack",
+                    "args": [
+                        "--sections-from",
+                        "{pack:inkling-2-mini}",
+                        "--dflash2",
+                        "{src:dflash2}",
+                        "--out",
+                        "{pack}",
+                        "--workers",
+                        "8"
+                    ]
+                }
+            ]
         },
         "needs": {
             "gpus": 1,

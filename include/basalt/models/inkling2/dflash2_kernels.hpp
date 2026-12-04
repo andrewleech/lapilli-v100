@@ -86,6 +86,18 @@ void dflash2_top16(const float* logits, const void* head_q8, bool head_planes, c
                    int64_t ld, float cap, void* scratch, int32_t* cand_out, float* tail_lse_out, void* stream,
                    const int32_t* col_map = nullptr, int n_cols = 0);
 
+/// (Lapilli, V100) The block's rows as dense_mmvq's activations (kernels/dense_mmvq.hpp's layout, `rows` rows of kDf2Cols
+/// columns, the ones past kWidth zero), in one launch with the step that makes them.
+constexpr int kDf2Cols = 2560;   ///< kWidth padded to whole chunks of 512
+/// conv2_pack's rows: the 2-tap convolution before the attention (or the MLP).
+void dflash2_conv2_dense(const float* z, const float* dyn, int64_t ld_dyn, const float* base, int block, int count, void* act,
+                         void* stream);
+/// x += conv2_add(z) (z null: x as it is), xn = rms_norm(x, norm_w, eps) (fp32 rows, as conv2_add_norm_pack's), xn's rows.
+void dflash2_add_norm_dense(const float* z, const float* dyn, int64_t ld_dyn, const float* base, int block, int count, float* x,
+                            const float* norm_w, float eps, void* act, float* xn, void* stream);
+/// `rows` fp32 rows as they are.
+void dflash2_rows_dense(const float* x, int rows, void* act, void* stream);
+
 /// Walks the bilinear candidate selector across `n_drafts` steps for `count` slots using 16 warps (one warp per candidate,
 /// 128-bit uint4 codebook loads). Applies after-correction softcapping `cap * tanh(raw_sc / cap)`; when `tail_lse` is
 /// non-null, `conf_out` is the probability calibrated over the scored columns (the whole vocabulary, or a draft

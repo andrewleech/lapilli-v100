@@ -316,7 +316,9 @@ public:
     DsparkBatch();
     ~DsparkBatch();
     bool init(const DsparkWeights* w, int max_sessions, int max_rows, int tap_rows, float* tap, int64_t context, std::string& err);
-    bool on() const { return w_ != nullptr || df2_ != nullptr; }
+    bool on() const { return w_ != nullptr || df2_ != nullptr || solo_; }
+    /// (Lapilli) whether commit() takes a batch window's rows; a DFlash 2 drafter on a V100 commits session by session.
+    bool commits() const { return !solo_; }
     void commit(DsparkHook* const* hooks, int n_seg, const basalt::kernels::WindowSegs* at_d, const int32_t* pos_d, int rows,
                 void* stream);
     model::Result draft(DsparkHook* const* hooks, const int32_t* anchors, const int64_t* pos, const int* n, int count,
@@ -327,6 +329,7 @@ private:
     void* dev(size_t bytes, bool& ok);
     const DsparkWeights* w_ = nullptr;
     std::unique_ptr<Dflash2Batch> df2_;
+    bool solo_ = false;   // (Lapilli, V100) a DFlash 2 drafter: the sessions' blocks in turn on one stream
     std::vector<void*> allocs_, pinned_;
     // the head's draft rows a pass holds: every slot at kBatchDrafts drafts, or kMaxDraftSessions at a whole block's
     static constexpr int kBatchDrafts = 4;
