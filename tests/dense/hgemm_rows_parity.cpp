@@ -174,6 +174,107 @@ int main() {
                         first_diff.empty() ? "" : " ; first: ", first_diff.c_str());
             std::fflush(stdout);
         }
+        // the matrix cut into slices of weight rows, and its scale as the product's own: the bits of the whole product, and of
+        // one scaled after.  BASALT_PARITY_SLICES=1 times the slice sizes; unset, the engine's alone is checked
+        {
+            hg.set_algo(engine_algo);
+            hg.act(dx, kFull, sh.k, st);
+            hg.set_slice_rows(0);
+            hg.product(dw, sh.n, sh.k, dy, sh.n, kFull, st, sh.type);
+            ck(cudaStreamSynchronize(st), "sync");
+            ck(cudaMemcpy(full.data(), dy, full.size() * 4, cudaMemcpyDeviceToHost), "copy y");
+            std::vector<int64_t> slices{-1};
+            if (const char* e = std::getenv("BASALT_PARITY_SLICES"); e != nullptr && e[0] == '1')
+                slices = {0, 1280, 1920, 2560, 3200, 3840, 4480, 5120, 5760, 6400};   // whole rounds of a V100's 80 SMs at 4096 rows
+            for (const int64_t sl : slices) {
+                hg.set_slice_rows(sl);
+                ck(cudaEventRecord(e0, st), "record");
+                for (int rep = 0; rep < 3; ++rep) hg.product(dw, sh.n, sh.k, dys, sh.n, kFull, st, sh.type);
+                ck(cudaEventRecord(e1, st), "record");
+                ck(cudaEventSynchronize(e1), "sync");
+                float ms = 0;
+                ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
+                ms /= 3.0f;
+                ck(cudaMemcpy(part.data(), dys, part.size() * 4, cudaMemcpyDeviceToHost), "copy ys");
+                const bool same = std::memcmp(full.data(), part.data(), full.size() * 4) == 0;
+                default_same = default_same && same;
+                std::printf("%-26s slices of at most %5lld rows: %7.2f ms, %5.1f TFLOPS ; %s\n", sh.name, (long long) sl, ms,
+                            2.0 * (double) kFull * (double) sh.n * (double) sh.k / (ms * 1e-3) / 1e12, same ? "the same bits" : "OTHER BITS");
+            }
+            // BASALT_PARITY_SWEEP=1: the engine's slices beside fixed ones, and MMQ, at shorter chunks (the activations with them)
+            if (const char* e = std::getenv("BASALT_PARITY_SWEEP"); e != nullptr && e[0] == '1') {
+                namespace mmq = basalt::prefill::mmq;
+                void* xq = nullptr;
+                int32_t *bounds = nullptr, *iota = nullptr;
+                ck(cudaMalloc(&xq, mmq::q8_bytes(kFull, sh.k)), "cudaMalloc xq");
+                ck(cudaMalloc((void**) &bounds, 2 * sizeof(int32_t)), "cudaMalloc bounds");
+                ck(cudaMalloc((void**) &iota, (size_t) kFull * sizeof(int32_t)), "cudaMalloc iota");
+                std::vector<int32_t> hi((size_t) kFull);
+                for (int64_t i = 0; i < kFull; ++i) hi[(size_t) i] = (int32_t) i;
+                ck(cudaMemcpy(iota, hi.data(), hi.size() * 4, cudaMemcpyHostToDevice), "copy iota");
+                mmq::Context ctx;
+                mmq::load(sh.type, sh.n);
+                for (const int64_t M : {32, 48, 64, 96, 128, 160, 192, 224, 256, 288, 320, 384, 448, 512, 640, 768, 1024, 1500, 2048, 3000, 4096}) {
+                    const int32_t hb[2] = {0, (int32_t) M};
+                    ck(cudaMemcpy(bounds, hb, sizeof hb, cudaMemcpyHostToDevice), "copy bounds");
+                    mmq::Product p;
+                    p.w = dw;
+                    p.type = sh.type;
+                    p.w_rows = sh.n;
+                    p.w_cols = sh.k;
+                    p.expert_bytes = mmq::matrix_bytes(sh.type, sh.n, sh.k);
+                    p.n = 1;
+                    p.xq = xq;
+                    p.bounds = bounds;
+                    p.ids = iota;
+                    p.total_rows = M;
+                    p.max_rows = M;
+                    p.dst = dys;
+                    p.ld_dst = sh.n;
+                    const auto ms_of = [&](auto&& f) {
+                        f();
+                        ck(cudaEventRecord(e0, st), "record");
+                        for (int rep = 0; rep < 5; ++rep) f();
+                        ck(cudaEventRecord(e1, st), "record");
+                        ck(cudaEventSynchronize(e1), "sync");
+                        float ms = 0;
+                        ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
+                        return ms / 5.0f;
+                    };
+                    std::printf("%-26s %4lld rows, ms for slices of (the engine's %lld):", sh.name, (long long) M, (long long) hg.slices(sh.n, M).rows);
+                    for (const int64_t sl : {-1, 0, 2560, 5120}) {
+                        hg.set_slice_rows(sl);
+                        std::printf("  %lld: %.2f", (long long) sl, ms_of([&] { hg.act(dx, M, sh.k, st); hg.product(dw, sh.n, sh.k, dys, sh.n, M, st, sh.type); }));
+                    }
+                    std::printf("  MMQ: %.2f  (the engine's route: %s)\n",
+                                ms_of([&] { mmq::quantize(dx, nullptr, xq, sh.type, sh.k, sh.k, M, st); ctx.run(p, st); }),
+                                hg.faster(sh.type, &sh.n, 1, sh.k, M) ? "FP16" : "MMQ");
+                }
+                cudaFree(xq);
+                cudaFree(bounds);
+                cudaFree(iota);
+            }
+            hg.set_slice_rows(-1);
+            hg.act(dx, kFull, sh.k, st);
+            float *ds = nullptr;
+            ck(cudaMalloc((void**) &ds, 4), "cudaMalloc s");
+            for (const float sc : {0.0123456f, 3.7f}) {
+                ck(cudaMemcpy(ds, &sc, 4, cudaMemcpyHostToDevice), "copy s");
+                hg.forget_scales();
+                hg.product(dw, sh.n, sh.k, dys, sh.n, kFull, st, sh.type, ds);
+                ck(cudaStreamSynchronize(st), "sync");
+                ck(cudaMemcpy(part.data(), dys, part.size() * 4, cudaMemcpyDeviceToHost), "copy ys");
+                int64_t other = 0;
+                for (size_t i = 0; i < full.size(); ++i) {
+                    const float v = full[i] * sc;
+                    other += std::memcmp(&v, &part[i], 4) != 0;
+                }
+                default_same = default_same && other == 0;
+                std::printf("%-26s times %g as the product's own scale: %s (%lld of %zu values otherwise)\n", sh.name, sc,
+                            other == 0 ? "the same bits" : "OTHER BITS", (long long) other, full.size());
+            }
+            cudaFree(ds);
+        }
         // BASALT_PARITY_MMQ=1: the same question of MMQ, the route the prompt takes without BASALT_DENSE_HGEMM (q8_1 rows, its
         // stream-k work split sized by the chunk): told, not judged
         if (const char* mq = std::getenv("BASALT_PARITY_MMQ"); mq != nullptr && mq[0] == '1') {

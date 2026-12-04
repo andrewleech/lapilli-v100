@@ -195,13 +195,14 @@ int run_case(const Case& c, std::mt19937& rng) {
     // the entries past the sort's last bound keep what they held (the engine's buffers: an earlier sort's): zeros here
     ck(cudaMemset(d_tok, 0, (size_t) P * 4), "memset");
     ck(cudaMemset(d_exp, 0, (size_t) P * 4), "memset");
-    int32_t* d_tiles = dev<int32_t>(c.E + 1);
+    hg::Tile* d_tiles = dev<hg::Tile>((size_t) hg::max_tiles(P, c.E));
     void* d_scr = c.inkling ? (void*) dev<uint8_t>(bk::moe_sort_scratch(P, c.E)) : nullptr;
     const size_t a_rows = c.inkling ? (size_t) c.T : (size_t) P;
     uint16_t* d_a16 = dev<uint16_t>(a_rows * c.H);
     float* d_gu = dev<float>((size_t) P * 2 * c.F);
     uint16_t* d_h16 = dev<uint16_t>((size_t) P * c.F);
     float* d_y = dev<float>((size_t) P * c.H);
+    uint16_t* d_y16 = dev<uint16_t>((size_t) P * c.H);
     cudaStream_t s = nullptr;
     hg::SwigluCaps caps;
     caps.gate_softcap = c.cap_g;
@@ -213,7 +214,7 @@ int run_case(const Case& c, std::mt19937& rng) {
     };
     auto fp16_chunk = [&]() {
         sort();
-        hg::plan(d_bounds, c.E, d_tiles, s);
+        hg::plan(d_bounds, c.E, d_tiles, hg::max_tiles(P, c.E), s);
         if (c.inkling) hg::gather_f16(d_x, c.H, nullptr, c.T, c.H, d_a16, s);
         else hg::gather_f16(d_x, c.H, d_tok, P, c.H, d_a16, s);
         hg::Product p;
@@ -224,9 +225,7 @@ int run_case(const Case& c, std::mt19937& rng) {
         p.expert_bytes = ex.stride;
         p.w_rows = 2 * c.F;
         p.w_cols = c.H;
-        p.n_expert = c.E;
-        p.bounds = d_bounds;
-        p.tile_off = d_tiles;
+        p.tiles = d_tiles;
         p.max_tiles = hg::max_tiles(P, c.E);
         p.y = d_gu;
         p.ldy = 2 * c.F;
@@ -245,16 +244,33 @@ int run_case(const Case& c, std::mt19937& rng) {
         d.tail_off = ex.tail;
         d.tail_m = 2;
         hg::run(d, s);
+        // the same rows as FP16: the FP32 ones rounded (the pattern where no pair is)
+        d.y = nullptr;
+        d.y16 = d_y16;
+        hg::run(d, s);
     };
     // the rows nothing should write keep this pattern (4)
     ck(cudaMemset(d_h16, 0x7B, (size_t) P * c.F * 2), "memset");
     ck(cudaMemset(d_y, 0x7B, (size_t) P * c.H * 4), "memset");
+    ck(cudaMemset(d_y16, 0x7B, (size_t) P * c.H * 2), "memset");
     // two runs of the chunk: moe::group puts an expert's rows in no fixed order, so the second run may hold a pair at another
     // grouped row; the pairs' rows must still be the same bits (matched through each run's dst; down is in pair order)
     fp16_chunk();
     ck(cudaDeviceSynchronize(), "the FP16 chunk");
     const auto gu1 = down(d_gu, (size_t) P * 2 * c.F);
     const auto y1 = down(d_y, (size_t) P * c.H);
+    {
+        const auto half = down(d_y16, (size_t) P * c.H);
+        size_t other = 0;
+        for (size_t i = 0; i < half.size(); ++i) {
+            uint32_t bits;
+            std::memcpy(&bits, &y1[i], 4);
+            const uint16_t want = bits == 0x7B7B7B7Bu ? (uint16_t) 0x7B7Bu : basalt::kernels::f16_from_f32(std::max(-65504.0f, std::min(65504.0f, y1[i])));
+            other += half[i] != want;
+        }
+        std::printf("the down product's rows as FP16: %s\n", other == 0 ? "the FP32 ones rounded" : "OTHER BITS");
+        if (other != 0) return fail("the down product's FP16 rows");
+    }
     const auto dst1 = down(d_dst, P);
     fp16_chunk();
     ck(cudaDeviceSynchronize(), "the FP16 chunk, again");
@@ -388,7 +404,7 @@ int run_case(const Case& c, std::mt19937& rng) {
                 std::vector<int32_t> b = {0, m};
                 int32_t* d_b = dev<int32_t>(2);
                 up(d_b, b);
-                int32_t* d_t = dev<int32_t>(2);
+                hg::Tile* d_t = dev<hg::Tile>((size_t) hg::max_tiles(m, 1));
                 int32_t* d_r = nullptr;
                 if (c.inkling) {
                     std::vector<int32_t> r(m);
@@ -396,7 +412,7 @@ int run_case(const Case& c, std::mt19937& rng) {
                     d_r = dev<int32_t>(m);
                     up(d_r, r);
                 }
-                hg::plan(d_b, 1, d_t, s);
+                hg::plan(d_b, 1, d_t, hg::max_tiles(m, 1), s);
                 float* d_g = dev<float>((size_t) m * 2 * c.F);
                 hg::Product p;
                 p.a16 = d_a;
@@ -406,9 +422,7 @@ int run_case(const Case& c, std::mt19937& rng) {
                 p.expert_bytes = ex.stride;
                 p.w_rows = 2 * c.F;
                 p.w_cols = c.H;
-                p.n_expert = 1;
-                p.bounds = d_b;
-                p.tile_off = d_t;
+                p.tiles = d_t;
                 p.max_tiles = hg::max_tiles(m, 1);
                 p.y = d_g;
                 p.ldy = 2 * c.F;

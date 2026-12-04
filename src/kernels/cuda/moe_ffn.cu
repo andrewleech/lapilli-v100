@@ -199,14 +199,16 @@ __global__ void __launch_bounds__(32 * kWarps) down_kernel(Experts e, const floa
 constexpr int kUnitCols = 8;     // the pairs of a unit
 constexpr int kUnitHead = 16;    // units[0] is their count; record u (expert, pairs, the pairs) is at kUnitHead + u kUnitRec
 constexpr int kUnitRec = 2 + kUnitCols;
-constexpr int kUnitPairs = 512;  // the most pairs a window's grouping takes
+constexpr int kUnitPairs = 2048;     // the most pairs a grouping takes
+constexpr int kUnitWindow = 160;     // up to these (a window), each pair is placed against every other; past them, by counts
+constexpr int kUnitExperts = 1024;   // the most experts of a count
 constexpr int kDownRowsPerWarp = 8;
 
 __global__ void __launch_bounds__(128) quantize_units_kernel(const float* __restrict__ x, int groups, int8_t* __restrict__ q,
                                                              float* __restrict__ s, const int32_t* __restrict__ idx, int pairs,
                                                              int32_t* __restrict__ units) {
-    __shared__ int32_t se[kUnitPairs];                  // pair i's expert,
-    __shared__ int16_t place[kUnitPairs], col[kUnitPairs];   // its place among the pairs by (expert, pair), its rank in its expert
+    __shared__ int32_t se[kUnitWindow];                  // pair i's expert,
+    __shared__ int16_t place[kUnitWindow], col[kUnitWindow];   // its place among the pairs by (expert, pair), its rank in its expert
     pdl_wait();
     pdl_launch_dependents();
     if (blockIdx.x > 0) {
@@ -251,6 +253,43 @@ __global__ void __launch_bounds__(128) quantize_units_kernel(const float* __rest
         for (int j = 0; j < pairs; ++j) total += col[j] % kUnitCols == 0;
         units[0] = total;
     }
+}
+
+// the same for a chunk's pairs: an expert's pairs counted (in the order the threads meet them: a pair's values do not depend
+// on its unit), the units of the experts before it summed, then each pair written where it belongs
+__global__ void __launch_bounds__(128) quantize_units_chunk_kernel(const float* __restrict__ x, int groups, int8_t* __restrict__ q,
+                                                                   float* __restrict__ s, const int32_t* __restrict__ idx, int pairs,
+                                                                   int n_expert, int32_t* __restrict__ units) {
+    __shared__ int32_t cnt[kUnitExperts], first[kUnitExperts];
+    pdl_wait();
+    pdl_launch_dependents();
+    if (blockIdx.x > 0) {
+        const int g = (blockIdx.x - 1) * blockDim.x + threadIdx.x;
+        if (g < groups) quantize_group(x + (size_t) g * 16, q + (size_t) g * 16, s + g);
+        return;
+    }
+    constexpr int kEach = kUnitPairs / 128;
+    int rank[kEach];
+    for (int e = threadIdx.x; e < n_expert; e += blockDim.x) cnt[e] = 0;
+    __syncthreads();
+    for (int i = threadIdx.x, k = 0; i < pairs; i += blockDim.x, ++k) rank[k] = atomicAdd(&cnt[idx[i]], 1);
+    __syncthreads();
+    for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
+        int u = 0;
+        for (int f = 0; f < e; ++f) u += (cnt[f] + kUnitCols - 1) / kUnitCols;
+        first[e] = u;
+    }
+    __syncthreads();
+    for (int i = threadIdx.x, k = 0; i < pairs; i += blockDim.x, ++k) {
+        const int e = idx[i], c = rank[k] % kUnitCols;
+        int32_t* rec = units + kUnitHead + (size_t) (first[e] + rank[k] / kUnitCols) * kUnitRec;
+        if (c == 0) {
+            rec[0] = e;
+            rec[1] = min(kUnitCols, cnt[e] - rank[k]);
+        }
+        rec[2 + c] = i;
+    }
+    if (threadIdx.x == 0) units[0] = first[n_expert - 1] + (cnt[n_expert - 1] + kUnitCols - 1) / kUnitCols;
 }
 
 // row_dot for the n columns of a unit (NC >= n the compiled width: a column c <= NC / 2 always has its pair): the weights
@@ -716,17 +755,21 @@ void down(const Experts& e, const float* h, const int32_t* idx, int T, int n_use
 }
 
 size_t unit_words(int pairs) { return (size_t) kUnitHead + (size_t) pairs * kUnitRec; }
-int unit_pairs() { return kUnitPairs; }
+int unit_pairs(int n_expert) { return n_expert <= kUnitExperts ? kUnitPairs : kUnitWindow; }
 
-void quantize_units(const float* x, int rows, int cols, int8_t* q, float* s, const int32_t* idx, int n_used, int32_t* units, void* stream) {
+void quantize_units(const float* x, int rows, int cols, int8_t* q, float* s, const int32_t* idx, int n_used, int n_expert, int32_t* units,
+                    void* stream) {
     if (rows <= 0) return;
-    if (rows * n_used > kUnitPairs) {
-        basalt::log::error("basalt", "moe quantize_units: %d pairs", rows * n_used);
+    const int pairs = rows * n_used, groups = rows * (cols / 16);
+    if (pairs > kUnitPairs || (pairs > kUnitWindow && n_expert > kUnitExperts)) {
+        basalt::log::error("basalt", "moe quantize_units: %d pairs of %d experts", pairs, n_expert);
         std::abort();
     }
-    const int groups = rows * (cols / 16);
-    launch_pdl(quantize_units_kernel, dim3((unsigned) (1 + (groups + 127) / 128)), dim3(128), 0, (cudaStream_t) stream, x, groups, q, s, idx,
-               rows * n_used, units);
+    const dim3 grid((unsigned) (1 + (groups + 127) / 128));
+    if (pairs <= kUnitWindow)
+        launch_pdl(quantize_units_kernel, grid, dim3(128), 0, (cudaStream_t) stream, x, groups, q, s, idx, pairs, units);
+    else
+        launch_pdl(quantize_units_chunk_kernel, grid, dim3(128), 0, (cudaStream_t) stream, x, groups, q, s, idx, pairs, n_expert, units);
     check("moe quantize_units");
 }
 

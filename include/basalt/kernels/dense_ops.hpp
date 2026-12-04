@@ -23,11 +23,18 @@ void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream);
 void to_f32(const uint16_t* x, float* y, int64_t n, void* stream);
 /// rms_norm_rows of BF16 rows (FP32 math and output).
 void rms_norm_rows(const uint16_t* x, const float* w, float* out, int64_t rows, int64_t cols, float eps, void* stream);
+/// (Lapilli, V100) rms_norm_rows of BF16 rows then f32_to_f16_sat in one kernel, the same bits: the normed rows as FP16 in
+/// h16, and in `keep` (may be null) as rms_norm_rows leaves them.
+void rms_norm_rows_f16(const uint16_t* x, const float* w, uint16_t* h16, float* keep, int64_t rows, int64_t cols, float eps,
+                       void* stream);
 /// y[i] *= scale  (n values).
 void scale_values(float* y, const float* scale, int64_t n, void* stream);
 /// h[i] = silu(g[i] * sg) * (u[i] * su)  (n values; g, u and h may each have their own row stride: rows x width).
 void swiglu_scaled(const float* g, const float* u, const float* sg, const float* su, float* h, int64_t rows,
                    int64_t width, int64_t ld_gu, void* stream);
+/// (Lapilli, V100) swiglu_scaled then f32_to_f16_sat in one kernel, the same bits: h16[i] for n packed values (a multiple of
+/// 4; g and u 16-byte aligned, h16 8-byte).
+void swiglu_scaled_f16(const float* g, const float* u, const float* sg, const float* su, uint16_t* h16, int64_t n, void* stream);
 /// The SwiGLU of the packs that carry a clamp: h[i] = silu(min(g, limit)) * clamp(u, -limit, limit) (rows x width of g and
 /// u at the row stride ld_gu, h packed). A pack with no clamp for a layer leaves the model on swiglu_scaled; the clamp
 /// follows the same side of each factor as the checkpoint's own gate (the gate above, the rest below).
@@ -36,6 +43,9 @@ void swiglu_clamped(const float* g, const float* u, float limit, float* h, int64
 /// y[t][n] = x[t] . w[n]  for BF16 rows w [N][K]: the small BF16 projections of a prompt chunk. Few outputs over a long K
 /// run as 8-output tiles a warp (the same bits); `tiles` false keeps the one-warp form (the parity's reference).
 void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream, bool tiles = true);
+/// (Lapilli, for the parity test) the kernel bf16_rows_dot runs on a V100: 1 = the tf32 tensor cores' ones, emulated; 0 = FP32
+/// products, each output summed in k order.
+void bf16_rows_dot_mode(int mode);
 /// y[t][n] = x[t] . w[n]  for fp32 rows w [N][K] (a router's gate over a prompt chunk), in fp32, each output summed in k order
 /// (K a multiple of 16).
 void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N, int64_t K, void* stream);

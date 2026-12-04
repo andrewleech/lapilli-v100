@@ -1,6 +1,7 @@
 // src/dense/head_index.cpp - see head_index.hpp.
 #include "head_index.hpp"
 
+#include "basalt/kernels/decode_f16.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 
@@ -100,7 +101,7 @@ bool build_head_index(const void* head, int64_t rows, int64_t cols, void* mem, k
         // every row to the centre its direction is nearest to (the row's own length does not change the choice)
         for (int64_t r0 = 0; ok && r0 < rows; r0 += kSlice) {
             const int64_t n = std::min(kSlice, rows - r0);
-            kernels::iq_dequant_f16(kTypeQ8_0, (const uint8_t*) head + (size_t) r0 * row_bytes, n * cols, slice.as<uint16_t>(), nullptr, nullptr);
+            kernels::decode_f16(kTypeQ8_0, (const uint8_t*) head + (size_t) r0 * row_bytes, n * cols, slice.as<uint16_t>(), nullptr);
             ok = cublasGemmEx(blas.h, CUBLAS_OP_T, CUBLAS_OP_N, (int) k, (int) n, (int) cols, &one, cent.p, CUDA_R_16F, (int) cols,
                               slice.p, CUDA_R_16F, (int) cols, &zero, y.p, CUDA_R_32F, (int) k, CUBLAS_COMPUTE_32F,
                               CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;

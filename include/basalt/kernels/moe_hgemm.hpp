@@ -28,21 +28,25 @@ constexpr int kStep = 64;
 /// full): the grid of `run`.
 inline int max_tiles(int64_t rows, int n_expert) { return (int) (rows / kTileRows) + n_expert; }
 
-/// tile_off[e] = the first tile of expert e, tile_off[n_expert] = the tiles in all, from bounds [n_expert + 1] (the first
-/// grouped row of each expert, moe::group's).  Both on the device; n_expert at most 1024.
-void plan(const int32_t* bounds, int n_expert, int32_t* tile_off, void* stream);
+/// A tile's rows: the grouped rows row .. row + rows - 1, all of one expert (rows 0: no tile).
+struct Tile {
+    int32_t expert, row, rows, pad;
+};
+/// tiles [max_tiles]: each expert's rows kTileRows at a time, the experts in order, then tiles of no rows, from bounds
+/// [n_expert + 1] (the first grouped row of each expert, moe::group's).  Both on the device; n_expert at most 1024.
+void plan(const int32_t* bounds, int n_expert, Tile* tiles, int max_tiles, void* stream);
 
 /// a16[i][c] = x[tok[i]][c] as FP16 (round to nearest, saturated to +-65504), for i < rows and c < cols; `x` rows `ldx`
 /// floats apart, a16 rows `cols` values apart.  cols a multiple of 8.  tok null: x[i][c] (the chunk's token rows as they
 /// are, once each, for products that read them through Product::a_rows).
 void gather_f16(const float* x, int64_t ldx, const int32_t* tok, int64_t rows, int64_t cols, uint16_t* a16, void* stream);
 
-/// One launch over the experts of a chunk: for the grouped rows i of expert e (bounds[e] <= i < bounds[e + 1]),
+/// One launch over the experts of a chunk: for the grouped rows i of expert e (those of its tiles),
 /// y[ids[i]][c] = scale_e * sum_k a16[i][k] w_e[c][k] for c < w_rows, k < w_cols, where w_e is the NVFP4 matrix
 /// [w_rows][w_cols] at base + e * expert_bytes + w_off (rows of w_cols / 64 blocks of 36 bytes: four UE4M3 group scales,
 /// then 32 code bytes, group s keeping value j in the low nibble of byte 8 s + j and value j + 8 in the high one), and
 /// scale_e is 1 or, with tail_m >= 0, the expert's FP32 tail value tail_m (the tail at base + e * expert_bytes + tail_off).
-/// ids null: y row i.  w_rows a multiple of kTileCols, w_cols of kStep; a16 rows `lda` values apart, y rows `ldy` floats.
+/// ids null: y row i.  w_rows a multiple of kTileCols, w_cols of kStep; a16 rows `lda` values apart, y rows `ldy` values.
 /// a_rows [rows] (device): grouped row i reads a16 row a_rows[i] in place of row i (the pairs of a token share its row).
 struct Product {
     const uint16_t* a16 = nullptr;
@@ -52,12 +56,11 @@ struct Product {
     size_t expert_bytes = 0;
     size_t w_off = 0;
     int w_rows = 0, w_cols = 0;
-    int n_expert = 0;
-    const int32_t* bounds = nullptr;     // [n_expert + 1], device
-    const int32_t* tile_off = nullptr;   // [n_expert + 1], device (plan)
-    int max_tiles = 0;                   // max_tiles(rows, n_expert)
+    const Tile* tiles = nullptr;   // [max_tiles], device (plan)
+    int max_tiles = 0;             // max_tiles(rows, n_expert)
     const int32_t* ids = nullptr;
     float* y = nullptr;
+    uint16_t* y16 = nullptr;   // in place of y: the rows as FP16 (round to nearest, saturated), ldy values apart
     int64_t ldy = 0;
     size_t tail_off = 0;
     int tail_m = -1;

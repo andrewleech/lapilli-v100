@@ -76,6 +76,7 @@ struct Bufs {
     void *a4h = nullptr, *a4x = nullptr;   // NVFP4 experts (inside xq): H's FP4 tiles, the input's FP4 token planes
     float *gsh = nullptr, *gsx = nullptr;  // their token scales
     int32_t *tile_off = nullptr, *blk_off = nullptr;
+    mh::Tile* tiles = nullptr;   // (Lapilli, V100) the FP16 products' tiles of a chunk
     float *gu = nullptr, *h = nullptr, *moe = nullptr;   // gu also holds the experts' outputs, h the sum
     void* xqd = nullptr;         // a dense product's q8_1 rows
     float* rlog = nullptr;
@@ -144,6 +145,7 @@ void carve(Carve& c, Bufs& b, const Geometry& g, int chunk, bool has_tap = false
     b.gsh = c.take<float>(fp4::scale_count((int64_t) P, (int) g.n_expert));
     b.gsx = c.take<float>(R);
     b.tile_off = c.take<int32_t>((size_t) g.n_expert + 1);
+    b.tiles = c.take<mh::Tile>((size_t) mh::max_tiles((int64_t) P, g.n_expert));
     b.blk_off = c.take<int32_t>((size_t) g.n_expert + 1);
 }
 
@@ -1008,7 +1010,8 @@ private:
         const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, F);
         auto* a16 = static_cast<uint16_t*>(b().xq);
         auto* h16 = reinterpret_cast<uint16_t*>(b().h);
-        mh::plan(b().bounds, n, b().tile_off, strm());
+        const int tiles = mh::max_tiles(pairs, n);
+        mh::plan(b().bounds, n, b().tiles, tiles, strm());
         mh::gather_f16(b().nrm, E, nullptr, rows, E, a16, strm());
         mh::Product gu;
         gu.a16 = a16;
@@ -1019,10 +1022,8 @@ private:
         gu.w_off = 0;
         gu.w_rows = 2 * F;
         gu.w_cols = E;
-        gu.n_expert = n;
-        gu.bounds = b().bounds;
-        gu.tile_off = b().tile_off;
-        gu.max_tiles = mh::max_tiles(pairs, n);
+        gu.tiles = b().tiles;
+        gu.max_tiles = tiles;
         gu.y = b().gu;
         gu.ldy = 2 * F;
         if (!staged_ready(w)) return false;

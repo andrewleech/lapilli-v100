@@ -1555,11 +1555,11 @@ __global__ void wmma_acc_layout_kernel(float* out) {
 
 // the prompt kernel on Volta: prompt_wmma_kernel, the default (the 27B, 100 blocks of the quality gate: the
 // same KLD, +0.000008 +/- 0.000091 row by row; reading +18 % at 16K, +33 % at 32K); BASALT_ATTN_PROMPT=i8 (read once) or
-// gqa_set_prompt_wmma(2): the int8 kernel (or the fp16 one); gqa_set_prompt_wmma(1): on, 0: as the variable says
+// gqa_set_prompt_wmma(2): the int8 kernel (or the fp16 one); gqa_set_prompt_wmma(1): on (3: the six-warp kernel), 0: as the variable says
 int g_prompt_wmma = 0;
 bool prompt_wmma_on() {
     if (!volta_decode()) return false;
-    if (g_prompt_wmma == 1 || g_prompt_wmma == 2) return g_prompt_wmma == 1;
+    if (g_prompt_wmma >= 1 && g_prompt_wmma <= 3) return g_prompt_wmma != 2;
     static const bool on = [] {
         const char* e = std::getenv("BASALT_ATTN_PROMPT");
         return !(e && std::strcmp(e, "i8") == 0);
@@ -2033,6 +2033,262 @@ __global__ void __launch_bounds__(WNW * 32, 1) prompt_wmma_kernel(const float* _
                 if (pos_a < T) out[(pos_a * n_head + head_a) * HD + d] = fo[j].x[e] * ia;
             }
         }
+}
+
+// prompt_wmma8_kernel: the same arithmetic, step for step (a row's bits are prompt_wmma_kernel's), laid out to keep the tensor
+// cores fed.  A V100's SM runs a warp on one of four schedulers, each with two of its eight tensor cores: six warps leave two
+// schedulers idle half of the time, eight fill them (128 rows a block: PB = 128 / G positions of the KV group's G heads, the
+// rows past PB G idle).  A cell tile's K and V share one shared-memory tile, the next one's loaded into registers while the
+// tensor cores multiply; a tile every row of the block sees takes the softmax without its masks; a row's accumulators are
+// scaled only when one of the warp's 16 rows has a new maximum (times one otherwise).  SPLIT: the block takes one of
+// gridDim.z runs of its cell tiles and leaves its rows normalized by their own sum, with their (maximum, sum), to
+// prompt_wmma8_merge_kernel: a short chunk over a long cache has too few blocks for the card's SMs.
+constexpr int W8NW = 8, W8ROWS = 16 * W8NW, W8NTH = 32 * W8NW;
+struct PromptSmemW8 {
+    __half q[W8ROWS][LDH];
+    __half kv[WBN][LDH];
+    __half p[W8NW][16][WBN + 8];
+};
+static_assert(sizeof(PromptSmemW8) <= 98304, "a V100's dynamic shared memory");
+
+template <bool I8, bool SPLIT>
+__global__ void __launch_bounds__(W8NTH, 1) prompt_wmma8_kernel(const float* __restrict__ q, const __half* __restrict__ kc,
+                                                               const __half* __restrict__ vc, KvInt8 q8, int n_head, int n_kv,
+                                                               int64_t pos0, int64_t T, float* __restrict__ out, KvFar far_kv,
+                                                               float2* __restrict__ stats) {
+    using namespace nvcuda;
+    extern __shared__ __align__(32) unsigned char smem_raw[];
+    PromptSmemW8& sm = *reinterpret_cast<PromptSmemW8*>(smem_raw);
+    constexpr int NDF = HD / 16;   // the warp's 16-dim output fragments
+    constexpr int LPT = WBN / W8NW;   // a thread's 8-value pieces of a tile: cells warp + 8 u
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int G = n_head / n_kv, PB = W8ROWS / G;
+    const int kvh = blockIdx.y;
+    const int64_t q0 = (int64_t) (gridDim.x - 1 - blockIdx.x) * PB;   // the longest tiles first
+    const int64_t last_pos = min(T, q0 + PB) - 1;
+    const int64_t cells = pos0 + last_pos + 1;
+    const float scale = kScaleLog2;
+    for (int i = tid; i < W8ROWS * HD / 4; i += W8NTH) {
+        const int r = i / (HD / 4), c = (i % (HD / 4)) * 4;
+        const int64_t pos = q0 + r / G;
+        const int head = kvh * G + r % G;
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (r < PB * G && pos < T) v = *reinterpret_cast<const float4*>(q + (pos * n_head + head) * HD + c);
+        *reinterpret_cast<__half2*>(&sm.q[r][c]) = __floats2half2_rn(v.x * scale, v.y * scale);
+        *reinterpret_cast<__half2*>(&sm.q[r][c + 2]) = __floats2half2_rn(v.z * scale, v.w * scale);
+    }
+    // the lane's two rows of the warp's 16 (accumulator elements 0, 1, 4, 5 and 2, 3, 6, 7) and their positions
+    const int r0 = (lane & 1) + 8 * ((lane >> 2) & 1) + 4 * ((lane >> 4) & 1);
+    const int ra = warp * 16 + r0, rb = ra + 2;
+    const int64_t pos_a = q0 + ra / G, pos_b = q0 + rb / G;
+    const bool live_a = ra < PB * G && pos_a < T, live_b = rb < PB * G && pos_b < T;
+    const bool mine = warp * 16 < PB * G && q0 + warp * 16 / G < T;   // the warp has a row (it keeps the barriers)
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> fo[NDF];
+#pragma unroll
+    for (int j = 0; j < NDF; ++j) wmma::fill_fragment(fo[j], 0.0f);
+    float m_a = kNeg, m_b = kNeg, l_a = 0.0f, l_b = 0.0f;
+    const int n_tiles = (int) ((cells + WBN - 1) / WBN);
+    const int ti0 = SPLIT ? (int) ((int64_t) n_tiles * blockIdx.z / gridDim.z) : 0;
+    const int ti1 = SPLIT ? (int) ((int64_t) n_tiles * (blockIdx.z + 1) / gridDim.z) : n_tiles;
+    const int seen = (int) min((int64_t) n_tiles, (pos0 + q0 + 1) / WBN);   // the tiles whose cells every row sees
+    uint4 fk[LPT], fv[LPT];   // the next tile's K and V (int8: .x/.y the codes, .z the scale's bits)
+    const auto fetch = [&](int ti, bool v_too) {
+#pragma unroll
+        for (int u = 0; u < LPT; ++u) {
+            int64_t cell = (int64_t) ti * WBN + warp + W8NW * u;
+            uint4 w = make_uint4(0, 0, 0, 0);
+            if (cell < cells) {
+                const bool fa = kv_far(far_kv, cell);
+                const int64_t row = cell * n_kv + kvh;
+                if (I8) {
+                    const KvInt8& c8 = fa ? far_kv.q8 : q8;
+                    const int2 b = *reinterpret_cast<const int2*>((v_too ? c8.v : c8.k) + row * HD + lane * 8);
+                    w = make_uint4((unsigned) b.x, (unsigned) b.y, (v_too ? c8.vs : c8.ks)[row * (HD / 64) + (lane >> 3)], 0);
+                } else {
+                    const __half* src = v_too ? (fa ? (const __half*) far_kv.v : vc) : (fa ? (const __half*) far_kv.k : kc);
+                    w = *reinterpret_cast<const uint4*>(src + row * HD + lane * 8);
+                }
+            }
+            if (v_too) fv[u] = w;
+            else fk[u] = w;
+        }
+    };
+    const auto commit = [&](const uint4 (&f)[LPT]) {
+#pragma unroll
+        for (int u = 0; u < LPT; ++u) {
+            uint4 w = f[u];
+            if (I8) {   // code x scale, rounded once
+                const __half sch = __ushort_as_half((unsigned short) w.z);
+                const __half2 sc2 = __halves2half2(sch, sch);
+                __half2 h[4];
+                i8x4_to_half(w.x, h[0], h[1]);
+                i8x4_to_half(w.y, h[2], h[3]);
+#pragma unroll
+                for (int e = 0; e < 4; ++e) h[e] = __hmul2(h[e], sc2);
+                w = *reinterpret_cast<const uint4*>(h);
+            }
+            *reinterpret_cast<uint4*>(&sm.kv[warp + W8NW * u][lane * 8]) = w;
+        }
+    };
+    if (ti0 < ti1) {
+        fetch(ti0, false);
+        fetch(ti0, true);
+    }
+    for (int ti = ti0; ti < ti1; ++ti) {
+        const int64_t c0 = (int64_t) ti * WBN;
+        const bool more = ti + 1 < ti1;
+        __syncthreads();   // the previous tile's V is read (and the queries are written)
+        commit(fk);
+        __syncthreads();
+        if (more) fetch(ti + 1, false);
+        // S = Q K^T: the warp's 16 rows, cells 0..15 and 16..31
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> fs[2];
+        wmma::fill_fragment(fs[0], 0.0f);
+        wmma::fill_fragment(fs[1], 0.0f);
+        if (mine) {
+#pragma unroll
+            for (int k = 0; k < HD; k += 16) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+                wmma::load_matrix_sync(fa, &sm.q[warp * 16][k], LDH);
+#pragma unroll
+                for (int ct = 0; ct < 2; ++ct) {
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+                    wmma::load_matrix_sync(fb, &sm.kv[ct * 16][k], LDH);
+                    wmma::mma_sync(fs[ct], fa, fb, fs[ct]);
+                }
+            }
+        }
+        __syncthreads();   // K is read
+        commit(fv);
+        if (mine) {
+            // the mask, then the online softmax: element e of fragment ct is row r0 + (e & 2), cell
+            // 16 ct + 8 ((lane >> 3) & 1) + 4 (e >> 2) + (lane & 2) + (e & 1)
+            const bool all = ti < seen;
+            float mx_a = -INFINITY, mx_b = -INFINITY;
+            if (!all) {
+#pragma unroll
+                for (int ct = 0; ct < 2; ++ct)
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const int64_t cell = c0 + 16 * ct + 8 * ((lane >> 3) & 1) + 4 * (e >> 2) + (lane & 2) + (e & 1);
+                        const bool vis = cell <= pos0 + ((e & 2) ? pos_b : pos_a) && cell < cells;
+                        fs[ct].x[e] = vis ? fs[ct].x[e] : -INFINITY;
+                    }
+            }
+#pragma unroll
+            for (int ct = 0; ct < 2; ++ct)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    if (e & 2) mx_b = fmaxf(mx_b, fs[ct].x[e]);
+                    else mx_a = fmaxf(mx_a, fs[ct].x[e]);
+                }
+            mx_a = fmaxf(mx_a, __shfl_xor_sync(0xffffffffu, mx_a, 2));
+            mx_a = fmaxf(mx_a, __shfl_xor_sync(0xffffffffu, mx_a, 8));
+            mx_b = fmaxf(mx_b, __shfl_xor_sync(0xffffffffu, mx_b, 2));
+            mx_b = fmaxf(mx_b, __shfl_xor_sync(0xffffffffu, mx_b, 8));
+            const float na = fmaxf(m_a, mx_a), nb = fmaxf(m_b, mx_b);
+            const bool moved = __any_sync(0xffffffffu, na != m_a || nb != m_b);
+            float ps_a = 0.0f, ps_b = 0.0f;
+            __half (*pw)[WBN + 8] = sm.p[warp];
+#pragma unroll
+            for (int ct = 0; ct < 2; ++ct)
+#pragma unroll
+                for (int e = 0; e < 8; e += 2) {   // two cells of one row side by side
+                    const float m = (e & 2) ? nb : na;
+                    float p0 = exp2f(fs[ct].x[e] - m), p1 = exp2f(fs[ct].x[e + 1] - m);
+                    if (!all) {
+                        if (fs[ct].x[e] == -INFINITY) p0 = 0.0f;
+                        if (fs[ct].x[e + 1] == -INFINITY) p1 = 0.0f;
+                    }
+                    if (e & 2) {
+                        ps_b += p0;
+                        ps_b += p1;
+                    } else {
+                        ps_a += p0;
+                        ps_a += p1;
+                    }
+                    *reinterpret_cast<__half2*>(&pw[r0 + (e & 2)][16 * ct + 8 * ((lane >> 3) & 1) + 4 * (e >> 2) + (lane & 2)]) = __floats2half2_rn(p0, p1);
+                }
+            ps_a += __shfl_xor_sync(0xffffffffu, ps_a, 2);
+            ps_a += __shfl_xor_sync(0xffffffffu, ps_a, 8);
+            ps_b += __shfl_xor_sync(0xffffffffu, ps_b, 2);
+            ps_b += __shfl_xor_sync(0xffffffffu, ps_b, 8);
+            float al_a = 1.0f, al_b = 1.0f;
+            if (moved) {
+                al_a = exp2f(m_a - na);
+                al_b = exp2f(m_b - nb);
+#pragma unroll
+                for (int j = 0; j < NDF; ++j)
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) fo[j].x[e] *= (e & 2) ? al_b : al_a;
+            }
+            m_a = na;
+            m_b = nb;
+            l_a = fmaf(l_a, al_a, ps_a);
+            l_b = fmaf(l_b, al_b, ps_b);
+        }
+        __syncthreads();   // V is in (and the warp's P)
+        if (more) fetch(ti + 1, true);
+        if (mine) {
+            // O = O alpha + P V
+#pragma unroll
+            for (int kk = 0; kk < WBN; kk += 16) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fp;
+                wmma::load_matrix_sync(fp, &sm.p[warp][0][kk], WBN + 8);
+#pragma unroll
+                for (int j = 0; j < NDF; ++j) {
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fb;
+                    wmma::load_matrix_sync(fb, &sm.kv[kk][16 * j], LDH);
+                    wmma::mma_sync(fo[j], fp, fb, fo[j]);
+                }
+            }
+        }
+    }
+    const float ia = l_a > 0.0f ? 1.0f / l_a : 0.0f, ib = l_b > 0.0f ? 1.0f / l_b : 0.0f;
+    const int head_a = kvh * G + ra % G, head_b = kvh * G + rb % G;
+    float* o = out;
+    if (SPLIT) {
+        o += (int64_t) blockIdx.z * T * n_head * HD;
+        if ((lane & 10) == 0) {   // the first of a row's four lanes
+            float2* st = stats + (int64_t) blockIdx.z * T * n_head;
+            if (live_a) st[pos_a * n_head + head_a] = make_float2(m_a, l_a);
+            if (live_b) st[pos_b * n_head + head_b] = make_float2(m_b, l_b);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NDF; ++j)
+#pragma unroll
+        for (int e = 0; e < 8; e += 2) {   // element e: row r0 + (e & 2), dim 16 j + 8 ((lane >> 3) & 1) + 4 (e >> 2) + (lane & 2) + (e & 1)
+            const int d = 16 * j + 8 * ((lane >> 3) & 1) + 4 * (e >> 2) + (lane & 2);
+            if (e & 2) {
+                if (live_b) *reinterpret_cast<float2*>(&o[(pos_b * n_head + head_b) * HD + d]) = make_float2(fo[j].x[e] * ib, fo[j].x[e + 1] * ib);
+            } else {
+                if (live_a) *reinterpret_cast<float2*>(&o[(pos_a * n_head + head_a) * HD + d]) = make_float2(fo[j].x[e] * ia, fo[j].x[e + 1] * ia);
+            }
+        }
+}
+
+// Block (row, query head), one thread per dim: the splits' rows weighted by their sums times 2^(maximum - the largest one).
+__global__ void __launch_bounds__(HD) prompt_wmma8_merge_kernel(const float* __restrict__ part, const float2* __restrict__ stats, int n_head,
+                                                               int64_t T, int splits, float* __restrict__ out) {
+    const int64_t row = (int64_t) blockIdx.x * n_head + blockIdx.y;
+    const int d = threadIdx.x;
+    float mx = -INFINITY;
+    for (int s = 0; s < splits; ++s) {
+        const float2 st = stats[(int64_t) s * T * n_head + row];
+        if (st.y > 0.0f) mx = fmaxf(mx, st.x);
+    }
+    float num = 0.0f, den = 0.0f;
+    for (int s = 0; s < splits; ++s) {
+        const int64_t i = (int64_t) s * T * n_head + row;
+        const float2 st = stats[i];
+        if (st.y > 0.0f) {
+            const float w = st.y * exp2f(st.x - mx);
+            num = fmaf(w, part[i * HD + d], num);
+            den += w;
+        }
+    }
+    out[row * HD + d] = den > 0.0f ? num / den : 0.0f;
 }
 
 // ---------------------------------------------------------------- prompt, int8 cache
@@ -2878,6 +3134,69 @@ size_t gqa_prompt_split_floats(int64_t T, int n_head, int splits) {
     return (size_t) splits * T * n_head * (HD + 2);   // the splits' rows, then their (max, sum) pairs
 }
 
+namespace {
+// the runs of cell tiles a chunk's blocks are cut into on prompt_wmma8_kernel: as many as leave the card's SMs the least to do
+// (a chunk of some hundred rows has fewer blocks than the card has SMs, each with the whole cache to go through)
+int plan_prompt_w8(int n_head, int n_kv, int64_t T, int64_t cells, size_t split_floats) {
+    int dev = plan_device.load(std::memory_order_relaxed), sms = 0;
+    if (dev < 0) cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    sms = std::max(sms, 1);
+    constexpr int kMost = 64, kFewest = 8;        // splits, and the tiles of one
+    constexpr double kStart = 4.0;                // a block's queries and output rows, in tiles
+    constexpr double kMerge = 4e-4;               // a row of one split merged, in tiles of the card's time
+    const int pb = W8ROWS / (n_head / n_kv);
+    const int64_t blocks = (T + pb - 1) / pb * n_kv, tiles = (cells + WBN - 1) / WBN;
+    const auto waves = [&](int64_t n) { return (double) ((n + sms - 1) / sms); };
+    int best = 1;
+    double least = waves(blocks) * ((double) tiles + kStart);
+    for (int s = 2; s <= kMost; ++s) {
+        if (gqa_prompt_split_floats(T, n_head, s) > split_floats || tiles / s < kFewest) break;
+        const double t = waves(blocks * s) * ((double) ((tiles + s - 1) / s) + kStart) + kMerge * (double) (T * n_head * s);
+        if (t < 0.98 * least) {
+            best = s;
+            least = t;
+        }
+    }
+    return best;
+}
+
+template <bool I8, bool SPLIT>
+void launch_w8(dim3 grid, const float* q, const __half* kc, const __half* vc, KvInt8 q8, int n_head, int n_kv, int64_t pos0, int64_t T, float* out,
+               KvFar far_kv, float2* stats, cudaStream_t st) {
+    static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
+    const int dev = opt_in_device();
+    if (!raised[dev].load(std::memory_order_acquire)) {
+        if (cudaFuncSetAttribute(prompt_wmma8_kernel<I8, SPLIT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(PromptSmemW8)) != cudaSuccess) {
+            basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed (tensor cores)");
+            std::exit(1);
+        }
+        raised[dev].store(true, std::memory_order_release);
+    }
+    prompt_wmma8_kernel<I8, SPLIT><<<grid, W8NTH, sizeof(PromptSmemW8), st>>>(q, kc, vc, q8, n_head, n_kv, pos0, T, out, far_kv, stats);
+}
+
+void launch_prompt_wmma8(const float* q, const __half* kc, const __half* vc, KvInt8 q8, int n_head, int n_kv, int64_t pos0, int64_t T, float* out,
+                         cudaStream_t st, float* scratch, size_t split_floats, KvFar far_kv) {
+    const int pb = W8ROWS / (n_head / n_kv);
+    const int splits = plan_prompt_w8(n_head, n_kv, T, pos0 + T, scratch ? split_floats : 0);
+    const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv, (unsigned) splits);
+    const bool i8 = q8.k != nullptr;
+    if (splits == 1) {
+        if (i8) launch_w8<true, false>(grid, q, kc, vc, q8, n_head, n_kv, pos0, T, out, far_kv, nullptr, st);
+        else launch_w8<false, false>(grid, q, kc, vc, q8, n_head, n_kv, pos0, T, out, far_kv, nullptr, st);
+        check("gqa_prompt_attn (tensor cores)");
+        return;
+    }
+    float2* stats = reinterpret_cast<float2*>(scratch + (size_t) splits * T * n_head * HD);
+    if (i8) launch_w8<true, true>(grid, q, kc, vc, q8, n_head, n_kv, pos0, T, scratch, far_kv, stats, st);
+    else launch_w8<false, true>(grid, q, kc, vc, q8, n_head, n_kv, pos0, T, scratch, far_kv, stats, st);
+    check("gqa_prompt_attn (tensor cores)");
+    prompt_wmma8_merge_kernel<<<dim3((unsigned) T, (unsigned) n_head), HD, 0, st>>>(scratch, stats, n_head, T, splits, out);
+    check("gqa_prompt_attn (tensor cores, merge)");
+}
+}  // namespace
+
 void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0, int64_t T, uint16_t* out, void* stream,
                           KvInt8 q8, float* split_scratch, size_t split_floats, KvFar far_kv) {
     if (T <= 0) return;
@@ -2908,7 +3227,11 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
         std::exit(1);
     }
     const cudaStream_t st = (cudaStream_t) stream;
-    if (!q8.k8v5 && prompt_wmma_on() && WROWS % (n_head / n_kv) == 0) {   // Volta's tensor cores, the fp16 and int8 caches (not K8V5)
+    if (!q8.k8v5 && prompt_wmma_on() && g_prompt_wmma != 3 && n_head / n_kv <= W8ROWS) {   // Volta's tensor cores, the fp16 and int8 caches (not K8V5)
+        launch_prompt_wmma8(q, (const __half*) k_cache, (const __half*) v_cache, q8, n_head, n_kv, pos0, T, out, st, split_scratch, split_floats, far_kv);
+        return;
+    }
+    if (!q8.k8v5 && prompt_wmma_on() && WROWS % (n_head / n_kv) == 0) {   // the six-warp kernel (the parity test's reference)
         static std::atomic<bool> raised_w[64];
         const int dev = opt_in_device();
         if (!raised_w[dev].load(std::memory_order_acquire)) {

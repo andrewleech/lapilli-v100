@@ -1,6 +1,7 @@
 // src/kernels/cuda/dense_ops.cu - see include/basalt/kernels/dense_ops.hpp.
 #include "basalt/kernels/volta_compat.cuh"
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
@@ -49,6 +50,7 @@ bool volta_card() {
 }
 
 std::atomic<int> g_f32_rows_dot_mode{0};   // f32_rows_dot_mode
+std::atomic<int> g_bf16_rows_dot_mode{0};  // bf16_rows_dot_mode
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -101,6 +103,32 @@ __global__ void rms_norm_rows_bf16_kernel(const __nv_bfloat16* __restrict__ x, c
     const float inv = rsqrtf(block_sum(ss, red) / (float) cols + eps);
     for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) yr[c] = __bfloat162float(xr[c]) * inv * w[c];
 }
+// an FP32 as FP16 bits as elementwise.cu's to_f16_sat_kernel leaves it (a NaN stays a NaN)
+__device__ __forceinline__ uint32_t sat_f16(float v) {
+    if (v == v) v = fminf(fmaxf(v, -65504.f), 65504.f);
+    return f16_from_f32(v);
+}
+
+// rms_norm_rows_bf16_kernel's expressions, the rows left as FP16 (and, KEEP, as they were)
+template<bool KEEP>
+__global__ void rms_norm_rows_f16_kernel(const __nv_bfloat16* __restrict__ x, const float* __restrict__ w, uint16_t* __restrict__ h,
+                                         float* __restrict__ keep, int64_t cols, float eps) {
+    __shared__ float red[32];
+    const int64_t r0 = (int64_t) blockIdx.x * cols;
+    const __nv_bfloat16* xr = x + r0;
+    float ss = 0.0f;
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) {
+        const float v = __bfloat162float(xr[c]);
+        ss = fmaf(v, v, ss);
+    }
+    const float inv = rsqrtf(block_sum(ss, red) / (float) cols + eps);
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) {
+        const float v = __bfloat162float(xr[c]) * inv * w[c];
+        h[r0 + c] = (uint16_t) sat_f16(v);
+        if (KEEP) keep[r0 + c] = v;
+    }
+}
+
 __global__ void add_scaled_bf16_kernel(__nv_bfloat16* x, const float* y, const float* __restrict__ scale, int64_t n) {
     pdl_launch_dependents();
     pdl_wait();
@@ -130,6 +158,20 @@ __global__ void swiglu_scaled_kernel(const float* g, const float* u, const float
     const int64_t r = i / width, c = i % width;
     const float gv = g[r * ld + c] * (sg ? *sg : 1.0f), uv = u[r * ld + c] * (su ? *su : 1.0f);
     h[i] = gv / (1.0f + expf(-gv)) * uv;
+}
+
+// swiglu_scaled_kernel's expression, four values a thread, left as FP16
+__global__ void swiglu_scaled_f16_kernel(const float4* __restrict__ g, const float4* __restrict__ u, const float* __restrict__ sg,
+                                         const float* __restrict__ su, uint2* __restrict__ h, int64_t n4) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const float4 a = g[i], b = u[i];
+    const float s0 = sg ? *sg : 1.0f, s1 = su ? *su : 1.0f;
+    const float gv[4] = {a.x * s0, a.y * s0, a.z * s0, a.w * s0}, uv[4] = {b.x * s1, b.y * s1, b.z * s1, b.w * s1};
+    uint32_t v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = sat_f16(gv[j] / (1.0f + expf(-gv[j])) * uv[j]);
+    h[i] = make_uint2(v[0] | (v[1] << 16), v[2] | (v[3] << 16));
 }
 
 __global__ void swiglu_clamped_kernel(const float* g, const float* u, float limit, float* h, int64_t rows,
@@ -182,6 +224,90 @@ __global__ void __launch_bounds__(32) bf16_rows_dot_kernel(const float* __restri
             const int64_t t = t0 + g + (i >> 1) * 8, n = n0 + 8 * j + 2 * c + (i & 1);
             if (t < T && n < N) y[t * N + n] = acc[j][i];
         }
+}
+
+// (Lapilli, V100) bf16_rows_dot without tf32 tensor cores: FP32 products (exact BF16 weights), each output summed in k order,
+// where the kernel above runs its two tf32 products emulated.  A block: 32 rows by kN outputs, a thread 4 by 4 of them; the
+// rows' and the weights' next VD_K values go through shared memory, the stage after them loaded into registers while the
+// threads multiply; `extra`: the last block of outputs takes the one past it too (a router's 256 experts and the shared
+// expert's gate).
+constexpr int VD_T = 32, VD_K = 32;
+template<int kN>
+__global__ void __launch_bounds__(8 * (kN / 4)) bf16_rows_dot_v70_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
+                                                                        float* __restrict__ y, int64_t T, int64_t N, int64_t K, int tiles) {
+    static_assert(kN == 64 || kN == 96, "a thread loads two pieces of 8 weights of one row, 128 of them two of 4 values of x");
+    __shared__ __align__(16) float xs[VD_K][VD_T + 4], ws[VD_K][kN + 4], we[VD_K];
+    const int tid = threadIdx.x, tr = tid & 7, tc = tid >> 3;
+    const int64_t t0 = (int64_t) blockIdx.y * VD_T, n0 = (int64_t) blockIdx.x * kN;
+    const bool extra = (int) blockIdx.x == tiles - 1 && N > (int64_t) tiles * kN;
+    const bool lx = tid < 4 * VD_T, le = extra && tid < VD_K / 8;
+    const int xrow = tid >> 2, xk = (tid & 3) * 4, wrow = tid >> 1, wk = (tid & 1) * 8;
+    const float* xp = x + min(t0 + xrow, T - 1) * K + xk;
+    const uint16_t* wp = w + min(n0 + wrow, N - 1) * K + wk;
+    const uint16_t* ep = w + (N - 1) * K + 8 * tid;
+    float4 vx[2] = {};
+    uint4 vw[2] = {}, ve = {};
+    const auto load = [&](int64_t k0) {
+        if (lx) {
+            vx[0] = *reinterpret_cast<const float4*>(xp + k0);
+            vx[1] = *reinterpret_cast<const float4*>(xp + k0 + 16);
+        }
+        vw[0] = *reinterpret_cast<const uint4*>(wp + k0);
+        vw[1] = *reinterpret_cast<const uint4*>(wp + k0 + 16);
+        if (le) ve = *reinterpret_cast<const uint4*>(ep + k0);
+    };
+    const auto weight = [](uint32_t u, int h) { return __uint_as_float(h ? u & 0xFFFF0000u : u << 16); };
+    float acc[4][4] = {}, ace[4] = {};
+    load(0);
+    for (int64_t k0 = 0; k0 < K; k0 += VD_K) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            if (lx) {
+                xs[16 * h + xk][xrow] = vx[h].x;
+                xs[16 * h + xk + 1][xrow] = vx[h].y;
+                xs[16 * h + xk + 2][xrow] = vx[h].z;
+                xs[16 * h + xk + 3][xrow] = vx[h].w;
+            }
+            const uint32_t u[4] = {vw[h].x, vw[h].y, vw[h].z, vw[h].w};
+#pragma unroll
+            for (int j = 0; j < 8; ++j) ws[16 * h + wk + j][wrow] = weight(u[j >> 1], j & 1);
+        }
+        if (le) {
+            const uint32_t u[4] = {ve.x, ve.y, ve.z, ve.w};
+#pragma unroll
+            for (int j = 0; j < 8; ++j) we[8 * tid + j] = weight(u[j >> 1], j & 1);
+        }
+        __syncthreads();
+        if (k0 + VD_K < K) load(k0 + VD_K);
+#pragma unroll 8
+        for (int k = 0; k < VD_K; ++k) {
+            const float4 a = *reinterpret_cast<const float4*>(&xs[k][4 * tr]);
+            const float4 b = *reinterpret_cast<const float4*>(&ws[k][4 * tc]);
+            const float av[4] = {a.x, a.y, a.z, a.w}, bv[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(av[i], bv[j], acc[i][j]);
+            if (extra) {
+                const float e = we[k];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) ace[i] = fmaf(av[i], e, ace[i]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int64_t t = t0 + tr * 4 + i;
+        if (t < T) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int64_t n = n0 + tc * 4 + j;
+                if (n < N) y[t * N + n] = acc[i][j];
+            }
+            if (extra && tc == 0) y[t * N + (int64_t) tiles * kN] = ace[i];
+        }
+    }
 }
 
 // bf16_rows_dot for few outputs over a long K (a loop controller's down product: 64 outputs, K 4608), where the kernel above
@@ -829,6 +955,14 @@ void rms_norm_rows(const uint16_t* x, const float* w, float* out, int64_t rows, 
                                                                                   cols, eps);
     check("rms_norm_rows");
 }
+void rms_norm_rows_f16(const uint16_t* x, const float* w, uint16_t* h16, float* keep, int64_t rows, int64_t cols, float eps,
+                       void* stream) {
+    if (rows <= 0) return;
+    const auto* xb = reinterpret_cast<const __nv_bfloat16*>(x);
+    if (keep) rms_norm_rows_f16_kernel<true><<<(unsigned) rows, 512, 0, (cudaStream_t) stream>>>(xb, w, h16, keep, cols, eps);
+    else rms_norm_rows_f16_kernel<false><<<(unsigned) rows, 512, 0, (cudaStream_t) stream>>>(xb, w, h16, keep, cols, eps);
+    check("rms_norm_rows_f16");
+}
 void add_scaled(uint16_t* x, const float* y, const float* scale, int64_t n, void* stream) {
     if (n <= 0) return;
     launch_pdl(add_scaled_bf16_kernel, blocks_for(n), dim3(256), 0, (cudaStream_t) stream, reinterpret_cast<__nv_bfloat16*>(x), y,
@@ -860,6 +994,17 @@ void swiglu_scaled(const float* g, const float* u, const float* sg, const float*
     check("swiglu_scaled");
 }
 
+void swiglu_scaled_f16(const float* g, const float* u, const float* sg, const float* su, uint16_t* h16, int64_t n, void* stream) {
+    if (n <= 0) return;
+    if (n % 4 != 0 || (uintptr_t) g % 16 != 0 || (uintptr_t) u % 16 != 0 || (uintptr_t) h16 % 8 != 0) {
+        basalt::log::error("basalt", "swiglu_scaled_f16: alignment");
+        std::exit(1);
+    }
+    swiglu_scaled_f16_kernel<<<blocks_for(n / 4), 256, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const float4*>(g), reinterpret_cast<const float4*>(u), sg, su, reinterpret_cast<uint2*>(h16), n / 4);
+    check("swiglu_scaled_f16");
+}
+
 void swiglu_clamped(const float* g, const float* u, float limit, float* h, int64_t rows, int64_t width, int64_t ld_gu,
                     void* stream) {
     if (rows <= 0) return;
@@ -871,6 +1016,16 @@ void swiglu_clamped(const float* g, const float* u, float limit, float* h, int64
 void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream, bool tiles) {
     if (T <= 0) return;
     if (K % 8 != 0) { basalt::log::error("basalt", "bf16_rows_dot: K %lld", (long long) K); std::exit(1); }
+    if (g_bf16_rows_dot_mode.load(std::memory_order_relaxed) == 0 && volta_card() && K % VD_K == 0 && (((uintptr_t) x | (uintptr_t) w) & 15) == 0) {
+        const unsigned rows = (unsigned) ((T + VD_T - 1) / VD_T);
+        const auto across = [&](int kN) { return (int) (N % kN == 1 && N > kN ? N / kN : (N + kN - 1) / kN); };   // the last one takes one more
+        if (N >= 96 && N % 96 <= 1)
+            bf16_rows_dot_v70_kernel<96><<<dim3((unsigned) across(96), rows), 192, 0, (cudaStream_t) stream>>>(x, w, y, T, N, K, across(96));
+        else
+            bf16_rows_dot_v70_kernel<64><<<dim3((unsigned) across(64), rows), 128, 0, (cudaStream_t) stream>>>(x, w, y, T, N, K, across(64));
+        check("bf16_rows_dot");
+        return;
+    }
     if (tiles && N <= 64 && K >= 1024 && K % RT_KC == 0) {   // few outputs over a long K: a warp per 8 outputs, x staged once
         bf16_rows_dot_tiles_kernel<<<dim3((unsigned) ((T + RD_T - 1) / RD_T), (unsigned) ((N + 8 * RT_W - 1) / (8 * RT_W))), 32 * RT_W, 0,
                                      (cudaStream_t) stream>>>(x, w, y, T, N, K);
@@ -908,6 +1063,7 @@ void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N
 }
 
 void f32_rows_dot_mode(int mode) { g_f32_rows_dot_mode.store(mode, std::memory_order_relaxed); }
+void bf16_rows_dot_mode(int mode) { g_bf16_rows_dot_mode.store(mode, std::memory_order_relaxed); }
 
 void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {

@@ -365,7 +365,8 @@ int main() {
     struct Pool { int rows, pool; };
     double us_pair[2] = {0, 0}, us_unit[2] = {0, 0};
     for (const Pool& po : {Pool{2, 256}, Pool{2, 8}, Pool{3, 32}, Pool{5, 64}, Pool{8, 256}, Pool{8, 48}, Pool{8, 16}, Pool{8, 8}, Pool{16, 64},
-                           Pool{16, 12}, Pool{16, 256}, Pool{40, 40}, Pool{63, 256}}) {
+                           Pool{16, 12}, Pool{16, 256}, Pool{21, 256}, Pool{40, 40}, Pool{63, 256}, Pool{96, 256}, Pool{128, 100}, Pool{192, 256},
+                           Pool{256, 256}}) {
         const int n = po.rows, pairs = n * K;
         std::vector<float> xu((size_t) n * H);
         for (float& v : xu) v = nd(rng);
@@ -388,7 +389,7 @@ int main() {
         moe::quantize(bx, n, H, q1, s1, nullptr);
         moe::gate_up(ex, q1, s1, bi, n, K, h1u, nullptr);
         moe::down(ex, h1u, bi, n, K, y1u, nullptr);
-        moe::quantize_units(bx, n, H, q2, s2, bi, K, un, nullptr);
+        moe::quantize_units(bx, n, H, q2, s2, bi, K, E, un, nullptr);
         moe::gate_up_units(ex, q2, s2, un, n, K, h2u, nullptr);
         moe::down_units(ex, h2u, un, n, K, y2u, nullptr);
         CK(cudaDeviceSynchronize());
@@ -430,7 +431,7 @@ int main() {
             cudaEventDestroy(a); cudaEventDestroy(b);
             return 1000.0 * ms / 60;
         };
-        const double q_p = us([&] { moe::quantize(bx, n, H, q1, s1, nullptr); }), q_u = us([&] { moe::quantize_units(bx, n, H, q2, s2, bi, K, un, nullptr); });
+        const double q_p = us([&] { moe::quantize(bx, n, H, q1, s1, nullptr); }), q_u = us([&] { moe::quantize_units(bx, n, H, q2, s2, bi, K, E, un, nullptr); });
         us_pair[0] = us([&] { moe::gate_up(ex, q1, s1, bi, n, K, h1u, nullptr); });
         us_unit[0] = us([&] { moe::gate_up_units(ex, q2, s2, un, n, K, h2u, nullptr); });
         us_pair[1] = us([&] { moe::down(ex, h1u, bi, n, K, y1u, nullptr); });

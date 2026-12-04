@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/dense/model.hpp"
+#include "basalt/kernels/moe_hgemm.hpp"
 #include "basalt/kernels/head_index.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -93,6 +94,11 @@ struct WindowScratch {
 /// A routed-expert layer's scratch for up to kMoeTile rows at a time.
 constexpr int kMoeTile = 4096;   // one prompt chunk: about 128 rows an expert, so the grouped products take a wide tile
 constexpr int kMoeGrouped = 64;               // rows from which a chunk's experts run as grouped FP4 products
+// (Lapilli, V100) rows up to which they run once an expert for the rows that share it (moe::quantize_units), grouped past them
+// (a prompt of 66 tokens on the A3B 49 ms against 67, one of 127 80 against 89, one of 192 107 against 102):
+// BASALT_MOE_UNIT_ROWS=N (read once)
+constexpr int kMoeUnitMost = 160;
+int moe_unit_rows();
 constexpr int kTypeNvfp4Blocks = 40;          // ggml NVFP4: 64 values in 36 bytes (the routed experts' matrices)
 struct MoeScratch {
     // (Lapilli, V100) a card without FP4 tensor cores runs a chunk's experts on the grouped MMQ products Basalt ran before
@@ -107,6 +113,7 @@ struct MoeScratch {
     void* a4h = nullptr;         // the SwiGLU rows as FP4 planes by expert tile, and their scales
     float* gsh = nullptr;
     int32_t *tile_off = nullptr, *blk_off = nullptr;   // [experts + 1] each: the tiles and GEMM blocks by expert
+    kernels::moe_hgemm::Tile* tiles = nullptr;         // (Lapilli, V100) the FP16 products' tiles of a chunk
     int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr;   // the pairs by expert
     float* logits = nullptr;     // [tile][experts + 1]: the router's outputs, then the shared expert's gate
     int8_t* xq = nullptr;        // [tile][hidden]: the normed rows rounded to INT8 for the experts
@@ -173,7 +180,8 @@ public:
     cudaStream_t stage_side = nullptr;
     cudaEvent_t stage_free = nullptr, stage_ready = nullptr;
     std::unique_ptr<prefill::mmq::Context> mmq;
-    std::unique_ptr<Hgemm> hg;                   // (Lapilli, V100) the prompt chunks' NVFP4 products on FP16 (hgemm.hpp)
+    std::unique_ptr<Hgemm> hg;                   // (Lapilli, V100) the prompt chunks' NVFP4 and Q8_0 products on FP16 (hgemm.hpp)
+    bool f16_act = false;                        // the activations a chunk readied last are hg's, not MMQ's
     int lb = 0, le = 0;                          // the layers this card runs: [lb, le)
     int n_gdn = 0, n_attn = 0;                   // the GDN and attention layers among them
     std::vector<int> gdn_index, attn_index;      // per layer: its index among the card's GDN or attention layers (-1)

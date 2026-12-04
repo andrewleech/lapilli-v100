@@ -822,6 +822,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/q80_screen.cu
                         src/kernels/cuda/native_bf16.cu
                         src/kernels/cuda/dequant_bf16.cu
+                        src/kernels/cuda/decode_f16.cu
                         src/kernels/cuda/wait_abort.cu
                         src/kernels/cuda/iq_kernels.cu
                         src/kernels/cuda/gdn_window.cu
@@ -1314,6 +1315,16 @@ add_executable(gqa_attn_parity tests/kernels/gqa_attn_parity.cpp)
 target_link_libraries(gqa_attn_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME gqa_attn_parity COMMAND gqa_attn_parity)
 set_tests_properties(gqa_attn_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+# (Lapilli, V100) the prompt's recurrence with a batch's loads ahead of it: against the one that loads first
+add_executable(gdn_serial_parity tests/kernels/gdn_serial_parity.cpp)
+target_link_libraries(gdn_serial_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME gdn_serial_parity COMMAND gdn_serial_parity)
+set_tests_properties(gdn_serial_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+# (Lapilli, V100) what readies a prompt chunk's FP16 products: against the steps each kernel replaces
+add_executable(prompt_f16_parity tests/kernels/prompt_f16_parity.cpp)
+target_link_libraries(prompt_f16_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME prompt_f16_parity COMMAND prompt_f16_parity)
+set_tests_properties(prompt_f16_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 if(TARGET dense)
   # (Lapilli, V100) the prompt chunks' NVFP4 products on cuBLAS's FP16 tensor cores keep a row's bits whatever its chunk
   add_executable(dense_hgemm_rows_parity tests/dense/hgemm_rows_parity.cpp)

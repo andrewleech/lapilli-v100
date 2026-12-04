@@ -994,6 +994,101 @@ int main(int argc, char** argv) {
     for (int t = 0; t < TP; ++t) flops += 4.0 * NH * HD * (double) (p0 + t + 1);
     std::printf("bench: decode 1 row x %lld cells %.1f us (%.0f GB/s of K/V); prompt %d rows %.1f us (%.1f TFLOP/s)\n",
                 (long long) L, us_dec, bytes / us_dec / 1e3, TP, us_pr, flops / us_pr / 1e6);
+    {   // (Lapilli, V100) the prompt on the tensor cores: the eight-warp kernel against the six-warp one, bitwise, the 27B's heads
+        // and the A3B's, both caches; its splits against it unsplit; --prompt-bench times them
+        const bool bench = argc > 1 && std::strcmp(argv[1], "--prompt-bench") == 0;
+        for (const auto& [heads, kvs] : {std::pair<int, int>{24, 4}, {16, 2}}) {
+            const int64_t cap = bench ? 131072 : 16384;
+            uint16_t* bk = dev<uint16_t>((size_t) cap * kvs * HD);
+            uint16_t* bv = dev<uint16_t>((size_t) cap * kvs * HD);
+            basalt::kernels::KvInt8 b8;
+            cudaMalloc(&b8.k, (size_t) cap * kvs * HD);
+            cudaMalloc(&b8.v, (size_t) cap * kvs * HD);
+            cudaMalloc(&b8.ks, (size_t) cap * kvs * HD / 64 * 2);
+            cudaMalloc(&b8.vs, (size_t) cap * kvs * HD / 64 * 2);
+            {
+                std::vector<uint16_t> hk((size_t) cap * kvs * HD), hs((size_t) cap * kvs * HD / 64);
+                std::vector<int8_t> h8((size_t) cap * kvs * HD);
+                for (int both = 0; both < 2; ++both) {
+                    for (auto& v : hk) v = basalt::kernels::f16_from_f32(0.6f * nd(rng));
+                    for (auto& v : h8) v = (int8_t) std::lround(std::max(-127.f, std::min(127.f, 40.f * nd(rng))));
+                    for (auto& v : hs) v = basalt::kernels::f16_from_f32(0.012f + 0.004f * std::fabs(nd(rng)));
+                    cudaMemcpy(both ? bv : bk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+                    cudaMemcpy(both ? b8.v : b8.k, h8.data(), h8.size(), cudaMemcpyHostToDevice);
+                    cudaMemcpy(both ? b8.vs : b8.ks, hs.data(), hs.size() * 2, cudaMemcpyHostToDevice);
+                }
+            }
+            const int Tmax = 4096;
+            std::vector<float> hq((size_t) Tmax * heads * HD);
+            for (auto& v : hq) v = 1.1f * nd(rng);
+            float* bq = dev<float>(hq.size());
+            float* bo = dev<float>(hq.size());
+            float* bo2 = dev<float>(hq.size());
+            cudaMemcpy(bq, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice);
+            const size_t sf = basalt::kernels::gqa_prompt_split_floats(4096, heads, 3);
+            float* bs = dev<float>(sf);
+            for (const bool i8 : {true, false})
+                for (const int64_t cells : bench ? std::vector<int64_t>{4096, 16384, 65536, 131072} : std::vector<int64_t>{333, 5000, 16384})
+                    for (const int T : bench ? std::vector<int>{16, 64, 128, 256, 512, 1024, 4096} : std::vector<int>{1, 17, 100, 333, 2048}) {
+                        if (T > cells) continue;
+                        const basalt::kernels::KvInt8 kv = i8 ? b8 : basalt::kernels::KvInt8{};
+                        const int64_t pp = cells - T;
+                        const size_t n = (size_t) T * heads * HD;
+                        const auto run = [&](int variant, float* o, bool split) {
+                            basalt::kernels::gqa_set_prompt_wmma(variant);
+                            basalt::kernels::gqa_prompt_attn(bq, bk, bv, heads, kvs, pp, T, o, nullptr, kv, split ? bs : nullptr, split ? sf : 0);
+                            basalt::kernels::gqa_set_prompt_wmma(0);
+                        };
+                        cudaMemset(bo, 0xFF, n * 4);
+                        cudaMemset(bo2, 0xFF, n * 4);
+                        run(3, bo, false);
+                        run(1, bo2, false);
+                        std::vector<float> a0(n), a1(n);
+                        cudaMemcpy(a0.data(), bo, n * 4, cudaMemcpyDeviceToHost);
+                        cudaMemcpy(a1.data(), bo2, n * 4, cudaMemcpyDeviceToHost);
+                        const bool same = std::memcmp(a0.data(), a1.data(), n * 4) == 0;
+                        run(1, bo2, true);
+                        std::vector<float> a2(n);
+                        cudaMemcpy(a2.data(), bo2, n * 4, cudaMemcpyDeviceToHost);
+                        double worst = 0, top = 0;
+                        for (size_t i = 0; i < n; ++i) {
+                            worst = std::max(worst, (double) std::fabs(a2[i] - a1[i]));
+                            top = std::max(top, (double) std::fabs(a1[i]));
+                        }
+                        const bool ok = same && worst < 2e-3 && std::isfinite(worst);
+                        if (!ok) ++fails;
+                        if (!ok || !bench)
+                            std::printf("prompt on the tensor cores, %d heads, %s cache, %lld cells, %d rows: eight warps %s; split, at most %.2g from it (of %.2g)\n", heads,
+                                        i8 ? "int8" : "fp16", (long long) cells, T, same ? "bitwise the six-warp kernel's" : "DIFFER", worst, top);
+                        if (bench) {
+                            const auto us = [&](int variant, bool split) {
+                                const int reps = cells * T > 20000000 ? 2 : 6;
+                                run(variant, bo, split);
+                                cudaEvent_t e0, e1;
+                                cudaEventCreate(&e0);
+                                cudaEventCreate(&e1);
+                                cudaEventRecord(e0);
+                                for (int i = 0; i < reps; ++i) run(variant, bo, split);
+                                cudaEventRecord(e1);
+                                cudaEventSynchronize(e1);
+                                float ms = 0;
+                                cudaEventElapsedTime(&ms, e0, e1);
+                                cudaEventDestroy(e0);
+                                cudaEventDestroy(e1);
+                                return (double) ms / reps;
+                            };
+                            double fl = 0;
+                            for (int64_t t = 0; t < T; ++t) fl += 4.0 * heads * HD * (double) (pp + t + 1);
+                            const double t3 = us(3, false), t1 = us(1, false), ts = us(1, true);
+                            std::printf("bench: %2d heads, %s cache, %6lld cells, %4d rows: six warps %8.3f ms (%4.1f TFLOPS), eight %8.3f (%4.1f), with splits %8.3f (%4.1f)\n",
+                                        heads, i8 ? "int8" : "fp16", (long long) cells, T, t3, fl / t3 / 1e9, t1, fl / t1 / 1e9, ts, fl / ts / 1e9);
+                            std::fflush(stdout);
+                        }
+                    }
+            cudaFree(bk); cudaFree(bv); cudaFree(b8.k); cudaFree(b8.v); cudaFree(b8.ks); cudaFree(b8.vs);
+            cudaFree(bq); cudaFree(bo); cudaFree(bo2); cudaFree(bs);
+        }
+    }
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {   // a 2048-row chunk at the end of 4K and 16K caches, fp16 and int8
         for (const int64_t cells : {4096, 16384, 32768}) {
             const int64_t T2 = 2048, pp = cells - T2;

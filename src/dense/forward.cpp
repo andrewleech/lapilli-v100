@@ -300,23 +300,27 @@ void prod_swiglu(Model& m, const Linear& gate, const Linear& up, const float* x,
     if (h16) wg::pack(out, gate.rows, gate.rows, T, h16, s);
 }
 
-// (Lapilli, V100) a prompt chunk's NVFP4 products on cuBLAS's FP16 tensor cores (hgemm.hpp) from kHgemmRows rows, MMQ below:
-// measured on the 27B (three passes, alternated), a chunk of 1024 tokens reads in 1.31 s against MMQ's 1.49 (16K: 967
-// against 673 tok/s, 32K: 883 against 630), but one of 256 in 0.73 s against 0.49 and one of 64 in 0.57 s against 0.24 (the
-// whole model's weights are decoded to FP16 for each chunk). A row's bits: the FP16 route keeps them whatever its chunk
-// (ALGO4, dense_hgemm_rows_parity, 9/9 at the 27B's seven shapes); MMQ already does not (0 to 4 of 9 at six shapes: its
-// stream-k split is sized by the chunk), so the threshold adds no new dependence on the chunk. BASALT_DENSE_HGEMM=0: MMQ
-// only; =1: the FP16 route at every chunk size (a row's bits never depend on its chunk); BASALT_DENSE_HGEMM_ROWS=N sets
-// the threshold. Activations in FP16 rows instead of q8_1 blocks: at every size, the 100-block gate KLD 0.02281 against 0.02297.
-constexpr int kHgemmRows = 1024;
-int hgemm_min_rows() {
+// The prompt chunk's residual stream: BF16 rows in ChunkScratch::x's buffer; its activations between the F8 / NVFP4
+// products and the GDN and attention kernels are BF16 too (a model on other matrix types keeps FP32 activations).
+uint16_t* residual(ChunkScratch& b) { return reinterpret_cast<uint16_t*>(b.x); }
+
+// (Lapilli, V100) a prompt chunk's NVFP4 and Q8_0 products run on cuBLAS's FP16 tensor cores (hgemm.hpp) where that takes
+// less time than MMQ: the FP16 route decodes the whole matrix for each chunk and then runs its rows 256 at a time, at twice
+// MMQ's rate or more; MMQ reads the matrix as it is.  So the matrices that read the same rows take the route with the least
+// time by a count (Hgemm::faster): on the 27B, gate and up from some 190 rows, down from 288, everything from 384 on; a chunk
+// of 354 tokens read in 504 ms against 648 on MMQ, one of 809 in 819 against 1270 (and 16K at 1149 tok/s).  A row's bits: the
+// FP16 route keeps them whatever its chunk (ALGO4, dense_hgemm_rows_parity, 9/9 at the 27B's seven shapes); MMQ does not (0 to
+// 4 of 9 at six shapes: its stream-k split is sized by the chunk), so the choice adds no new dependence on the chunk.
+// Activations in FP16 rows instead of q8_1 blocks: the 27B's 100-block gate KLD 0.02281 against 0.02297.
+// BASALT_DENSE_HGEMM=0: MMQ only; =1: the FP16 route at every chunk size; BASALT_DENSE_HGEMM_ROWS=N: from N rows.
+int hgemm_min_rows() {   // -1: never; 0: by the count; N: from N rows
     static const int n = [] {
         const char* e = std::getenv("BASALT_DENSE_HGEMM");
-        if (e != nullptr && e[0] == '0') return -1;                        // off
-        if (e != nullptr && e[0] == '1') return 1;                         // every chunk size
+        if (e != nullptr && e[0] == '0') return -1;
+        if (e != nullptr && e[0] == '1') return 1;
         const char* r = std::getenv("BASALT_DENSE_HGEMM_ROWS");
         const int v = r ? std::atoi(r) : 0;
-        return v > 0 ? v : kHgemmRows;
+        return v > 0 ? v : 0;
     }();
     return n;
 }
@@ -329,13 +333,24 @@ bool hgemm_q8_on() {
     }();
     return on;
 }
-bool hgemm_route(Model& m, int type, int64_t cols, int T) {
-    const int min_rows = hgemm_min_rows();
+
+// Whether the products of these matrices (one type, one width), all read from the same T rows, take the FP16 route.
+bool fp16_products(Model& m, const Linear* const* ls, int n, int T) {
+    const Linear& f = *ls[0];
+    const int from = hgemm_min_rows();
     // (Lapilli, V100) NVFP4 and Q8_0 (Qwen3.6-35B-A3B's dense matrices, DaisyRose-27B's attention and GDN turned from F8):
     // MMQ runs Q8_0 on dp4a with the activations rounded to 8 bits, the FP16 tensor cores with them rounded to 16
-    const bool typed = type == kTypeNvfp4 || (type == kTypeQ8_0 && hgemm_q8_on());
-    if (!typed || min_rows < 0 || T < min_rows || cols % 256 != 0 || fp4_hardware()) return false;
-    if (!m.hg) {
+    const bool typed = f.type == kTypeNvfp4 || (f.type == kTypeQ8_0 && hgemm_q8_on());
+    if (!typed || from < 0 || f.cols % 64 != 0 || fp4_hardware()) return false;
+    if (!m.hg) m.hg = std::make_unique<Hgemm>();
+    if (from > 0) {
+        if (T < from) return false;
+    } else {
+        std::vector<int64_t> rows((size_t) n);
+        for (int i = 0; i < n; ++i) rows[(size_t) i] = ls[i]->rows;
+        if (!m.hg->faster(f.type, rows.data(), n, f.cols, T)) return false;
+    }
+    if (!m.hg->tried()) {
         const Geometry& g = m.g;
         const int64_t widest = std::max<int64_t>({(int64_t) g.n_embd * 2, (int64_t) g.n_ff, (int64_t) g.value_width(),
                                                   (int64_t) g.n_head * g.head_dim});
@@ -343,10 +358,12 @@ bool hgemm_route(Model& m, int type, int64_t cols, int T) {
         for (const Layer& L : m.w.layers)
             for (const Linear* l : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down})
                 if (l->type == kTypeNvfp4 || l->type == kTypeQ8_0) w_elems = std::max<int64_t>(w_elems, l->rows * l->cols);
-        m.hg = std::make_unique<Hgemm>();
         m.hg->ready((size_t) kChunk * (size_t) widest, (size_t) std::max<int64_t>(w_elems, widest * 256));
     }
     return m.hg->usable();
+}
+bool fp16_products(Model& m, std::initializer_list<const Linear*> ls, int T) {
+    return fp16_products(m, ls.begin(), (int) ls.size(), T);
 }
 
 // y [T][rows] = W . x from chunk_act's activations: on MMQ, or for F8 and NVFP4 planes on the FP8 / FP4 tensor cores with
@@ -361,7 +378,7 @@ void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t s) {
         prefill::fp4_dense::product(l.w, l.scale, l.rows, l.cols, m.cs.a4, m.cs.gs, T, y, l.rows, false, s);
         return;
     }
-    if (hgemm_route(m, l.type, l.cols, T)) {   // the activations chunk_act left in the FP16 image
+    if (m.f16_act && (l.type == kTypeNvfp4 || l.type == kTypeQ8_0)) {   // the activations chunk_act left in the FP16 image
         m.hg->product(l.w, l.rows, l.cols, y, l.rows, T, s, l.type);
         return;
     }
@@ -385,8 +402,13 @@ void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t s) {
 // (Lapilli) a prompt chunk product whose scale no later step applies (qkv, z, q, k, v): an NVFP4 matrix's on MMQ, here
 // (F8, NVFP4 planes and Q8_0 have none to apply: post_scale)
 void gemm_scaled(Model& m, const Linear& l, float* y, int T, cudaStream_t s) {
+    const float* sc = post_scale(l);
+    if (sc != nullptr && m.f16_act && (l.type == kTypeNvfp4 || l.type == kTypeQ8_0)) {   // the product's own scale
+        m.hg->product(l.w, l.rows, l.cols, y, l.rows, T, s, l.type, sc);
+        return;
+    }
     gemm(m, l, y, T, s);
-    if (const float* sc = post_scale(l)) kernels::scale_values(y, sc, (int64_t) T * l.rows, s);
+    if (sc) kernels::scale_values(y, sc, (int64_t) T * l.rows, s);
 }
 // the GDN gates of a prompt chunk: gdn_gating_proj's cluster of blocks where the card has them, else (Lapilli, V100) the two
 // launches it fuses, bf16_rows_dot into cs.ab then gdn_gates: the same expressions, the product's sums in another order
@@ -403,14 +425,61 @@ void gating(Model& m, const float* x, const Layer& L, int T, cudaStream_t s) {
     kernels::gdn_gates(m.cs.ab, L.dt, L.ssm_a, m.cs.gate, m.cs.beta, T, s, (int) HV);
 }
 
-// a prompt chunk's FP32 rows x readied for products of `type`: E4M3 (a scale per row) or MMQ's blocks in cs.xq; for NVFP4
-// planes W4A4, E2M1 with a UE4M3 scale per 16 values against a per-row FP32 scale, in cs.a4 and cs.gs
-void chunk_act(Model& m, const float* x, int type, int64_t cols, int T, cudaStream_t s) {
+// a prompt chunk's FP32 rows x readied for the products of `ls` (one type, one width): E4M3 (a scale per row), FP16 rows or
+// MMQ's blocks in cs.xq (fp16_products); for NVFP4 planes W4A4, E2M1 with a UE4M3 scale per 16 values against a per-row FP32
+// scale, in cs.a4 and cs.gs
+void chunk_act(Model& m, const float* x, const Linear* const* ls, int n, int T, cudaStream_t s) {
     ChunkScratch& b = m.cs;
-    if (type == kTypeF8) prefill::fp8::quantize(x, T, cols, cols, b.xq, s);
-    else if (type == kTypeNvfp4Planes) prefill::fp4_dense::quantize(x, T, cols, cols, b.a4, b.gs, s);
-    else if (hgemm_route(m, type, cols, T)) m.hg->act(x, T, cols, s);
-    else prefill::mmq::quantize(x, nullptr, b.xq, type, cols, cols, T, s);
+    const int type = ls[0]->type;
+    const int64_t cols = ls[0]->cols;
+    m.f16_act = false;
+    if (type == kTypeF8) {
+        prefill::fp8::quantize(x, T, cols, cols, b.xq, s);
+    } else if (type == kTypeNvfp4Planes) {
+        prefill::fp4_dense::quantize(x, T, cols, cols, b.a4, b.gs, s);
+    } else if (fp16_products(m, ls, n, T)) {
+        m.hg->act(x, T, cols, s);
+        m.f16_act = true;
+    } else {
+        prefill::mmq::quantize(x, nullptr, b.xq, type, cols, cols, T, s);
+    }
+}
+void chunk_act(Model& m, const float* x, std::initializer_list<const Linear*> ls, int T, cudaStream_t s) {
+    chunk_act(m, x, ls.begin(), (int) ls.size(), T, s);
+}
+
+// the products y[i] = W_i . x of matrices that read the same rows x, in order, the activations readied for each run of one
+// type (`readied`: for the first run they are); `scaled`: by the matrices' scales (gemm_scaled)
+struct Read {
+    const Linear* l;
+    float* y;
+};
+void products(Model& m, const float* x, std::initializer_list<Read> rs, int T, cudaStream_t s, bool scaled, bool readied = false) {
+    const Read* r = rs.begin();
+    const size_t n = rs.size();
+    for (size_t i = 0; i < n; ++i) {
+        if (i == 0 ? !readied : r[i].l->type != r[i - 1].l->type) {
+            const Linear* run[4];
+            int k = 0;
+            while (i + (size_t) k < n && k < 4 && r[i + (size_t) k].l->type == r[i].l->type) run[k] = r[i + (size_t) k].l, ++k;
+            chunk_act(m, x, run, k, T, s);
+        }
+        if (scaled) gemm_scaled(m, *r[i].l, r[i].y, T, s);
+        else gemm(m, *r[i].l, r[i].y, T, s);
+    }
+}
+bool one_type(std::initializer_list<const Linear*> ls) {
+    for (const Linear* l : ls)
+        if (l->type != (*ls.begin())->type) return false;
+    return true;
+}
+// (Lapilli, V100) the normed residual rows readied for the products of `ls` in one kernel where they take the FP16 route (the
+// same bits as the norm then chunk_act), the rows kept in `keep` too (may be null); false: nothing done
+bool norm_readied(Model& m, const float* norm, float* keep, std::initializer_list<const Linear*> ls, int T, cudaStream_t s) {
+    if (!one_type(ls) || !fp16_products(m, ls, T)) return false;
+    m.hg->norm_act(residual(m.cs), norm, m.g.eps, T, m.g.n_embd, keep, s);
+    m.f16_act = true;
+    return true;
 }
 
 // rope positions [T][3] of cells pos.. for text rows
@@ -560,6 +629,17 @@ bool moe_units_on() {
     return on;
 }
 
+}  // namespace
+int moe_unit_rows() {
+    static const int n = [] {
+        const char* e = std::getenv("BASALT_MOE_UNIT_ROWS");
+        const int v = e ? std::atoi(e) : 0;
+        return v > 0 ? std::min(v, kMoeTile) : kMoeUnitMost;
+    }();
+    return n;
+}
+namespace {
+
 // The routed-expert FFN's second half for T rows whose normed FP32 rows are xn and whose shared expert's output is `shared`
 // [T][hidden]: the router picks the experts, which run in tiles of kMoeTile rows, and their sum and the gated shared expert
 // join the BF16 residual.  `shared_ready`: the event the shared expert's output is complete at (made on another stream).
@@ -573,31 +653,33 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
     for (int t0 = 0; t0 < T; t0 += kMoeTile) {
         const int n = std::min(kMoeTile, T - t0);
         const float* x = xn + (size_t) t0 * H;
-        if (n >= kMoeGrouped) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);   // a chunk: the tensor-core projection
+        const bool units = n >= kMoeUnitRows && n <= moe_unit_rows() && ms.units != nullptr && n * K <= kernels::moe::unit_pairs(E) && moe_units_on();
+        if (n >= kMoeGrouped && !units) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);   // a chunk: the tensor-core projection
         else kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
         kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
-        if (n >= kMoeGrouped && ms.grouped_mmq && kernels::moe_hgemm::enabled() && n >= kernels::moe_hgemm::min_rows()) {
+        if (n >= kMoeGrouped && !units && ms.grouped_mmq && kernels::moe_hgemm::enabled() && n >= kernels::moe_hgemm::min_rows()) {
             // (Lapilli, V100) the pairs by expert through two products on the FP16 tensor cores (kernels/moe_hgemm.hpp: the
             // NVFP4 weights decoded exactly to FP16 in shared memory, the rows rounded to FP16 once, FP32 sums along the
-            // whole row; a row's bits whatever its expert's row count).  The FP16 rows live in buffers the MMQ products use:
-            // the gathered rows in y (written only by the down product, after them), the SwiGLU rows in h.
+            // whole row; a row's bits whatever its expert's row count).  The chunk's rows are rounded to FP16 once, the pairs of
+            // a token read its row (a_rows); the down product leaves its rows as FP16, half the traffic of the sum's reads.  The
+            // FP16 rows live in buffers the MMQ products use: the chunk's in y, the SwiGLU's in h, then the down product's in y.
             namespace hg = kernels::moe_hgemm;
             const int pairs = n * K;
             kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
-            hg::plan(ms.bounds, E, ms.tile_off, s);
+            const int tiles = hg::max_tiles(pairs, E);
+            hg::plan(ms.bounds, E, ms.tiles, tiles, s);
             uint16_t* a16 = reinterpret_cast<uint16_t*>(ms.y);
-            hg::gather_f16(x, H, ms.tok, pairs, H, a16, s);
+            hg::gather_f16(x, H, nullptr, n, H, a16, s);
             hg::Product p;
             p.a16 = a16;
             p.lda = H;
+            p.a_rows = ms.tok;
             p.base = L.experts;
             p.expert_bytes = ex.blob;
             p.w_rows = 2 * F;
             p.w_cols = H;
-            p.n_expert = E;
-            p.bounds = ms.bounds;
-            p.tile_off = ms.tile_off;
-            p.max_tiles = hg::max_tiles(pairs, E);
+            p.tiles = ms.tiles;
+            p.max_tiles = tiles;
             p.y = ms.gu;
             p.ldy = 2 * F;
             hg::run(p, s);
@@ -606,18 +688,20 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
             hg::Product d = p;
             d.a16 = h16;
             d.lda = F;
+            d.a_rows = nullptr;
             d.w_off = 2 * (size_t) F * ((size_t) H / 64 * 36);
             d.w_rows = H;
             d.w_cols = F;
             d.ids = ms.dst;
-            d.y = ms.y;
+            d.y = nullptr;
+            d.y16 = reinterpret_cast<uint16_t*>(ms.y);
             d.ldy = H;
             d.tail_off = kernels::moe::tail_offset(H, F);
             d.tail_m = 2;   // s_down, on the output (the SwiGLU rows carry s_gate and s_up only)
             hg::run(d, s);
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
-            kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
-        } else if (n >= kMoeGrouped && ms.grouped_mmq) {
+            kernels::moe::combine_f16(resid + (size_t) t0 * H, d.y16, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
+        } else if (n >= kMoeGrouped && !units && ms.grouped_mmq) {
             // (Lapilli, V100) a chunk without FP4 tensor cores: the pairs by expert through two MMQ products, as Basalt ran
             // them before bafb83b9 (its FP4 kernels stop at once on this card)
             const int pairs = n * K;
@@ -700,8 +784,8 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine_f16(resid + (size_t) t0 * H, d.dst_f16, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
         } else {
-            if (n >= kMoeUnitRows && ms.units != nullptr && n * K <= kernels::moe::unit_pairs() && moe_units_on()) {
-                kernels::moe::quantize_units(x, n, H, ms.xq, ms.xs, ms.idx, K, ms.units, s);
+            if (units) {
+                kernels::moe::quantize_units(x, n, H, ms.xq, ms.xs, ms.idx, K, E, ms.units, s);
                 kernels::moe::gate_up_units(ex, ms.xq, ms.xs, ms.units, n, K, ms.h, s);
                 kernels::moe::down_units(ex, ms.h, ms.units, n, K, ms.y, s);
             } else {
@@ -772,9 +856,6 @@ bool all_f8(std::initializer_list<const Linear*> ls) { return all_of(kTypeF8, ls
 bool all_nvfp4(std::initializer_list<const Linear*> ls) { return all_of(kTypeNvfp4Planes, ls); }
 prefill::fp8::Segment f8_seg(const Linear& l, void* dst) { return {(const uint8_t*) l.w, l.rows, l.scale, dst, l.rows}; }
 
-// The prompt chunk's residual stream: BF16 rows in ChunkScratch::x's buffer; its activations between the F8 / NVFP4
-// products and the GDN and attention kernels are BF16 too (a model on other matrix types keeps FP32 activations).
-uint16_t* residual(ChunkScratch& b) { return reinterpret_cast<uint16_t*>(b.x); }
 uint16_t* bf(float* p) { return reinterpret_cast<uint16_t*>(p); }
 
 // x += W . a for an F8 output projection whose input rows its producer already rounded into b.xq
@@ -786,7 +867,7 @@ void chunk_residual_f8(Model& m, const Linear& l, int T, cudaStream_t s) {
 // residual in their epilogue (in fp32, rounded once), others through tmp
 void chunk_residual(Model& m, const Linear& l, const float* a, int64_t cols, int T, cudaStream_t s) {
     ChunkScratch& b = m.cs;
-    chunk_act(m, a, l.type, cols, T, s);
+    chunk_act(m, a, {&l}, T, s);
     if (l.type == kTypeF8) {
         chunk_residual_f8(m, l, T, s);
         return;
@@ -912,22 +993,16 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
         else chunk_residual_fp4(m, L.o, bf(b.ag), b.hmax, AQ, T, s);
         return;
     }
-    kernels::rms_norm_rows(residual(b), L.attn_norm, b.xn, T, H, g.eps, s);
+    const bool readied = cells_only ? norm_readied(m, L.attn_norm, nullptr, {&L.k, &L.v}, T, s)
+                                    : norm_readied(m, L.attn_norm, nullptr, {&L.q, &L.k, &L.v}, T, s);
+    if (!readied) kernels::rms_norm_rows(residual(b), L.attn_norm, b.xn, T, H, g.eps, s);
     if (cells_only) {
-        chunk_act(m, b.xn, L.k.type, H, T, s);
-        gemm_scaled(m, L.k, b.k, T, s);
-        if (L.v.type != L.k.type) chunk_act(m, b.xn, L.v.type, H, T, s);
-        gemm_scaled(m, L.v, b.v, T, s);
+        products(m, b.xn, {{&L.k, b.k}, {&L.v, b.v}}, T, s, true, readied);
         kernels::attn_qk_prepare(nullptr, b.k, b.v, nullptr, L.k_norm, g.eps, g.rope, b.pos, T, 0, g.n_kv, nullptr, kc, vc, pos, s,
                                  256, true, 0, nullptr, q8, far_kv);
         return;
     }
-    chunk_act(m, b.xn, L.q.type, H, T, s);
-    gemm_scaled(m, L.q, b.qfull, T, s);
-    if (L.k.type != L.q.type) chunk_act(m, b.xn, L.k.type, H, T, s);
-    gemm_scaled(m, L.k, b.k, T, s);
-    if (L.v.type != L.k.type) chunk_act(m, b.xn, L.v.type, H, T, s);
-    gemm_scaled(m, L.v, b.v, T, s);
+    products(m, b.xn, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, T, s, true, readied);
     kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
                              pos, s, 256, true, 0, nullptr, q8, far_kv);
     kernels::gqa_prompt_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, prompt_cells(m, q8, pos + T, s), b.attn_split,
@@ -970,13 +1045,9 @@ void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaSt
         chunk_residual_fp4(m, L.out, bf(b.yn), b.hmax, VD, T, s);
         return;
     }
-    {
-        kernels::rms_norm_rows(residual(b), L.attn_norm, b.xn, T, H, g.eps, s);
-        chunk_act(m, b.xn, L.qkv.type, H, T, s);
-        gemm_scaled(m, L.qkv, b.qkv, T, s);
-        if (L.z.type != L.qkv.type) chunk_act(m, b.xn, L.z.type, H, T, s);
-        gemm_scaled(m, L.z, b.z, T, s);
-    }
+    const bool readied = norm_readied(m, L.attn_norm, b.xn, {&L.qkv, &L.z}, T, s);   // the gates read the normed rows
+    if (!readied) kernels::rms_norm_rows(residual(b), L.attn_norm, b.xn, T, H, g.eps, s);
+    products(m, b.xn, {{&L.qkv, b.qkv}, {&L.z, b.z}}, T, s, true, readied);
     gating(m, b.xn, L, T, s);
     kernels::gdn_conv(hist, b.qkv, L.conv, b.hc, T, s, HV);
     kernels::gdn_recurrence(state, b.hc, b.gate, b.beta, b.z, L.gamma, g.eps, b.work, b.y, nullptr, T, s, g.gdn_gate, b.yn, nullptr, nullptr, HV);
@@ -984,18 +1055,28 @@ void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaSt
 }
 
 
+// (Lapilli, V100) the SwiGLU of the gate and up products (b.g, b.u) readied for down's in one kernel where it takes the FP16
+// route (the same bits as the SwiGLU then chunk_act); false: nothing done
+bool swiglu_readied(Model& m, const Layer& L, int T, cudaStream_t s) {
+    const Geometry& g = m.g;
+    if (g.n_ff % 4 != 0 || !fp16_products(m, {&L.down}, T)) return false;
+    m.hg->swiglu_act(m.cs.g, m.cs.u, post_scale(L.gate), post_scale(L.up), T, g.n_ff, s);
+    m.f16_act = true;
+    return true;
+}
+
 void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
     const Geometry& g = m.g;
     ChunkScratch& b = m.cs;
     const int H = g.n_embd;
     if (g.moe_experts > 0) {   // the shared expert's product into tmp, then the routed experts and the gated sum
-        kernels::rms_norm_rows(residual(b), L.ffn_norm, b.xn, T, H, g.eps, s);
-        chunk_act(m, b.xn, L.gate.type, H, T, s);
-        gemm(m, L.gate, b.g, T, s);
-        if (L.up.type != L.gate.type) chunk_act(m, b.xn, L.up.type, H, T, s);
-        gemm(m, L.up, b.u, T, s);
-        kernels::swiglu_scaled(b.g, b.u, L.gate.scale, L.up.scale, b.h, T, g.n_ff, g.n_ff, s);
-        chunk_act(m, b.h, L.down.type, g.n_ff, T, s);
+        const bool readied = norm_readied(m, L.ffn_norm, b.xn, {&L.gate, &L.up}, T, s);
+        if (!readied) kernels::rms_norm_rows(residual(b), L.ffn_norm, b.xn, T, H, g.eps, s);
+        products(m, b.xn, {{&L.gate, b.g}, {&L.up, b.u}}, T, s, false, readied);
+        if (!swiglu_readied(m, L, T, s)) {
+            kernels::swiglu_scaled(b.g, b.u, L.gate.scale, L.up.scale, b.h, T, g.n_ff, g.n_ff, s);
+            chunk_act(m, b.h, {&L.down}, T, s);
+        }
         gemm(m, L.down, b.tmp, T, s);
         if (L.down.scale) kernels::scale_values(b.tmp, L.down.scale, (int64_t) T * H, s);
         moe_apply(m, L, residual(b), b.xn, b.tmp, T, s);
@@ -1022,11 +1103,14 @@ void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         chunk_residual_f8(m, L.down, T, s);
         return;
     }
-    kernels::rms_norm_rows(residual(b), L.ffn_norm, b.xn, T, H, g.eps, s);
-    chunk_act(m, b.xn, L.gate.type, H, T, s);
-    gemm(m, L.gate, b.g, T, s);
-    if (L.up.type != L.gate.type) chunk_act(m, b.xn, L.up.type, H, T, s);
-    gemm(m, L.up, b.u, T, s);
+    const bool readied = norm_readied(m, L.ffn_norm, nullptr, {&L.gate, &L.up}, T, s);
+    if (!readied) kernels::rms_norm_rows(residual(b), L.ffn_norm, b.xn, T, H, g.eps, s);
+    products(m, b.xn, {{&L.gate, b.g}, {&L.up, b.u}}, T, s, false, readied);
+    if (swiglu_readied(m, L, T, s)) {
+        gemm(m, L.down, b.tmp, T, s);
+        kernels::add_scaled(residual(b), b.tmp, post_scale(L.down), (int64_t) T * H, s);
+        return;
+    }
     kernels::swiglu_scaled(b.g, b.u, post_scale(L.gate), post_scale(L.up), b.h, T, g.n_ff, g.n_ff, s);
     chunk_residual(m, L.down, b.h, g.n_ff, T, s);
 }
@@ -1478,7 +1562,7 @@ void chunk_tap(Model& m, SessionState& st, int T, const BlockDrafter& taps, size
     const int H = m.g.n_embd;
     const Linear& fc = taps.fc[j];
     kernels::to_f32(residual(b), b.xn, (int64_t) T * H, s);   // the target layer's rows for the drafter's fc
-    chunk_act(m, b.xn, fc.type, H, T, s);
+    chunk_act(m, b.xn, {&fc}, T, s);
     gemm(m, fc, j == 0 ? b.dacc : b.tmp, T, s);
     if (j > 0) kernels::add_scaled(b.dacc, b.tmp, nullptr, (int64_t) T * H, s);
 }
@@ -1489,7 +1573,9 @@ void block_ctx_chunk(Model& m, SessionState& st, const float* dacc, int n, int64
     const cudaStream_t s = st.stream;
     const int H = m.g.n_embd;
     kernels::rms_norm_rows(dacc, bd.hidden_norm, b.xn, n, H, bd.eps, s);
-    chunk_act(m, b.xn, bd.layers[0].k.type, H, n, s);
+    std::vector<const Linear*> cells;   // every layer's K and V read the same rows
+    for (const BlockDrafter::Layer& D : bd.layers) cells.insert(cells.end(), {&D.k, &D.v});
+    chunk_act(m, b.xn, cells.data(), (int) cells.size(), n, s);
     std::vector<int32_t> p3;
     text_positions(p3, n, pos, 0);
     cudaMemcpyAsync(b.pos, p3.data(), p3.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s);
@@ -1742,7 +1828,7 @@ bool mtp_chunk(Model& m, SessionState& st, const float* hid, const int32_t* tok,
         text_positions(p3, n, c0, st.rope_delta);
         cudaMemcpyAsync(b.pos, p3.data(), p3.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     }
-    chunk_act(m, cat, d.fc.type, 2 * H, n, s);
+    chunk_act(m, cat, {&d.fc}, n, s);
     gemm(m, d.fc, b.tmp, n, s);
     kernels::to_bf16(b.tmp, residual(b), (int64_t) n * H, s);   // the chunk path's residual is BF16
     chunk_attn(m, d.layer, st.mtp_kc, st.mtp_vc, n, c0, s, {}, true);

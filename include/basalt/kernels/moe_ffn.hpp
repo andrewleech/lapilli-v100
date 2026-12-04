@@ -52,11 +52,12 @@ void down(const Experts& e, const float* h, const int32_t* idx, int T, int n_use
 
 /// (Lapilli, V100) The same steps with an expert's weights read once for the pairs of a window that use it: a UNIT is an
 /// expert and up to 8 of its pairs.  quantize_units() is quantize() and, in the same launch, the units of the window's
-/// choices idx [T][n_used] (T * n_used at most unit_pairs()) into `units` (unit_words(T * n_used) words); gate_up_units() and
+/// choices idx [T][n_used] (T * n_used at most unit_pairs(n_expert)) into `units` (unit_words(T * n_used) words); gate_up_units() and
 /// down_units() give gate_up()'s and down()'s values, bitwise, whatever experts the pairs share.
 size_t unit_words(int pairs);
-int unit_pairs();
-void quantize_units(const float* x, int rows, int cols, int8_t* q, float* s, const int32_t* idx, int n_used, int32_t* units, void* stream);
+int unit_pairs(int n_expert);
+void quantize_units(const float* x, int rows, int cols, int8_t* q, float* s, const int32_t* idx, int n_used, int n_expert, int32_t* units,
+                    void* stream);
 void gate_up_units(const Experts& e, const int8_t* xq, const float* xs, const int32_t* units, int T, int n_used, float* h, void* stream);
 void down_units(const Experts& e, const float* h, const int32_t* units, int T, int n_used, float* y, void* stream);
 

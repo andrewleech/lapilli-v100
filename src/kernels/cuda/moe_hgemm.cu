@@ -52,30 +52,19 @@ __device__ __forceinline__ uint32_t h16(float v) {
 }
 __device__ __forceinline__ uint32_t h16x2(float lo, float hi) { return h16(lo) | (h16(hi) << 16); }
 
-// the expert of tile t: the last e with tile_off[e] <= t (an expert without rows has its successor's offset)
-__device__ __forceinline__ int tile_expert(const int32_t* __restrict__ tile_off, int n, int t) {
-    int lo = 0, hi = n - 1;
-    while (lo < hi) {
-        const int mid = (lo + hi + 1) >> 1;
-        if (__ldg(tile_off + mid) <= t) lo = mid;
-        else hi = mid - 1;
-    }
-    return lo;
-}
-
 __global__ void __launch_bounds__(kThreads, 2) product_kernel(const Product p) {
     __shared__ __align__(128) unsigned char raw[sizeof(Tiles)];   // WMMA's pointers: 32-byte aligned (rows of 16 x 144 bytes)
     Tiles& sm = *reinterpret_cast<Tiles*>(raw);
-    const int t = blockIdx.y;   // the tile of rows (blockIdx.x, the tile of columns, runs fastest: neighbours share rows)
-    if (t >= __ldg(p.tile_off + p.n_expert)) return;
-    const int e = tile_expert(p.tile_off, p.n_expert, t);
-    const int r0 = __ldg(p.bounds + e) + (t - __ldg(p.tile_off + e)) * kTileRows;
-    const int rows = min(kTileRows, __ldg(p.bounds + e + 1) - r0);
+    // the tile of rows (blockIdx.x, the tile of columns, runs fastest: neighbours share rows)
+    const int4 tile = __ldg(reinterpret_cast<const int4*>(p.tiles) + blockIdx.y);
+    const int e = tile.x, r0 = tile.y, rows = tile.z;
+    if (rows == 0) return;
     const int c0 = blockIdx.x * kTileCols;
     const size_t row_bytes = (size_t) (p.w_cols / 64) * 36;
     const uint8_t* expert = p.base + (size_t) e * p.expert_bytes;
     const int tid = threadIdx.x, warp = tid >> 5;
     const int wm = warp >> 2, wn = warp & 3;   // the warp's 32 x 32: rows 32 wm, columns 32 wn
+    const int live = rows > 32 * wm + 16 ? 2 : rows > 32 * wm ? 1 : 0;   // its 16-row pieces that hold a row (most tiles of an expert's last rows are part empty)
 
     // a step's loads: A two 16-byte words (rows ar and ar + 32, values ac .. ac + 7), B half a weight row's block
     // (row br, groups 2 bh and 2 bh + 1: their scale word and 16 code bytes)
@@ -129,49 +118,70 @@ __global__ void __launch_bounds__(kThreads, 2) product_kernel(const Product p) {
         if (s + 1 < steps) load((s + 1) * kStep);
 #pragma unroll
         for (int kk = 0; kk < kStep; kk += 16) {
+            if (live == 0) break;
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa[2];
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb[2];
 #pragma unroll
-            for (int i = 0; i < 2; ++i) wmma::load_matrix_sync(fa[i], &sm.a[32 * wm + 16 * i][kk], kLd);
+            for (int i = 0; i < 2; ++i)
+                if (i < live) wmma::load_matrix_sync(fa[i], &sm.a[32 * wm + 16 * i][kk], kLd);
 #pragma unroll
             for (int j = 0; j < 2; ++j) wmma::load_matrix_sync(fb[j], &sm.b[32 * wn + 16 * j][kk], kLd);
 #pragma unroll
             for (int i = 0; i < 2; ++i)
+                if (i < live) {
 #pragma unroll
-                for (int j = 0; j < 2; ++j) wmma::mma_sync(acc[i][j], fa[i], fb[j], acc[i][j]);
+                    for (int j = 0; j < 2; ++j) wmma::mma_sync(acc[i][j], fa[i], fb[j], acc[i][j]);
+                }
         }
     }
     __syncthreads();   // the tiles are free: each warp stages its 16 x 16 pieces there
 
     const float scale = p.tail_m >= 0 ? *reinterpret_cast<const float*>(expert + p.tail_off + 4 * (size_t) p.tail_m) : 1.0f;
     float* stage = reinterpret_cast<float*>(raw) + warp * 16 * kStageLd;
-    const int lane = tid & 31, lr = lane >> 1, lc = (lane & 1) * 8;
+    // every store of a warp writes whole 32-byte sectors: FP32 rows two at a time (8 apart), four values a lane; FP16 ones eight
+    const int lane = tid & 31;
 #pragma unroll
     for (int i = 0; i < 2; ++i)
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
+            if (i >= live) continue;
             wmma::store_matrix_sync(stage, acc[i][j], kStageLd, wmma::mem_row_major);
             __syncwarp();
-            const int rr = 32 * wm + 16 * i + lr;
-            if (rr < rows) {
-                const int gi = r0 + rr;
-                const int yr = p.ids != nullptr ? __ldg(p.ids + gi) : gi;
-                float* dst = p.y + (size_t) yr * p.ldy + c0 + 32 * wn + 16 * j + lc;
-                float4 v0 = *reinterpret_cast<const float4*>(stage + lr * kStageLd + lc);
-                float4 v1 = *reinterpret_cast<const float4*>(stage + lr * kStageLd + lc + 4);
-                v0.x *= scale; v0.y *= scale; v0.z *= scale; v0.w *= scale;
-                v1.x *= scale; v1.y *= scale; v1.z *= scale; v1.w *= scale;
-                *reinterpret_cast<float4*>(dst) = v0;
-                *reinterpret_cast<float4*>(dst + 4) = v1;
+            if (p.y16 != nullptr) {
+                const int lr = lane >> 1, lc = (lane & 1) * 8, rr = 32 * wm + 16 * i + lr;
+                if (rr < rows) {
+                    const int gi = r0 + rr, yr = p.ids != nullptr ? __ldg(p.ids + gi) : gi;
+                    const float4 v0 = *reinterpret_cast<const float4*>(stage + lr * kStageLd + lc);
+                    const float4 v1 = *reinterpret_cast<const float4*>(stage + lr * kStageLd + lc + 4);
+                    *reinterpret_cast<uint4*>(p.y16 + (size_t) yr * p.ldy + c0 + 32 * wn + 16 * j + lc) =
+                        make_uint4(h16x2(v0.x * scale, v0.y * scale), h16x2(v0.z * scale, v0.w * scale), h16x2(v1.x * scale, v1.y * scale),
+                                   h16x2(v1.z * scale, v1.w * scale));
+                }
+            } else {
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int lr = (lane >> 2) + 8 * h, lc = (lane & 3) * 4, rr = 32 * wm + 16 * i + lr;
+                    if (rr < rows) {
+                        const int gi = r0 + rr, yr = p.ids != nullptr ? __ldg(p.ids + gi) : gi;
+                        float4 v = *reinterpret_cast<const float4*>(stage + lr * kStageLd + lc);
+                        v.x *= scale; v.y *= scale; v.z *= scale; v.w *= scale;
+                        *reinterpret_cast<float4*>(p.y + (size_t) yr * p.ldy + c0 + 32 * wn + 16 * j + lc) = v;
+                    }
+                }
             }
             __syncwarp();
         }
 }
 
-__global__ void __launch_bounds__(1024) plan_kernel(const int32_t* __restrict__ bounds, int n, int32_t* __restrict__ tile_off) {
+__global__ void __launch_bounds__(1024) plan_kernel(const int32_t* __restrict__ bounds, int n, Tile* __restrict__ tiles, int max_tiles) {
     __shared__ int32_t s[1024];
     const int e = threadIdx.x;
-    s[e] = e < n ? (bounds[e + 1] - bounds[e] + kTileRows - 1) / kTileRows : 0;
+    int lo = 0, hi = 0;
+    if (e < n) {
+        lo = bounds[e];
+        hi = bounds[e + 1];
+    }
+    s[e] = (hi - lo + kTileRows - 1) / kTileRows;
     __syncthreads();
     for (int o = 1; o < (int) blockDim.x; o <<= 1) {   // inclusive scan
         const int32_t v = e >= o ? s[e - o] : 0;
@@ -179,8 +189,9 @@ __global__ void __launch_bounds__(1024) plan_kernel(const int32_t* __restrict__ 
         s[e] += v;
         __syncthreads();
     }
-    if (e < n) tile_off[e + 1] = s[e];
-    if (e == 0) tile_off[0] = 0;
+    const int first = e > 0 ? s[e - 1] : 0, total = s[blockDim.x - 1];
+    for (int t = first, r = lo; r < hi; ++t, r += kTileRows) tiles[t] = Tile{e, r, min(kTileRows, hi - r), 0};
+    for (int t = total + e; t < max_tiles; t += blockDim.x) tiles[t] = Tile{0, 0, 0, 0};
 }
 
 __global__ void gather_kernel(const float* __restrict__ x, int64_t ldx, const int32_t* __restrict__ tok, int64_t cols,
@@ -246,11 +257,11 @@ int env_int(const char* name, int fallback) {
 
 }  // namespace
 
-void plan(const int32_t* bounds, int n_expert, int32_t* tile_off, void* stream) {
+void plan(const int32_t* bounds, int n_expert, Tile* tiles, int max_tiles, void* stream) {
     if (n_expert <= 0 || n_expert > 1024) refuse("plan: 1 to 1024 experts");
     int threads = 32;
     while (threads < n_expert) threads *= 2;
-    plan_kernel<<<1, threads, 0, (cudaStream_t) stream>>>(bounds, n_expert, tile_off);
+    plan_kernel<<<1, threads, 0, (cudaStream_t) stream>>>(bounds, n_expert, tiles, max_tiles);
     check("plan");
 }
 
@@ -263,8 +274,8 @@ void gather_f16(const float* x, int64_t ldx, const int32_t* tok, int64_t rows, i
 
 void run(const Product& p, void* stream) {
     if (p.max_tiles <= 0) return;
-    if (p.w_rows % kTileCols != 0 || p.w_cols % kStep != 0 || p.lda % 8 != 0 || p.ldy % 4 != 0 || p.n_expert <= 0 ||
-        (uintptr_t) p.a16 % 16 != 0 || (uintptr_t) p.y % 16 != 0 || (uintptr_t) p.base % 4 != 0 || p.expert_bytes % 4 != 0 ||
+    if (p.w_rows % kTileCols != 0 || p.w_cols % kStep != 0 || p.lda % 8 != 0 || p.ldy % 4 != 0 || p.tiles == nullptr || (uintptr_t) p.tiles % 16 != 0 ||
+        (uintptr_t) p.a16 % 16 != 0 || (uintptr_t) p.y % 16 != 0 || (uintptr_t) p.y16 % 16 != 0 || (p.y16 != nullptr && p.ldy % 8 != 0) || (uintptr_t) p.base % 4 != 0 || p.expert_bytes % 4 != 0 ||
         p.w_off % 4 != 0 || (p.tail_m >= 0 && (p.tail_off % 4 != 0 || p.tail_m > 3)))
         refuse("run: shapes or alignment");
     product_kernel<<<dim3((unsigned) (p.w_rows / kTileCols), (unsigned) p.max_tiles), kThreads, 0, (cudaStream_t) stream>>>(p);

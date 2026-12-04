@@ -956,9 +956,10 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
                      a4h = fp4 ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
         const size_t gsx = fp4 ? R : 0, gsh = fp4 ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
         // (Lapilli, V100) a window's pairs by expert (moe::quantize_units); a window of more pairs keeps the per-pair kernels
-        const int unit_pairs = std::min((int) ((kMoeGrouped - 1) * K), kernels::moe::unit_pairs());
+        const int unit_pairs = std::min((int) (moe_unit_rows() * K), kernels::moe::unit_pairs((int) E));
         const size_t units = fp4 ? 0 : kernels::moe::unit_words(unit_pairs);
-        if (!m->moe_arena.reserve(floats * 4 + 5 * P * 4 + 2 * (E + 1) * 4 + R * H + R * H / 4 + a4x + a4h + (gsx + gsh) * 4 + mx + units * 4 + 17 * 256)) {
+        const size_t tiles = fp4 ? 0 : (size_t) kernels::moe_hgemm::max_tiles((int64_t) P, (int) E);
+        if (!m->moe_arena.reserve(floats * 4 + 5 * P * 4 + 2 * (E + 1) * 4 + R * H + R * H / 4 + a4x + a4h + (gsx + gsh) * 4 + mx + units * 4 + tiles * sizeof(kernels::moe_hgemm::Tile) + 18 * 256)) {
             err = o.arch + ": out of device memory for the routed experts' scratch";
             return nullptr;
         }
@@ -979,6 +980,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         }
         ms.bounds = m->moe_arena.take<int32_t>(E + 1);
         ms.tile_off = m->moe_arena.take<int32_t>(E + 1);
+        if (tiles > 0) ms.tiles = m->moe_arena.take<kernels::moe_hgemm::Tile>(tiles);
         ms.blk_off = m->moe_arena.take<int32_t>(E + 1);
         ms.tok = m->moe_arena.take<int32_t>(P);
         ms.dst = m->moe_arena.take<int32_t>(P);

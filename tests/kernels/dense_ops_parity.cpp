@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -178,6 +179,71 @@ int main() {
                 want[(size_t) t * N + n] = a;
             }
         report("bf16_rows_dot", y, want, 3e-4);   // tf32 tensor cores: two-term x, but the mma accumulates below fp32
+    }
+    {   // (Lapilli, V100) bf16_rows_dot's FP32 kernels at the models' shapes: against a double reference, a row's bits whatever
+        // its chunk, and their time beside the tf32 tensor cores' (emulated on this card)
+        const auto us_of = [&](auto&& f) {
+            cudaEvent_t e0, e1;
+            cudaEventCreate(&e0);
+            cudaEventCreate(&e1);
+            f();
+            cudaEventRecord(e0, S);
+            for (int i = 0; i < 5; ++i) f();
+            cudaEventRecord(e1, S);
+            cudaEventSynchronize(e1);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, e0, e1);
+            cudaEventDestroy(e0);
+            cudaEventDestroy(e1);
+            return 1e3 * ms / 5;
+        };
+        for (const auto& [N, K, name] : {std::tuple<int, int, const char*>{96, 5120, "the 27B's gates"}, {257, 2048, "the A3B's router"},
+                                         {64, 2048, "the A3B's gates"}, {129, 4096, "a router of 128 experts"}}) {
+            const int full = 4096;
+            auto x = randn((size_t) full * K);
+            std::vector<uint16_t> w((size_t) N * K);
+            for (auto& v : w) v = bf(0.02f * nd(rng));
+            float* dx = up(x);
+            uint16_t* dw = up(w);
+            float* dy = nullptr;
+            cudaMalloc(&dy, (size_t) full * N * 4);
+            std::vector<float> ref;
+            for (const int Tc : {4096, 2500, 2047, 300, 66, 5}) {
+                cudaMemset(dy, 0xFF, (size_t) full * N * 4);
+                basalt::kernels::bf16_rows_dot(dx, dw, dy, Tc, N, K, S);
+                cudaStreamSynchronize(S);
+                auto y = down(dy, (size_t) Tc * N);
+                char what[128];
+                if (ref.empty()) {
+                    ref = y;
+                    std::vector<float> some;
+                    std::vector<double> want;
+                    for (int t = 0; t < Tc; t += 331)
+                        for (int n = 0; n < N; ++n) {
+                            double s = 0;
+                            for (int k = 0; k < K; ++k) s += (double) x[(size_t) t * K + k] * fb(w[(size_t) n * K + k]);
+                            some.push_back(y[(size_t) t * N + n]);
+                            want.push_back(s);
+                        }
+                    std::snprintf(what, sizeof what, "bf16_rows_dot, %s (%d x %d)", name, N, K);
+                    report(what, some, want, 3e-4);
+                } else {
+                    const bool same = std::memcmp(y.data(), ref.data(), y.size() * 4) == 0;
+                    std::snprintf(what, sizeof what, "  %d rows alone: the same bits", Tc);
+                    std::printf("%-60s %s\n", what, same ? "ok" : "DIFFER");
+                    if (!same) ++fails;
+                }
+                basalt::kernels::bf16_rows_dot_mode(0);
+                const double now = us_of([&] { basalt::kernels::bf16_rows_dot(dx, dw, dy, Tc, N, K, S); });
+                basalt::kernels::bf16_rows_dot_mode(1);
+                const double was = us_of([&] { basalt::kernels::bf16_rows_dot(dx, dw, dy, Tc, N, K, S); });
+                basalt::kernels::bf16_rows_dot_mode(0);
+                std::printf("  %4d rows: %7.1f us, %5.2f TFLOPS (the emulated tf32 ones %7.1f us)\n", Tc, now, 2.0 * Tc * N * K / now / 1e6, was);
+            }
+            cudaFree(dx);
+            cudaFree(dw);
+            cudaFree(dy);
+        }
     }
     {   // gdn_gating_proj against bf16_rows_dot + gdn_gates and a double reference, a 2,048-row chunk and a ragged one
         // (Lapilli) gdn_gating_proj is a cluster of blocks: on a card without them (a V100) the engine takes the two launches

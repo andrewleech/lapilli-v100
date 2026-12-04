@@ -720,6 +720,146 @@ __global__ void __launch_bounds__(SR_WC * 8) gdn_serial_kernel(float* __restrict
             for (int e = 0; e < 4; ++e)
                 state[(size_t) (4 * rg + 32 * m + e) * rs + (size_t) (qh + j * HK) * S + col] = s[j][4 * m + e];
 }
+// The same recurrence, the same bits: each batch of tokens loaded into registers while the one before runs (a batch's loads
+// took a fifth of the kernel's time), its q and k normalized from them as they go to shared memory (a warp holds whole rows),
+// the gates' exponentials taken there once.
+template <class In, int HV>
+__global__ void __launch_bounds__(SR_WC * 8) gdn_serial_ahead_kernel(float* __restrict__ state, const In* __restrict__ h,
+                                                                     const float* __restrict__ gate, const float* __restrict__ beta,
+                                                                     float eps, float* __restrict__ y, int64_t T) {
+    constexpr int SR_VPK = HV / HK;   // value heads per key head (3 for 48 value heads, 2 for 32)
+    constexpr int C = conv_channels<HV>();
+    constexpr int TB = SR_TB, NT = SR_WC * 8, VP = SR_WC / 4;
+    constexpr int VPT = (TB * SR_VPK * VP + NT - 1) / NT;   // a thread's pieces of v
+    static_assert(TB == 16 && NT == 128 && 2 * TB * SR_VPK <= NT, "a warp loads eight whole rows of q and k, a thread one gate at most");
+    __shared__ __align__(16) float sq[TB][S];
+    __shared__ __align__(16) float sk[TB][S];
+    __shared__ __align__(16) float sv[TB][SR_VPK][SR_WC];
+    __shared__ float sg[TB][SR_VPK], sb[TB][SR_VPK];
+    const int qh = blockIdx.x / SR_NCB, cb = blockIdx.x % SR_NCB;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, rg = lane & 7, c = 4 * warp + (lane >> 3);
+    const int col = cb * SR_WC + c;
+    float s[SR_VPK][16];   // [value head][4 m + e]: row 4 rg + 32 m + e
+    const size_t rs = (size_t) HV * S;
+#pragma unroll
+    for (int j = 0; j < SR_VPK; ++j)
+#pragma unroll
+        for (int m = 0; m < 4; ++m)
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+                s[j][4 * m + e] = state[(size_t) (4 * rg + 32 * m + e) * rs + (size_t) (qh + j * HK) * S + col];
+    const int64_t nblk = (T + TB - 1) / TB;
+    // a batch in registers: rows 8 warp + u of its 32 (row r: token r / 2, q if r is even, k otherwise), 4 values a thread; v's
+    // pieces (4 of the block's 16 columns of one value head); a gate or a beta
+    float4 xr[8], xv[VPT];
+    float xg = 0.0f;
+    const int gi = tid % (TB * SR_VPK) / SR_VPK, gj = tid % (TB * SR_VPK) % SR_VPK;
+    const bool isb = tid >= TB * SR_VPK, has_g = tid < 2 * TB * SR_VPK;
+    const auto fetch = [&](int64_t k) {
+        const int64_t t0 = k * TB;
+        const int n = (int) ((T - t0) < TB ? (T - t0) : TB);
+        const In* base = h + t0 * C;
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int r = 8 * warp + u, i = r >> 1;
+            xr[u] = i < n ? ld4(base + (i * C + ((r & 1) ? HK * S : 0) + qh * S + 4 * lane)) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+#pragma unroll
+        for (int u = 0; u < VPT; ++u) {
+            const int p = tid + NT * u, i = p / (SR_VPK * VP), w = p % (SR_VPK * VP), j = w / VP, jj = (w % VP) * 4;
+            xv[u] = p < TB * SR_VPK * VP && i < n ? ld4(base + (i * C + 2 * HK * S + (qh + j * HK) * S + cb * SR_WC + jj)) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        if (has_g) xg = gi < n ? (isb ? beta : gate)[(t0 + gi) * HV + qh + gj * HK] : 0.0f;
+    };
+    const auto store = [&]() {
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {   // normalized as gdn_prepare: rsqrt(sum of squares + eps)
+            const int r = 8 * warp + u;
+            float4 v = xr[u];
+            float ss = 0.0f;
+            ss = fmaf(v.x, v.x, ss);
+            ss = fmaf(v.y, v.y, ss);
+            ss = fmaf(v.z, v.z, ss);
+            ss = fmaf(v.w, v.w, ss);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+            const float inv = rsqrtf(ss + eps);
+            v.x *= inv; v.y *= inv; v.z *= inv; v.w *= inv;
+            *reinterpret_cast<float4*>((r & 1) ? &sk[r >> 1][4 * lane] : &sq[r >> 1][4 * lane]) = v;
+        }
+#pragma unroll
+        for (int u = 0; u < VPT; ++u) {
+            const int p = tid + NT * u, i = p / (SR_VPK * VP), w = p % (SR_VPK * VP);
+            if (p < TB * SR_VPK * VP) *reinterpret_cast<float4*>(&sv[i][w / VP][(w % VP) * 4]) = xv[u];
+        }
+        if (has_g) {
+            if (isb) sb[gi][gj] = xg;
+            else sg[gi][gj] = __expf(xg);
+        }
+    };
+    if (nblk > 0) fetch(0);
+    float* yc = y + (int64_t) ((qh + rg * HK) * S + col);
+    for (int64_t k = 0; k < nblk; ++k) {
+        const int64_t t0 = k * TB;
+        const int n = (int) ((T - t0) < TB ? (T - t0) : TB);
+        float* yb = yc + t0 * (HV * S);
+        __syncthreads();   // the previous batch of tokens is done
+        store();
+        __syncthreads();
+        if (k + 1 < nblk) fetch(k + 1);
+#pragma unroll 2
+        for (int i = 0; i < n; ++i) {
+            const float4* k4 = reinterpret_cast<const float4*>(&sk[i][4 * rg]);
+            const float4* q4 = reinterpret_cast<const float4*>(&sq[i][4 * rg]);
+            float kc[16], qc[16];
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const float4 a = k4[8 * m], b = q4[8 * m];
+                kc[4 * m] = a.x; kc[4 * m + 1] = a.y; kc[4 * m + 2] = a.z; kc[4 * m + 3] = a.w;
+                qc[4 * m] = b.x; qc[4 * m + 1] = b.y; qc[4 * m + 2] = b.z; qc[4 * m + 3] = b.w;
+            }
+            float g[SR_VPK], kv[SR_VPK], delta[SR_VPK], o[SR_VPK];
+#pragma unroll
+            for (int j = 0; j < SR_VPK; ++j) { g[j] = sg[i][j]; kv[j] = 0.0f; o[j] = 0.0f; }
+#pragma unroll
+            for (int r = 0; r < 16; ++r)
+#pragma unroll
+                for (int j = 0; j < SR_VPK; ++j) kv[j] = fmaf(s[j][r], kc[r], kv[j]);
+#pragma unroll
+            for (int x = 1; x < 8; x <<= 1)
+#pragma unroll
+                for (int j = 0; j < SR_VPK; ++j) kv[j] += __shfl_xor_sync(0xffffffffu, kv[j], x);
+#pragma unroll
+            for (int j = 0; j < SR_VPK; ++j) delta[j] = (sv[i][j][c] - g[j] * kv[j]) * sb[i][j];
+#pragma unroll
+            for (int r = 0; r < 16; ++r)
+#pragma unroll
+                for (int j = 0; j < SR_VPK; ++j) {
+                    s[j][r] = fmaf(g[j], s[j][r], kc[r] * delta[j]);
+                    o[j] = fmaf(s[j][r], qc[r], o[j]);
+                }
+#pragma unroll
+            for (int x = 1; x < 8; x <<= 1)
+#pragma unroll
+                for (int j = 0; j < SR_VPK; ++j) o[j] += __shfl_xor_sync(0xffffffffu, o[j], x);
+            if (rg < SR_VPK) {   // row group j writes value head j's output
+                float out = o[0];
+#pragma unroll
+                for (int j = 1; j < SR_VPK; ++j)
+                    if (rg == j) out = o[j];
+                yb[i * (HV * S)] = out * rsqrtf((float) S);
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < SR_VPK; ++j)
+#pragma unroll
+        for (int m = 0; m < 4; ++m)
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+                state[(size_t) (4 * rg + 32 * m + e) * rs + (size_t) (qh + j * HK) * S + col] = s[j][4 * m + e];
+}
+std::atomic<int> g_gdn_serial_mode{0};   // gdn_serial_mode
 // BASALT_GDN_SERIAL=1 / =0 forces it on / off; unset, on below compute capability 8 (V100: no bf16 / tf32 tensor cores)
 bool gdn_serial_on() {
     static int forced = -2;
@@ -743,7 +883,10 @@ void recurrence_impl(float* state, const In* h, const float* gate, const float* 
     if (T > 0) {
         const cudaStream_t s = (cudaStream_t) stream;
         if (gdn_serial_on()) {   // on V100, the token-by-token recurrence
-            gdn_serial_kernel<In, HV><<<HK * SR_NCB, SR_WC * 8, 0, s>>>(state, h, gate, beta, eps, y, T);
+            if (g_gdn_serial_mode.load(std::memory_order_relaxed) == 1)
+                gdn_serial_kernel<In, HV><<<HK * SR_NCB, SR_WC * 8, 0, s>>>(state, h, gate, beta, eps, y, T);
+            else
+                gdn_serial_ahead_kernel<In, HV><<<HK * SR_NCB, SR_WC * 8, 0, s>>>(state, h, gate, beta, eps, y, T);
         } else {
         const int chunks = (int) ((T + CK - 1) / CK);
         QkChunk* qk = static_cast<QkChunk*>(work);
@@ -777,6 +920,8 @@ void recurrence_impl(float* state, const In* h, const float* gate, const float* 
 }
 
 }  // namespace
+
+void gdn_serial_mode(int mode) { g_gdn_serial_mode.store(mode, std::memory_order_relaxed); }
 
 void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, void* stream, int v_heads) {
     if (v_heads == 32) conv_impl<float, 32>(history, qkv, conv_w, h, T, stream);
