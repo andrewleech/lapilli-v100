@@ -489,7 +489,7 @@ public:
     bool slot0_solo() const override { return o.batch > 0; }
 
     /// The running state at `to`, kept in the chain; the oldest goes first past --prompt-cache.
-    bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt, bool hold = false) {
+    bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt, bool hold = false, bool step = false) {
         // a session with no running state (running_bytes() == 0, adapter.hpp) has nothing to checkpoint;
         // skip it the way reserve_checkpoints() already does, instead of failing the request with the
         // adapter's "this model keeps no checkpoint"
@@ -504,6 +504,7 @@ public:
             err.clear();
             return true;
         }
+        c.step = step;
         keep_check(std::move(c));
         return true;
     }
@@ -1350,7 +1351,7 @@ Flow SessionRequest::read_to(int64_t to) {
     // (--exact-resume) goes on as before, during the rest of the read
     const bool hold = to != root_at && (to >= n - 2 || to == head_at);
     if (part_checkpoint(to) &&
-        !rt_.checkpoint_at(to, to == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, ids, hold)) {
+        !rt_.checkpoint_at(to, to == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, ids, hold, to == turn_at && from_live)) {
         std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }

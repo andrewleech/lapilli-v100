@@ -60,6 +60,22 @@ int main() {
         check(eviction_victim(stamps.data(), stamps.size(), 1) == 0,
               "a one-slot budget has no pin: the oldest leaves, the newest point stays");
     }
+    {   // (Lapilli) an agent's loop: root, the user's turn, then its steps (each goes on from the live conversation)
+        const std::vector<uint64_t> stamps = {1, 2, 3, 4, 5, 6, 7};
+        const std::vector<uint8_t> loop = {0, 0, 1, 1, 1, 1, 1};
+        check(eviction_victim(stamps.data(), stamps.size(), 6, loop.data()) == 2, "the oldest step leaves, the user's turn stays");
+        const std::vector<uint8_t> chat = {0, 0, 0, 0, 0, 0, 0};
+        check(eviction_victim(stamps.data(), stamps.size(), 6, chat.data()) == 1, "no step: the least recently used, as before");
+        const std::vector<uint8_t> first = {0, 0, 0, 0, 0, 0, 1};
+        check(eviction_victim(stamps.data(), stamps.size(), 6, first.data()) == 1, "the only step is the newest: it stays");
+        const std::vector<uint8_t> all = {0, 1, 1, 1, 1, 1, 1};
+        check(eviction_victim(stamps.data(), stamps.size(), 6, all.data()) == 1, "every turn goes on from the live conversation: the oldest, as before");
+        const std::vector<uint64_t> used = {1, 2, 9, 4, 5, 6, 7};
+        check(eviction_victim(used.data(), used.size(), 6, loop.data()) == 3, "a step a request mounted through outlives the next one");
+        const std::vector<uint8_t> root = {1, 0, 0, 0, 0, 0, 0};
+        check(eviction_victim(stamps.data(), stamps.size(), 6, root.data()) == 1, "the root is never the victim, step or not");
+        check(eviction_victim(stamps.data(), stamps.size(), 1, loop.data()) == 0, "a one-slot budget has no pin, steps or not");
+    }
     {
         const std::vector<uint64_t> stamps = {7, 3, 3, 5};
         const size_t a = eviction_victim(stamps.data(), stamps.size(), 4);

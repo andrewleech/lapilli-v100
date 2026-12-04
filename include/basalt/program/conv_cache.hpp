@@ -19,6 +19,9 @@
 //     shares the prefix a full re-read of it;
 //   * every other slot rotates by least recent use.  A checkpoint's stamp advances when it is created,
 //     when a new checkpoint lands on its length, and when a request mounts through it.
+//   * (Lapilli) an agent's steps leave before the rest.  A step goes on from the live conversation, so nothing mounts
+//     through its checkpoint, and the next one makes it older; the checkpoint of the user's own turn, which the next turn
+//     mounts when the template drops a finished answer's thinking, would leave after five of them.
 //
 // With a budget below two slots there is no room to keep root and leaf apart, so the pin switches off and
 // the oldest checkpoint leaves - the previous behaviour, one slot = the newest point only.
@@ -33,10 +36,19 @@
 namespace basalt::program::conv_cache {
 
 /// The index in `stamps` of the chain item to drop once the chain holds more than `cap` items.  `stamps`
-/// are the items' last-use stamps; the caller owns the chain and erases the returned index.  Pure and
+/// are the items' last-use stamps; the caller owns the chain and erases the returned index.  `step` (may be null): which
+/// items an agent's step took; the least recently used of them leaves first, but never the newest item.  Pure and
 /// deterministic so conv_cache_test.cpp can walk the scenarios by hand.
-inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap) {
+inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap, const uint8_t* step = nullptr) {
     if (cap < 2 || n < 2) return 0;   // no room for root and leaf: the pin is off, the oldest leaves
+    if (step != nullptr) {
+        size_t newest = 1, s = 0;
+        for (size_t i = 2; i < n; ++i)
+            if (stamps[i] > stamps[newest]) newest = i;
+        for (size_t i = 1; i < n; ++i)
+            if (step[i] != 0 && i != newest && (s == 0 || stamps[i] < stamps[s])) s = i;
+        if (s != 0) return s;
+    }
     size_t v = 1;                     // the root (0) is pinned; least recent use among the rest
     for (size_t i = 2; i < n; ++i)
         if (stamps[i] < stamps[v]) v = i;

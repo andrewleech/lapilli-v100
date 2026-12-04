@@ -116,9 +116,14 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
     checks.push_back(std::move(c));
     while ((int) checks.size() > o.prompt_cache) {
         std::vector<uint64_t> stamps;
+        std::vector<uint8_t> steps;
         stamps.reserve(checks.size());
-        for (const ConvCheckpoint& k : checks) stamps.push_back(k.used);
-        const size_t victim = basalt::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache);
+        steps.reserve(checks.size());
+        for (const ConvCheckpoint& k : checks) {
+            stamps.push_back(k.used);
+            steps.push_back(k.step ? 1 : 0);
+        }
+        const size_t victim = basalt::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache, steps.data());
         if (ckd_inflight(checks[victim].state_a.data())) {
             ckd_finish();   // a failed save drops its own checkpoint: look again
             continue;
