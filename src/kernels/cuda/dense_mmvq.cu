@@ -45,6 +45,18 @@ __device__ __forceinline__ int ldg_int_b2(const void* x, int i32) {
     x32 |= (int) __ldg(x16 + 2 * i32 + 1) << 16;
     return x32;
 }
+// __byte_perm on a selector whose nibbles are 0 to 7 (bit 3 would replicate a sign): without the mask __byte_perm adds
+__device__ __forceinline__ uint32_t prmt_clean(uint32_t a, uint32_t b, uint32_t s) {
+    uint32_t r;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(s));
+    return r;
+}
+// the table bytes of a word's nibbles in order (t0 t1 the positive codes', t2 t3 the negative ones'): .x nibbles 0-3, .y 4-7
+__device__ __forceinline__ uint2 nibble_table(uint32_t q4, uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3) {
+    const uint32_t m = q4 & 0x77777777u, sel = 0x32103210u | ((q4 >> 1) & 0x44444444u), m1 = m >> 16, sel1 = sel >> 16;
+    return make_uint2(prmt_clean(prmt_clean(t0, t1, m), prmt_clean(t2, t3, m), sel),
+                      prmt_clean(prmt_clean(t0, t1, m1), prmt_clean(t2, t3, m1), sel1));
+}
 __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_t* table) {
     const uint32_t* table32 = (const uint32_t*) table;
     uint32_t tmp[2];
@@ -393,6 +405,35 @@ __global__ void __launch_bounds__(512) dense_norm_quantize_kernel(const __nv_bfl
     }
 }
 
+// The same for the usual widths (N = cols / 512 values a thread): every value of a thread loaded before its sums, so the loads
+// overlap instead of waiting for each other (11.2 us a call at 5,120 columns before, most of it latency).  The same sums in the
+// same order.
+template<int N>
+__global__ void __launch_bounds__(512) dense_norm_quantize_n_kernel(const __nv_bfloat16* __restrict__ x,
+                                                                    const float* __restrict__ w, float* __restrict__ out,
+                                                                    float eps, uint8_t* __restrict__ y, int n_rows) {
+    __shared__ float red[32];
+    constexpr int cols = N * 512;
+    const __nv_bfloat16* xr = x + (int64_t) blockIdx.x * cols;
+    float* yr = out + (int64_t) blockIdx.x * cols;
+    float xv[N], wv[N];
+#pragma unroll
+    for (int i = 0; i < N; ++i) xv[i] = __bfloat162float(xr[threadIdx.x + 512 * i]);
+#pragma unroll
+    for (int i = 0; i < N; ++i) wv[i] = __ldg(w + threadIdx.x + 512 * i);
+    float ss = 0.0f;
+#pragma unroll
+    for (int i = 0; i < N; ++i) ss = fmaf(xv[i], xv[i], ss);
+    const float inv = rsqrtf(block_sum(ss, red) / (float) cols + eps);
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        const int c = threadIdx.x + 512 * i;
+        const float v = xv[i] * inv * wv[i];
+        yr[c] = v;
+        dense_store_q8(v, y, n_rows, blockIdx.x, c);
+    }
+}
+
 // dense_ops.cu's swiglu_scaled_kernel (the same expression: h = silu(sg g) (su u)), each h quantized as
 // dense_quantize_q8_kernel does from h (width a multiple of 32); h itself is not written
 __global__ void dense_swiglu_quantize_kernel(const float* __restrict__ g, const float* __restrict__ u,
@@ -418,10 +459,24 @@ int g_rows_per_warp = 0;
 constexpr signed char kRows[2][kDenseMaxRows + 1] = {
     {0, 11, 12, 12, 12, 14, 12, 14, 14, 14, 14, 14, 12, 14, 14, 14, 14},   // NVFP4
     {0, 11, 12, 12, 12, 12, 12, 14, 14, 4, 14, 14, 14, 4, 4, 14, 4}};       // Q8_0
-int table_dp4a(int t, int ncols) {
+// (dense_forward_bench, the Qwen3.6-35B-A3B's forward: ms of its 160 Q8_0 launches of 1,024 to 12,288 rows, the best variant at
+// each width against the table's) a small Q8_0 launch does better on fewer rows a warp: 8 rows 3.43 ms on the staged R2
+// against 3.83, 9: 3.91 against 4.61, 10: 3.80 against 4.76, 16: 5.11 against 6.57.  The same bits whichever.
+constexpr signed char kRowsSmall[kDenseMaxRows + 1] = {0, 1, 11, 11, 12, 12, 12, 11, 12, 12, 12, 12, 12, 12, 12, 12, 12};
+constexpr int kSmallRows = 32768;   // rows of a launch below which kRowsSmall is taken
+int table_dp4a(int t, int ncols, int rows) {
+    if (t == kQ8_0 && rows > 0 && rows < kSmallRows && ncols >= 1 && ncols <= kDenseMaxRows) return kRowsSmall[ncols];
     const int v = ncols >= 1 && ncols <= kDenseMaxRows ? kRows[t == kNvfp4 ? 0 : 1][ncols] : 1;
     return v < 0 ? -v : v;
 }
+// (dense_forward_bench) the widths where variant 23, the tensor cores with dp4a's bits, beats the dp4a table over a whole
+// forward of the 27B's NVFP4 products: 5 rows 23.9 ms against 24.1, 6: 24.2 against 26.2, 7: 24.4 against 26.5, 8: 24.6 against
+// 29.1 (one tile), then 12: 35.2 against 40.0, 13: 35.6 against 43.6, 16: 36.3 against 50.6 (two; 9 and 10 stay on dp4a:
+// 34.4 against 31.2, 34.7 against 33.4).  A row's result is the same at every width, so the widths are chosen by speed alone.
+constexpr bool kExact[2][kDenseMaxRows + 1] = {
+    {false, false, false, false, false, true, true, true, true, false, false, true, true, true, true, true, true},       // NVFP4
+    {false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false}};   // Q8_0
+bool g_exact_on = true;
 // (dense_forward_bench: a whole forward's NVFP4 products as forward.cpp launches them, ms) the widths
 // where variant 21, the tensor cores, beats the table above: NVFP4 from 5 rows (5: 23.34 against 24.08; 8: 23.88 against
 // 29.04; 12: 30.26 against 39.97; 16: 31.35 against 50.57), Q8_0 at 15 and 16 (the head: 2.73 against 2.73, 2.74 against
@@ -438,16 +493,18 @@ constexpr bool kMma[2][kDenseMaxRows + 1] = {
 bool g_mma_on = false;
 // (then variant 22, NVFP4's warp-wide weight reads: 5 rows 21.84, 8 rows 22.47, 12 rows 26.45, 16 rows 27.38 ms; 4 rows
 // 21.49 against the table's 21.62, left to dp4a): NVFP4 goes to 22, Q8_0 to 21.
-int table_rows(int t, int ncols) {
-    if (g_mma_on && ncols >= 1 && ncols <= kDenseMaxRows && kMma[t == kNvfp4 ? 0 : 1][ncols]) return t == kNvfp4 ? 22 : 21;
-    return table_dp4a(t, ncols);
+int table_rows(int t, int ncols, int rows) {
+    const bool width = ncols >= 1 && ncols <= kDenseMaxRows;
+    if (g_mma_on && width && kMma[t == kNvfp4 ? 0 : 1][ncols]) return t == kNvfp4 ? 22 : 21;
+    if (g_exact_on && width && kExact[t == kNvfp4 ? 0 : 1][ncols]) return 23;
+    return table_dp4a(t, ncols, rows);
 }
 // the variant for a call of `ncols` columns (the same bits whichever): 1, 2, 4 weight rows a warp on the direct kernel,
 // 11, 12, 14 on the staged one
-int rows_per_warp(int t, int ncols) {
+int rows_per_warp(int t, int ncols, int rows) {
     const int v = g_rows_per_warp;
-    if (v == 1 || v == 2 || v == 4 || v == 11 || v == 12 || v == 14 || v == 21 || v == 22) return v;
-    return table_rows(t, ncols);
+    if (v == 1 || v == 2 || v == 4 || v == 11 || v == 12 || v == 14 || v == 21 || v == 22 || v == 23) return v;
+    return table_rows(t, ncols, rows);
 }
 
 template<int TY, int NC, int R, int EPI, bool STAGED>
@@ -866,6 +923,422 @@ void go_mma3(Segs sg, size_t rb, const uint8_t* x, int n_in, int ncols, cudaStre
     for (int i = 0; i < sg.n; ++i) sg.first[i + 1] = sg.first[i] + (sg.rows[i] + rows - 1) / rows;
     launch_pdl(dense_mma3_kernel<NT, EPI>, dim3((unsigned) sg.first[sg.n]), dim3(kMmaWarps * 32), 0, s, sg, rb, x, n_in, ncols);
 }
+// ---------------------------------------------------------------- variant 23: NVFP4 on the tensor cores, dp4a's bits
+// Variant 22's reads, but dense_mmvq's arithmetic, so its bits.  The activations stay the int8 they are (exact in fp16) and
+// the A fragment is the code times its sub-block's scale (exact in fp16: 2 and 4 significant bits), so the tensor cores'
+// fp32 sum over a sub-block's 16 values is the scale times dp4a's integer sum EXACTLY (19 bits), and fmaf(d8, it, s) rounds
+// the same real number as dp4a's fmaf(d8 d4, sum, s): d8 (11 bits) times d4 (4 bits) is exact in fp32.  The order of the
+// sums is kept too: dp4a adds the calls of a LANE in chunk order (call k: lane k % 32), then warp_sum's tree adds the
+// lanes.  Here a quad-pair class holds some of dp4a's lanes, a partial sum each (a cell, a tile), then adds them in the same
+// tree.  One arithmetic at every width (a row's result does not depend on the window it is in), the widths picked by speed
+// alone.  Two kernels: up to 8 columns (one tile) dense_mma6_kernel, below; 9 to 16 (two tiles) dense_mma4_kernel<2>, one
+// warp an 8-row group as variant 22: class kc holds dp4a's lanes 8 kc .. 8 kc + 7 (64 partial sums a tile a lane), xor 16 and 8
+// are the classes' (shuffles), xor 4, 2, 1 the class's own partials.  (Q8_0 done the same way was slower than its dp4a kernels
+// at every width.)  ptxas: equal code, refactored, made both kernels slower (1.3 and 0.7 ms a forward of the 27B): measure
+// again (dense_forward_bench) after any change here.
+// warp_sum's tree over dp4a's 32 lanes, then the launch's epilogue (store_sums'): xor 16 (kc ^ 2) and 8 (kc ^ 1) are the
+// classes', xor 4, 2, 1 the class's own partials; every class ends with the same sums, class 0 stores them
+template<int NT, int EPI>
+__device__ __forceinline__ void store_exact(const Segs& sg, int seg, int n_out, int row0, int lane, int ncols,
+                                            const float (&part)[NT][8][8]) {
+    const int kc = (lane >> 2) & 3;
+    const float* sc_ = sg.scale[seg];
+    float* y = sg.y[seg];
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float p[8];
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                p[m] = part[t][m][i];
+                p[m] += __shfl_xor_sync(0xffffffffu, p[m], 8);
+                p[m] += __shfl_xor_sync(0xffffffffu, p[m], 4);
+            }
+#pragma unroll
+            for (int m = 0; m < 4; ++m) p[m] += p[m + 4];
+#pragma unroll
+            for (int m = 0; m < 2; ++m) p[m] += p[m + 2];
+            const float sum = p[0] + p[1];
+            const int row = row0 + mma884_c_row(lane, i), col = 8 * t + mma884_c_col(lane, i);
+            if (kc == 0 && row < n_out && col < ncols) {
+                const size_t o = (size_t) col * n_out + row;
+                const float v = sc_ ? __fmul_rn(sum, *sc_) : sum;
+                if constexpr (EPI == EPI_STORE) y[o] = v;
+                else sg.resid[o] = __float2bfloat16_rn(__fadd_rn(__bfloat162float(sg.resid[o]), v));
+            }
+        }
+}
+// fp4_frags_paired (dense_decode.cuh) with the selectors masked once: the same fragments
+__device__ __forceinline__ void fp4_frags_clean(uint32_t word, unsigned s2, unsigned (&q0)[2], unsigned (&q1)[2]) {
+    const uint2 t = nibble_table(word, kFp4T0, kFp4T1, kFp4T2, kFp4T3);
+    q0[0] = hmul2_bits(prmt_clean(0u, t.x, 0x5040), s2);
+    q0[1] = hmul2_bits(prmt_clean(0u, t.x, 0x7060), s2);
+    q1[0] = hmul2_bits(prmt_clean(0u, t.y, 0x5040), s2);
+    q1[1] = hmul2_bits(prmt_clean(0u, t.y, 0x7060), s2);
+}
+template<int NT>
+__device__ __forceinline__ void mma4_group(const uint32_t* wl, const uint8_t* bg, const float* dg, float (&part)[NT][8][8]) {
+    using Sh = Mma3Shape<NT>;
+    auto at = [&](int dk) { return bg + dk * (NT * 64) + (dk >> 2) * Sh::PADQ; };
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+        const uint32_t sw = wl[9 * b];
+        float2 d0[NT], d1[NT];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int m = 4 * b + s;
+            if ((s & 1) == 0)   // the activation scales of this q8 block (two sub-blocks), the lane's four columns a tile
+#pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    const float* d = dg + (m >> 1) * (NT * 8) + 8 * t;
+                    d0[t] = *reinterpret_cast<const float2*>(d);
+                    d1[t] = *reinterpret_cast<const float2*>(d + 4);
+                }
+            const unsigned s2 = nvfp4_scale_h2(sw >> (8 * s));
+            float acc[NT][8];
+#pragma unroll
+            for (int t = 0; t < NT; ++t)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[t][i] = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 2; ++w) {
+                unsigned q0[2], q1[2];
+                fp4_frags_clean(wl[9 * b + 1 + 2 * s + w], s2, q0, q1);
+                const int kq = 16 * b + 4 * s + 2 * w;
+                mma_kq<NT>(at(kq), q0[0], q0[1], acc);
+                mma_kq<NT>(at(kq + 1), q1[0], q1[1], acc);
+            }
+#pragma unroll
+            for (int t = 0; t < NT; ++t)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float2 dp = (i & 4) ? d1[t] : d0[t];
+                    part[t][m][i] = fmaf((i & 1) ? dp.y : dp.x, acc[t][i], part[t][m][i]);
+                }
+        }
+    }
+}
+template<int NT, int EPI>
+__global__ void __launch_bounds__(kMmaWarps * 32, NT == 1 ? 2 : 1) dense_mma4_kernel(const Segs sg, size_t row_bytes,
+                                                                                   const uint8_t* __restrict__ x, int n_in,
+                                                                                   int ncols) {
+    using Sh = Mma3Shape<NT>;
+    constexpr int NB = Sh::DB ? 2 : 1;
+    __shared__ __align__(16) uint8_t bsm[NB][Sh::BUF];
+    __shared__ __align__(16) float dsm[NB][16 * NT * 8];   // a chunk's activation scales: [q8 block][column]
+    __shared__ __align__(16) uint8_t wsm[kMmaWarps][Sh::WB];
+    int seg = 0;
+#pragma unroll
+    for (int i = 1; i < kDenseMaxSegs; ++i)
+        if (i < sg.n && (int) blockIdx.x >= sg.first[i]) seg = i;
+    const int n_out = sg.rows[seg];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int kc = (lane >> 2) & 3, ab = mma884_ab_index(lane);
+    const int row0 = ((int) blockIdx.x - sg.first[seg]) * Sh::ROWS + warp * 8;
+    // the warp's pieces, as variant 22's
+    const uint8_t* __restrict__ wbase = sg.w[seg];
+    uint32_t po[9];
+#pragma unroll
+    for (int i = 0; i < 9; ++i) {
+        const int p = 32 * i + lane, r = p / 36;
+        po[i] = (uint32_t) min(row0 + r, n_out - 1) * (uint32_t) row_bytes + 8u * (uint32_t) (p - 36 * r);
+    }
+    uint8_t* const wmine = wsm[warp];
+    const uint32_t* const wlane = reinterpret_cast<const uint32_t*>(wmine + ab * 288 + 72 * kc);
+    const int chunks = n_in / kDenseChunk;
+    auto wload = [&](int j, uint2 (&raw)[9]) {
+        const uint8_t* c = wbase + (size_t) j * 288;
+#pragma unroll
+        for (int i = 0; i < 9; ++i) raw[i] = __ldg(reinterpret_cast<const uint2*>(c + po[i]));
+    };
+    auto wstore = [&](const uint2 (&raw)[9]) {
+#pragma unroll
+        for (int i = 0; i < 9; ++i) *reinterpret_cast<uint2*>(wmine + 256 * i + 8 * lane) = raw[i];
+    };
+    // the activations' staging, as variant 22's, the int8 values unscaled; their scales beside them
+    constexpr int CPB = NT * 8, VPT = 4096 * NT / (kMmaWarps * 32), XW = VPT / 16;
+    const int sc = tid % CPB, sp = tid / CPB;
+    const uint8_t* xcol = x + (size_t) min(sc, ncols - 1) * kChunkBytes;
+    int4 xq[XW];
+    unsigned short xd = 0;
+    auto fetch = [&](int j) {
+        const uint8_t* xc = xcol + (size_t) j * ncols * kChunkBytes;
+#pragma unroll
+        for (int i = 0; i < XW; ++i) xq[i] = __ldg(reinterpret_cast<const int4*>(xc + sp * VPT) + i);
+        xd = __ldg(reinterpret_cast<const unsigned short*>(xc + kDenseChunk) + sp * VPT / 32);
+    };
+    auto commit = [&](int b) {
+        if (sp * VPT % 32 == 0) dsm[b][sp * VPT / 32 * CPB + sc] = __half2float(__ushort_as_half(xd));
+#pragma unroll
+        for (int u = 0; u < XW; ++u)
+#pragma unroll
+            for (int w = 0; w < 2; ++w) {
+                const int4 q = xq[u];
+                uint32_t k0, k1;
+                act_pairs((uint32_t) (w ? q.y : q.x), (uint32_t) (w ? q.w : q.z), k0, k1);
+                __half2 h0, h1, h2, h3;
+                i8x4_to_half(k0, h0, h1);
+                i8x4_to_half(k1, h2, h3);
+                const int kq = sp * (VPT / 4) + 4 * u + 2 * w;
+                *reinterpret_cast<uint2*>(bsm[b] + Sh::off(kq, sc / 8, sc % 8)) = make_uint2(h2_bits(h0), h2_bits(h1));
+                *reinterpret_cast<uint2*>(bsm[b] + Sh::off(kq + 1, sc / 8, sc % 8)) = make_uint2(h2_bits(h2), h2_bits(h3));
+            }
+    };
+    float part[NT][8][8];
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+        for (int m = 0; m < 8; ++m)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) part[t][m][i] = 0.0f;
+    uint2 raw[9];
+    wload(0, raw);   // weights before the wait: they do not depend on the previous launch
+    pdl_wait();
+    fetch(0);
+    commit(0);
+    wstore(raw);
+    __syncthreads();
+    const int bcol = Sh::off(kc * Sh::KQC, 0, ab);
+#pragma unroll 1
+    for (int j = 0; j < chunks; ++j) {
+        const int jn = min(j + 1, chunks - 1);   // the last chunk loads itself again: no branch
+        const int b = NB == 2 ? (j & 1) : 0;
+        wload(jn, raw);
+        fetch(jn);
+        mma4_group<NT>(wlane, bsm[b] + bcol, dsm[b] + 4 * kc * CPB + (lane & 2), part);
+        if constexpr (NB == 2) {
+            commit(b ^ 1);
+            __syncwarp();      // every lane of the warp is done with its pieces of chunk j
+        } else {
+            __syncthreads();   // and every warp with chunk j's activations
+            commit(0);
+        }
+        wstore(raw);
+        __syncthreads();       // chunk j + 1 staged
+    }
+    store_exact<NT, EPI>(sg, seg, n_out, row0, lane, ncols, part);
+}
+template<int NT, int EPI>
+void go_mma4(Segs sg, size_t rb, const uint8_t* x, int n_in, int ncols, cudaStream_t s) {
+    constexpr int rows = Mma3Shape<NT>::ROWS;
+    for (int i = 0; i < sg.n; ++i) sg.first[i + 1] = sg.first[i] + (sg.rows[i] + rows - 1) / rows;
+    launch_pdl(dense_mma4_kernel<NT, EPI>, dim3((unsigned) sg.first[sg.n]), dim3(kMmaWarps * 32), 0, s, sg, rb, x, n_in, ncols);
+}
+
+// ---------------------------------------------------------------- variant 23, one tile: S warps an 8-row group
+// With one warp a group (dense_mma4_kernel<1>) nvprof saw 43 % of the stalls waiting for data against 12 % for variant 22, for 19 %
+// more instructions: 64 partial sums a lane leave no register to hold the weight words ahead, so each sub-block waits for its
+// shared loads.  Here S warps share their 8 rows (the engine takes S = 2, blocks of 8 warps, 128 registers: 22.8 to 24.6 ms a
+// forward of the 27B against 34.0 to 34.6 with one; 4 warps, blocks of 16 or other register bounds: 25.5 to 29.6): each quad-pair
+// class (4 S of them) holds CL = 8 / S of dp4a's lanes, 64 / S partial sums a tile, the lane's weight words in registers.
+// A warp loads its 8 rows' 8 / S blocks (288 / S bytes a row) as consecutive words and hands them over through shared memory.
+// warp_sum's tree: 16 (and 8 with 4 warps) are the group's other warps (through shared memory at the end), the next two
+// the classes of a warp (shuffles), the last ones the class's partials.  The same bits.
+template<int NT, int S, int KW> struct Mma6Shape {       // KW warps a block
+    static constexpr int CL = 8 / S;                        // dp4a lanes (sub-blocks of 16 values) a class
+    static constexpr int ROWS = KW / S * 8;
+    static constexpr int PADQ = NT == 1 ? 64 : 0, PADC = 32;   // a warp's classes on distinct banks, staged or read
+    static constexpr int BUF = 128 * NT * 64 + 32 * PADQ + 4 * S * PADC;
+    static constexpr bool DB = NT == 1;
+    static constexpr int DS = S == 2 ? 20 : 24;             // floats from one q8 block's scales to the next
+    static constexpr int SPAN = 72 / S;                     // words of a row's chunk a warp reads
+    static constexpr int NL = (8 * SPAN + 31) / 32;         // its loads a lane
+    static constexpr int NW = 1 + 2 * CL;                   // the words a lane works on: the block's scales, its codes
+    __host__ __device__ static constexpr int off(int kq, int t, int col) {
+        return kq * (NT * 64) + (kq >> 2) * PADQ + (kq / (4 * CL)) * PADC + t * 64 + col * 8;
+    }
+};
+template<int NT, int S, int KW>
+__device__ __forceinline__ void mma6_group(const uint32_t (&w)[Mma6Shape<NT, S, KW>::NW], int s0, const uint8_t* bg, const float* dg,
+                                           float (&part)[NT][8 / S][8]) {
+    using Sh = Mma6Shape<NT, S, KW>;
+    auto at = [&](int dk) { return bg + dk * (NT * 64) + (dk >> 2) * Sh::PADQ; };
+    float2 d0[NT], d1[NT];
+#pragma unroll
+    for (int s = 0; s < Sh::CL; ++s) {
+        if ((s & 1) == 0)
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float* d = dg + (s >> 1) * Sh::DS + 8 * t;
+                d0[t] = *reinterpret_cast<const float2*>(d);
+                d1[t] = *reinterpret_cast<const float2*>(d + 4);
+            }
+        const unsigned s2 = nvfp4_scale_h2(w[0] >> (8 * (s0 + s)));   // s0: the class's first sub-block in its 64-value block
+        float acc[NT][8];
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[t][i] = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            unsigned q0[2], q1[2];
+            fp4_frags_clean(w[1 + 2 * s + k], s2, q0, q1);
+            mma_kq<NT>(at(4 * s + 2 * k), q0[0], q0[1], acc);
+            mma_kq<NT>(at(4 * s + 2 * k + 1), q1[0], q1[1], acc);
+        }
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float2 dp = (i & 4) ? d1[t] : d0[t];
+                part[t][s][i] = fmaf((i & 1) ? dp.y : dp.x, acc[t][i], part[t][s][i]);
+            }
+    }
+}
+template<int NT, int S, int KW, int MB, int EPI>
+__global__ void __launch_bounds__(KW * 32, MB)
+dense_mma6_kernel(const Segs sg, size_t row_bytes, const uint8_t* __restrict__ x, int n_in, int ncols) {
+    using Sh = Mma6Shape<NT, S, KW>;
+    constexpr int NB = Sh::DB ? 2 : 1, CL = Sh::CL;
+    __shared__ __align__(16) uint8_t bsm[NB][Sh::BUF];
+    __shared__ __align__(16) float dsm[NB][16 * Sh::DS];   // a chunk's activation scales: [q8 block][column]
+    __shared__ __align__(16) uint32_t wsm[KW][32 * Sh::NL];
+    int seg = 0;
+#pragma unroll
+    for (int i = 1; i < kDenseMaxSegs; ++i)
+        if (i < sg.n && (int) blockIdx.x >= sg.first[i]) seg = i;
+    const int n_out = sg.rows[seg];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, sub = warp % S;
+    const int kc = (lane >> 2) & 3, ab = mma884_ab_index(lane), cls = 4 * sub + kc;   // the class: dp4a's lanes CL cls ..
+    const int row0 = ((int) blockIdx.x - sg.first[seg]) * Sh::ROWS + (warp / S) * 8;
+    // the warp's words of a chunk: its 8 rows' blocks 8 / S sub ..: word n = 32 i + lane is word n % SPAN of row n / SPAN
+    const uint8_t* __restrict__ wbase = sg.w[seg];
+    uint32_t po[Sh::NL];
+#pragma unroll
+    for (int i = 0; i < Sh::NL; ++i) {
+        const int n = min(32 * i + lane, 8 * Sh::SPAN - 1), r = n / Sh::SPAN;
+        po[i] = (uint32_t) min(row0 + r, n_out - 1) * (uint32_t) row_bytes + 4u * (uint32_t) (Sh::SPAN * sub + n - Sh::SPAN * r);
+    }
+    uint32_t* const wmine = wsm[warp];
+    const int s0 = S == 4 ? 2 * (kc & 1) : 0;   // the class's first sub-block of its block (S 4: two classes a block)
+    const uint32_t* const wlane = wmine + ab * Sh::SPAN + 9 * (S == 4 ? kc >> 1 : kc);   // its block's scale word
+    const int chunks = n_in / kDenseChunk;
+    auto wload = [&](int j, uint32_t (&raw)[Sh::NL]) {
+        const uint8_t* c = wbase + (size_t) j * 288;
+#pragma unroll
+        for (int i = 0; i < Sh::NL; ++i) raw[i] = __ldg(reinterpret_cast<const uint32_t*>(c + po[i]));
+    };
+    auto wpass = [&](const uint32_t (&raw)[Sh::NL], uint32_t (&cur)[Sh::NW]) {   // the warp's words to its lanes
+        __syncwarp();
+#pragma unroll
+        for (int i = 0; i < Sh::NL; ++i) wmine[32 * i + lane] = raw[i];
+        __syncwarp();
+        cur[0] = wlane[0];
+#pragma unroll
+        for (int i = 1; i < Sh::NW; ++i) cur[i] = wlane[2 * s0 + i];
+        __syncwarp();
+    };
+    constexpr int CPB = NT * 8, VPT = 4096 * NT / (KW * 32), XW = VPT / 16;
+    const int sc = tid % CPB, sp = tid / CPB;
+    const uint8_t* xcol = x + (size_t) min(sc, ncols - 1) * kChunkBytes;
+    int4 xq[XW];
+    unsigned short xd = 0;
+    auto fetch = [&](int j) {
+        const uint8_t* xc = xcol + (size_t) j * ncols * kChunkBytes;
+#pragma unroll
+        for (int i = 0; i < XW; ++i) xq[i] = __ldg(reinterpret_cast<const int4*>(xc + sp * VPT) + i);
+        xd = __ldg(reinterpret_cast<const unsigned short*>(xc + kDenseChunk) + sp * VPT / 32);
+    };
+    auto commit = [&](int b) {
+        if (sp * VPT % 32 == 0) dsm[b][sp * VPT / 32 * Sh::DS + sc] = __half2float(__ushort_as_half(xd));
+#pragma unroll
+        for (int u = 0; u < XW; ++u)
+#pragma unroll
+            for (int w = 0; w < 2; ++w) {
+                const int4 q = xq[u];
+                uint32_t k0, k1;
+                act_pairs((uint32_t) (w ? q.y : q.x), (uint32_t) (w ? q.w : q.z), k0, k1);
+                __half2 h0, h1, h2, h3;
+                i8x4_to_half(k0, h0, h1);
+                i8x4_to_half(k1, h2, h3);
+                const int kq = sp * (VPT / 4) + 4 * u + 2 * w;
+                *reinterpret_cast<uint2*>(bsm[b] + Sh::off(kq, sc / 8, sc % 8)) = make_uint2(h2_bits(h0), h2_bits(h1));
+                *reinterpret_cast<uint2*>(bsm[b] + Sh::off(kq + 1, sc / 8, sc % 8)) = make_uint2(h2_bits(h2), h2_bits(h3));
+            }
+    };
+    float part[NT][CL][8];
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+        for (int m = 0; m < CL; ++m)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) part[t][m][i] = 0.0f;
+    uint32_t raw[Sh::NL], cur[Sh::NW];
+    wload(0, raw);   // weights before the wait: they do not depend on the previous launch
+    pdl_wait();
+    fetch(0);
+    commit(0);
+    wpass(raw, cur);
+    __syncthreads();
+    const int bcol = Sh::off(4 * CL * cls, 0, ab);
+    const int dcol = cls * (CL / 2) * Sh::DS + (lane & 2);   // the class's q8 blocks (CL / 2 of them), the lane's first column
+#pragma unroll 1
+    for (int j = 0; j < chunks; ++j) {
+        const int jn = min(j + 1, chunks - 1);   // the last chunk loads itself again: no branch
+        const int b = NB == 2 ? (j & 1) : 0;
+        wload(jn, raw);
+        fetch(jn);
+        mma6_group<NT, S, KW>(cur, s0, bsm[b] + bcol, dsm[b] + dcol, part);
+        if constexpr (NB == 2) {
+            commit(b ^ 1);
+        } else {
+            __syncthreads();   // every warp is done with chunk j's activations
+            commit(0);
+        }
+        wpass(raw, cur);
+        __syncthreads();       // chunk j + 1 staged
+    }
+    // xor 16 (and 8): the group's other warps, a few partial sums at a time through the staging buffer
+    float* ex = reinterpret_cast<float*>(bsm[0]);
+    constexpr int FR = KW == 16 ? 8 : 16;   // floats a thread a round (16 KB)
+    auto cross = [&](int partner) {
+#pragma unroll
+        for (int k = 0; k < NT * CL * 8; k += FR) {   // partial k: tile k / (8 CL), lane k / 8 % CL, cell k % 8
+#pragma unroll
+            for (int u = k; u < k + FR && u < NT * CL * 8; ++u) ex[(u - k) * (KW * 32) + tid] = part[u / (8 * CL)][u / 8 % CL][u % 8];
+            __syncthreads();
+#pragma unroll
+            for (int u = k; u < k + FR && u < NT * CL * 8; ++u) part[u / (8 * CL)][u / 8 % CL][u % 8] += ex[(u - k) * (KW * 32) + (tid ^ partner)];
+            __syncthreads();
+        }
+    };
+    if constexpr (S == 4) cross(64);   // class ^ 8: two warps on
+    cross(32);                         // S 2: class ^ 4 (xor 16); S 4: class ^ 4 (xor 8)
+    const float* sc_ = sg.scale[seg];
+    float* y = sg.y[seg];
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float p[CL];
+#pragma unroll
+            for (int m = 0; m < CL; ++m) {
+                p[m] = part[t][m][i];
+                p[m] += __shfl_xor_sync(0xffffffffu, p[m], 8);
+                p[m] += __shfl_xor_sync(0xffffffffu, p[m], 4);
+            }
+            if constexpr (CL == 4) {
+                p[0] += p[2];
+                p[1] += p[3];
+            }
+            const float sum = p[0] + p[1];
+            const int row = row0 + mma884_c_row(lane, i), col = 8 * t + mma884_c_col(lane, i);
+            if (sub == 0 && kc == 0 && row < n_out && col < ncols) {
+                const size_t o = (size_t) col * n_out + row;
+                const float v = sc_ ? __fmul_rn(sum, *sc_) : sum;
+                if constexpr (EPI == EPI_STORE) y[o] = v;
+                else sg.resid[o] = __float2bfloat16_rn(__fadd_rn(__bfloat162float(sg.resid[o]), v));
+            }
+        }
+}
+template<int NT, int S, int KW, int MB, int EPI>
+void go_mma6(Segs sg, size_t rb, const uint8_t* x, int n_in, int ncols, cudaStream_t s) {
+    constexpr int rows = Mma6Shape<NT, S, KW>::ROWS;
+    for (int i = 0; i < sg.n; ++i) sg.first[i + 1] = sg.first[i] + (sg.rows[i] + rows - 1) / rows;
+    launch_pdl(dense_mma6_kernel<NT, S, KW, MB, EPI>, dim3((unsigned) sg.first[sg.n]), dim3(KW * 32), 0, s, sg, rb, x, n_in, ncols);
+}
+
 // variant 22's offsets are 32-bit: a matrix of NVFP4 rows within 4 GB
 bool mma3_ok(const Segs& sg, size_t rb) {
     for (int i = 0; i < sg.n; ++i)
@@ -876,7 +1349,17 @@ bool mma3_ok(const Segs& sg, size_t rb) {
 template<int EPI>
 void launch_segs(int t, const Segs& sg, const void* x, int n_in, int ncols, cudaStream_t s) {
     const size_t rb = t == kNvfp4 ? (size_t) (n_in / 64) * sizeof(block_nvfp4) : (size_t) (n_in / 32) * sizeof(block_q8_0);
-    int r = rows_per_warp(t, ncols);
+    int rows = 0;
+    for (int i = 0; i < sg.n; ++i) rows += sg.rows[i];
+    int r = rows_per_warp(t, ncols, rows);
+    if (r == 23) {   // the tensor cores, dp4a's bits
+        if (t == kNvfp4 && mma3_ok(sg, rb)) {
+            if (ncols <= 8) go_mma6<1, 2, 8, 2, EPI>(sg, rb, (const uint8_t*) x, n_in, ncols, s);
+            else go_mma4<2, EPI>(sg, rb, (const uint8_t*) x, n_in, ncols, s);
+            return;
+        }
+        r = table_dp4a(t, ncols, rows);   // Q8_0, a matrix not 8-byte aligned, or past 4 GB: the same bits without the tensor cores
+    }
     if (r == 22 && (t != kNvfp4 || !mma3_ok(sg, rb))) r = 21;   // variant 22 is NVFP4's; Q8_0 keeps 21
     if (r == 22) {
         if (ncols <= 8) go_mma3<1, EPI>(sg, rb, (const uint8_t*) x, n_in, ncols, s);
@@ -887,7 +1370,7 @@ void launch_segs(int t, const Segs& sg, const void* x, int n_in, int ncols, cuda
         static bool told = false;   // said once: the engine's matrices are expected aligned
         if (!told) basalt::log::warn("basalt", "dense_mmvq: a matrix not 8-byte aligned, the dp4a variants instead of the tensor cores");
         told = true;
-        r = table_dp4a(t, ncols);
+        r = table_dp4a(t, ncols, rows);
     }
     if (r == 21) {   // the tensor cores
         if (t == kNvfp4) launch_mma<kNvfp4, EPI>(sg, rb, (const uint8_t*) x, n_in, ncols, s);
@@ -915,6 +1398,7 @@ size_t dense_q8_bytes(int64_t n_cols, int64_t n_rows) noexcept {
 void dense_mmvq_set_rows_per_warp(int r) { g_rows_per_warp = r; }
 void dense_mmvq_set_mma_split(int qs) { g_mma_qs = qs; }
 void dense_mmvq_set_tensor_cores(bool on) { g_mma_on = on; }
+void dense_mmvq_set_exact(bool on) { g_exact_on = on; }
 
 void dense_quantize_q8(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream) {
     if (n_cols % kDenseChunk != 0) {
@@ -971,8 +1455,14 @@ void dense_norm_quantize(const uint16_t* x, const float* w, float* xn, float eps
         std::exit(1);
     }
     if (n_rows <= 0) return;
-    dense_norm_quantize_kernel<<<(unsigned) n_rows, 512, 0, (cudaStream_t) stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x), w, xn, (int) n_cols, eps, (uint8_t*) y, (int) n_rows);
+    const __nv_bfloat16* xb = reinterpret_cast<const __nv_bfloat16*>(x);
+    const cudaStream_t s = (cudaStream_t) stream;
+    switch (n_cols) {
+        case 2048: dense_norm_quantize_n_kernel<4><<<(unsigned) n_rows, 512, 0, s>>>(xb, w, xn, eps, (uint8_t*) y, (int) n_rows); break;
+        case 2560: dense_norm_quantize_n_kernel<5><<<(unsigned) n_rows, 512, 0, s>>>(xb, w, xn, eps, (uint8_t*) y, (int) n_rows); break;
+        case 5120: dense_norm_quantize_n_kernel<10><<<(unsigned) n_rows, 512, 0, s>>>(xb, w, xn, eps, (uint8_t*) y, (int) n_rows); break;
+        default: dense_norm_quantize_kernel<<<(unsigned) n_rows, 512, 0, s>>>(xb, w, xn, (int) n_cols, eps, (uint8_t*) y, (int) n_rows);
+    }
     check("dense_norm_quantize");
 }
 

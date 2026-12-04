@@ -94,12 +94,16 @@ bool mmvq_split_on() {
 // BASALT_DENSE_MMA (read once; default 0: one arithmetic at every width): 1 sends the widths where they win (5 rows and
 // more) to the tensor cores: the fastest (struct 246 against 179 j/s), but a row's result then depends on its window's
 // width, and the greedy text on the drafter's choices (measured: it changed from one run to the next).
+// BASALT_DENSE_HMMA (read once; default 1): the widths where they win to the tensor cores with dp4a's arithmetic (variant
+// 23: the same bits at every width); 0 = dp4a at every width.
 void dense_variant_once() {
     static const bool done = [] {
         const char* e = std::getenv("BASALT_DENSE_MMVQ_VARIANT");
         if (e && *e) kernels::dense_mmvq_set_rows_per_warp(std::atoi(e));
         const char* m = std::getenv("BASALT_DENSE_MMA");
         if (m && *m == '1') kernels::dense_mmvq_set_tensor_cores(true);
+        const char* x = std::getenv("BASALT_DENSE_HMMA");
+        if (x && *x == '0') kernels::dense_mmvq_set_exact(false);
         return true;
     }();
     (void) done;
@@ -478,14 +482,38 @@ void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64
     win_attn_out(m, L, T, s, k5);
 }
 
+// (Lapilli, V100) BASALT_GDN_GATES (read once; default 1): a window's GDN gates once per (row, head), beside the projections
+// (dec_gdn_gates: the same bits); 0 = in the recurrence, four times each.
+constexpr int kGateRows = 1;
+bool gates_apart_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_GDN_GATES");
+        return !(e && *e == '0');
+    }();
+    return on;
+}
+
 void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStream_t s) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd, C = g.conv_channels();
     const void* xq = wnorm(m, b.x, L.attn_norm, b.xn, L.qkv.type, H, T, g.eps, s);
     float* qkv = st.rec_qkv + (size_t) gi * kWindow * C;
-    prod_group(m, b.xn, xq, L.qkv.type, {{&L.qkv, qkv}, {&L.z, b.z}}, T, s);
     kernels::DecRecArgs a = gdn_args(m, L);
+    // (Lapilli, V100) without block clusters each of a head's four blocks would compute its gates: they run once, beside the
+    // projections (they read b.xn only), as a batch window's do
+    const bool gates_apart = T >= kGateRows && !kernels::dec_gdn_clusters() && gates_apart_on();
+    if (gates_apart) {
+        cudaEventRecord(m.gate_fork, s);
+        cudaStreamWaitEvent(m.gate_side, m.gate_fork, 0);
+        {
+            kernels::PdlScope p(true, true);
+            kernels::dec_gdn_gates(a, T, b.gab, m.gate_side);
+        }
+        cudaEventRecord(m.gate_join, m.gate_side);
+    }
+    prod_group(m, b.xn, xq, L.qkv.type, {{&L.qkv, qkv}, {&L.z, b.z}}, T, s);
+    if (gates_apart) cudaStreamWaitEvent(s, m.gate_join, 0);
     a.state = st.gdn + (size_t) gi * st.gdn_floats;
     a.qkv = qkv;
     a.h = st.rec_h + (size_t) gi * kWindow * C;
@@ -496,8 +524,21 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
     // (Lapilli, V100) no block clusters: dec_gdn_rec's two launches write the raw output to a.o (the y rows, as the hybrid
     // model's record_gdn does), and the session keeps no second state buffer (session.cpp: the split kernel writes no state_out)
     if (!kernels::dec_gdn_clusters()) a.o = b.y;
-    kernels::dec_gdn_rec(a, T, s);
+    if (gates_apart) kernels::dec_gdn_rec_split_gates(a, T, b.gab, s);
+    else kernels::dec_gdn_rec(a, T, s);
     prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), T, s), b.x, T, s);
+}
+
+// (Lapilli, V100) BASALT_MOE_UNITS (read once; default 1): a window's routed experts read once for the rows that share them
+// (moe::quantize_units: the same values, bitwise); 0 = once per (row, expert) pair.  Two rows share too little to pay for it
+// (moe_ffn_parity: 2 rows of distinct experts 57 us against 52; 3 rows 62 against 63; 8 rows 113 to 160 against 160 to 180).
+constexpr int kMoeUnitRows = 3;
+bool moe_units_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_MOE_UNITS");
+        return !(e && *e == '0');
+    }();
+    return on;
 }
 
 // The routed-expert FFN's second half for T rows whose normed FP32 rows are xn and whose shared expert's output is `shared`
@@ -640,9 +681,15 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine_f16(resid + (size_t) t0 * H, d.dst_f16, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
         } else {
-            kernels::moe::quantize(x, n, H, ms.xq, ms.xs, s);
-            kernels::moe::gate_up(ex, ms.xq, ms.xs, ms.idx, n, K, ms.h, s);
-            kernels::moe::down(ex, ms.h, ms.idx, n, K, ms.y, s);
+            if (n >= kMoeUnitRows && ms.units != nullptr && n * K <= kernels::moe::unit_pairs() && moe_units_on()) {
+                kernels::moe::quantize_units(x, n, H, ms.xq, ms.xs, ms.idx, K, ms.units, s);
+                kernels::moe::gate_up_units(ex, ms.xq, ms.xs, ms.units, n, K, ms.h, s);
+                kernels::moe::down_units(ex, ms.h, ms.units, n, K, ms.y, s);
+            } else {
+                kernels::moe::quantize(x, n, H, ms.xq, ms.xs, s);
+                kernels::moe::gate_up(ex, ms.xq, ms.xs, ms.idx, n, K, ms.h, s);
+                kernels::moe::down(ex, ms.h, ms.idx, n, K, ms.y, s);
+            }
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
         }

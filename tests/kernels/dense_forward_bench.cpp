@@ -3,8 +3,10 @@
 // launch, out added into the residual, gate + up in one launch, down added), 16 attention layers (q + k + v, o added,
 // the same MLP), then the Q8_0 head (248 320 rows).  Distinct buffers per matrix shape, read in a forward's order (the
 // MLP's 50 MB flush the L2 between two uses of one).  For every width 1 to 16 and every variant (1, 2, 4 rows a warp,
-// direct; 11, 12, 14, staged): ms per forward of the NVFP4 products and of the head.  The numbers dense_mmvq's table is
-// chosen from.  Exit 77 without a GPU.
+// direct; 11, 12, 14, staged; 21, 22, 23, the tensor cores, 23 with dp4a's bits): ms per forward of the NVFP4 products and of
+// the head.  The numbers dense_mmvq's table is chosen from.  Then the same for a forward of the Qwen3.6-35B-A3B (every
+// dense product Q8_0: 30 GDN layers' input projections, 12,288 x 2,048, 10 attention layers', 9,216 x 2,048, the output
+// projections, 2,048 x 4,096, the shared experts and the head).  Exit 77 without a GPU.
 #include "basalt/kernels/dense_mmvq.hpp"
 
 #include <cuda_runtime.h>
@@ -69,15 +71,16 @@ int main() {
         cudaEventElapsedTime(&ms, a, e);
         return ms / reps;
     };
-    const int variants[] = {1, 2, 4, 11, 12, 14, 21, 22};
+    const int variants[] = {1, 2, 4, 11, 12, 14, 21, 22, 23};
+    constexpr int NV = 9;
     std::printf("ms per forward: the NVFP4 products (48 GDN + 16 attention layers) | the Q8_0 head\n");
-    std::printf("  T |   R1    R2    R4    S1    S2    S4  HMMA HMMA3 | best || head R1  R2    R4    S1    S2    S4  HMMA | best\n");
+    std::printf("  T |   R1    R2    R4    S1    S2    S4  HMMA HMMA3 EXACT | best || head R1  R2    R4    S1    S2    S4  HMMA EXACT | best\n");
     for (int T = 1; T <= MAXT; ++T) {
         k::dense_quantize_q8(xf, T, H, xh, st);
         k::dense_quantize_q8(xf, T, FF, xff, st);
         k::dense_quantize_q8(xf, T, 6144, x6, st);
-        double tn[8], th[8];
-        for (int iv = 0; iv < 8; ++iv) {
+        double tn[NV], th[NV];
+        for (int iv = 0; iv < NV; ++iv) {
             k::dense_mmvq_set_rows_per_warp(variants[iv]);
             auto mlp = [&] {
                 const k::DenseSeg gu[2] = {{gate.w, gate.rows, nullptr, y2}, {up.w, up.rows, nullptr, y1}};
@@ -122,10 +125,60 @@ int main() {
             }
         }, 3);
         int bn = 0, bh = 0;
-        for (int iv = 1; iv < 8; ++iv) { if (tn[iv] < tn[bn]) bn = iv; if (th[iv] < th[bh]) bh = iv; }
-        std::printf(" %2d | %5.2f %5.2f %5.2f %5.2f %5.2f %5.2f %5.2f %5.2f | %-3d %5.2f (table %5.2f) || %5.2f %5.2f %5.2f %5.2f %5.2f %5.2f %5.2f | %-3d %5.2f\n", T,
-                    tn[0], tn[1], tn[2], tn[3], tn[4], tn[5], tn[6], tn[7], variants[bn], tn[bn], tt, th[0], th[1], th[2], th[3], th[4], th[5],
-                    th[6], variants[bh], th[bh]);
+        for (int iv = 1; iv < NV; ++iv) { if (tn[iv] < tn[bn]) bn = iv; if (th[iv] < th[bh]) bh = iv; }
+        std::printf(" %2d | %5.2f %5.2f %5.2f %5.2f %5.2f %5.2f %5.2f %5.2f %5.2f | %-3d %5.2f (table %5.2f) || %5.2f %5.2f %5.2f %5.2f %5.2f %5.2f %5.2f %5.2f | %-3d %5.2f\n", T,
+                    tn[0], tn[1], tn[2], tn[3], tn[4], tn[5], tn[6], tn[7], tn[8], variants[bn], tn[bn], tt, th[0], th[1], th[2], th[3], th[4],
+                    th[5], th[6], th[8], variants[bh], th[bh]);
+        std::fflush(stdout);
+    }
+    {   // the A3B
+        constexpr int A = 2048, D = 4096, F = 512;
+        M in_g = mat(8192, A, 8, 21), in_z = mat(4096, A, 8, 22), aq = mat(8192, A, 8, 23), ak = mat(512, A, 8, 24),
+          av = mat(512, A, 8, 25), ao = mat(A, D, 8, 26), sg = mat(F, A, 8, 27), su = mat(F, A, 8, 28), sd = mat(A, F, 8, 29),
+          ah = mat(248320, A, 8, 30);
+        void *xa, *xd, *xf8;
+        cudaMalloc(&xa, k::dense_q8_bytes(A, MAXT));
+        cudaMalloc(&xd, k::dense_q8_bytes(D, MAXT));
+        cudaMalloc(&xf8, k::dense_q8_bytes(F, MAXT));
+        std::printf("the A3B: ms per forward: the Q8_0 products (30 GDN + 10 attention layers, shared experts) | the Q8_0 head\n");
+        std::printf("  T |   R1    R2    R4    S1    S2    S4  HMMA EXACT | best || head R1  R2    R4    S1    S2    S4  HMMA EXACT | best\n");
+        for (int T = 1; T <= MAXT; ++T) {
+            k::dense_quantize_q8(xf, T, A, xa, st);
+            k::dense_quantize_q8(xf, T, D, xd, st);
+            k::dense_quantize_q8(xf, T, F, xf8, st);
+            double tn[NV], th[NV];
+            for (int iv = 0; iv < NV; ++iv) {
+                if (variants[iv] == 22) { tn[iv] = th[iv] = 1e9; continue; }   // NVFP4's
+                k::dense_mmvq_set_rows_per_warp(variants[iv]);
+                tn[iv] = time([&] {
+                    for (int l = 0; l < 40; ++l) {
+                        if (l % 4 == 3) {
+                            const k::DenseSeg s3[3] = {{aq.w, aq.rows, nullptr, y1}, {ak.w, ak.rows, nullptr, y3}, {av.w, av.rows, nullptr, y2}};
+                            k::dense_mmvq_segs(8, s3, 3, xa, A, T, st);
+                        } else {
+                            const k::DenseSeg s2[2] = {{in_g.w, in_g.rows, nullptr, y1}, {in_z.w, in_z.rows, nullptr, y2}};
+                            k::dense_mmvq_segs(8, s2, 2, xa, A, T, st);
+                        }
+                        k::dense_mmvq_add_bf16(8, ao.w, nullptr, xd, resid, D, A, T, st);
+                        const k::DenseSeg gu[2] = {{sg.w, sg.rows, nullptr, y2}, {su.w, su.rows, nullptr, y1}};
+                        k::dense_mmvq_segs(8, gu, 2, xa, A, T, st);
+                        const k::DenseSeg d1{sd.w, sd.rows, nullptr, y1};
+                        k::dense_mmvq_segs(8, &d1, 1, xf8, F, T, st);
+                    }
+                }, 5);
+                th[iv] = time([&] {
+                    const k::DenseSeg hs{ah.w, ah.rows, nullptr, y1};
+                    k::dense_mmvq_segs(8, &hs, 1, xa, A, T, st);
+                }, 10);
+            }
+            k::dense_mmvq_set_rows_per_warp(0);
+            int bn = 0, bh = 0;
+            for (int iv = 1; iv < NV; ++iv) { if (tn[iv] < tn[bn]) bn = iv; if (th[iv] < th[bh]) bh = iv; }
+            std::printf(" %2d | %5.2f %5.2f %5.2f %5.2f %5.2f %5.2f %5.2f %5.2f | %-3d %5.2f || %5.2f %5.2f %5.2f %5.2f %5.2f %5.2f %5.2f %5.2f | %-3d %5.2f\n", T,
+                        tn[0], tn[1], tn[2], tn[3], tn[4], tn[5], tn[6], tn[8], variants[bn], tn[bn], th[0], th[1], th[2], th[3], th[4], th[5],
+                        th[6], th[8], variants[bh], th[bh]);
+            std::fflush(stdout);
+        }
     }
     const cudaError_t err = cudaDeviceSynchronize();
     if (err != cudaSuccess) { std::printf("CUDA error: %s\n", cudaGetErrorString(err)); return 1; }

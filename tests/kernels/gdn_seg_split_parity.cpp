@@ -152,6 +152,76 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
     }
 }
 
+// (Lapilli) a solo window on a card without clusters: dec_gdn_rec (the split kernel, its gates, then the norm) against
+// dec_gdn_gates then dec_gdn_rec_split_gates: h, gates, betas, y and the q8_1 rows bitwise, and the microseconds of each
+void run_solo(const Geo& g, int T, GdnGate gate) {
+    const int SS = 128, C = 2 * g.h_k * SS + g.h_v * SS, VD = g.h_v * SS, E = g.n_embd;
+    const size_t sf = (size_t) SS * g.h_v * SS + (size_t) C * 3;
+    DecRecArgs a;
+    a.state = up(randn(sf, 0.05f));
+    a.qkv = up(randn((size_t) T * C, 1.f));
+    a.conv_w = up(randn((size_t) C * 4, 0.5f));
+    a.x = up(randn((size_t) T * E, 1.f));
+    a.w_alpha = up(randbf((size_t) g.h_v * E, 0.02f));
+    a.w_beta = up(randbf((size_t) g.h_v * E, 0.02f));
+    a.dt = up(randn(g.h_v, 0.5f));
+    a.ssm_a = up(randn(g.h_v, 0.5f));
+    a.z = up(randn((size_t) T * VD, 1.f));
+    a.gamma = up(randn(SS, 1.f));
+    a.C = C; a.n_embd = E; a.h_k = g.h_k; a.h_v = g.h_v; a.eps = 1e-6f; a.gate_act = gate;
+    struct Out {
+        float *h, *gate, *beta, *y, *o;
+        void* yq;
+    } o[2];
+    const size_t yq_bytes = (size_t) T * (VD / 32) * 36;
+    for (Out& x : o) {
+        x.h = (float*) zeros((size_t) kDecMaxT * C * 4);
+        x.gate = (float*) zeros((size_t) kDecMaxT * g.h_v * 4);
+        x.beta = (float*) zeros((size_t) kDecMaxT * g.h_v * 4);
+        x.y = (float*) zeros((size_t) T * VD * 4);
+        x.o = (float*) zeros((size_t) T * VD * 4);
+        x.yq = zeros(yq_bytes);
+    }
+    float* gates = (float*) zeros((size_t) 2 * T * g.h_v * 4);
+    DecRecArgs b[2] = {a, a};
+    for (int p = 0; p < 2; ++p) {
+        b[p].h = o[p].h; b[p].gate = o[p].gate; b[p].beta = o[p].beta; b[p].y = o[p].y; b[p].yq = o[p].yq; b[p].o = o[p].o;
+    }
+    dec_gdn_rec(b[0], T, S0);
+    dec_gdn_gates(b[1], T, gates, S0);
+    dec_gdn_rec_split_gates(b[1], T, gates, S0);
+    bool ok = cudaStreamSynchronize(S0) == cudaSuccess;
+    ok = same("h", o[0].h, o[1].h, (size_t) kDecMaxT * C * 4) && ok;
+    ok = same("gate", o[0].gate, o[1].gate, (size_t) kDecMaxT * g.h_v * 4) && ok;
+    ok = same("beta", o[0].beta, o[1].beta, (size_t) kDecMaxT * g.h_v * 4) && ok;
+    ok = same("o", o[0].o, o[1].o, (size_t) T * VD * 4) && ok;
+    ok = same("y", o[0].y, o[1].y, (size_t) T * VD * 4) && ok;
+    ok = same("yq", o[0].yq, o[1].yq, yq_bytes) && ok;
+    auto us = [&](auto&& fn) {
+        for (int i = 0; i < 5; ++i) fn();
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0); cudaEventCreate(&e1);
+        cudaEventRecord(e0, S0);
+        for (int i = 0; i < 100; ++i) fn();
+        cudaEventRecord(e1, S0);
+        cudaEventSynchronize(e1);
+        float ms = 0;
+        cudaEventElapsedTime(&ms, e0, e1);
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+        return 10.0 * ms;
+    };
+    const double whole = us([&] { dec_gdn_rec(b[0], T, S0); }), gt = us([&] { dec_gdn_gates(b[1], T, gates, S0); }),
+                 split = us([&] { dec_gdn_rec_split_gates(b[1], T, gates, S0); }), nm = us([&] { dec_gdn_rec_norm(b[0], T, S0); });
+    std::printf("n_embd %d, %d heads, %2d rows%s: %s | gates in the recurrence %5.1f us, gates apart %5.1f + %5.1f us (the norm alone %4.1f)\n", E, g.h_v, T,
+                gate == GdnGate::Silu ? ", silu" : "", ok ? "bitwise" : "FAIL", whole, gt, split, nm);
+    if (!ok) ++fails;
+    for (const void* p : {(const void*) a.state, (const void*) a.qkv, (const void*) a.conv_w, (const void*) a.x, (const void*) a.w_alpha, (const void*) a.w_beta,
+                          (const void*) a.dt, (const void*) a.ssm_a, (const void*) a.z, (const void*) a.gamma, (const void*) gates})
+        cudaFree(const_cast<void*>(p));
+    for (Out& x : o)
+        for (void* p : {(void*) x.h, (void*) x.gate, (void*) x.beta, (void*) x.y, (void*) x.o, x.yq}) cudaFree(p);
+}
+
 }  // namespace
 
 int main() {
@@ -159,15 +229,14 @@ int main() {
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) return 77;
     if (!dec_gdn_clusters()) {
         // (Lapilli) the reference, dec_gdn_rec_seg, is a cluster of blocks per head: without clusters it refuses (the engine's
-        // own test, dec_gdn_clusters: compute capability 9.0 and up) and the engine runs the split path alone, so the split
-        // path has nothing to be compared with here
-        int dev = 0, major = 0, minor = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess)
-            (void) cudaGetLastError();
-        std::printf("gdn_seg_split_parity: skipped: the reference dec_gdn_rec_seg needs thread-block clusters (compute capability "
-                    "%d.%d here)\n", major, minor);
-        return 77;
+        // own test, dec_gdn_clusters: compute capability 9.0 and up) and the engine runs the split path alone: what is compared
+        // here is a solo window's split path with its gates in the recurrence or apart
+        cudaStreamCreate(&S0);
+        for (const Geo& g : {Geo{5120, 16, 48}, Geo{2048, 16, 32}})
+            for (int T : {1, 2, 3, 4, 5, 8, 12, 16}) run_solo(g, T, GdnGate::Sigmoid);
+        run_solo(Geo{5120, 16, 48}, 7, GdnGate::Silu);
+        std::printf("%s\n", fails ? "FAIL" : "PASS");
+        return fails ? 1 : 0;
     }
     cudaStreamCreate(&S0);
     const Geo big{5120, 16, 48}, small{2560, 16, 32};

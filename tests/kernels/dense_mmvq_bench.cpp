@@ -2,7 +2,9 @@
 // shapes, for windows of 1 to 16 rows: us per call (and GB/s of weights) for iq_mmvq on q8_1 blocks, dense_mmvq with 1,
 // 2 and 4 weight rows a warp, and MMQ (its tile of 8 rows up to 8, else 16, as src/dense/forward.cpp runs it); and whether
 // dense_mmvq's values are BITWISE iq_mmvq's (every row of every column).  Exit 1 on a difference, 77 without a GPU.
-// `dense_mmvq_bench <shape 0-3> <T> <R> [calls]`: only dense_mmvq at that width, `calls` times (5 by default), for a
+// Variant 23 (the tensor cores with dp4a's arithmetic) is compared bit for bit too; 21 and 22 (another rounding) are not.
+// Also the Qwen3.6-35B-A3B's shapes (Q8_0, 2,048 wide), where a launch is small.
+// `dense_mmvq_bench <shape 0-8> <T> <R> [calls]`: only dense_mmvq at that width, `calls` times (5 by default), for a
 // profiler (nvprof replays each call per metric group).
 #include "basalt/kernels/dense_mmvq.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -45,7 +47,10 @@ int main(int argc, char** argv) {
     std::mt19937 rng(3);
     struct Shape { int type; int rows, cols; const char* name; };
     const Shape shapes[] = {{40, 17408, 5120, "NVFP4 gate/up 17408x5120"}, {40, 5120, 17408, "NVFP4 down 5120x17408"},
-                            {8, 10240, 5120, "Q8_0 GDN qkv 10240x5120"}, {8, 5120, 6144, "Q8_0 out 5120x6144"}};
+                            {8, 10240, 5120, "Q8_0 GDN qkv 10240x5120"}, {8, 5120, 6144, "Q8_0 out 5120x6144"},
+                            {8, 12288, 2048, "Q8_0 A3B GDN in 12288x2048"}, {8, 2048, 4096, "Q8_0 A3B out 2048x4096"},
+                            {8, 1024, 2048, "Q8_0 A3B shared gate+up 1024x2048"}, {8, 2048, 512, "Q8_0 A3B shared down 2048x512"},
+                            {8, 248320, 2048, "Q8_0 A3B head 248320x2048"}};
     const int widths[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
     const int only = argc >= 4 ? std::atoi(argv[1]) : -1, only_t = argc >= 4 ? std::atoi(argv[2]) : 0,
               only_r = argc >= 4 ? std::atoi(argv[3]) : 0, only_n = argc >= 5 ? std::atoi(argv[4]) : 5;
@@ -141,21 +146,21 @@ int main(int argc, char** argv) {
                         wb / k::probe::rows_pattern_us(d_w, sh.type, sh.cols, sh.rows, 2, st) / 1e3,
                         wb / k::probe::rows_pattern_us(d_w, sh.type, sh.cols, sh.rows, 4, st) / 1e3);
         }
-        std::printf("   T   iq_mmvq |  v0 R1   v0 R2   v0 R4 |   R1      R2      R4   |  S R1   S R2   S R4  |  HMMA (rel err) |  HMMA3 (rel err) |   mmq   | best GB/s | bitwise\n");
+        std::printf("   T   iq_mmvq |  v0 R1   v0 R2   v0 R4 |   R1      R2      R4   |  S R1   S R2   S R4  |  HMMA (rel err) |  HMMA3 (rel err) |  exact  |   mmq   | best GB/s | bitwise\n");
         std::vector<float> yo(ny), yn(ny);
         for (int T : widths) {
             const double to = time([&] { k::iq_mmvq(sh.type, d_w, d_xq, d_yo, sh.cols, sh.rows, T, st); });
-            double tn[23] = {};
-            const char* same[23] = {};
+            double tn[24] = {};
+            const char* same[24] = {};
             double hmma_err = 0, hmma_err22 = 0;
             cudaMemcpy(yo.data(), d_yo, (size_t) T * sh.rows * 4, cudaMemcpyDeviceToHost);
             k::dense_quantize_q8(d_x, T, sh.cols, d_xs, st);   // the layout is the window's (T rows a chunk)
-            for (int r : {1, 2, 4, 11, 12, 14, 21, 22}) {
+            for (int r : {1, 2, 4, 11, 12, 14, 21, 22, 23}) {
                 k::dense_mmvq_set_rows_per_warp(r);
                 cudaMemset(d_yn, 0xFF, ny * 4);
                 tn[r] = time([&] { k::dense_mmvq(sh.type, d_w, d_xs, d_yn, sh.cols, sh.rows, T, st); });
                 cudaMemcpy(yn.data(), d_yn, (size_t) T * sh.rows * 4, cudaMemcpyDeviceToHost);
-                if (r >= 21) {   // the tensor cores: another rounding, the error against iq_mmvq relative to its largest value
+                if (r == 21 || r == 22) {   // the tensor cores: another rounding, the error against iq_mmvq relative to its largest value
                     double mx = 0, me = 0;
                     for (size_t i = 0; i < (size_t) T * sh.rows; ++i) {
                         mx = std::max(mx, (double) std::fabs(yo[i]));
@@ -200,9 +205,9 @@ int main(int argc, char** argv) {
             const double tm = time([&] { run_mmq(T, d_ym); });
             const double best = std::min({tn[1], tn[2], tn[4], tn[11], tn[12], tn[14]});
             bool all = true;
-            for (int r : {1, 2, 4, 11, 12, 14}) all = all && std::strcmp(same[r], "bitwise") == 0;
-            std::printf("  %2d %8.1f | %7.1f %7.1f %7.1f | %7.1f %7.1f %7.1f | %6.1f %6.1f %6.1f | %6.1f (%.1e) | %6.1f (%.1e) | %7.1f | %6.0f | %s\n",
-                        T, to, t0[1], t0[2], t0[4], tn[1], tn[2], tn[4], tn[11], tn[12], tn[14], tn[21], hmma_err, tn[22], hmma_err22, tm,
+            for (int r : {1, 2, 4, 11, 12, 14, 23}) all = all && std::strcmp(same[r], "bitwise") == 0;
+            std::printf("  %2d %8.1f | %7.1f %7.1f %7.1f | %7.1f %7.1f %7.1f | %6.1f %6.1f %6.1f | %6.1f (%.1e) | %6.1f (%.1e) | %6.1f (%.2f) | %7.1f | %6.0f | %s\n",
+                        T, to, t0[1], t0[2], t0[4], tn[1], tn[2], tn[4], tn[11], tn[12], tn[14], tn[21], hmma_err, tn[22], hmma_err22, tn[23], tn[23] / best, tm,
                         wb / best / 1e3, all ? "all bitwise" : "DIFFERS");
         }
         // variant 21's split (quad pairs sharing 8 rows): us per call for 1, 2, 4, then the automatic choice

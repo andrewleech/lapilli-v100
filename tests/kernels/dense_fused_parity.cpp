@@ -187,6 +187,27 @@ int main() {
         report("Q8_0 output projection + residual", T, first_diff(r_ref, r_new, (size_t) T * H * 2));
         std::printf("T=%2d done\n", T);
     }
+    // the norm and its quantizer at the widths with a kernel of their own (2,048, 2,560, 5,120 values a row), and its time
+    for (const int cols : {2048, 2560, 5120})
+        for (const int T : {1, 4, 8, 16}) {
+            cudaMemset(q_ref, 0xAB, qb_ff); cudaMemset(q_new, 0xAB, qb_ff);
+            k::rms_norm_rows(resid0, wnorm_w, xn_ref, T, cols, eps, st);
+            k::dense_quantize_q8(xn_ref, T, cols, q_ref, st);
+            k::dense_norm_quantize(resid0, wnorm_w, xn_new, eps, T, cols, q_new, st);
+            cudaStreamSynchronize(st);
+            report("norm at its width: xn", T, first_diff(xn_ref, xn_new, (size_t) T * cols * 4));
+            report("norm at its width: activations", T, first_diff(q_ref, q_new, k::dense_q8_bytes(cols, T)));
+            cudaEvent_t e0, e1;
+            cudaEventCreate(&e0); cudaEventCreate(&e1);
+            cudaEventRecord(e0, st);
+            for (int i = 0; i < 200; ++i) k::dense_norm_quantize(resid0, wnorm_w, xn_new, eps, T, cols, q_new, st);
+            cudaEventRecord(e1, st);
+            cudaEventSynchronize(e1);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, e0, e1);
+            cudaEventDestroy(e0); cudaEventDestroy(e1);
+            std::printf("norm and quantizer, %d values, %2d rows: %.1f us\n", cols, T, 5.0 * ms);
+        }
     const cudaError_t err = cudaDeviceSynchronize();
     if (err != cudaSuccess) { std::printf("CUDA error: %s\n", cudaGetErrorString(err)); return 1; }
     std::printf("%s\n", bad ? "DENSE-FUSED DIFFERS" : "DENSE-FUSED BITWISE OK");

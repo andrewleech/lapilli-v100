@@ -105,6 +105,9 @@ void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream);
 /// projection can run beside the split kernel.
 void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream);
 void dec_gdn_rec_norm(const DecRecArgs& a, int n_tok, void* stream);
+/// (Lapilli) dec_gdn_rec_split then dec_gdn_rec_norm on the gates dec_gdn_gates wrote for the window's n_tok rows (they read a.x
+/// alone, so they can run beside the projections): the same bits.  The whole layer's heads (nk = 0).
+void dec_gdn_rec_split_gates(const DecRecArgs& a, int n_tok, const float* gates, void* stream);
 /// The verify window's GDN block around native q8_1 + qkv/z/out projections, as run: dec_gdn_rec_split beside the z
 /// projection (z forked after the q8_1, beside qkv too), then dec_gdn_rec_norm.  Mode 1 is dec_gdn_rec after z, 2 forks
 /// z after qkv.

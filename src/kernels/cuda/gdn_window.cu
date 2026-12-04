@@ -439,6 +439,14 @@ __global__ void __launch_bounds__(S) rec_split_kernel(const DecRecArgs a, int T)
     rec_block<MAXT, NJ, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
 }
 
+// (Lapilli) the same on the gates dec_gdn_gates wrote for the window's T rows (alpha [T][h_v], then beta): the four blocks of a
+// head then compute no gate, each of which read every row's activations
+template<int MAXT, int NJ>
+__global__ void __launch_bounds__(S) rec_split_gates_kernel(const DecRecArgs a, int T, const float* gates) {
+    __shared__ RecSmem<NJ, rec_rows(MAXT), true, true> sm;
+    rec_block<MAXT, NJ, true, false, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr, gates, gates + (size_t) T * a.h_v);
+}
+
 // A segment's arguments: its state, its window rows and, with `dst`, its own sequence's rows
 __device__ __forceinline__ DecRecArgs seg_args(const DecRecArgs& a0, const SegRow& r, size_t state_off, const SegDst* dst,
                                                size_t off_c, size_t off_hv) {
@@ -569,6 +577,7 @@ static void by_width(int n_embd, int max_t, L launch) {
 }
 template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_kernel<MAXT, NJ>; };
 template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
+template<int MAXT, int NJ> struct SplitGatesK { static constexpr auto f = rec_split_gates_kernel<MAXT, NJ>; };
 template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kernel<MAXT, NJ>; };
 template<int MAXT, int NJ> struct SplitSegK { static constexpr auto f = rec_split_seg_kernel<MAXT, NJ>; };
 
@@ -653,6 +662,20 @@ void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
     by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_split: %s", cudaGetErrorString(e)); std::exit(1); }
+}
+
+void dec_gdn_rec_split_gates(const DecRecArgs& a, int n_tok, const float* gates, void* stream) {
+    if (n_tok < 1 || n_tok > kDecMaxT || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || !a.o || !gates ||
+        a.nk != 0) {
+        basalt::log::error("basalt", "dec_gdn_rec_split_gates: invalid arguments");
+        std::exit(1);
+    }
+    const dim3 grid((unsigned) (a.h_v * 4)), block(S);
+    const cudaStream_t s = (cudaStream_t) stream;
+    by_width<SplitGatesK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok, gates); });
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_split_gates: %s", cudaGetErrorString(e)); std::exit(1); }
+    dec_gdn_rec_norm(a, n_tok, stream);
 }
 
 void dec_gdn_rec_norm(const DecRecArgs& a, int n_tok, void* stream) {

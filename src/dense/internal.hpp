@@ -112,6 +112,7 @@ struct MoeScratch {
     float* xs = nullptr;         // [tile][hidden / 16]: their scales
     int32_t* idx = nullptr;      // [tile][used]
     float *wgt = nullptr, *h = nullptr, *y = nullptr;   // [tile][used], [tile * used][ff], [tile * used][hidden]
+    int32_t* units = nullptr;    // (Lapilli, V100) a window's pairs by expert (moe::quantize_units), null: the per-pair kernels
 };
 
 /// The prompt chunk's scratch (kChunk rows), its mixer and FFN buffers sharing memory.

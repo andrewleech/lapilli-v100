@@ -6,6 +6,7 @@
 #include "basalt/kernels/dense_mmvq.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
@@ -817,7 +818,10 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         const size_t a4x = fp4 ? prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H) : 0,
                      a4h = fp4 ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
         const size_t gsx = fp4 ? R : 0, gsh = fp4 ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
-        if (!m->moe_arena.reserve(floats * 4 + 5 * P * 4 + 2 * (E + 1) * 4 + R * H + R * H / 4 + a4x + a4h + (gsx + gsh) * 4 + mx + 16 * 256)) {
+        // (Lapilli, V100) a window's pairs by expert (moe::quantize_units); a window of more pairs keeps the per-pair kernels
+        const int unit_pairs = std::min((int) ((kMoeGrouped - 1) * K), kernels::moe::unit_pairs());
+        const size_t units = fp4 ? 0 : kernels::moe::unit_words(unit_pairs);
+        if (!m->moe_arena.reserve(floats * 4 + 5 * P * 4 + 2 * (E + 1) * 4 + R * H + R * H / 4 + a4x + a4h + (gsx + gsh) * 4 + mx + units * 4 + 17 * 256)) {
             err = o.arch + ": out of device memory for the routed experts' scratch";
             return nullptr;
         }
@@ -842,6 +846,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         ms.tok = m->moe_arena.take<int32_t>(P);
         ms.dst = m->moe_arena.take<int32_t>(P);
         ms.exp = m->moe_arena.take<int32_t>(P);
+        if (units > 0) ms.units = m->moe_arena.take<int32_t>(units);
         ms.grouped_mmq = grouped_mmq;
         if (grouped_mmq) {
             ms.mx = m->moe_arena.take_bytes(mx);

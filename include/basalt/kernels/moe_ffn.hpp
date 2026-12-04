@@ -50,10 +50,24 @@ void gate_up(const Experts& e, const int8_t* xq, const float* xs, const int32_t*
 /// y[p][c] = down_e c . h_p for every pair p (h_p rounded to INT8 as quantize() does).  h [T * n_used][ff], y [T * n_used][hidden].
 void down(const Experts& e, const float* h, const int32_t* idx, int T, int n_used, float* y, void* stream);
 
+/// (Lapilli, V100) The same steps with an expert's weights read once for the pairs of a window that use it: a UNIT is an
+/// expert and up to 8 of its pairs.  quantize_units() is quantize() and, in the same launch, the units of the window's
+/// choices idx [T][n_used] (T * n_used at most unit_pairs()) into `units` (unit_words(T * n_used) words); gate_up_units() and
+/// down_units() give gate_up()'s and down()'s values, bitwise, whatever experts the pairs share.
+size_t unit_words(int pairs);
+int unit_pairs();
+void quantize_units(const float* x, int rows, int cols, int8_t* q, float* s, const int32_t* idx, int n_used, int32_t* units, void* stream);
+void gate_up_units(const Experts& e, const int8_t* xq, const float* xs, const int32_t* units, int T, int n_used, float* h, void* stream);
+void down_units(const Experts& e, const float* h, const int32_t* units, int T, int n_used, float* y, void* stream);
+
 /// resid[t][c] (BF16) = resid[t][c] + sum_k wgt[t][k] y[t * n_used + k][c] + sigmoid(sgate[t * ld]) shared[t][c], in fp32,
 /// rounded once.
 void combine(uint16_t* resid, const float* y, const float* wgt, const float* sgate, int ld, const float* shared, int T, int n_used,
              int hidden, void* stream);
+
+/// (Lapilli, V100) router, top_k and combine of a window's few rows run on kernels laid out for them (the same values, bitwise;
+/// BASALT_MOE_WINDOW=0: Basalt's kernels).  For the tests: 1 or 0, -1 the environment's.
+void set_window_kernels(int on);
 
 /// combine with y as FP16 (rows rounded to FP16 by the prompt path's down product).
 void combine_f16(uint16_t* resid, const uint16_t* y, const float* wgt, const float* sgate, int ld, const float* shared, int T,

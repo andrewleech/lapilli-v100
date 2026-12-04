@@ -6,6 +6,8 @@
 //     activation rounding, per 16 values), and against a CPU model that rounds the activations the same way (the error is the
 //     float summation order).
 //   - every kernel: a token's rows are bitwise the same in a window of 1, 8 and 32 rows and at any position in it.
+//   - (Lapilli, V100) the unit kernels (an expert read once for the rows of a window that share it): bitwise the per-pair
+//     kernels, for windows of 2 to 63 rows whose experts come from pools of 8 to 256, and the units themselves.
 //   - a microbench line per kernel: microseconds per call, and the weight bytes the pairs read per second.
 #include "basalt/kernels/moe_ffn.hpp"
 
@@ -357,6 +359,144 @@ int main() {
         variants_bad += !same;
     }
     fails += variants_bad != 0;
+
+    // ---- the units: an expert's weights read once for the rows that share it
+    std::printf("units (the pairs of a window by expert, up to 8 a unit; bitwise against the per-pair kernels):\n");
+    struct Pool { int rows, pool; };
+    double us_pair[2] = {0, 0}, us_unit[2] = {0, 0};
+    for (const Pool& po : {Pool{2, 256}, Pool{2, 8}, Pool{3, 32}, Pool{5, 64}, Pool{8, 256}, Pool{8, 48}, Pool{8, 16}, Pool{8, 8}, Pool{16, 64},
+                           Pool{16, 12}, Pool{16, 256}, Pool{40, 40}, Pool{63, 256}}) {
+        const int n = po.rows, pairs = n * K;
+        std::vector<float> xu((size_t) n * H);
+        for (float& v : xu) v = nd(rng);
+        std::vector<int32_t> iu((size_t) pairs);
+        for (int t = 0; t < n; ++t) {                                       // K distinct experts of the pool a token
+            std::vector<int> all(po.pool);
+            std::iota(all.begin(), all.end(), 0);
+            std::shuffle(all.begin(), all.end(), rng);
+            for (int k = 0; k < K; ++k) iu[(size_t) t * K + k] = (all[(size_t) k] * 37 + 5) % E;   // spread over the experts
+        }
+        float* bx = up(xu);
+        int32_t* bi = up(iu);
+        int8_t *q1, *q2; float *s1, *s2, *h1u, *h2u, *y1u, *y2u; int32_t* un;
+        CK(cudaMalloc(&q1, (size_t) n * H)); CK(cudaMalloc(&q2, (size_t) n * H));
+        CK(cudaMalloc(&s1, (size_t) n * H / 16 * 4)); CK(cudaMalloc(&s2, (size_t) n * H / 16 * 4));
+        CK(cudaMalloc(&h1u, (size_t) pairs * F * 4)); CK(cudaMalloc(&h2u, (size_t) pairs * F * 4));
+        CK(cudaMalloc(&y1u, (size_t) pairs * H * 4)); CK(cudaMalloc(&y2u, (size_t) pairs * H * 4));
+        CK(cudaMalloc(&un, moe::unit_words(pairs) * 4));
+        CK(cudaMemset(h2u, 0xFF, (size_t) pairs * F * 4)); CK(cudaMemset(y2u, 0xFF, (size_t) pairs * H * 4));
+        moe::quantize(bx, n, H, q1, s1, nullptr);
+        moe::gate_up(ex, q1, s1, bi, n, K, h1u, nullptr);
+        moe::down(ex, h1u, bi, n, K, y1u, nullptr);
+        moe::quantize_units(bx, n, H, q2, s2, bi, K, un, nullptr);
+        moe::gate_up_units(ex, q2, s2, un, n, K, h2u, nullptr);
+        moe::down_units(ex, h2u, un, n, K, y2u, nullptr);
+        CK(cudaDeviceSynchronize());
+        // the units: every pair once, in units of one expert and at most 8 pairs, as few as that allows
+        const auto u = down_(un, moe::unit_words(pairs));
+        std::vector<int> in(pairs, 0), per(E, 0);
+        int ub = 0;
+        for (int k = 0; k < u[0]; ++k) {
+            const int32_t* rec = &u[16 + (size_t) k * 10];
+            ub += rec[1] < 1 || rec[1] > 8;
+            for (int c = 0; c < rec[1] && c < 8; ++c) {
+                const int p = rec[2 + c];
+                if (p < 0 || p >= pairs) { ++ub; continue; }
+                ++in[(size_t) p];
+                ub += iu[(size_t) p] != rec[0];
+            }
+        }
+        for (int p = 0; p < pairs; ++p) { ub += in[(size_t) p] != 1; ++per[(size_t) iu[(size_t) p]]; }
+        int want = 0, distinct = 0;
+        for (int e = 0; e < E; ++e) { want += (per[(size_t) e] + 7) / 8; distinct += per[(size_t) e] > 0; }
+        ub += u[0] != want;
+        const auto qa = down_(q1, (size_t) n * H), qb = down_(q2, (size_t) n * H);
+        const auto sa = down_(s1, (size_t) n * H / 16), sb = down_(s2, (size_t) n * H / 16);
+        const auto ha = down_(h1u, (size_t) pairs * F), hb = down_(h2u, (size_t) pairs * F);
+        const auto ya = down_(y1u, (size_t) pairs * H), yb = down_(y2u, (size_t) pairs * H);
+        const bool same = !std::memcmp(qa.data(), qb.data(), qa.size()) && !std::memcmp(sa.data(), sb.data(), sa.size() * 4) &&
+                          !std::memcmp(ha.data(), hb.data(), ha.size() * 4) && !std::memcmp(ya.data(), yb.data(), ya.size() * 4);
+        // both sides' times
+        auto us = [&](auto&& fn) {
+            for (int i = 0; i < 3; ++i) fn();
+            cudaEvent_t a, b;
+            cudaEventCreate(&a); cudaEventCreate(&b);
+            cudaEventRecord(a);
+            for (int i = 0; i < 60; ++i) fn();
+            cudaEventRecord(b);
+            cudaEventSynchronize(b);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, a, b);
+            cudaEventDestroy(a); cudaEventDestroy(b);
+            return 1000.0 * ms / 60;
+        };
+        const double q_p = us([&] { moe::quantize(bx, n, H, q1, s1, nullptr); }), q_u = us([&] { moe::quantize_units(bx, n, H, q2, s2, bi, K, un, nullptr); });
+        us_pair[0] = us([&] { moe::gate_up(ex, q1, s1, bi, n, K, h1u, nullptr); });
+        us_unit[0] = us([&] { moe::gate_up_units(ex, q2, s2, un, n, K, h2u, nullptr); });
+        us_pair[1] = us([&] { moe::down(ex, h1u, bi, n, K, y1u, nullptr); });
+        us_unit[1] = us([&] { moe::down_units(ex, h2u, un, n, K, y2u, nullptr); });
+        std::printf("  %2d rows, pool %3d: %3d pairs, %3d experts, %3d units  %s%s | quantize %5.1f -> %5.1f  gate_up %6.1f -> %6.1f  down %6.1f -> %6.1f us\n",
+                    n, po.pool, pairs, distinct, u[0], same ? "bitwise" : "DIFFERS", ub ? "  UNITS WRONG" : "", q_p, q_u, us_pair[0], us_unit[0], us_pair[1], us_unit[1]);
+        fails += !same || ub != 0;
+        cudaFree(bx); cudaFree(bi); cudaFree(q1); cudaFree(q2); cudaFree(s1); cudaFree(s2); cudaFree(h1u); cudaFree(h2u); cudaFree(y1u); cudaFree(y2u); cudaFree(un);
+    }
+
+    // ---- the small steps of a window: the kernels laid out for it against Basalt's, bitwise
+    std::printf("a window's router, top_k and combine (bitwise against Basalt's kernels; us a call, Basalt's -> the window's):\n");
+    for (int n : {1, 2, 3, 4, 8, 12}) {
+        std::vector<float> xw((size_t) n * H), yw((size_t) n * K * H), shw((size_t) n * H);
+        for (float& v : xw) v = nd(rng);
+        for (float& v : yw) v = nd(rng);
+        for (float& v : shw) v = 0.5f * nd(rng);
+        std::vector<uint16_t> rw((size_t) n * H);
+        for (uint16_t& v : rw) v = (uint16_t) (f2u(nd(rng)) >> 16);
+        float *bx = up(xw), *by = up(yw), *bs = up(shw);
+        uint16_t *r1 = up(rw), *r2 = up(rw);
+        float *l1, *l2, *w1, *w2; int32_t *i1, *i2;
+        CK(cudaMalloc(&l1, (size_t) n * RR * 4)); CK(cudaMalloc(&l2, (size_t) n * RR * 4));
+        CK(cudaMalloc(&w1, (size_t) n * K * 4)); CK(cudaMalloc(&w2, (size_t) n * K * 4));
+        CK(cudaMalloc(&i1, (size_t) n * K * 4)); CK(cudaMalloc(&i2, (size_t) n * K * 4));
+        double us[3][2];
+        auto tm = [&](auto&& fn) {
+            for (int i = 0; i < 5; ++i) fn();
+            cudaEvent_t a, b;
+            cudaEventCreate(&a); cudaEventCreate(&b);
+            cudaEventRecord(a);
+            for (int i = 0; i < 200; ++i) fn();
+            cudaEventRecord(b);
+            cudaEventSynchronize(b);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, a, b);
+            cudaEventDestroy(a); cudaEventDestroy(b);
+            return 1000.0 * ms / 200;
+        };
+        for (int on = 0; on < 2; ++on) {
+            moe::set_window_kernels(on);
+            float *l = on ? l2 : l1, *w = on ? w2 : w1;
+            int32_t* i = on ? i2 : i1;
+            uint16_t* r = on ? r2 : r1;
+            moe::router(bx, dw, n, H, RR, l, RR, nullptr);
+            moe::top_k(l, RR, n, E, K, i, w, nullptr);
+            moe::combine(r, by, w, l + E, RR, bs, n, K, H, nullptr);
+            CK(cudaDeviceSynchronize());
+            us[0][on] = tm([&] { moe::router(bx, dw, n, H, RR, l, RR, nullptr); });
+            us[1][on] = tm([&] { moe::top_k(l, RR, n, E, K, i, w, nullptr); });
+        }
+        const auto la = down_(l1, (size_t) n * RR), lb = down_(l2, (size_t) n * RR), wa = down_(w1, (size_t) n * K), wb = down_(w2, (size_t) n * K);
+        const auto ia = down_(i1, (size_t) n * K), ib = down_(i2, (size_t) n * K);
+        const auto ra = down_(r1, (size_t) n * H), rb = down_(r2, (size_t) n * H);
+        const bool sl = !std::memcmp(la.data(), lb.data(), la.size() * 4), st = !std::memcmp(ia.data(), ib.data(), ia.size() * 4) &&
+                   !std::memcmp(wa.data(), wb.data(), wa.size() * 4), sc = !std::memcmp(ra.data(), rb.data(), ra.size() * 2);
+        for (int on = 0; on < 2; ++on) {
+            moe::set_window_kernels(on);
+            us[2][on] = tm([&] { moe::combine(on ? r2 : r1, by, on ? w2 : w1, (on ? l2 : l1) + E, RR, bs, n, K, H, nullptr); });
+        }
+        std::printf("  %2d rows: router %s %5.1f -> %5.1f   top_k %s %5.1f -> %5.1f   combine %s %5.1f -> %5.1f\n", n, sl ? "bitwise" : "DIFFERS", us[0][0],
+                    us[0][1], st ? "bitwise" : "DIFFERS", us[1][0], us[1][1], sc ? "bitwise" : "DIFFERS", us[2][0], us[2][1]);
+        fails += !sl || !st || !sc;
+        moe::set_window_kernels(-1);
+        cudaFree(bx); cudaFree(by); cudaFree(bs); cudaFree(r1); cudaFree(r2); cudaFree(l1); cudaFree(l2); cudaFree(w1); cudaFree(w2); cudaFree(i1); cudaFree(i2);
+    }
 
     // ---- microbench: microseconds a call and the weight bytes the pairs read a second
     std::printf("microbench (RTX power limit as set on the card), per call:\n");
