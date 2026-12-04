@@ -44,6 +44,17 @@ template <typename T> T* up(const std::vector<T>& h) {
 }
 float h2f(uint16_t b) { __half h; *reinterpret_cast<uint16_t*>(&h) = b; return __half2float(h); }
 uint16_t f2h(float f) { __half h = __float2half(f); return *reinterpret_cast<uint16_t*>(&h); }
+// (Lapilli) a V100 (compute capability 7.0 to 7.4, the kernels' volta_device): it has no gated entry point
+bool v100() {
+    int dev = 0, major = 0, minor = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return major == 7 && minor < 5;
+}
 
 int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2 q4_0
     if (fmt == 2) {   // mode 4 (Q4_0 KV) needs int8 tensor cores: without them the dispatcher keeps the old kernel
@@ -255,17 +266,22 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         uint16_t *d_a = nullptr, *d_b = nullptr;
         ck(cudaMalloc(&d_a, nq * NH * HD * 2), "malloc");
         ck(cudaMalloc(&d_b, nq * NH * HD * 2), "malloc");
-        if (!k::qsa_prompt_attn_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_a, nq, nullptr)) {
+        if (k::qsa_prompt_attn_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_a, nq, nullptr)) {
+            basalt::prefill::gate_attn(d_new, d_qf, d_b, nq, nullptr);
+            std::vector<uint16_t> ga((size_t) (nq * NH * HD)), gb(ga.size());
+            ck(cudaMemcpy(ga.data(), d_a, ga.size() * 2, cudaMemcpyDeviceToHost), "down");
+            ck(cudaMemcpy(gb.data(), d_b, gb.size() * 2, cudaMemcpyDeviceToHost), "down");
+            const bool eq = ga == gb;
+            if (!eq) std::printf("  the gated entry differs from attention + gate_attn\n");
+            gate_same = eq;
+        } else if (v100()) {
+            // (Lapilli) the gated entry refuses on a V100, where the model runs qsa_prompt_attn_batch and then gate_attn
+            // (prefill/qsa.cpp): the path the checks above cover
+            std::printf("  the gated entry: refused on a V100 (attention, then gate_attn): skipped\n");
+        } else {
             std::fprintf(stderr, "qsa_prompt_attn_gated refused the pools\n");
             std::exit(2);
         }
-        basalt::prefill::gate_attn(d_new, d_qf, d_b, nq, nullptr);
-        std::vector<uint16_t> ga((size_t) (nq * NH * HD)), gb(ga.size());
-        ck(cudaMemcpy(ga.data(), d_a, ga.size() * 2, cudaMemcpyDeviceToHost), "down");
-        ck(cudaMemcpy(gb.data(), d_b, gb.size() * 2, cudaMemcpyDeviceToHost), "down");
-        const bool eq = ga == gb;
-        if (!eq) std::printf("  the gated entry differs from attention + gate_attn\n");
-        gate_same = eq;
         cudaFree((void*) d_qf); cudaFree(d_a); cudaFree(d_b);
     }
     const bool ok1 = fmt <= 1 ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale);
