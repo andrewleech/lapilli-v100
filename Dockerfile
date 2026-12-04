@@ -39,11 +39,11 @@ RUN apt-get update \
 WORKDIR /opt/basalt
 COPY . /opt/basalt/
 
-# The six model families of the eight models Lapilli serves, the release's list
+# The seven model families of the nine models Lapilli serves, the release's list
 # (DaisyRose-27B and Tinfield-1 are fine-tunes of the 27B and the Flash-Next);
-# `all` would also build Qwen3.8-35B-A3B and ERNIE-5.5-Flash, never built for
-# V100 here. The quotes keep the semicolons from the shell.
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DBASALT_MODELS=qwen4exp;deepseek41;qwen35;hy4flash;inkling2;gemma4" \
+# `all` would also build ERNIE-5.5-Flash and GLM-5.3-Flash, never built for V100
+# here. The quotes keep the semicolons from the shell.
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DBASALT_MODELS=qwen4exp;deepseek41;qwen35;qwen35moe;hy4flash;inkling2;gemma4" \
     -DCMAKE_CUDA_ARCHITECTURES=70 \
     && cmake --build build -j"$(nproc)" \
     && python3 -m venv .venv \
