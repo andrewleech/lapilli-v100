@@ -510,11 +510,13 @@ __global__ void BASALT_CLUSTER_DIMS(4, 1, 1) __launch_bounds__(S) rec_kernel(con
     BASALT_CLUSTER_T cl = BASALT_THIS_CLUSTER();
     rec_block<MAXT, NJ, false>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
 }
+// (Lapilli) through volta_compat.cuh's stand-ins, as rec_kernel: on the V100 it compiles and is never launched
+// (dec_gdn_rec takes the split path there, at most kDecMaxT rows)
 template<int NJ>
-__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_tree32_kernel(const DecRecArgs a, int T) {
+__global__ void BASALT_CLUSTER_DIMS(4, 1, 1) __launch_bounds__(S) rec_tree32_kernel(const DecRecArgs a, int T) {
     extern __shared__ __align__(16) unsigned char dyn_smem[];
     auto& sm = *reinterpret_cast<RecSmem<NJ, 32>*>(dyn_smem);
-    cg::cluster_group cl = cg::this_cluster();
+    BASALT_CLUSTER_T cl = BASALT_THIS_CLUSTER();
     rec_block<32, NJ, false>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
 }
 #endif  // !DM_REC_NO_CLUSTERS
