@@ -232,7 +232,8 @@ class CatalogTest(unittest.TestCase):
         changed since CONVERTER builds the packs again, and their SHA-256 and its own are written here."""
         self.assertEqual(converter_fingerprint(), C.CONVERTER["sha256"],
                          "the converter changed since the built packs' SHA-256 were proven (CONVERTER in "
-                         "serve/models_catalog.py): build DaisyRose, Tinfield and the DeepSeek Coder with it, then write "
+                         "serve/models_catalog.py): rebuild with it DaisyRose, Tinfield, the DeepSeek Coder and "
+                         "Inkling 2 Mini with DFlash 2, then write "
                          "their SHA-256 and this fingerprint there")
         self.assertEqual(len(converter_files()), C.CONVERTER["files"])
 
