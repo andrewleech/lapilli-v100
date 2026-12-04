@@ -937,9 +937,9 @@ class InstallTest(unittest.TestCase):
 
         def check(a, *rest):
             if Path(a.model).name == "Base.basalt":
-                raise S.StartError("Base.basalt: the engine sees one card; this model needs two")
+                raise S.ModelError("Base.basalt: the engine sees one card; this model needs two")
             return {"model_name": a.alias}
-        with mock.patch.object(S, "catalog_settings", side_effect=settings), mock.patch.object(S, "check_model", side_effect=check), \
+        with mock.patch.object(S, "catalog_settings", side_effect=settings), mock.patch.object(S, "check_alone", side_effect=check), \
                 mock.patch.object(sys, "argv", ["basalt", "serve"]), mock.patch.object(M, "_machine", self.NOT_READ):
             out = S.catalog_models(None, self.folder_obj, [listed], [cfg], set(), None, None)
         self.assertEqual([k for k, *_ in out], ["two"])
@@ -973,7 +973,7 @@ class InstallTest(unittest.TestCase):
             asked.clear()
             self.folder_obj.unavailable.clear()
             with self.subTest(cards=len(seen["gpus"])), mock.patch.object(S, "catalog_settings", side_effect=settings), \
-                    mock.patch.object(S, "check_model", side_effect=check), mock.patch.object(sys, "argv", ["basalt", "serve"]), \
+                    mock.patch.object(S, "check_alone", side_effect=check), mock.patch.object(sys, "argv", ["basalt", "serve"]), \
                     mock.patch.object(M, "_machine", seen):
                 out = S.catalog_models(None, self.folder_obj, [], [], set(), None, None)
                 self.assertEqual(sorted(k for k, *_ in out), offered)

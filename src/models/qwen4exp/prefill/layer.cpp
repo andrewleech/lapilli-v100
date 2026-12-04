@@ -36,9 +36,19 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             err = "prefill: " + su + " is not a resident BF16 tensor of the hc shape";
             return false;
         }
-        // the attention half reads only the BF16 and FP16 images of the mixed rows
+        // the attention half reads only the BF16 and FP16 images of the mixed rows; the block drafter's taps of layer
+        // l - 1 are this layer's block input, so at their layer the fp32 rows too
+        int tap = -1;
+        for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
+            if (owner.df_layers_[k] + 1 == l) tap = (int) k;
         up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs, (const float*) wn->data,
-               half == 0 ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+               half == 0 && tap < 0 ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+        if (tap >= 0) {   // the chunk's last rows
+            const int64_t nt = owner.dflash2_tap_rows(T);
+            cudaMemcpy2DAsync(owner.df_taps_ + (size_t) tap * N, (size_t) owner.df_ld_ * sizeof(float),
+                              m.mixed + (size_t) (T - nt) * N, (size_t) N * sizeof(float), (size_t) N * sizeof(float),
+                              (size_t) nt, cudaMemcpyDeviceToDevice, m.cs);
+        }
         // a big chunk's peer activations leave now, before the routing (a small chunk's leave from Group::group, behind the
         // routing's copy)
         if (half != 0 && T >= early_act_upmix_min() && ppc != nullptr && ppc->share && !stream_all && mmq_plan().any &&

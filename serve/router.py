@@ -18,10 +18,11 @@ import collections
 import threading
 import time
 
-from serve.engine.errors import EngineDied, EngineStartError, EngineStuck, GpuBusy
+from serve.engine.errors import EngineDied, EngineStartError, EngineStuck, GpuBusy, ModelUnavailable, ServerStarting
 from serve.live import LiveRequests
 from serve.parking import ModelCache
 from serve.service import available_ram_mib
+from serve.startup import FAILED, READY, REGISTER_WAIT_S, STARTING
 
 WAITING, GRANTED, FAILED, LEFT = "waiting", "granted", "failed", "left"
 PARK_BUSY_WAIT_S = 3.0      # a model's last request may still be closing its books when its turn ends
@@ -49,15 +50,19 @@ def load_failure(name: str, e: Exception) -> Exception:
 
 
 class Router:
-    def __init__(self, services: list, cache_mib: int = 0, ram_floor_mib: int = 0):
+    def __init__(self, services: list, cache_mib: int = 0, ram_floor_mib: int = 0, shared=None, registry=None):
         """`cache_mib` is the model cache's budget (0: off); `ram_floor_mib` the available RAM under which the least
-        recently used parked model is ended."""
+        recently used parked model is ended. With a `registry` the services come later, one `add_service` each, while
+        `shared` (the settings every model shares) is all the router has; without one the first service holds them."""
         self.services = list(services)
         self.cache = ModelCache(cache_mib) if cache_mib else None
         self.ram_floor_mib = ram_floor_mib
         self.park_lock = threading.RLock()              # the cache's books and the engines it ends
-        self.front = self.services[0]                   # holds the settings every model shares: key, hosts, image sources
-        self.current = self.front if len(self.services) == 1 else None
+        self.registry = registry                        # the models still to register, or None when all are here
+        self.shared = shared if shared is not None else self.services[0]   # key, hosts, image sources, logs
+        self._front = self.services[0] if self.services else None   # stands in for the model shown while none is loaded
+        self.current = self._front if len(self.services) == 1 else None
+        self.created = time.time()
         self.cv = threading.Condition()
         self.queue: collections.deque[Turn] = collections.deque()
         self.running = 0                                # granted requests that have not left
@@ -76,16 +81,62 @@ class Router:
         self.lenient = False
 
     @property
+    def front(self):
+        """The first model, shown while none is loaded; ServerStarting before one is registered."""
+        if self._front is None:
+            raise ServerStarting(self.starting_text())
+        return self._front
+
+    @property
     def multi(self) -> bool:
-        return len(self.services) > 1
+        return max(len(self.services), len(self.registry.slots) if self.registry else 0) > 1
+
+    @property
+    def registering(self) -> bool:
+        return self.registry is not None and not self.registry.done
+
+    def starting_text(self) -> str:
+        status = self.registry.status() if self.registry else {"checked": 0, "total": 0}
+        return f"the server is starting: {status['checked']} of {status['total']} models checked; try again shortly"
+
+    def add_service(self, svc, index: int) -> None:
+        """Register the model of slot `index`: from now on requests are served by it."""
+        with self.cv:
+            self.services.append(svc)
+            if self._front is None:
+                self._front = svc
+            if not self.multi:
+                self.current = svc
+        self.registry.ready(index, svc)
+
+    def set_cache(self, cache_mib: int, ram_floor_mib: int) -> None:
+        """The model cache of a router whose models came after its start."""
+        self.cache = ModelCache(cache_mib) if cache_mib else None
+        self.ram_floor_mib = ram_floor_mib
+
+    def await_model(self, name) -> None:
+        """Hold a request for `name` until that model is registered, at most REGISTER_WAIT_S: ServerStarting (a 503
+        with Retry-After) when it is not by then, ModelUnavailable when its checks failed."""
+        if self.registry is None or (self.registry.done and self.registry.slot_for(name) is None):
+            return
+        outcome, slot = self.registry.wait(name, REGISTER_WAIT_S)
+        if outcome == FAILED:
+            raise ModelUnavailable(f"{slot.name} did not start: {slot.error}")
+        if outcome == STARTING:
+            raise ServerStarting(self.starting_text())
 
     def add(self, svc) -> None:
-        """(Lapilli) A model downloaded from the page (serve/models_install.py) joins the list without a restart, unloaded:
-        it loads on its turn as any other. A router of one model keeps that model loaded and current."""
+        """(Lapilli) A pack of the models catalog (serve/models_install.py) joins the list, unloaded: one the model folder
+        holds, after the configured models are registered, or one About > Models downloaded, without a restart. It loads on
+        its turn as any other; its row in /v1/models is the registry's (Registry.joined). A router of one model keeps that
+        model loaded and current."""
         with self.cv:
-            if svc not in self.services:
-                self.services.append(svc)
+            if svc in self.services:
+                return
+            self.services.append(svc)
             self.cv.notify_all()
+        if self.registry is not None:
+            self.registry.joined(svc)
 
     def remove(self, svc) -> str:
         """(Lapilli) About > Models' "Remove": a model downloaded from the page leaves the list before its pack is deleted
@@ -94,7 +145,7 @@ class Router:
         model shares; "last" for the only one. A model parked in RAM (the model cache) is ended first, as its Unload would. The park lock before the turn lock, as unload() takes them. The list is
         replaced, not changed in place: a reader going through the old one (models(), the monitor) finishes it whole."""
         alive = getattr(getattr(svc, "engine", None), "alive", None)
-        if self.cache is not None and svc not in (self.current, self.front) and svc in self.services:
+        if self.cache is not None and svc not in (self.current, self._front) and svc in self.services:
             with self.park_lock:
                 parked = svc in self.cache
             if parked and self.unload(svc) != "unloaded":   # parked in RAM: ended first, as its Unload would
@@ -105,7 +156,7 @@ class Router:
                     return "removed"
                 if len(self.services) == 1:
                     return "last"
-                if svc is self.front:
+                if svc is self._front:
                     return "front"
                 if self.current is svc or self._unloading is svc or (self.cache is not None and svc in self.cache):
                     return "loaded"
@@ -116,6 +167,8 @@ class Router:
                 self.services = [s for s in self.services if s is not svc]
                 self.errors.pop(id(svc), None)
                 self.cv.notify_all()
+        if self.registry is not None:
+            self.registry.drop(svc)                     # its row in /v1/models
         svc.stop()                                      # its idle threads end (Service.stop)
         return "removed"
 
@@ -137,18 +190,38 @@ class Router:
         return target or self.front
 
     def models(self) -> list[dict]:
-        """What /v1/models lists: every configured model, loaded or not."""
-        out = []
-        for svc in self.services:
-            model = svc.model_entry()
-            why = self.errors.get(id(svc))
-            if why and model["status"]["value"] == "unloaded":
-                model["status"] = {"value": "failed", "error": why}
-            if self.cache is not None:
-                with self.park_lock:
-                    model["parked_mib"] = self.cache.held_mib(svc) if svc in self.cache else None
-            out.append(model)
-        return out
+        """What /v1/models lists: every configured model, loaded or not; while the server registers them, the ones
+        not registered yet (or refused) come from the config alone."""
+        if self.registry is not None:
+            return [self._row(slot.svc) if slot.state == READY else self.registry.placeholder(slot, self.created)
+                    for slot in list(self.registry.slots)]
+        return [self._row(svc) for svc in self.services]
+
+    def _row(self, svc) -> dict:
+        model = svc.model_entry()
+        why = self.errors.get(id(svc))
+        if why and model["status"]["value"] == "unloaded":
+            model["status"] = {"value": "failed", "error": why}
+        if self.cache is not None:
+            with self.park_lock:
+                model["parked_mib"] = self.cache.held_mib(svc) if svc in self.cache else None
+        return model
+
+    def starting_frame(self) -> dict:
+        """What the page shows before any model is registered: the configured models and how far their checks are."""
+        return {"live": {"state": "starting"}, "engine": {}, "history": {}, "requests": [], "slots": [],
+                "models": self.models(), "swap": None, "startup": self.registry.status(), **self.page_extras()}
+
+    def page_extras(self) -> dict:
+        """(Lapilli) What /metrics carries beside the models' rows, the same while they register: the images beside the chat
+        (what the cards make, for the status pill), About > Models' catalog revision (ModelsFolder.rev: read it again), the
+        page's conversations kept here (the switch, their revision) and its gallery (its revision, its items, their bytes)."""
+        im = getattr(self, "images", None)
+        mf = getattr(self, "models_folder", None)
+        pc = getattr(self, "page_conversations", None)
+        pg = getattr(self, "page_gallery", None)
+        return {**({"images": im.summary()} if im is not None else {}), **({"models_rev": mf.rev} if mf is not None else {}),
+                **({"conversations": pc.view()} if pc is not None else {}), **({"galerie": pg.view()} if pg is not None else {})}
 
     def swap_status(self) -> dict | None:
         """The swap under way, for /metrics and /health."""
@@ -169,13 +242,8 @@ class Router:
                        for t in self.queue if t.holds and (not model_queue or t.svc is svc)]
         m["live"]["queued"] += len(waiting)
         m["live"]["queue"] = m["live"]["queue"] + waiting
-        im = getattr(self, "images", None)          # images beside the chat: what the cards make, for the status pill
-        mf = getattr(self, "models_folder", None)   # (Lapilli) About > Models: the catalog changed, read it again (ModelsFolder.rev)
-        pc = getattr(self, "page_conversations", None)   # (Lapilli) the page's conversations kept here: the switch, their revision
-        pg = getattr(self, "page_gallery", None)          # (Lapilli) and its gallery: its revision, its items, their bytes
-        return {**m, "models": self.models(), "swap": self.swap_status(), **({"images": im.summary()} if im is not None else {}),
-                **({"models_rev": mf.rev} if mf is not None else {}), **({"conversations": pc.view()} if pc is not None else {}),
-                **({"galerie": pg.view()} if pg is not None else {})}
+        startup = {"startup": self.registry.status()} if self.registry is not None else {}
+        return {**m, "models": self.models(), "swap": self.swap_status(), **startup, **self.page_extras()}
 
     def join(self, svc) -> Turn:
         """Take a turn for `svc`: granted at once when its model is loaded and nothing waits, else queued."""
@@ -330,18 +398,22 @@ class Router:
                 svc.vram_reserve = reserve_mib
         return active.vram(reserve_mib)
 
+    def trace(self):
+        """POST /v1/trace: the shown model's flight recorder dump."""
+        return self.shown().trace()
+
     def start_telemetry(self) -> None:
         """One hardware sampler over the cards of every model; the speeds are the shown model's."""
-        current = getattr(self.front, "telemetry", None)
+        current = getattr(self.shared, "telemetry", None)
         if current is None or current.stopped():
             from serve.util.telemetry import Telemetry
             cards = list(dict.fromkeys(i for svc in self.services for i in (getattr(svc, "gpu_indices", None) or [0])))
             sampler = Telemetry(extra=lambda: self.shown().telemetry_extra(), gpu_indices=cards)
-            for svc in self.services:
+            for svc in [*self.services, self.shared]:
                 svc.telemetry = sampler
 
     def stop_telemetry(self) -> None:
-        sampler = getattr(self.front, "telemetry", None)
+        sampler = getattr(self.shared, "telemetry", None)
         if sampler is not None:
             sampler.stop()
 

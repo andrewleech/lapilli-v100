@@ -303,7 +303,7 @@ function dessinerReglagesMoteur() {
   sel.disabled = parLigne || occupeM;
   $("o-m-contexte").textContent = c.serving && c.serving !== c.value ? tr(`serving ${nf(c.serving)}`, `en service\u00a0: ${nf(c.serving)}`) : "";
   if (c.source === "command line") phraseDrapeaux($("m-contexte-note"), tr("Set on the server's command line (", "Ce réglage vient de la ligne de commande du serveur ("), "--max-context", tr("): change it there.", ")\u00a0: change-le là-bas."));
-  else if (c.source === "slots") phraseDrapeaux($("m-contexte-note"), tr("Several slots share the context (", "Plusieurs créneaux se partagent le contexte ("), "--parallel", tr("): set ", ")\u00a0: règle "), "--max-context", tr(" on the command line.", " sur la ligne de commande."));
+  else if (c.source === "slots") phraseDrapeaux($("m-contexte-note"), tr("Several slots each hold the whole context (", "Plusieurs créneaux tiennent chacun tout le contexte ("), "--no-kv-pool", tr("): set ", ")\u00a0: règle "), "--max-context", tr(" on the command line.", " sur la ligne de commande."));
   else $("m-contexte-note").textContent = tr(`${c.model_max ? `The model reads up to ${nf(c.model_max)}\u00a0tokens. ` : ""}A longer context sets more memory aside when the engine starts.`, `${c.model_max ? `Le modèle lit jusqu'à ${nf(c.model_max)}\u00a0jetons. ` : ""}Un contexte plus long réserve plus de mémoire au démarrage du moteur.`);
   const bv = $("m-vision");
   bv.setAttribute("aria-checked", String(voulu.vision === "on"));

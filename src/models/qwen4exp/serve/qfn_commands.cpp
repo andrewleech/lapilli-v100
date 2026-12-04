@@ -3,7 +3,7 @@
 #include "basalt/program/qwen_forms.hpp"
 #include "models/qwen4exp/adapter.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "qfn_request.hpp"
+#include "qfn_session.hpp"
 #include "basalt/model/batch_check.hpp"
 #include "basalt/vision/ffmpeg_api.hpp"
 #include "../../../program/tokenizer/unicode_flags.hpp"
@@ -11,7 +11,7 @@
 
 namespace basalt::models::qwen4exp::serve {
 
-int64_t QfnRuntime::gpu_slots() const {
+int64_t QfnEngine::gpu_slots() const {
     int64_t n = xcache.slots();
     for (const auto& st : stages) n += st->cache.slots();
     if (peer.valid()) n += peer.cache().slots();
@@ -20,94 +20,114 @@ int64_t QfnRuntime::gpu_slots() const {
     return n;
 }
 
-// the main card (the caller's device) with its cache and the link the start probed, each layer split stage's card, each tier card
-// with its link when the prompt split probed it
-std::vector<QfnRuntime::CardFacts> QfnRuntime::card_facts() {
+// the experts each card holds: the main card's cache, each layer split stage's, each tier card's
+std::vector<basalt::model::ModelSession::CardExperts> QfnEngine::cards_experts() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
-    const auto link = [&](int d) {
-        for (const auto& ps : pstages) if (ps->dev == d) return ps->link_gbps;
-        return 0.0;
-    };
-    // a tier card holds experts only; the main card's KV: the solo session's and every slot session's cells as backed now
-    std::vector<const basalt::core::SessionState*> on_main{&ss};
-    if (!bslot_ss.empty())
-        for (const auto& sl : bslot_ss[0])
-            if (sl && std::find(on_main.begin(), on_main.end(), sl.get()) == on_main.end()) on_main.push_back(sl.get());
-    int64_t kv = 0;
-    for (const basalt::core::SessionState* s : on_main)
-        kv += (int64_t) basalt::core::session_kv_bytes_for(*s, basalt::core::session_kv_cells(*s));
-    std::vector<CardFacts> out{{dev, (int64_t) xcache.slots(), main_link_gbps, (uint64_t) xcache.mapped_bytes(), kv}};
-    for (const auto& st : stages)
-        out.push_back({st->dev, (int64_t) st->cache.slots(), link(st->dev), (uint64_t) st->cache.mapped_bytes(), -1});
-    if (peer.valid())
-        out.push_back({peer.device(), (int64_t) peer.cache().slots(), link(peer.device()), (uint64_t) peer.cache().mapped_bytes(), 0});
+    std::vector<basalt::model::ModelSession::CardExperts> out{{dev, (int64_t) xcache.slots(), (uint64_t) xcache.mapped_bytes()}};
+    for (const auto& st : stages) out.push_back({st->dev, (int64_t) st->cache.slots(), (uint64_t) st->cache.mapped_bytes()});
+    if (peer.valid()) out.push_back({peer.device(), (int64_t) peer.cache().slots(), (uint64_t) peer.cache().mapped_bytes()});
     for (const auto& xpe : xpeers)
-        if (xpe->valid())
-            out.push_back({xpe->device(), (int64_t) xpe->cache().slots(), link(xpe->device()), (uint64_t) xpe->cache().mapped_bytes(), 0});
+        if (xpe->valid()) out.push_back({xpe->device(), (int64_t) xpe->cache().slots(), (uint64_t) xpe->cache().mapped_bytes()});
     return out;
 }
 
-void QfnRuntime::stats_peer_slots() {
-    if (!stats.on) return;
-    std::string snapshot;
-    const auto append = [&](const basalt::core::PeerExperts& tier) {
-        if (!tier.valid()) return;
-        char bus[32] = {};
-        if (cudaDeviceGetPCIBusId(bus, sizeof bus, tier.device()) != cudaSuccess) return;
-        const auto s = tier.slot_stats();
-        const auto& k = s.skipped_refills;
-        if (!snapshot.empty()) snapshot += ';';
-        snapshot += bus;
-        for (uint64_t n : {uint64_t(s.allocated), uint64_t(s.mapped), uint64_t(s.in_flight), uint64_t(s.loaned),
-                          k.no_source_mapping, k.source_in_flight, k.destination_mapped,
-                          k.missing_host_copy, k.destination_in_flight})
-            snapshot += '/' + std::to_string(n);
-        snapshot += '/' + std::to_string(s.unaccounted);
-    };
-    append(peer);
-    for (const auto& tier : xpeers) append(*tier);
-    if (snapshot.empty() || snapshot == peer_slots_sent) return;
-    peer_slots_sent = std::move(snapshot);
-    std::printf("INFO peer_slots=%s\n", peer_slots_sent.c_str());
-    std::fflush(stdout);
-}
-void QfnRuntime::probe_command(const std::string& line, std::string& perr) {
-if (line.rfind("PROBE set ", 0) == 0) {   // PROBE set workers=K share=F: live values for the next requests
-        {
-            if (ba_job) { ba_thr.join(); ba_job = false; }
-            std::istringstream kvs(line.substr(10));
-            for (std::string kv; kvs >> kv;) {
-                const size_t eq = kv.find('=');
-                const std::string key = eq == std::string::npos ? kv : kv.substr(0, eq);
-                const double v = eq == std::string::npos ? -1.0 : std::atof(kv.c_str() + eq + 1);
-                if (key == "workers" && v >= 1) pool.set_active_workers((int) v);
-                else if (key == "share" && v >= 0 && v <= 1) sp.set_cpu_share(v);
-                else perr = "PROBE: bad setting " + kv;
-            }
-            if (perr.empty()) std::printf("PROBE end workers=%d\n", pool.active_workers());
-        }
-    } else if (line == "PROBE adapt" || line.rfind("PROBE adapt ", 0) == 0) {
-        {
-            if (ba_job) { ba_thr.join(); ba_job = false; }
-            (void) probe_adapt(line, perr);
-        }
-    } else if (line != "PROBE rates") perr = "PROBE: expected PROBE rates, PROBE set or PROBE adapt";
-    else {
-        if (ba_job) { ba_thr.join(); ba_job = false; }
-        basalt::program::ProbeEnv penv;
-        penv.pool = &pool;
-        penv.ram_blob = [this](int64_t l, int64_t e) { return srcp->resident_blob(l, e); };
-        if (const basalt::kernels::cpu::ExpertLayout& lay = basalt::kernels::cpu::expert_layout(); lay.native) penv.fmt = lay.fmt;
-        penv.peer_device = peer.valid() ? peer.device() : -1;
-        penv.peer_path = basalt::models::qwen4exp::make_probe_peer_path();
-        penv.n_layers = g.n_layers;
-        penv.n_expert = g.n_expert;
-        basalt::program::probe_rates(penv, stdout, perr);
-    }
+basalt::program::serve::LookupCounts QfnEngine::lookup_counts() {
+    const basalt::core::ExpertDispatch& d = drive.d;   // DONE's counts (done_counts)
+    return {d.cache_hits, d.cache_hits + d.cache_admitted + d.cache_refused, d.offload_entries, src.file_reads()};
 }
 
-void QfnRuntime::sleep_command(bool down, std::string& verr) {
+// ---- the server's expert map (STATS, src/program/serve/console_stats.hpp; Lapilli) ----
+// Where (layer, expert) is computed now, as the map draws it (core::ExpertHome): a slot of the stage that owns the layer
+// (host_res: GPU 0, or another card in a layer split), then a peer card, then RAM (the arena holds every expert; the
+// mmap source its complement and top-up), else the pack file - report_expert_tiers' order.  Never the ExpertCache tables:
+// they are filled at start only.  On the windows' thread, between rounds (see qfn_engine.hpp).
+uint8_t QfnEngine::map_home(int64_t layer, int64_t expert) const {
+    using basalt::core::ExpertHome;
+    const size_t i = (size_t) (layer * g.n_expert + expert);
+    if (i < host_res.size() && host_res[i] >= 0)
+        return (uint8_t) (multi_gpu && stage_of && stage_of(layer) > 0 ? ExpertHome::Peer : ExpertHome::Vram);
+    if (peer.valid() && peer.has(layer, expert)) return (uint8_t) ExpertHome::Peer;
+    for (const auto& xpe : xpeers)
+        if (xpe->valid() && xpe->has(layer, expert)) return (uint8_t) ExpertHome::Peer;
+    if (srcp != nullptr && srcp != &src) return (uint8_t) ExpertHome::Ram;   // the arena: every expert in RAM
+    if (srcp == &src && src.complement_ready() && src.has_resident(layer, expert)) return (uint8_t) ExpertHome::Ram;
+    return (uint8_t) ExpertHome::File;
+}
+
+// The map's tiers for the server (serve/engine/console.py expert_tiers): each card keeps one pool for every layer, so the
+// tiers are given in all - GPU 0 as its places (the cache's live slots, free ones too) and their MiB, the others as the
+// experts they hold now and those experts' MiB - with the map's rows.  Printed once the tiers are final (init_memory)
+// and with each map the server takes after that, when they changed (the adaptive tier and the elastic VRAM move them).
+// `homes`: the whole map's (expert_map's, layer by layer), else each expert's home is read here.
+void QfnEngine::map_tiers_info(const std::vector<uint8_t>* homes) {
+    const int64_t L = g.n_layers, NE = g.n_expert;
+    if (L <= 0 || NE <= 0) return;
+    int64_t n[4] = {0, 0, 0, 0};
+    uint64_t b[4] = {0, 0, 0, 0};
+    for (int64_t l = 0; l < L; ++l) {
+        const uint64_t blob = basalt::kernels::cpu::expert_layout().blob_bytes(l);
+        for (int64_t e = 0; e < NE; ++e) {
+            const uint8_t h = homes != nullptr ? (*homes)[(size_t) (l * NE + e)] : map_home(l, e);
+            ++n[h];
+            b[h] += blob;
+        }
+    }
+    char facts[320];
+    std::snprintf(facts, sizeof facts,
+                  "INFO expert_tiers_total=main/%lld/%lld,peer/%lld/%lld,ram/%lld/%lld,file/%lld/%lld expert_layers=%lld "
+                  "experts_per_layer=%lld\n",
+                  (long long) xcache.slots(), (long long) (xcache.bytes() >> 20), (long long) n[1], (long long) (b[1] >> 20),
+                  (long long) n[2], (long long) (b[2] >> 20), (long long) n[3], (long long) (b[3] >> 20), (long long) L,
+                  (long long) NE);
+    if (map_tiers_sent_ == facts) return;
+    map_tiers_sent_ = facts;
+    std::fputs(facts, stdout);
+    std::fflush(stdout);
+}
+
+// The server's expert map: every expert (48 x 512 = 24,576 for the Flash-Next, within the tally's int16 index), counted
+// from the first call (the server's STATS) at the dispatch's single per-entry decision (expert_dispatch.cpp); a prompt's
+// part read through windows is not counted (read_windows).  Layers a zero-doorbell stage serves (one holding every expert
+// of its layers) never reach the dispatch: neither DONE's counts nor the map see them.
+bool QfnEngine::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
+    const int64_t L = g.n_layers, NE = g.n_expert;
+    if (L <= 0 || NE <= 0) return false;
+    if (!map_tally_.is_open()) {
+        const int64_t all = L * NE;
+        map_tally_.open((int) L, (int) NE, all <= kMapAll ? (int) all : basalt::core::ExpertMapTally::kCells);
+        drive.d.map = &map_tally_;
+    }
+    total = map_tally_.total();
+    const std::vector<int32_t>& pairs = map_tally_.pairs();
+    const bool whole = (int64_t) pairs.size() == L * NE;   // pair i is expert i, layer by layer
+    homes.resize(pairs.size());
+    if (whole) {
+        size_t i = 0;
+        for (int64_t l = 0; l < L; ++l)
+            for (int64_t e = 0; e < NE; ++e) homes[i++] = map_home(l, e);
+    } else {
+        for (size_t i = 0; i < pairs.size(); ++i) homes[i] = map_home(pairs[i] / NE, pairs[i] % NE);
+    }
+    map_tally_.take(routed);
+    map_tiers_info(whole ? &homes : nullptr);
+    return true;
+}
+
+
+basalt::model::Result QfnEngine::probe_env(basalt::program::ProbeEnv& penv) {
+    ba_join();
+    penv.pool = &pool;
+    penv.ram_blob = [this](int64_t l, int64_t e) { return srcp->resident_blob(l, e); };
+    if (const basalt::kernels::cpu::ExpertLayout& lay = basalt::kernels::cpu::expert_layout(); lay.native) penv.fmt = lay.fmt;
+    penv.peer_device = peer.valid() ? peer.device() : -1;
+    penv.peer_path = basalt::models::qwen4exp::make_probe_peer_path();
+    penv.n_layers = g.n_layers;
+    penv.n_expert = g.n_expert;
+    return {};
+}
+
+bool QfnEngine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
     // Every peer card's tier goes too.  SLEEP then drops the RAM copy's registration with the driver (a process
     // checkpoint would map the copy into every context again on restore); WAKE registers it again while
     // all caches refill from the ranges already back.  A tier or a registration that cannot come back
@@ -157,184 +177,22 @@ void QfnRuntime::sleep_command(bool down, std::string& verr) {
     }
     if (!all_peers.empty() && !any_peer_fail) {
         basalt::log::info("basalt serve", "%s: the peer tier%s %s; %.0f ms with the main cache",
-                          line.c_str(), all_peers.size() > 1 ? "s" : "",
+                          (down ? "SLEEP" : "WAKE"), all_peers.size() > 1 ? "s" : "",
                           down ? "gave VRAM back" : "is back",
                           std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
     }
-    if (verr.empty()) std::fputs(reply.c_str(), stdout);
+    slots_now = gpu_slots();
+    return verr.empty();
 }
 
-void QfnRuntime::between_requests(const std::string& line) {
-    // every --expert-profile-save-every minutes, before the next request (at QUIT: after the loop)
-    if (!heat.empty() && line != "QUIT" && o.expert_profile_save_min > 0 &&
-        Clock::now() - profile_saved_at >= std::chrono::duration<double>(o.expert_profile_save_min * 60.0))
-        save_profile("periodic");
-    if (ba_job) { ba_thr.join(); ba_job = false; }   // (a request runs the same copy steps itself)
+bool QfnEngine::vram_reserve(int64_t mib, int64_t& slots_now, std::string& e) {
+    const bool ok = vram_command(mib < 0 ? std::string("VRAM") : "VRAM " + std::to_string(mib), e, false, nullptr);
+    slots_now = gpu_slots();
+    return ok;
 }
 
-void QfnRuntime::after_input_start() { sp.should_stop = [&] { return halted(); }; }
-
-void QfnRuntime::print_info() {
-    // what the server's Monitor tab shows (the server skips unknown lines until READY)
-    {
-        size_t free_b = 0, total_b = 0;
-        basalt::core::gpu_mem_info(&free_b, &total_b);
-        // "Experts in VRAM" is every stage's cache, not one card's.  The caches hold disjoint pairs, so they add.
-        const int64_t slots_primary = (int64_t) xcache.slots();
-        const int64_t mib_primary = (int64_t) (xcache.bytes() >> 20);
-        const int64_t slots_all = gpu_slots();
-        int64_t mib_all = mib_primary;
-        for (const auto& st : stages) mib_all += (int64_t) (st->cache.bytes() >> 20);
-        // the pack's quantization label (the last word of its name, without the publisher's prefixes) and the PCI
-        // bus ids of the cards this engine computes on, primary first: what a benchmark row records
-        std::string quant_label, gpu_ids;
-        {
-            const basalt::core::Json* nm = model_file.meta().get("name");
-            quant_label = basalt::program::pack_quant_label(nm != nullptr && nm->is_string() ? nm->s : std::string());
-            for (int d : basalt::program::engine_gpu_order(o.peer_device, o.peer_devices,
-                                                           multi_gpu ? split_devs : std::vector<int>())) {
-                char bus[32] = {};
-                if (cudaDeviceGetPCIBusId(bus, sizeof bus, d) == cudaSuccess)
-                    gpu_ids += (gpu_ids.empty() ? "" : ",") + std::string(bus);
-            }
-        }
-        std::printf("INFO logit_bias=%lld context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
-                    "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
-                    "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
-                    "conversation_cache_mib=%lld conversation_cache_slots=%d "
-                    "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%d tail_role_token=%lld vram_elastic=%d%s quant=%s gpus=%s "
-                    "ram_experts_mib=%lld engine=" BASALT_VERSION "\n",
-                    (long long) n_vocab, (long long) o.max_context, o.kv.c_str(),
-                    (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
-                                     ? ss.qsa_states[ss.qsa_primary()].n_slots * 4 : 0),
-                    (long long) slots_all, (long long) mib_all,
-                    (long long) slots_primary, (long long) mib_primary,
-                    o.spec, o.mtp_max_t,
-                    o.suffix_draft, (long long) (free_b >> 20), cvec_summary.c_str(),
-                    (long long) ((o.mmap_experts ? src.resident_bytes() : basalt::kernels::cpu::expert_layout().total) >> 20),
-                    pool.workers(), o.pcie_frac,
-                    (long long) o.conversation_cache_mib, o.conversation_cache_slots,
-                    (long long) o.conversation_cache_min_free_mib, o.conversation_cache_min_tokens, (long long) o.tail_role_token, o.vram_elastic && xcache.segmented() ? 1 : 0,
-                    o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +
-                                   " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0) +
-                                   " slot0_solo=" + std::to_string(slot0_is_solo ? 1 : 0) +
-                                   " solo_any_slot=" + std::to_string(slot0_is_solo ? 1 : 0)).c_str() : "",
-                    quant_label.c_str(), gpu_ids.c_str(),
-                    // the experts held in RAM: the pinned copy, or the arena of all of them; none when the file's pages are read
-                    (long long) ((srcp == &src ? (src.complement_ready() ? src.resident_bytes() : 0)
-                                               : basalt::kernels::cpu::expert_layout().total) >> 20));
-        // whether the in-engine encoder reads video (FFmpeg found at run time), for the server's start line
-        if (o.vision_in_engine) std::printf("%s\n", basalt::vision::video_line().c_str());
-    }
-}
-
-// ---- the server's console figures (STATS, src/program/serve/console_stats.hpp; Lapilli) ----
-// DONE's expert counts (QfnRequest::done_counts), from the engine's start: the console takes their differences.  One
-// dispatch counts every path and every stage (ExpertDispatch, engine_local.hpp); `offloaded` is PCIe and the peer cards.
-LookupCounts QfnRuntime::lookup_counts() {
-    const basalt::core::ExpertDispatch& d = drive.d;
-    return {d.cache_hits, d.cache_hits + d.cache_admitted + d.cache_refused, d.offload_entries, src.file_reads()};
-}
-
-// Where (layer, expert) is computed now, as the map draws it (core::ExpertHome): a slot of the stage that owns the layer
-// (host_res: GPU 0, or another card in a layer split), then a peer card, then RAM (the arena holds every expert; the
-// mmap source its complement and top-up), else the pack file - report_expert_tiers' order.  Never the ExpertCache tables:
-// they are filled at start only.  On the main thread, between windows (see map_writer_live).
-uint8_t QfnRuntime::map_home(int64_t layer, int64_t expert) const {
-    using basalt::core::ExpertHome;
-    const size_t i = (size_t) (layer * g.n_expert + expert);
-    if (i < host_res.size() && host_res[i] >= 0)
-        return (uint8_t) (multi_gpu && stage_of && stage_of(layer) > 0 ? ExpertHome::Peer : ExpertHome::Vram);
-    if (peer.valid() && peer.has(layer, expert)) return (uint8_t) ExpertHome::Peer;
-    for (const auto& xpe : xpeers)
-        if (xpe->valid() && xpe->has(layer, expert)) return (uint8_t) ExpertHome::Peer;
-    if (srcp != nullptr && srcp != &src) return (uint8_t) ExpertHome::Ram;   // the arena: every expert in RAM
-    if (srcp == &src && src.complement_ready() && src.has_resident(layer, expert)) return (uint8_t) ExpertHome::Ram;
-    return (uint8_t) ExpertHome::File;
-}
-
-// The map's tiers for the server (serve/engine/console.py expert_tiers): each card keeps one pool for every layer, so the
-// tiers are given in all - GPU 0 as its places (the cache's live slots, free ones too) and their MiB, the others as the
-// experts they hold now and those experts' MiB - with the map's rows.  Printed once the tiers are final (init_memory)
-// and again, between requests, when they changed (the adaptive tier and the elastic VRAM move them).
-void QfnRuntime::map_tiers_info() {
-    const int64_t L = g.n_layers, NE = g.n_expert;
-    if (L <= 0 || NE <= 0) return;
-    int64_t n[4] = {0, 0, 0, 0};
-    uint64_t b[4] = {0, 0, 0, 0};
-    for (int64_t l = 0; l < L; ++l) {
-        const uint64_t blob = basalt::kernels::cpu::expert_layout().blob_bytes(l);
-        for (int64_t e = 0; e < NE; ++e) {
-            const uint8_t h = map_home(l, e);
-            ++n[h];
-            b[h] += blob;
-        }
-    }
-    char facts[320];
-    std::snprintf(facts, sizeof facts,
-                  "INFO expert_tiers_total=main/%lld/%lld,peer/%lld/%lld,ram/%lld/%lld,file/%lld/%lld expert_layers=%lld "
-                  "experts_per_layer=%lld\n",
-                  (long long) xcache.slots(), (long long) (xcache.bytes() >> 20), (long long) n[1], (long long) (b[1] >> 20),
-                  (long long) n[2], (long long) (b[2] >> 20), (long long) n[3], (long long) (b[3] >> 20), (long long) L,
-                  (long long) NE);
-    if (map_tiers_sent_ == facts) return;
-    map_tiers_sent_ = facts;
-    std::fputs(facts, stdout);
-    std::fflush(stdout);
-}
-
-// The server's expert map: every expert (48 x 512 = 24,576 for the Flash-Next, within the tally's int16 index), counted
-// from the first call (the server's STATS) at the dispatch's single per-entry decision (expert_dispatch.cpp).  Layers a
-// zero-doorbell stage serves (one holding every expert of its layers) never reach the dispatch: neither DONE's counts nor
-// the map see them - out of reach of the Flash-Next on two 32 GB cards.
-bool QfnRuntime::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
-    const int64_t L = g.n_layers, NE = g.n_expert;
-    if (L <= 0 || NE <= 0) return false;
-    if (!map_tally_.is_open()) {
-        const int64_t all = L * NE;
-        map_tally_.open((int) L, (int) NE, all <= kMapAll ? (int) all : basalt::core::ExpertMapTally::kCells);
-        drive.d.map = &map_tally_;
-    }
-    total = map_tally_.total();
-    const std::vector<int32_t>& pairs = map_tally_.pairs();
-    // apply_thr may be landing a layer split's residency swaps beside the window: the homes read last, until it is joined
-    // (the first reading is at the server's STATS, on an idle engine)
-    if (!map_writer_live || map_homes_.size() != pairs.size()) {
-        map_homes_.resize(pairs.size());
-        if ((int64_t) pairs.size() == L * NE) {   // the whole map: pair i is expert i, layer by layer
-            size_t i = 0;
-            for (int64_t l = 0; l < L; ++l)
-                for (int64_t e = 0; e < NE; ++e) map_homes_[i++] = map_home(l, e);
-        } else {
-            for (size_t i = 0; i < pairs.size(); ++i) map_homes_[i] = map_home(pairs[i] / NE, pairs[i] % NE);
-        }
-    }
-    homes = map_homes_;
-    map_tally_.take(routed);
-    if (map_tiers_sent_.empty()) map_tiers_info();
-    return true;
-}
-
-Flow QfnRuntime::run_request() {
-    QfnRequest request(*this);
-    return request.execute();
-}
-
-int QfnRuntime::init_before_input() {
-    if (const int code = init_prompt()) return code;
-    if (const int code = init_verify()) return code;
-    if (const int code = init_conversations()) return code;
-    return init_tiers();
-}
-
-int QfnRuntime::init_after_input() {
-    if (const int code = init_memory()) return code;
-    if (const int code = capture_windows()) return code;
-    return init_batch();
-}
-
-QfnRuntime::~QfnRuntime() {
-    if (ba_job) { ba_thr.join(); ba_job = false; }
+QfnEngine::~QfnEngine() {
+    ba_join();
     {
         const basalt::core::OnDevice on0(0);
         if (adapt_stream != nullptr) (void) cudaStreamSynchronize(adapt_stream);
@@ -374,8 +232,8 @@ QfnRuntime::~QfnRuntime() {
     fixed_res_d.clear();
 }
 
-void QfnRuntime::at_exit() {
-    if (ba_job) { ba_thr.join(); ba_job = false; }
+void QfnEngine::at_exit() {
+    ba_join();
     apply_pending(true);
     (void) xq_drain();
     for (int st = 0; st < std::max(n_stages, 1); ++st)
@@ -383,33 +241,57 @@ void QfnRuntime::at_exit() {
     save_profile("exit");   // QUIT, or the server closed stdin
 }
 
-// --diag-batch-check: the shared batch check over the slots' sessions (model/batch_check.hpp) in place of serving
-int QfnRuntime::batch_check() {
-    if (const int code = init_before_input()) return code;
-    if (const int code = init_after_input()) return code;
-    if (slot_ss.size() < 2) {
-        basalt::log::error("basalt batch", "the batch check needs --batch 2 or more slots");
-        return 1;
-    }
-    std::vector<basalt::model::ModelSession*> ss;
-    for (const auto& s : slot_ss) ss.push_back(s.get());
-    const std::vector<int32_t> prompt(o.tokens.begin(), o.tokens.end());
-    basalt::model::BatchCheck bc;
-    basalt::model::Result r = basalt::model::check_batch(ss.data(), (int) ss.size(), prompt, (int) std::max<int64_t>(o.max_new, 4), n_vocab, bc);
-    if (std::string ce; r.ok() && !commit_settle(ce)) r = {basalt::model::Status::Error, ce};
-    std::printf("%s", bc.report.c_str());
-    if (!r.ok()) {
-        basalt::log::error("basalt batch", "%s", r.message.c_str());
-        return 1;
-    }
-    std::printf("batch check: %d windows compared, %d differ: %s\n", bc.compared, bc.differ, bc.differ ? "FAILED" : "PASSED");
-    return bc.differ ? 1 : 0;
+// what the server's Monitor tab shows (the server skips unknown lines until READY): the engine's own INFO words
+std::string QfnEngine::info_words() {
+    size_t free_b = 0, total_b = 0;
+    basalt::core::gpu_mem_info(&free_b, &total_b);
+    // "Experts in VRAM" is every stage's cache, not one card's.  The caches hold disjoint pairs, so they add.
+    const int64_t slots_primary = (int64_t) xcache.slots();
+    const int64_t mib_primary = (int64_t) (xcache.bytes() >> 20);
+    const int64_t slots_all = gpu_slots();
+    int64_t mib_all = mib_primary;
+    for (const auto& st : stages) mib_all += (int64_t) (st->cache.bytes() >> 20);
+    char line[1200];
+    std::snprintf(line, sizeof line,
+                  "kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
+                  "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
+                  "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
+                  "conversation_cache_mib=%lld conversation_cache_slots=%d "
+                  "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%d tail_role_token=%lld vram_elastic=%d "
+                  "ram_experts_mib=%lld ",
+                  o.kv.c_str(),
+                  (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
+                                   ? ss.qsa_states[ss.qsa_primary()].n_slots * 4 : 0),
+                  (long long) slots_all, (long long) mib_all,
+                  (long long) slots_primary, (long long) mib_primary,
+                  o.spec, o.mtp_max_t,
+                  o.suffix_draft, (long long) (free_b >> 20), cvec_summary.c_str(),
+                  (long long) ((o.mmap_experts ? src.resident_bytes() : basalt::kernels::cpu::expert_layout().total) >> 20),
+                  pool.workers(), o.pcie_frac,
+                  (long long) o.conversation_cache_mib, o.conversation_cache_slots,
+                  (long long) o.conversation_cache_min_free_mib, o.conversation_cache_min_tokens, (long long) o.tail_role_token,
+                  o.vram_elastic && xcache.segmented() ? 1 : 0,
+                  // the experts held in RAM: the pinned copy, or the arena of all of them; none when the file's pages are read
+                  (long long) ((srcp == &src ? (src.complement_ready() ? src.resident_bytes() : 0)
+                                             : basalt::kernels::cpu::expert_layout().total) >> 20));
+    return line;
+}
+
+// The engine's start: what loaded stays where it is; the verifier, the prompt path, the tiers and the slots' sessions are made
+// here, and the shared server takes over (it says READY once the sessions are prepared).
+int QfnEngine::init() {
+    if (const int code = init_prompt()) return code;
+    if (const int code = init_verify()) return code;
+    if (const int code = init_tiers()) return code;
+    if (const int code = init_memory()) return code;
+    if (const int code = capture_windows()) return code;
+    return init_slots();   // (it reads what the tiers and the windows set: the adaptive tier, the window width)
 }
 
 int run(Context& context) {
-    QfnRuntime runtime(context);
-    runtime.pre_ = {"qwen35", basalt::program::tokenizer::pretok_qwen35};
-    return context.o.diag_batch_check ? runtime.batch_check() : runtime.execute();
+    QfnEngine engine(context);
+    if (const int code = engine.init()) return code;
+    return engine.serve();
 }
 
 }  // namespace basalt::models::qwen4exp::serve

@@ -4,6 +4,8 @@
 // order the weights' nibbles come (so a 32-bit word of weights meets four activations per half), and an E2M1 code becomes
 // twice its value as an INT8 through two byte permutes.  A group's integer sum scales by the weight's UE4M3 scale, half
 // (for the doubled codes) and the activation scale; the tensor scale applies once at the end.
+// (Lapilli) A V100's decode windows keep these products: upstream's tensor-core ones (moe_tile.cu, expert_tile.cuh) have
+// no body below sm_90.
 #include "basalt/kernels/moe_ffn.hpp"
 
 #include "basalt/kernels/pdl.hpp"
@@ -14,6 +16,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdlib>
 
 namespace basalt::kernels::moe {
@@ -740,7 +743,8 @@ __global__ void __launch_bounds__(256) router_kernel(const float* __restrict__ x
     }
     pdl_wait();
     pdl_launch_dependents();
-    for (int t = 0; t < T; ++t) {
+    // block row y takes tokens y, y + gridDim.y, ...: a token's sum is the same whatever the split
+    for (int t = blockIdx.y; t < T; t += gridDim.y) {
         float acc = 0.0f;
 #pragma unroll
         for (int i = 0; i < NC; ++i) {
@@ -860,10 +864,13 @@ void router(const float* x, const uint16_t* w, int T, int hidden, int rows, floa
         basalt::log::error("basalt", "moe router: hidden %d (the kernel is built for 2048)", hidden);
         std::abort();
     }
-    if (window_kernels(T))
+    if (window_kernels(T)) {
         launch_pdl(router_window_kernel<8>, dim3((unsigned) ((rows + 7) / 8), (unsigned) T), dim3(256), 0, (cudaStream_t) stream, x, w, rows, logits, ld);
-    else
-        launch_pdl(router_kernel<8>, dim3((unsigned) ((rows + 7) / 8)), dim3(256), 0, (cudaStream_t) stream, x, w, T, rows, logits, ld);
+    } else {
+        // a window's tokens over block rows of about four each, so many rows do not walk one block's tokens in turn
+        launch_pdl(router_kernel<8>, dim3((unsigned) ((rows + 7) / 8), (unsigned) ((T + 3) / 4)), dim3(256), 0, (cudaStream_t) stream, x, w, T,
+                   rows, logits, ld);
+    }
     check("moe router");
 }
 

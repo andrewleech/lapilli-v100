@@ -471,29 +471,19 @@ int type_of(std::string name) {
     return -1;
 }
 
-// Random weights in the blob layout.  This ggml reads but never writes the i-quants ("the i-quant formats are read,
-// never written"), so ggml_quantize_chunk leaves an iq destination untouched; random code bytes with a finite block
-// scale decode to ordinary weights, and the reference below dequantizes the very same bytes.
-// (Lapilli) The types this ggml still writes (the legacy blocks and the k-quants) are quantized from random weights, as before
-// 25f6bdae and as the ctest list says ("synthetic ggml-quantized weights"): a k-quant block keeps a scale elsewhere than in its
-// first two bytes (q4_K/q5_K: dmin; q2_K, q3_K, q6_K: d at the end), which random bytes leave non-finite in a few blocks, and
-// the reference and both paths then read NaN ("rel nan" on every k-quant pair). The other types keep random code bytes.
-static bool ggml_writes(int type) {
-    switch (type) {
-        case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_Q8_0:   // (this ggml has no Q4_0 / Q4_1)
-        case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K: return true;
-        default: return false;
-    }
-}
-
+// Random weights in the blob layout.  A format ggml writes (the legacy and K formats) gets rows of different magnitudes
+// quantized by ggml.  This ggml reads but never writes the i-quants ("the i-quant formats are read, never written"), so
+// ggml_quantize_chunk leaves an iq destination untouched; random code bytes with a finite block scale decode to ordinary
+// weights there, and the reference below dequantizes the very same bytes.  Random bytes would not do for the K formats:
+// their second fp16 (dmin, or d at the block's end) lands on a NaN or infinity in a few percent of the blocks.
 std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed) {
     std::vector<uint8_t> blob(f.bytes);
     std::mt19937 rng(seed);
     std::uniform_int_distribution<int> byte(0, 255);
-    for (auto& b : blob) b = (uint8_t) byte(rng);
     std::normal_distribution<float> nd(0.f, 1.f);
+    const int64_t H = f.n_embd, FF = f.n_ff;
     auto fill = [&](uint8_t* dst, size_t bytes, int type, int64_t rows, int64_t cols, uint16_t scale_bits) {
-        if (ggml_writes(type)) {   // ggml's own quantization of random weights (v0.9's synthetic_blob)
+        if (ggml_get_type_traits((ggml_type) type)->from_float_ref != nullptr) {
             std::vector<float> w((size_t) (rows * cols));
             for (int64_t r = 0; r < rows; ++r) {
                 const float scale = 0.02f * (0.5f + (float) (r % 7) / 7.0f);
@@ -502,12 +492,13 @@ std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed) {
             ggml_quantize_chunk((ggml_type) type, w.data(), dst, 0, rows, cols);
             return;
         }
+        for (size_t o = 0; o < bytes; ++o) dst[o] = (uint8_t) byte(rng);
         const size_t bs = ggml_type_size((ggml_type) type);
         for (size_t o = 0; o + 2 <= bytes; o += bs) std::memcpy(dst + o, &scale_bits, 2);   // the block's fp16 scale
     };
-    fill(blob.data(), f.up_off, f.gu_type, f.n_ff, f.n_embd, (uint16_t) 0x2C00);
-    fill(blob.data() + f.up_off, f.down_off - f.up_off, f.gu_type, f.n_ff, f.n_embd, (uint16_t) 0x2A00);
-    fill(blob.data() + f.down_off, f.bytes - f.down_off, f.d_type, f.n_embd, f.n_ff, (uint16_t) 0x2800);
+    fill(blob.data(), f.up_off, f.gu_type, FF, H, (uint16_t) 0x2C00);
+    fill(blob.data() + f.up_off, f.down_off - f.up_off, f.gu_type, FF, H, (uint16_t) 0x2A00);
+    fill(blob.data() + f.down_off, f.bytes - f.down_off, f.d_type, H, FF, (uint16_t) 0x2800);
     return blob;
 }
 

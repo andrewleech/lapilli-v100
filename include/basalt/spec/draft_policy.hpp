@@ -32,14 +32,18 @@ namespace basalt::spec {
 
 class DraftPolicy {
 public:
-    static constexpr int kMaxT = 16;
+    static constexpr int kMaxT = 32;
     static constexpr int kBuckets = 4;
 
     /// `timed` false: round times are not read, every round costs the prior shape of its size, so the picks follow the
-    /// drafts' outcomes alone (the same tokens give the same windows on every run).
-    /// (Lapilli) `v100_shape`: the prior shape measured on a V100 main card (draft_policy.cpp, kShapeV70) instead of
-    /// Basalt's; the caller asks for it (this library has no GPU).
-    explicit DraftPolicy(int max_t, double margin = 0.03, bool timed = true, bool v100_shape = false);
+    /// drafts' outcomes alone (the same tokens give the same windows on every run). `off_card_share` in [0, 1] blends the
+    /// unmeasured prior from resident GPU Tensor Core scaling (0) to CPU-spilled MoE scaling (1).
+    /// (Lapilli) `v100_shape`: the prior shape measured on a V100 main card (draft_policy.cpp, kShapeV70) instead of that
+    /// blend; the caller asks for it (this library has no GPU).
+    explicit DraftPolicy(int max_t, double margin = 0.03, bool timed = true, double off_card_share = 1.0,
+                         bool v100_shape = false);
+    /// (Lapilli) a bool where `off_card_share` goes (v0.11's place of v100_shape) would be a share of 0 or 1 without a word
+    DraftPolicy(int max_t, double margin, bool timed, bool v100_shape) = delete;
 
     struct Pick {
         bool lookup = false;
@@ -88,7 +92,7 @@ private:
     int max_t_;
     double margin_;
     bool timed_;
-    const double* shape_;   // the prior shape by window size (kShape, or kShapeV70 on a V100 main card)
+    std::array<double, kMaxT + 1> shape_{};
     double scale_ = 0.0;                                   // round ms = scale x base(size)
     double rate_tok_ = 0.0, rate_ms_ = 0.0;                // the drafter's rounds lately: tokens, ms (decayed)
     std::array<double, kMaxT + 1> base_{}, base_n_{};      // by window size; rounds behind it

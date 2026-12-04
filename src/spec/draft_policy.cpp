@@ -7,10 +7,11 @@ namespace basalt::spec {
 namespace {
 
 // The shape of a round's cost by window size, relative to one token, used only below the smallest measured size or
-// while a single size is measured (two measured sizes give the cost of a row; measured round times replace both). It
-// sits between the measured curves: steeper with every missed expert on the CPU, flatter with the default CPU/DMA split.
+// while a single size is measured (two measured sizes give the cost of a row; measured round times replace both).
+// `kShape` sits on the CPU-spilled MoE curve; `kResidentRow` is the flatter Tensor Core slope when all weights stay on card.
 constexpr double kShape[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6,
                                                     3.95, 4.3, 4.65, 5.0, 5.35, 5.7, 6.05, 6.4};
+constexpr double kResidentRow = 0.14;
 // (Lapilli) the shape with a V100 as the main card, measured on one (a 512-expert UD-Q4_K_XL pack over two V100s,
 // basalt-bench's conv and prose fixtures, verify ms by window size): a window of t tokens costs about 1 + 0.16 (t - 1)
 // windows of one (t = 2: 1.13 to 1.17, 4: 1.41 to 1.47, 8: 1.93 to 2.15), the fixed latency of a V100 window weighing
@@ -46,8 +47,16 @@ constexpr double kProbeChance = 0.85;   // the joint chance at which a drafter w
 
 }  // namespace
 
-DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, bool v100_shape)
-    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed), shape_(v100_shape ? kShapeV70 : kShape) {}
+DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_share, bool v100_shape)
+    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed) {
+    const double w = std::clamp(off_card_share * 2.5, 0.0, 1.0);
+    shape_[0] = 0.0;
+    shape_[1] = 1.0;
+    for (int t = 2; t <= kMaxT; ++t) {
+        const double res = 1.0 + kResidentRow * (double) (t - 1);
+        shape_[t] = v100_shape ? kShapeV70[t] : (1.0 - w) * res + w * kShape[t];   // (Lapilli) a V100's own, measured
+    }
+}
 
 int DraftPolicy::bucket(int match) {
     return match < 6 ? 0 : match < 12 ? 1 : match < 24 ? 2 : 3;

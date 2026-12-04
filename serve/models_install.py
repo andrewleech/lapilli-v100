@@ -632,6 +632,9 @@ class ModelsFolder:
         self.unavailable: dict[str, str] = {}  # catalog model in the folder that cannot be served here -> why
         self.on_installed = None               # on_installed(model): the server adds it to the router
         self.on_removed = None                 # on_removed(model): the server takes it out of the router, or raises why not
+        # (Lapilli) the server checks the folder's packs after it listens (server.register): neither an install nor a Remove
+        # until it has, as they read and change the folder it reads
+        self.starting = False
         self._gate = threading.Lock()          # an install starts or a pack is removed, one at a time
         # (Lapilli) a number that changes with what /api/models says beyond a download's progress (one started, ended,
         # stopped or cleared, a pack removed): /metrics carries it, and every page open on About reads the catalog again at
@@ -693,6 +696,8 @@ class ModelsFolder:
             raise InstallError(f"unknown model: {model!r}")
         if model in self.configured or model in self.served:
             raise InstallError(f"{C.MODELS[model]['label']} is already on this server.")
+        if self.starting:
+            raise InstallError("The server is still checking its models: try again in a moment.")
         with self._gate:            # (Lapilli) never while a pack is being removed: a build may read another model's pack
             job = self.installer.start(model, C.MODELS[model]["label"], self.installer.plan(model), accept, done=self._done)
             self.rev = next(self._revs)
@@ -716,6 +721,8 @@ class ModelsFolder:
         m = C.MODELS.get(model)
         if m is None or not m["pack"]:
             return f"unknown model: {model!r}"
+        if self.starting:
+            return "the server is still checking its models: try again in a moment"
         if model in self.configured:
             return "the server's config names it: remove it there"
         if not self.installer.installed(model):

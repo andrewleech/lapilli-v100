@@ -31,19 +31,21 @@ ARG CUDA_TAG=12.6.3
 # ------------------------------------------------------------------ build stage
 FROM nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
 
+# Models built into the image (cmake -DBASALT_MODELS): by default the seven model families of the nine models
+# Lapilli serves, the release's list (DaisyRose-27B and Tinfield-1 are fine-tunes of the 27B and the Flash-Next);
+# "all" would also build ERNIE-5.5-Flash and GLM-5.3-Flash, never built for V100 here. A semicolon list of
+# architecture ids from BASALT_BUILTIN_MODELS (see cmake/models.cmake) builds only those.
+ARG BASALT_MODELS="qwen4exp;deepseek41;qwen35;qwen35moe;hy4flash;inkling2;gemma4"
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates cmake python3 python3-venv \
+        ca-certificates cmake git python3 python3-venv \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/basalt
 COPY . /opt/basalt/
 
-# The seven model families of the nine models Lapilli serves, the release's list
-# (DaisyRose-27B and Tinfield-1 are fine-tunes of the 27B and the Flash-Next);
-# `all` would also build ERNIE-5.5-Flash and GLM-5.3-Flash, never built for V100
-# here. The quotes keep the semicolons from the shell.
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "-DBASALT_MODELS=qwen4exp;deepseek41;qwen35;qwen35moe;hy4flash;inkling2;gemma4" \
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="${BASALT_MODELS}" \
     -DCMAKE_CUDA_ARCHITECTURES=70 \
     && cmake --build build -j"$(nproc)" \
     && python3 -m venv .venv \

@@ -3,6 +3,7 @@
 #include "gpu.hpp"
 
 #include "basalt/core/card_link.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/multi_gpu.hpp"
@@ -64,6 +65,17 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
         basalt::log::error("basalt", "gpu %s: CUDA sees %d of the %zu GPUs chosen", o.gpu.empty() ? "0" : o.gpu.c_str(),
                            seen, choice.cards.size());
         return 2;
+    }
+    // (Lapilli, V100) A KV pool maps a slot's cells as its conversation grows, through the driver's virtual memory management.
+    // Without it on the main card (a V100 under Windows) the pool would be held whole at once and counted again, so the
+    // start runs as --kv-pool off, as Lapilli v0.11's sessions ran: each slot holds its whole context (a model whose caches
+    // always sit in its pool holds them whole), and one slot serves unless --max-running asks for more.
+    if (!basalt::core::vmm::supported()) {
+        if (o.kv_pool || (o.max_running <= 0 && o.batch > 1))
+            basalt::log::info("basalt", "no virtual memory management on this card: each slot holds its whole context (--kv-pool off)%s",
+                              o.max_running <= 0 && o.batch > 1 ? ", one slot (--max-running sets more)" : "");
+        o.kv_pool = false;
+        if (o.max_running <= 0) o.batch = 0;
     }
     // the cards the load receives: with several, each one's free memory before anything is loaded; the shares as given
     basalt::model::GpuCards& gc = o.gpus;
