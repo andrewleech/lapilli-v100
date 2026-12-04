@@ -1,0 +1,4 @@
+{"id": "prefill-4k", "document": "document.txt", "copies": 0.25, "fresh": true, "max_tokens": 32, "thinking": false}
+{"id": "prefill-16k", "document": "document.txt", "copies": 1.0, "fresh": true, "max_tokens": 32, "thinking": false}
+{"id": "prefill-32k", "document": "document.txt", "copies": 2.0, "fresh": true, "max_tokens": 32, "thinking": false}
+{"id": "prefill-64k", "document": "document.txt", "copies": 4.0, "fresh": true, "max_tokens": 32, "thinking": false}
