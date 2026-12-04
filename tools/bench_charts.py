@@ -105,8 +105,8 @@ def fmt(v, ratio=False):
     if ratio:
         return f"x{v:.2f}"
     if v >= 100:
-        return f"{v:,.0f}"
-    return f"{v:.1f}"
+        return f"{math.floor(v + 0.5):,}"          # halves up: the pages' own rounding
+    return f"{math.floor(v * 10 + 0.5) / 10:.1f}"
 
 
 def nice_step(top, ticks=5):
@@ -281,16 +281,19 @@ def table(chart, series):
         out.append("")
         out.append("| | " + " | ".join(series[k]["label"] for k in keys) + " |")
         out.append("|---|" + "---:|" * len(keys))
+        pick = min if "lower is better" in panel.get("axis", "") else max
         for r in panel["rows"]:
             cells = []
+            vals = [v for k in keys if (v := r["values"].get(k)) is not None]
+            best = pick(vals) if len(vals) > 1 else None          # the best of the row in bold, whoever's it is
             for k in keys:
                 v = r["values"].get(k)
                 d = r.get("details", {}).get(k, "")
                 c = fmt(v, panel.get("ratio")) if v is not None else (d or "not run")
+                if v is not None and v == best:
+                    c = f"**{c}**"
                 if v is not None and d:
                     c += f" ({d})"
-                if v is not None and series[k]["color"] == "lapilli" and not series[k].get("reported"):
-                    c = f"**{c}**"
                 cells.append(c)
             out.append(f"| {r['label']} | " + " | ".join(cells) + " |")
         out.append("")
