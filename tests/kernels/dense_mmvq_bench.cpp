@@ -206,6 +206,17 @@ int main(int argc, char** argv) {
             const double best = std::min({tn[1], tn[2], tn[4], tn[11], tn[12], tn[14]});
             bool all = true;
             for (int r : {1, 2, 4, 11, 12, 14, 23}) all = all && std::strcmp(same[r], "bitwise") == 0;
+            if (sh.type == 8 && T <= 8)   // (Lapilli) the look-ahead kernel's variants
+                for (int r : {31, 32}) {
+                    k::dense_mmvq_set_rows_per_warp(r);
+                    cudaMemset(d_yn, 0xFF, ny * 4);
+                    const double ta = time([&] { k::dense_mmvq(sh.type, d_w, d_xs, d_yn, sh.cols, sh.rows, T, st); });
+                    cudaMemcpy(yn.data(), d_yn, (size_t) T * sh.rows * 4, cudaMemcpyDeviceToHost);
+                    k::dense_mmvq_set_rows_per_warp(0);
+                    const bool ok = std::memcmp(yn.data(), yo.data(), (size_t) T * sh.rows * 4) == 0;
+                    std::printf("  %2d look-ahead R%d %7.1f %s\n", T, r - 30, ta, ok ? "bitwise" : "DIFFERS");
+                    bad += !ok;
+                }
             std::printf("  %2d %8.1f | %7.1f %7.1f %7.1f | %7.1f %7.1f %7.1f | %6.1f %6.1f %6.1f | %6.1f (%.1e) | %6.1f (%.1e) | %6.1f (%.2f) | %7.1f | %6.0f | %s\n",
                         T, to, t0[1], t0[2], t0[4], tn[1], tn[2], tn[4], tn[11], tn[12], tn[14], tn[21], hmma_err, tn[22], hmma_err22, tn[23], tn[23] / best, tm,
                         wb / best / 1e3, all ? "all bitwise" : "DIFFERS");

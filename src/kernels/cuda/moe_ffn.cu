@@ -7,6 +7,7 @@
 #include "basalt/kernels/moe_ffn.hpp"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/weight_load.cuh"
 #include "basalt/log.hpp"
 
 #include <cuda_bf16.h>
@@ -89,6 +90,31 @@ __device__ __forceinline__ float row_dot(const uint8_t* __restrict__ row, int bl
         }
     }
     return warp_sum(sum);
+}
+
+// (Lapilli, V100) A row's 36-byte block as loaded: five aligned 8-byte words hold its nine 4-byte ones (they start at the first or
+// the second of them by the block), so that a row's loads are five wide ones and not nine; nothing waits for them until they are
+// used: a warp has its next row on its way while it computes one.  8-byte aligned rows.
+struct Raw36 {
+    uint2 w[5];
+};
+__device__ __forceinline__ Raw36 fetch36(const uint8_t* row, int b) {
+    const uint2* p = reinterpret_cast<const uint2*>(row + b * 36 - 4 * (b & 1));
+    Raw36 r;
+#pragma unroll
+    for (int i = 0; i < 5; ++i) r.w[i] = basalt::volta::ldg_weight(p + i);
+    return r;
+}
+__device__ __forceinline__ void words36(const Raw36& r, int b, uint32_t (&v)[9]) {
+    const bool odd = b & 1;
+#pragma unroll
+    for (int i = 0; i < 9; ++i) {
+        const uint32_t even_w = (i & 1) ? r.w[i >> 1].y : r.w[i >> 1].x, odd_w = (i & 1) ? r.w[(i + 1) >> 1].x : r.w[i >> 1].y;
+        v[i] = odd ? odd_w : even_w;
+    }
+}
+__device__ __forceinline__ bool rows_ahead(const Experts& e, const uint8_t* blob) {   // a lane a block of every row, 8-byte aligned rows
+    return e.hidden == 2048 && e.ff % kRowsPerBlock == 0 && ((uintptr_t) blob & 7) == 0;
 }
 
 // 16 values (16-byte aligned) rounded to INT8 with their scale amax / 127, stored in the order v0 v8 v1 v9, then the same pairs up to v7 v15
@@ -326,6 +352,60 @@ __device__ __forceinline__ void row_dots(const uint8_t* __restrict__ row, int bl
         if (c <= NC / 2 || c < n) sum[c] = warp_sum(sum[c]);
 }
 
+// row_dots on a fetched row of 32 blocks (a lane a block)
+template <int NC>
+__device__ __forceinline__ void row_dots(const Raw36& raw, int blocks, const int8_t* xq, const float* xs, int hidden, int n, int b,
+                                         float (&sum)[NC]) {
+    uint32_t v[9];
+    words36(raw, b, v);
+#pragma unroll
+    for (int c = 0; c < NC; ++c) sum[c] = 0.0f;
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const uint32_t wa = v[1 + 2 * s], wb = v[2 + 2 * s];
+        const int2 va = e2m1x8_s8(wa), vb = e2m1x8_s8(wb);
+        const float u = ue4m3_half((v[0] >> (8 * s)) & 0xFF);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c <= NC / 2 || c < n) {
+                const int4 a = *reinterpret_cast<const int4*>(xq + c * hidden + 16 * (s * blocks + b));
+                int acc = __dp4a(va.x, a.x, kSumBias);
+                acc = __dp4a(va.y, a.y, acc);
+                acc = __dp4a(vb.x, a.z, acc);
+                acc = __dp4a(vb.y, a.w, acc);
+                sum[c] += biased_sum(acc) * (u * xs[c * (hidden / 16) + s * blocks + b]);
+            }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+        if (c <= NC / 2 || c < n) sum[c] = warp_sum(sum[c]);
+}
+// gate_up_rows with the next row's loads sent before a row's products (rg, ru: the warp's first row, sent before the activations
+// are staged), in a compact loop: all its rows sent and computed at once were 240 KiB of code, 50 % slower in a window
+template <int NC>
+__device__ __forceinline__ void gate_up_ahead(const Experts& e, const uint8_t* blob, const int32_t* rec, int n, int row_chunk, const int8_t* sq,
+                                              const float* ss, Raw36 rg, Raw36 ru, float* __restrict__ h) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, blocks = e.hidden / 64;
+    const size_t row_bytes = (size_t) blocks * 36, mat = (size_t) e.ff * row_bytes;
+    const float* tail = reinterpret_cast<const float*>(blob + 3 * mat);
+    const float s_gate = tail[0], s_up = tail[1];
+    const int pair = lane < n ? rec[2 + lane] : 0;   // lane c stores column c
+    const int r0 = row_chunk * kRowsPerBlock + warp * kRowsPerWarp;
+#pragma unroll 1
+    for (int j = 0; j < kRowsPerWarp; ++j) {
+        const uint8_t* next = blob + (size_t) (r0 + min(j + 1, kRowsPerWarp - 1)) * row_bytes;   // the last row again: no branch
+        const Raw36 ng = fetch36(next, lane), nu = fetch36(next + mat, lane);
+        float g[NC], u[NC];
+        row_dots<NC>(rg, blocks, sq, ss, e.hidden, n, lane, g);
+        row_dots<NC>(ru, blocks, sq, ss, e.hidden, n, lane, u);
+        rg = ng;
+        ru = nu;
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (lane == c && c < n) h[(size_t) pair * e.ff + r0 + j] = silu(g[c] * s_gate) * (u[c] * s_up);
+    }
+}
+
 template <int NC>
 __device__ __forceinline__ void gate_up_rows(const Experts& e, const uint8_t* blob, const int32_t* rec, int n, int row_chunk,
                                              const int8_t* sq, const float* ss, float* __restrict__ h) {
@@ -356,6 +436,15 @@ __global__ void __launch_bounds__(32 * kWarps) gate_up_units_kernel(Experts e, c
     if ((int) blockIdx.y >= units[0]) return;
     const int32_t* rec = units + kUnitHead + (size_t) blockIdx.y * kUnitRec;
     const int n = rec[1];
+    const uint8_t* blob = e.base + (size_t) rec[0] * e.blob;
+    const bool ahead = rows_ahead(e, blob);   // (Lapilli)
+    Raw36 rg, ru;
+    if (ahead) {
+        const size_t row_bytes = (size_t) (e.hidden / 64) * 36;
+        const uint8_t* row = blob + (size_t) ((int) blockIdx.x * kRowsPerBlock + (int) (threadIdx.x >> 5) * kRowsPerWarp) * row_bytes;
+        rg = fetch36(row, threadIdx.x & 31);
+        ru = fetch36(row + (size_t) e.ff * row_bytes, threadIdx.x & 31);
+    }
     int8_t* sq = reinterpret_cast<int8_t*>(smem);
     float* ss = reinterpret_cast<float*>(smem + (size_t) n * e.hidden);
     for (int c = 0; c < n; ++c) {
@@ -367,11 +456,69 @@ __global__ void __launch_bounds__(32 * kWarps) gate_up_units_kernel(Experts e, c
         }
     }
     __syncthreads();
-    const uint8_t* blob = e.base + (size_t) rec[0] * e.blob;
+    if (ahead) {
+        if (n == 1) gate_up_ahead<1>(e, blob, rec, n, blockIdx.x, sq, ss, rg, ru, h);
+        else if (n == 2) gate_up_ahead<2>(e, blob, rec, n, blockIdx.x, sq, ss, rg, ru, h);
+        else if (n <= 4) gate_up_ahead<4>(e, blob, rec, n, blockIdx.x, sq, ss, rg, ru, h);
+        else gate_up_ahead<kUnitCols>(e, blob, rec, n, blockIdx.x, sq, ss, rg, ru, h);
+        return;
+    }
     if (n == 1) gate_up_rows<1>(e, blob, rec, n, blockIdx.x, sq, ss, h);
     else if (n == 2) gate_up_rows<2>(e, blob, rec, n, blockIdx.x, sq, ss, h);
     else if (n <= 4) gate_up_rows<4>(e, blob, rec, n, blockIdx.x, sq, ss, h);
     else gate_up_rows<kUnitCols>(e, blob, rec, n, blockIdx.x, sq, ss, h);
+}
+
+// (Lapilli, V100) a down row of 32 groups (a lane a group) as loaded; a warp has kDownAhead of its rows on their way
+constexpr int kDownAhead = 3;
+struct RawDown {
+    unsigned char sc;
+    uint32_t wa, wb;
+};
+__device__ __forceinline__ RawDown fetch_down(const uint8_t* row, int lane) {
+    const uint8_t* blk = row + (size_t) (lane >> 2) * 36;
+    RawDown r;
+    r.sc = basalt::volta::ldg_weight(blk + (lane & 3));
+    r.wa = basalt::volta::ldg_weight(reinterpret_cast<const uint32_t*>(blk + 4 + 8 * (lane & 3)));
+    r.wb = basalt::volta::ldg_weight(reinterpret_cast<const uint32_t*>(blk + 8 + 8 * (lane & 3)));
+    return r;
+}
+template <int NC>
+__device__ __forceinline__ void down_ahead(const Experts& e, const uint8_t* down, const int32_t* rec, int n, int row_chunk, const int8_t* sq,
+                                           const float* ss, RawDown (&q)[kDownAhead], float* __restrict__ y) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const size_t row_bytes = (size_t) (e.ff / 64) * 36;
+    const float s_down = reinterpret_cast<const float*>(down + (size_t) e.hidden * row_bytes)[2];
+    const int pair = lane < n ? rec[2 + lane] : 0;
+    const int o0 = row_chunk * kWarps * kDownRowsPerWarp + warp * kDownRowsPerWarp;
+#pragma unroll 1
+    for (int j = 0; j < kDownRowsPerWarp; ++j) {
+        const RawDown d = q[0];
+#pragma unroll
+        for (int k = 0; k + 1 < kDownAhead; ++k) q[k] = q[k + 1];
+        q[kDownAhead - 1] = fetch_down(down + (size_t) (o0 + min(j + kDownAhead, kDownRowsPerWarp - 1)) * row_bytes, lane);
+        float sum[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) sum[c] = 0.0f;
+        const int2 va = e2m1x8_s8(d.wa), vb = e2m1x8_s8(d.wb);
+        const float u = ue4m3_half(d.sc);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c <= NC / 2 || c < n) {
+                const int4 a = *reinterpret_cast<const int4*>(sq + c * e.ff + 16 * lane);
+                int acc = __dp4a(va.x, a.x, kSumBias);
+                acc = __dp4a(va.y, a.y, acc);
+                acc = __dp4a(vb.x, a.z, acc);
+                acc = __dp4a(vb.y, a.w, acc);
+                sum[c] += biased_sum(acc) * (u * ss[c * (e.ff / 16) + lane]);
+            }
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c <= NC / 2 || c < n) sum[c] = warp_sum(sum[c]);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (lane == c && c < n) y[(size_t) pair * e.hidden + o0 + j] = sum[c] * s_down;
+    }
 }
 
 template <int NC>
@@ -424,6 +571,14 @@ __global__ void __launch_bounds__(32 * kWarps) down_units_kernel(Experts e, cons
     if ((int) blockIdx.y >= units[0]) return;
     const int32_t* rec = units + kUnitHead + (size_t) blockIdx.y * kUnitRec;
     const int n = rec[1], groups = e.ff / 16;
+    const uint8_t* down = e.base + (size_t) rec[0] * e.blob + 2 * (size_t) e.ff * (size_t) (e.hidden / 64) * 36;
+    const bool ahead = e.ff == 512 && e.hidden % (kWarps * kDownRowsPerWarp) == 0;   // (Lapilli)
+    RawDown q[kDownAhead];
+    if (ahead)
+#pragma unroll
+        for (int k = 0; k < kDownAhead; ++k)
+            q[k] = fetch_down(down + (size_t) ((int) blockIdx.x * kWarps * kDownRowsPerWarp + (int) (threadIdx.x >> 5) * kDownRowsPerWarp + k) * ((size_t) (e.ff / 64) * 36),
+                              threadIdx.x & 31);
     int8_t* sq = reinterpret_cast<int8_t*>(smem);
     float* ss = reinterpret_cast<float*>(smem + (size_t) n * e.ff);
     for (int z = threadIdx.x; z < n * groups; z += blockDim.x) {
@@ -431,7 +586,13 @@ __global__ void __launch_bounds__(32 * kWarps) down_units_kernel(Experts e, cons
         quantize_group(h + (size_t) rec[2 + c] * e.ff + 16 * g, sq + c * e.ff + 16 * g, ss + c * groups + g);
     }
     __syncthreads();
-    const uint8_t* down = e.base + (size_t) rec[0] * e.blob + 2 * (size_t) e.ff * (size_t) (e.hidden / 64) * 36;
+    if (ahead) {
+        if (n == 1) down_ahead<1>(e, down, rec, n, blockIdx.x, sq, ss, q, y);
+        else if (n == 2) down_ahead<2>(e, down, rec, n, blockIdx.x, sq, ss, q, y);
+        else if (n <= 4) down_ahead<4>(e, down, rec, n, blockIdx.x, sq, ss, q, y);
+        else down_ahead<kUnitCols>(e, down, rec, n, blockIdx.x, sq, ss, q, y);
+        return;
+    }
     if (n == 1) down_rows<1>(e, down, rec, n, blockIdx.x, sq, ss, y);
     else if (n == 2) down_rows<2>(e, down, rec, n, blockIdx.x, sq, ss, y);
     else if (n <= 4) down_rows<4>(e, down, rec, n, blockIdx.x, sq, ss, y);

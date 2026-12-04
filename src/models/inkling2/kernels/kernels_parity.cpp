@@ -1079,7 +1079,7 @@ void test_experts_minb() {
         std::vector<unsigned long long> table(NE);
         for (int e = 0; e < NE; ++e) table[(size_t) e] = (unsigned long long) (dblobs + (size_t) e * L.bytes);
         unsigned long long* dtable = dev(table);
-        for (const int R : {1, 4}) {
+        for (const int R : {1, 2, 3, 4, 8, 16}) {
             std::vector<int32_t> ids((size_t) R * K);
             for (int r = 0; r < R; ++r)
                 for (int k = 0; k < K; ++k) {   // K distinct experts a row
@@ -1092,7 +1092,9 @@ void test_experts_minb() {
                     } while (dup);
                     ids[(size_t) r * K + k] = e;
                 }
+            const auto kept = rng;   // (Lapilli) the sizes added for the V100 kernels leave the later tests' numbers as they were
             const std::vector<float> xs = randn((size_t) R * H, 1.0f);
+            if (R != 1 && R != 4) rng = kept;
             int32_t *dids = dev(ids), *start = zeros<int32_t>(R * K + 2), *ng = zeros<int32_t>(4), *dst = zeros<int32_t>(R * K),
                     *tok = zeros<int32_t>(R * K);
             unsigned long long* ptr = zeros<unsigned long long>(R * K);
@@ -1103,6 +1105,7 @@ void test_experts_minb() {
             bk::native_quantize_q8_1(dx, xq, H, R, st);
             const auto run = [&](float* rows) { bk::native_expert_grouped(L, ptr, start, ng, dst, tok, NE, R * K, xq, scr, rows, st); };
             bk::native_grouped_set_minb(1, 0);   // the original bounds of both
+            bk::native_grouped_set_experts_v70(1);       // (the V100's own kernels below)
             run(rows0);
             cudaStreamSynchronize(st);
             const std::vector<float> a = host(rows0, (size_t) R * K * H);
@@ -1125,6 +1128,16 @@ void test_experts_minb() {
                 same = same && std::memcmp(a.data(), host(rows1, a.size()).data(), a.size() * 4) == 0;
                 at += std::snprintf(line + at, sizeof line - (size_t) at, " | 1,%d %.1f", d, time_us([&] { run(rows1); }));
             }
+            if (ty == 40) {   // (Lapilli, V100) a lane a block: the same bits
+                bk::native_grouped_set_minb(0, 0);
+                bk::native_grouped_set_experts_v70(2);
+                cudaMemset(rows1, 0x55, (size_t) R * K * H * 4);
+                run(rows1);
+                cudaStreamSynchronize(st);
+                same = same && std::memcmp(a.data(), host(rows1, a.size()).data(), a.size() * 4) == 0;
+                at += std::snprintf(line + at, sizeof line - (size_t) at, " | v70 %.1f", time_us([&] { run(rows1); }));
+            }
+            bk::native_grouped_set_experts_v70(0);
             char tag[96];
             std::snprintf(tag, sizeof tag, "experts minb (%s, %d rows)", ty == 40 ? "NVFP4" : "Q8_0", R);
             std::printf("%-34s %s\n%s\n", tag, same && finite ? "bitwise" : "FAIL", line);

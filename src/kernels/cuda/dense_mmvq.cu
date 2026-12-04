@@ -10,6 +10,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/mma884.cuh"
 #include "basalt/kernels/dense_decode.cuh"
+#include "basalt/kernels/weight_load.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -340,6 +341,100 @@ __global__ void __launch_bounds__(128) dense_mmvq_staged_kernel(const Segs sg, s
     store_sums<R, NC, EPI>(sg, seg, n_out, row0, lane, s);
 }
 
+// (Lapilli, V100) The Q8_0 products with the weights of kAhead iterations on their way at any time and the window's activations
+// staged whole, once a block of threads (the kernel above waits for each chunk's weights in turn, a __syncthreads a chunk: 18 to
+// 27 us for the 8.9 MB of a 2,048 x 4,096 matrix, where the memory reads them in 11).  A call's 8 values come in two aligned
+// 8-byte words (34-byte blocks: they start 0, 2, 4 or 6 bytes into the first, by the lane) and its scale, kept as loaded until
+// used: wide loads, which the streaming hint does not slow (weight_load.cuh; in 2-byte pieces it costs 5 to 13 %).  The same
+// values, calls and sums: the same bits.  The activations' bytes are the shared memory of the launch.
+constexpr int kAhead = 4;
+struct Q8Raw {
+    uint2 a, b;
+    unsigned short d;
+};
+__device__ __forceinline__ Q8Raw q8_fetch(const uint8_t* __restrict__ row, int k) {
+    const int kbx = k >> 2, o = 34 * kbx + 2 + 8 * (k & 3);
+    const uint2* p = reinterpret_cast<const uint2*>(row + (o & ~7));
+    const unsigned short* d = reinterpret_cast<const unsigned short*>(row + 34 * kbx);
+    const int second = (o & 7) ? 1 : 0;   // aligned: its 8 bytes are the first word (the row's last call has no next word)
+    Q8Raw r;
+    r.a = basalt::volta::ldg_weight(p);
+    r.b = basalt::volta::ldg_weight(p + second);
+    r.d = basalt::volta::ldg_weight(d);
+    return r;
+}
+template<int NC, int R, int EPI>
+__global__ void __launch_bounds__(128) dense_q8_ahead_kernel(const Segs sg, size_t row_bytes, const uint8_t* __restrict__ x, int n_in) {
+    using D = Dense<kQ8_0>;
+    constexpr int G = NC < (R >= 4 ? 4 : 8) ? NC : (R >= 4 ? 4 : 8);   // columns a group
+    extern __shared__ __align__(16) uint8_t sm[];
+    int seg = 0;
+#pragma unroll
+    for (int i = 1; i < kDenseMaxSegs; ++i)
+        if (i < sg.n && (int) blockIdx.x >= sg.first[i]) seg = i;
+    const int n_out = sg.rows[seg];
+    const int row0 = (int) ((blockIdx.x - sg.first[seg]) * 4 + threadIdx.y) * R;
+    const uint8_t* __restrict__ w = sg.w[seg];
+    const int lane = threadIdx.x, tid = threadIdx.y * 32 + threadIdx.x;
+    const int chunks = n_in / kDenseChunk, iters = chunks * D::iters_per_chunk;
+    const uint8_t* wr[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) wr[r] = w + (size_t) min(row0 + r, n_out - 1) * row_bytes;
+    Q8Raw ring[kAhead][R];   // weights before the wait: they do not depend on the previous launch
+#pragma unroll
+    for (int j = 0; j < kAhead; ++j)
+#pragma unroll
+        for (int r = 0; r < R; ++r) ring[j][r] = q8_fetch(wr[r], lane + 32 * min(j, iters - 1));
+    pdl_wait();
+    const int words = chunks * NC * kChunkBytes / 16;
+    for (int i = tid; i < words; i += 128) reinterpret_cast<int4*>(sm)[i] = __ldg(reinterpret_cast<const int4*>(x) + i);
+    __syncthreads();
+    const int at = (2 * (lane >> 2) + 2) & 7, e = at >> 2, sh = (at & 3) * 8;   // where the lane's 8 values start in its two words
+    float s[R][NC];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) s[r][c] = 0.0f;
+#pragma unroll 1
+    for (int i0 = 0; i0 < iters; i0 += kAhead) {
+#pragma unroll
+        for (int j = 0; j < kAhead; ++j) {
+            const int i = i0 + j;
+            if (i >= iters) break;
+            typename D::W cur[R];
+            const int kn = lane + 32 * min(i + kAhead, iters - 1);   // the last iterations load the last one's again: no branch
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const Q8Raw& g = ring[j][r];
+                const unsigned u0 = e ? g.a.y : g.a.x, u1 = e ? g.b.x : g.a.y, u2 = e ? g.b.y : g.b.x;
+                cur[r].q[0] = (int) __funnelshift_rc(u0, u1, sh);
+                cur[r].q[1] = (int) __funnelshift_rc(u1, u2, sh);
+                cur[r].d = __half2float(__ushort_as_half(g.d));
+                ring[j][r] = q8_fetch(wr[r], kn);
+            }
+            const uint8_t *q, *sc;
+            D::template at<NC>(sm, i, lane, q, sc);
+#pragma unroll
+            for (int c0 = 0; c0 < NC; c0 += G) {
+                typename D::A a[G];
+#pragma unroll
+                for (int g = 0; g < G; ++g)
+                    if (c0 + g < NC) a[g] = D::act(q + (c0 + g) * kChunkBytes, sc + (c0 + g) * kChunkBytes);
+#pragma unroll
+                for (int g = 0; g < G; ++g)
+                    if (c0 + g < NC)
+#pragma unroll
+                        for (int r = 0; r < R; ++r) s[r][c0 + g] += D::apply(cur[r], a[g]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) s[r][c] = warp_sum(s[r][c]);
+    store_sums<R, NC, EPI>(sg, seg, n_out, row0, lane, s);
+}
+
 // value i of the rows (the warp holds 32 values of one q8_1 block: n_cols % 32 == 0): q8_1_store's d and int8, at their
 // place in the chunked layout
 __global__ void dense_quantize_q8_kernel(const float* __restrict__ x, uint8_t* __restrict__ y, long long n, int n_cols,
@@ -504,6 +599,7 @@ int table_rows(int t, int ncols, int rows) {
 int rows_per_warp(int t, int ncols, int rows) {
     const int v = g_rows_per_warp;
     if (v == 1 || v == 2 || v == 4 || v == 11 || v == 12 || v == 14 || v == 21 || v == 22 || v == 23) return v;
+    if ((v == 31 || v == 32) && t == kQ8_0) return v;
     return table_rows(t, ncols, rows);
 }
 
@@ -525,8 +621,47 @@ void by_width(int nc, const Segs& sg, size_t rb, const uint8_t* x, int n_in, cud
         default: break;
     }
 }
+// (Lapilli, V100) dense_q8_ahead_kernel's variants: 31, 32 (1, 2 rows a warp), up to 8 columns and a launch's 48 KB of shared memory
+constexpr size_t kAheadSmem = 48 * 1024;
+template<int NC, int R, int EPI>
+void go_ahead(Segs sg, size_t rb, const uint8_t* x, int n_in, cudaStream_t s) {
+    for (int i = 0; i < sg.n; ++i) sg.first[i + 1] = sg.first[i] + (sg.rows[i] + 4 * R - 1) / (4 * R);
+    launch_pdl(dense_q8_ahead_kernel<NC, R, EPI>, dim3((unsigned) sg.first[sg.n]), dim3(32, 4),
+               (size_t) (n_in / kDenseChunk) * NC * kChunkBytes, s, sg, rb, x, n_in);
+}
+// The look-ahead kernel's variant where it beats the table's (dense_forward_bench, the A3B's 160 Q8_0 launches a forward: 1 column
+// 2.62 ms -> 2.39, 2: 2.71 -> 2.49, 3: 2.83 -> 2.63, 4: 2.92 -> 2.79, 5: 3.04 -> 2.97; 6 and more, and heads, which read the
+// memory at its speed, stay on the table), else 0.
+int ahead_variant(int nc, int rows, int n_in) {
+    if (rows >= kSmallRows) return 0;
+    if (nc == 1) return 31;
+    if (n_in < 2048) return 0;
+    return nc <= 3 ? 31 : nc <= 5 ? 32 : 0;
+}
+// false: not these columns or matrices (the caller takes another variant)
+template<int EPI>
+bool by_ahead(int nc, int v, const Segs& sg, size_t rb, const uint8_t* x, int n_in, cudaStream_t s) {
+    if (nc < 1 || nc > 8 || (size_t) (n_in / kDenseChunk) * nc * kChunkBytes > kAheadSmem) return false;
+    for (int i = 0; i < sg.n; ++i)
+        if ((uintptr_t) sg.w[i] & 7) return false;
+    switch (nc) {
+#define AHEAD_NC(N) \
+        case N: \
+            if (v == 31) go_ahead<N, 1, EPI>(sg, rb, x, n_in, s); \
+            else go_ahead<N, 2, EPI>(sg, rb, x, n_in, s); \
+            return true;
+        AHEAD_NC(1) AHEAD_NC(2) AHEAD_NC(3) AHEAD_NC(4) AHEAD_NC(5) AHEAD_NC(6) AHEAD_NC(7) AHEAD_NC(8)
+#undef AHEAD_NC
+        default: return false;
+    }
+}
 template<int TY, int EPI>
 void by_rows(int nc, int r, const Segs& sg, size_t rb, const uint8_t* x, int n_in, cudaStream_t s) {
+    if constexpr (TY == kQ8_0)
+        if (r == 31 || r == 32) {
+            if (by_ahead<EPI>(nc, r, sg, rb, x, n_in, s)) return;
+            r = kRowsSmall[nc];
+        }
     switch (r) {
         case 14: by_width<TY, 4, EPI, true>(nc, sg, rb, x, n_in, s); break;
         case 12: by_width<TY, 2, EPI, true>(nc, sg, rb, x, n_in, s); break;
@@ -1352,6 +1487,10 @@ void launch_segs(int t, const Segs& sg, const void* x, int n_in, int ncols, cuda
     int rows = 0;
     for (int i = 0; i < sg.n; ++i) rows += sg.rows[i];
     int r = rows_per_warp(t, ncols, rows);
+    if (t == kQ8_0 && g_rows_per_warp == 0) {   // (Lapilli) few columns: the look-ahead kernel
+        const int a = ahead_variant(ncols, rows, n_in);
+        if (a > 0 && by_ahead<EPI>(ncols, a, sg, rb, (const uint8_t*) x, n_in, s)) return;
+    }
     if (r == 23) {   // the tensor cores, dp4a's bits
         if (t == kNvfp4 && mma3_ok(sg, rb)) {
             if (ncols <= 8) go_mma6<1, 2, 8, 2, EPI>(sg, rb, (const uint8_t*) x, n_in, ncols, s);

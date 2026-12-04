@@ -42,6 +42,7 @@
 #include <type_traits>
 #include <string>
 #include "basalt/kernels/volta_compat.cuh"
+#include "basalt/kernels/weight_load.cuh"
 
 namespace basalt::kernels {
 namespace {
@@ -352,9 +353,9 @@ __global__ void native_q2_0_mmvq_kernel(const Q20Block* __restrict__ w,
 // Q3_K's 110-byte stride gives alternate blocks only two-byte alignment.
 // Preserve the pinned helper's pair of 16-bit loads and little-endian combine.
 __device__ __forceinline__ int load_int_b2(const void* ptr, int i32) {
-    const auto* x = static_cast<const uint16_t*>(ptr);
-    int value = x[2 * i32] << 0;
-    value |= x[2 * i32 + 1] << 16;
+    const auto* x = static_cast<const uint16_t*>(ptr);   // (Lapilli) a weight's (ld_weight)
+    int value = basalt::volta::ld_weight(x + 2 * i32) << 0;
+    value |= basalt::volta::ld_weight(x + 2 * i32 + 1) << 16;
     return value;
 }
 
@@ -781,7 +782,7 @@ template<bool Stream> __device__ __forceinline__ int q80_word(const int8_t* qs, 
 }
 template<bool Stream> __device__ __forceinline__ float q80_scale(const Q80Block* b) {
     if constexpr (Stream) return __half2float(__ldcs(&b->d));
-    else return b->d;
+    else return __half2float(basalt::volta::ld_weight(&b->d));
 }
 template<bool Stream> __device__ __forceinline__ float small_q8_dot_s(const Q80Block* __restrict__ w,
                                                                     const Q81Block* __restrict__ x, int iqs) {
@@ -2727,8 +2728,8 @@ __global__ void __launch_bounds__(128) native_q8p_chain_gemv_kernel(Q8Planes w, 
 #pragma unroll 2
     for (int kb0 = 0; kb0 < nb; kb0 += 8) {
         const int kbx = kb0 + gi;
-        const int2 wq = __ldg(wc + 4 * kbx);
-        const float dw = __half2float(__ldg(ws + kbx));
+        const int2 wq = basalt::volta::ldg_weight(wc + 4 * kbx);
+        const float dw = __half2float(basalt::volta::ldg_weight(ws + kbx));
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
             const Q81Block* xb = p.x + (size_t) c * nb + kbx;
@@ -2749,6 +2750,109 @@ __global__ void __launch_bounds__(128) native_q8p_chain_gemv_kernel(Q8Planes w, 
         const float s23 = __shfl_down_sync(0xffffffffu, s01, 8);
         if (valid && lane == 0) p.y[(size_t) c * p.n_out + row] = qc_out(__fadd_rn(s01, s23), softcap);
     }
+}
+
+// (Lapilli, V100) native_q8p_chain_gemv_kernel's sums (the same four fp32 chains of the blocks' exact integer dots, the same
+// bits) with the work laid out for a card without int8 MMA: a warp 8 rows, lane 4 r + i row r's chain i, a whole block of 32
+// values (two 16-byte loads; the four lanes of a row read one 128-byte line of codes), so a block's integer sum needs no
+// shuffle; the columns' activations once a block of threads in shared memory, a step's four blocks side by side (the rows of a
+// warp read the same words, the chains neighbouring ones), and the next step's weights loaded ahead.  As many rows a block as
+// leave a launch of a few thousand rows about two blocks an SM (kQ8pWarps x 8).
+// gemv: 4 lanes a block of 8 bytes each, two shuffles to sum it and two more for the chain's second block, every column's
+// activations read by every row from the q8_1 blocks (36 bytes apart): 61 us for the 10 MB of an Inkling projection at 8
+// columns, where the memory reads them in 11.
+constexpr int kQ8pWarps = 4, kQ8pAhead = 4;
+constexpr size_t q8p_smem(int nc, int n_in) { return (size_t) nc * (size_t) (n_in + n_in / 32 * 4); }
+template<int NC>
+__global__ void __launch_bounds__(kQ8pWarps * 32) native_q8p_v70_kernel(Q8Planes w, SegArgs a, int n_in, float softcap) {
+    extern __shared__ __align__(16) char smem[];
+    const SegPick p = seg_pick(a, int(blockIdx.x));
+    const int tid = threadIdx.x, lane = tid & 31, ch = lane & 3;
+    const int nb = n_in / 32, steps = nb / 4;
+    int4* const xs = reinterpret_cast<int4*>(smem);                                    // [steps][NC][4 chains][32 bytes]
+    float* const xd = reinterpret_cast<float*>(smem + (size_t) NC * (size_t) n_in);    // [steps][NC][4 chains]
+    {
+        uint32_t* const xw = reinterpret_cast<uint32_t*>(xs);
+        const int words = nb * 9;   // a column: q8_1 blocks of 9 words, contiguous
+        for (int i = tid; i < words; i += kQ8pWarps * 32) {
+            const int b = i / 9, k = i - 9 * b, at = (b >> 2) * NC * 4 + (b & 3);
+            uint32_t v[NC];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) v[c] = __ldg(reinterpret_cast<const uint32_t*>(p.x + (size_t) c * nb) + i);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (k == 0) xd[at + 4 * c] = __half2float(__ushort_as_half((unsigned short) (v[c] & 0xffffu)));   // ds.x
+                else xw[(at + 4 * c) * 8 + k - 1] = v[c];
+            }
+        }
+    }
+    const int row = p.bx * (kQ8pWarps * 8) + (tid >> 5) * 8 + (lane >> 2);
+    const bool valid = row < p.n_out;
+    const int r = p.row0 + (valid ? row : p.n_out - 1);
+    const int4* wc = reinterpret_cast<const int4*>(w.codes + (size_t) r * n_in) + 2 * ch;   // a step: 8 of them
+    const half* ws = w.scales + (size_t) r * nb + ch;                                       // a step: 4
+    pdl_launch_dependents();
+    pdl_wait();
+    // the weights of kQ8pAhead steps on their way at any time (a step's loads wait for the memory, its sums take a tenth of it)
+    int4 q0[kQ8pAhead], q1[kQ8pAhead];
+    half qd[kQ8pAhead];
+#pragma unroll
+    for (int j = 0; j < kQ8pAhead; ++j) {
+        const int tj = min(j, steps - 1);
+        q0[j] = basalt::volta::ldg_weight(wc + 8 * tj);
+        q1[j] = basalt::volta::ldg_weight(wc + 8 * tj + 1);
+        qd[j] = basalt::volta::ldg_weight(ws + 4 * tj);
+    }
+    __syncthreads();   // the activations are staged
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+#pragma unroll 1
+    for (int t0 = 0; t0 < steps; t0 += kQ8pAhead) {
+#pragma unroll
+        for (int j = 0; j < kQ8pAhead; ++j) {
+            const int t = t0 + j;
+            if (t >= steps) break;
+            const int4 w0 = q0[j], w1 = q1[j];
+            const float dw = __half2float(qd[j]);
+            const int tn = min(t + kQ8pAhead, steps - 1);   // the last steps load the last one again: no branch
+            q0[j] = basalt::volta::ldg_weight(wc + 8 * tn);
+            q1[j] = basalt::volta::ldg_weight(wc + 8 * tn + 1);
+            qd[j] = basalt::volta::ldg_weight(ws + 4 * tn);
+            const int4* xl = xs + (size_t) (t * NC * 4 + ch) * 2;
+            const float* dl = xd + t * NC * 4 + ch;
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const int4 x0 = xl[8 * c], x1 = xl[8 * c + 1];
+                int v = DP4A(w0.x, x0.x, 0);
+                v = DP4A(w0.y, x0.y, v);
+                v = DP4A(w0.z, x0.z, v);
+                v = DP4A(w0.w, x0.w, v);
+                v = DP4A(w1.x, x1.x, v);
+                v = DP4A(w1.y, x1.y, v);
+                v = DP4A(w1.z, x1.z, v);
+                v = DP4A(w1.w, x1.w, v);
+                acc[c] = fmaf(__fmul_rn(dw, dl[4 * c]), float(v), acc[c]);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {   // (c0 + c1) + (c2 + c3), at the row's lane 0
+        const float s01 = __fadd_rn(acc[c], __shfl_down_sync(0xffffffffu, acc[c], 1));
+        const float s23 = __shfl_down_sync(0xffffffffu, s01, 2);
+        if (valid && ch == 0) p.y[(size_t) c * p.n_out + row] = qc_out(__fadd_rn(s01, s23), softcap);
+    }
+}
+// BASALT_Q8P_V70=0 (read once): the kernel above is not used (an A/B on the same binary); native_q8p_v70_set for the tests.
+std::atomic<int> q8p_v70_mode{-1};
+bool q8p_v70_on() {
+    int m = q8p_v70_mode.load(std::memory_order_relaxed);
+    if (m < 0) {
+        const char* e = std::getenv("BASALT_Q8P_V70");
+        m = !(e != nullptr && e[0] == '0' && e[1] == 0);
+        q8p_v70_mode.store(m, std::memory_order_relaxed);
+    }
+    return m != 0;
 }
 
 template<int CT, int CG, int RW, int MT>
@@ -2777,20 +2881,30 @@ void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Bl
     // alone. (Three at a time read each matrix three times for a verify window of 8 rows: on 2x V100, 9.2 ms a window in
     // these products against v0.7's 4.8.)
     const bool gemv = ncols <= 3 || mmvq_mma_sms() == 0;
-    if (gemv && ncols > kGemvColsV70) {
+    // (Lapilli) native_q8p_v70_kernel, as many columns a launch as its shared memory holds (the 48 KB of any kernel), up to 16
+    const int fit = (int) std::min<size_t>(16, (48 * 1024) / q8p_smem(1, n_in));
+    // where it wins (a V100, us, the kernel before it / this one): [5120 x 2304] 23 / 23 at 3 columns, 28 / 23 at 4, 49 / 26 at 8,
+    // 100 / 36 at 16; [2304 x 3072] 15 / 18 at 3, 19 / 18 at 4, 35 / 22 at 8; [576 x 2304] 8.0 / 8.4 at 5, 10.9 / 9.0 at 6;
+    // [200064 x 2304] 612 / 633 at 2, 662 / 642 at 3, 1360 / 696 at 8
+    int rows_all = 0;
+    for (int i = 0; i < n_seg && i < 3; ++i) rows_all += n_out[i];
+    const int from = rows_all >= 100000 ? 3 : rows_all >= 2000 ? 4 : 6;
+    const bool v70 = mmvq_mma_sms() == 0 && q8p_v70_on() && fit > 0 && ncols >= from;
+    const int most = v70 ? fit : kGemvColsV70;
+    if (gemv && ncols > most) {
         const int nb = n_in / 32;
-        for (int c0 = 0; c0 < ncols; c0 += kGemvColsV70) {
+        for (int c0 = 0; c0 < ncols; c0 += most) {
             const Q81Block* xc[3] = {};
             float* yc[3] = {};
             for (int i = 0; i < n_seg && i < 3; ++i) {
                 xc[i] = x[i] + (size_t) c0 * (size_t) nb;
                 yc[i] = y[i] + (size_t) c0 * (size_t) n_out[i];
             }
-            launch_q8p_chain(w, row0, n_out, xc, yc, n_seg, n_in, std::min(kGemvColsV70, ncols - c0), s, softcap);
+            launch_q8p_chain(w, row0, n_out, xc, yc, n_seg, n_in, std::min(most, ncols - c0), s, softcap);
         }
         return;
     }
-    const int rows = gemv ? 4 : ncols <= 16 ? 32 : 128;
+    const int rows = v70 ? kQ8pWarps * 8 : gemv ? 4 : ncols <= 16 ? 32 : 128;
     SegArgs a{};
     int end = 0;
     for (int i = 0; i < 3; ++i) {
@@ -2803,7 +2917,16 @@ void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Bl
         a.y[i] = y[k];
         if (((uintptr_t) x[k] & 15) != 0) throw std::invalid_argument("native MMVQ: Q8_1 columns must be 16-byte aligned");
     }
-    if (gemv) {
+    if (v70) {
+        const size_t sm = q8p_smem(ncols, n_in);
+        switch (ncols) {
+#define LAPILLI_Q8P(N) case N: launch_pdl(native_q8p_v70_kernel<N>, dim3(unsigned(end)), dim3(kQ8pWarps * 32), sm, s, w, a, n_in, softcap); break;
+            LAPILLI_Q8P(1) LAPILLI_Q8P(2) LAPILLI_Q8P(3) LAPILLI_Q8P(4) LAPILLI_Q8P(5) LAPILLI_Q8P(6) LAPILLI_Q8P(7) LAPILLI_Q8P(8)
+            LAPILLI_Q8P(9) LAPILLI_Q8P(10) LAPILLI_Q8P(11) LAPILLI_Q8P(12) LAPILLI_Q8P(13) LAPILLI_Q8P(14) LAPILLI_Q8P(15)
+            LAPILLI_Q8P(16)
+#undef LAPILLI_Q8P
+        }
+    } else if (gemv) {
         switch (ncols) {
         case 1: launch_pdl(native_q8p_chain_gemv_kernel<1>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
         case 2: launch_pdl(native_q8p_chain_gemv_kernel<2>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
@@ -2822,6 +2945,8 @@ void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Bl
 }
 
 }  // namespace
+
+void native_q8p_v70_set(int on) { q8p_v70_mode.store(on != 0, std::memory_order_relaxed); }
 
 void native_q8_planes_mmvq(const void* planes, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
                            void* stream, float softcap) {

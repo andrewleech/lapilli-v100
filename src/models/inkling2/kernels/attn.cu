@@ -13,6 +13,7 @@
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/log.hpp"
 #include "basalt/kernels/volta_compat.cuh"
+#include "basalt/kernels/weight_load.cuh"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "window_plan.hpp"
 #include "attn_mma.cuh"
@@ -118,7 +119,11 @@ __device__ __forceinline__ int wrap_cap(int key, int cap, bool pow2) {
 
 __device__ __forceinline__ void attn_cp16(void* dst, const void* src, bool ok) {
     const unsigned sa = (unsigned) __cvta_generic_to_shared(dst);
+#ifdef BASALT_VOLTA_ASM   // (Lapilli) the keys and values stream by like weights (weight_load.cuh)
+    basalt::volta::st_s128(sa, ok ? __ldcs(static_cast<const uint4*>(src)) : make_uint4(0u, 0u, 0u, 0u));
+#else
     basalt::volta::cp_async_ca<16>(sa, src, ok ? 16 : 0);
+#endif
 }
 
 // 8 cache values as fp32 from 16 bytes of fp16 (or the first 8 of 16 bytes of E4M3, `hi` picking the other 8)
@@ -288,14 +293,14 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
         const uint4* vp = reinterpret_cast<const uint4*>(vbase + cell);
         if (valid) {
 #pragma unroll
-            for (int i = 0; i < kLoads; ++i) kr[i] = __ldg(kp + i);
+            for (int i = 0; i < kLoads; ++i) kr[i] = basalt::volta::ldg_weight(kp + i);
             if constexpr (!FP8 && !INT8 && !NVFP4) {
 #pragma unroll
                 for (int i = 0; i < kLoads; ++i) attn_cp16(vrow + 4 * i, vp + i, true);
                 basalt::volta::cp_async_commit();
             } else {
 #pragma unroll
-                for (int i = 0; i < kLoads; ++i) vr[i] = __ldg(vp + i);
+                for (int i = 0; i < kLoads; ++i) vr[i] = basalt::volta::ldg_weight(vp + i);
                 if constexpr (INT8) {
                     row_scales(kbase + cell, ks);
                     row_scales(vbase + cell, vs);
@@ -1564,8 +1569,8 @@ __global__ void __launch_bounds__(kRowsThreads, 1) attn_rows_kernel(AttnArgs a, 
                 const int c = threadIdx.x + i * kRowsThreads, key = b0 + c / kRowChunks, part = c % kRowChunks;
                 if (key < hi_max) {
                     const size_t off = (size_t) (key % a.cap) * kKvHeads * kRowBytes + (size_t) part * 16;
-                    pk[i] = *reinterpret_cast<const uint4*>(kbase + off);
-                    pv[i] = *reinterpret_cast<const uint4*>(vbase + off);
+                    pk[i] = basalt::volta::ld_weight(reinterpret_cast<const uint4*>(kbase + off));
+                    pv[i] = basalt::volta::ld_weight(reinterpret_cast<const uint4*>(vbase + off));
                 } else {
                     pk[i] = pv[i] = make_uint4(0, 0, 0, 0);
                 }
@@ -1764,14 +1769,14 @@ __global__ void BASALT_CLUSTER_DIMS(1, 1, kClusterSplits) __launch_bounds__(kWar
         const uint4* kp = reinterpret_cast<const uint4*>(kbase + cell);
         const uint4* vp = reinterpret_cast<const uint4*>(vbase + cell);
 #pragma unroll
-        for (int i = 0; i < kLoads; ++i) kr[i] = __ldg(kp + i);
+        for (int i = 0; i < kLoads; ++i) kr[i] = basalt::volta::ldg_weight(kp + i);
         if constexpr (!FP8 && !INT8 && !NVFP4) {
 #pragma unroll
             for (int i = 0; i < kLoads; ++i) attn_cp16(sm.v[w][lane] + 4 * i, vp + i, true);
             basalt::volta::cp_async_commit();
         } else {
 #pragma unroll
-            for (int i = 0; i < kLoads; ++i) vr[i] = __ldg(vp + i);
+            for (int i = 0; i < kLoads; ++i) vr[i] = basalt::volta::ldg_weight(vp + i);
             if constexpr (INT8) {
                 row_scales(kbase + cell, ks);
                 row_scales(vbase + cell, vs);

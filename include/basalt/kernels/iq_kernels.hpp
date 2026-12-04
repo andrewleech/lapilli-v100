@@ -116,6 +116,8 @@ void native_grouped_set_minb(int gu, int down);
 /// says (on unless =0),
 /// 1 the generic row, 2 the unrolled one
 void native_grouped_set_unroll1536(int mode);
+/// (Lapilli, V100, tests) the NVFP4 experts a lane a block: 1 never, 2 always, 0 as the environment says (BASALT_EXPERTS_V70): the same bits
+void native_grouped_set_experts_v70(int mode);
 /// What those switches say now, for kernels built on this file's device code elsewhere.
 int native_grouped_gu2();
 bool native_grouped_v1();

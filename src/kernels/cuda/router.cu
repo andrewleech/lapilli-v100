@@ -23,6 +23,7 @@
 #include "basalt/kernels/router.hpp"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/weight_load.cuh"
 
 #include <cuda_runtime.h>
 
@@ -47,10 +48,10 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 __device__ __forceinline__ float4 load_w4(const float* __restrict__ p, int i) {
-    return reinterpret_cast<const float4*>(p)[i];
+    return basalt::volta::ld_weight(reinterpret_cast<const float4*>(p) + i);
 }
 __device__ __forceinline__ float4 load_w4(const uint16_t* __restrict__ p, int i) {
-    const uint2 u = reinterpret_cast<const uint2*>(p)[i];
+    const uint2 u = basalt::volta::ld_weight(reinterpret_cast<const uint2*>(p) + i);
     return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u),
                        __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
 }
@@ -281,9 +282,9 @@ router_logits_2304_kernel(const float* __restrict__ x, const float* __restrict__
 #pragma unroll
     for (int g = 0; g < G; ++g) {
         const float4* gr = reinterpret_cast<const float4*>(gate + (size_t) (r0 + g) * n_embd);
-        w[g][0] = gr[tid];
-        w[g][1] = gr[tid + kLogitThreads];
-        if (tid + 2 * kLogitThreads < n4) w[g][2] = gr[tid + 2 * kLogitThreads];
+        w[g][0] = basalt::volta::ld_weight(gr + tid);
+        w[g][1] = basalt::volta::ld_weight(gr + tid + kLogitThreads);
+        if (tid + 2 * kLogitThreads < n4) w[g][2] = basalt::volta::ld_weight(gr + tid + 2 * kLogitThreads);
     }
     pdl_wait();
     pdl_launch_dependents();

@@ -12,6 +12,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/kernels/volta_compat.cuh"
+#include "basalt/kernels/weight_load.cuh"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "prep.cuh"
 
@@ -20,6 +21,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -331,7 +333,7 @@ __global__ void __launch_bounds__(kDownWarps * 32) ctrl_down_kernel(CtrlArgs a, 
 #pragma unroll
         for (int b = 0; b < kIn; ++b)
 #pragma unroll
-            for (int j = 0; j < O; ++j) wu[it][b][j] = wr[(size_t) j * kWidth + lane + 32 * (it * kIn + b)];   // output o0 + j: 2 kWidth bf16, kWidth words
+            for (int j = 0; j < O; ++j) wu[it][b][j] = basalt::volta::ld_weight(wr + (size_t) j * kWidth + lane + 32 * (it * kIn + b));   // output o0 + j: 2 kWidth bf16, kWidth words
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     float dot[O][RMAX], sq[RMAX];
@@ -430,7 +432,7 @@ __global__ void __launch_bounds__(kDownWarps * 32) ctrl_down_wide_kernel(CtrlArg
     {   // the weights, before pdl_wait (constant)
         const uint4* src = reinterpret_cast<const uint4*>(a.down[s] + (size_t) o0 * 2 * kWidth);
         uint4* dst = reinterpret_cast<uint4*>(sw);
-        for (int i = threadIdx.x; i < O * kWidth / 4; i += kDownWarps * 32) dst[i] = src[i];
+        for (int i = threadIdx.x; i < O * kWidth / 4; i += kDownWarps * 32) dst[i] = basalt::volta::ld_weight(src + i);
     }
     bk::pdl_wait();
     bk::pdl_launch_dependents();
@@ -705,6 +707,51 @@ __global__ void __launch_bounds__(256) ctrl_up_rows_kernel(CtrlArgs a, int rows_
     }
 }
 
+// (Lapilli, V100) ctrl_up_rows_kernel's sums with a lane a part of the rank: the eight lanes of an output row read its line of 64
+// weights whole between them, four rows a warp, and add their parts by the butterfly (the tree above: the same bits); the window's
+// hidden rows come from the L2 as they are, and lane t finishes row t.  A lane an output row (above) read each of its lines in
+// eight 16-byte pieces, 32 lines an instruction, once a warp: 15 us on a V100 whatever the rows.  Up to R rows, 8 at most.
+template <int RANK, int R>
+__global__ void __launch_bounds__(256) ctrl_up_parts_kernel(CtrlArgs a, int rows) {
+    static_assert(RANK == 64 && R <= 8, "a lane 8 values of a row, a lane a row of the window");
+    const int s = blockIdx.y, part = threadIdx.x & 7, row = blockIdx.x * 32 + (threadIdx.x >> 3);
+    const uint4 wg = basalt::volta::ld_weight(reinterpret_cast<const uint4*>(a.up[s] + (size_t) row * RANK) + part);
+    const uint4 wf = basalt::volta::ld_weight(reinterpret_cast<const uint4*>(a.up[s] + (size_t) (row + kWidth) * RANK) + part);
+    const uint32_t ug[4] = {wg.x, wg.y, wg.z, wg.w}, uf[4] = {wf.x, wf.y, wf.z, wf.w};
+    float4 h[R][2];
+#pragma unroll
+    for (int t = 0; t < R; ++t)
+        if (t < rows) {
+            const float4* hid = reinterpret_cast<const float4*>(a.scratch + ((size_t) s * kBatchRows + t) * RANK) + 2 * part;
+            h[t][0] = hid[0];
+            h[t][1] = hid[1];
+        }
+    float vg = 0.f, vf = 0.f;   // of this lane's row of the window
+#pragma unroll
+    for (int t = 0; t < R; ++t) {
+        if (t >= rows) break;
+        const float x[8] = {h[t][0].x, h[t][0].y, h[t][0].z, h[t][0].w, h[t][1].x, h[t][1].y, h[t][1].z, h[t][1].w};
+        float g = 0.f, f = 0.f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            g = fmaf(__uint_as_float(ug[k] & 0xffff0000u), x[2 * k + 1], fmaf(__uint_as_float(ug[k] << 16), x[2 * k], g));
+            f = fmaf(__uint_as_float(uf[k] & 0xffff0000u), x[2 * k + 1], fmaf(__uint_as_float(uf[k] << 16), x[2 * k], f));
+        }
+#pragma unroll
+        for (int m = 1; m < 8; m <<= 1) {
+            g += __shfl_xor_sync(0xffffffffu, g, m);
+            f += __shfl_xor_sync(0xffffffffu, f, m);
+        }
+        if (part == t) vg = g, vf = f;
+    }
+    if (part < rows) {
+        const float g = basalt::volta::tanh_approx(vg), f = basalt::volta::tanh_approx(vf);
+        const size_t idx = (size_t) part * kWidth + row;
+        float* yb = a.scratch + (size_t) kMaxStreams * kBatchRows * a.rank;
+        yb[((size_t) s * kBatchRows + part) * kWidth + row] = (1.f - f) * a.dest[s][idx] + g * a.msg[s][idx];
+    }
+}
+
 // The norm into q8_1 (stream 0: or the experts' rows) of stream s and row r's blended controller state.
 __global__ void __launch_bounds__(kThreads) ctrl_blend_kernel(CtrlArgs a) {
     const int r = blockIdx.x, s = blockIdx.y;
@@ -829,6 +876,25 @@ __global__ void __launch_bounds__(kThreads) post_attn_kernel(PostAttn a) {
     norm_out(mixed, nw, a.eps, nullptr, a.xh, a.xh_bf16, a.norm_out, r, red);
 }
 
+// (Lapilli) the current card is a V100 (compute capability 7.x)
+bool volta_card() {
+    static std::atomic<int> known[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int major = known[dev].load(std::memory_order_relaxed);
+    if (major == 0) {
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || major <= 0) {
+            (void) cudaGetLastError();
+            major = -1;
+        }
+        known[dev].store(major, std::memory_order_relaxed);
+    }
+    return major == 7;
+}
+
 void check_rows(int rows, const char* what) {
     if (rows > kBatchRows) throw std::runtime_error(std::string("inkling2 ") + what + ": more rows than a batch window");
 }
@@ -876,7 +942,12 @@ void controllers(const CtrlArgs& a, int streams, int rows, void* stream) {
     else if (rows >= 3) bk::launch_pdl(ctrl_down_kernel<4, 4>, dim3((unsigned) a.rank / 4, (unsigned) streams, 1u), dim3(kDownWarps * 32), 0, s, a, rows);
     else bk::launch_pdl(ctrl_down_kernel<1, 2>, dim3((unsigned) a.rank, (unsigned) streams, 1u), dim3(kDownWarps * 32), 0, s, a, rows);
     check("controllers/down");
-    if (a.rank == 64) bk::launch_pdl(ctrl_up_rows_kernel<64>, dim3((unsigned) (kWidth / 32), (unsigned) streams, z), dim3(256), 0, s, a, rows);
+    if (a.rank == 64 && rows <= 8 && volta_card()) {   // (Lapilli)
+        const dim3 grid((unsigned) (kWidth / 32), (unsigned) streams);
+        if (rows <= 2) bk::launch_pdl(ctrl_up_parts_kernel<64, 2>, grid, dim3(256), 0, s, a, rows);
+        else if (rows <= 4) bk::launch_pdl(ctrl_up_parts_kernel<64, 4>, grid, dim3(256), 0, s, a, rows);
+        else bk::launch_pdl(ctrl_up_parts_kernel<64, 8>, grid, dim3(256), 0, s, a, rows);
+    } else if (a.rank == 64) bk::launch_pdl(ctrl_up_rows_kernel<64>, dim3((unsigned) (kWidth / 32), (unsigned) streams, z), dim3(256), 0, s, a, rows);
     else bk::launch_pdl(ctrl_up_kernel, dim3((unsigned) (kWidth / 32), (unsigned) streams, z), dim3(256), (size_t) up_rows * a.rank * 4, s, a, rows);
     check("controllers/up");
     bk::launch_pdl(ctrl_blend_kernel, dim3((unsigned) rows, (unsigned) streams), dim3(kThreads), 0, s, a);

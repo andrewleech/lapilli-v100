@@ -89,6 +89,9 @@ void native_q8_planes_mmvq(const void* planes, const void* x_q8_1, float* y, int
                            void* stream, float softcap = 0.0f);
 void native_q8_planes_mmvq_segments(const void* planes, int total_rows, const Q80Segments& seg, int n_in, int ncols,
                                     void* stream);
+/// (Lapilli, V100) Whether the two calls above run on native_q8p_v70_kernel (1; the default on a card without int8 MMA, up to 16
+/// columns) or as before it (0): the same bits (q8_planes_v70_parity).
+void native_q8p_v70_set(int on);
 
 // native_q8_0_mmvq at one column with the weights read cache-streaming (first in line for L2 eviction): for a
 // matrix read once per use, so it does not push out what the kernels around it read again. The same bits.

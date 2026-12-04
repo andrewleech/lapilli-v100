@@ -10,6 +10,7 @@
 #include "basalt/kernels/packed_byte.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/weight_load.cuh"
 #include "basalt/core/diag.hpp"
 
 #include <cuda_fp16.h>
@@ -43,6 +44,14 @@ __device__ __forceinline__ int get_int_b2(const void* x, const int& i32) {
     return x32;
 }
 __device__ __forceinline__ int get_int_b4(const void* x, const int& i32) { return ((const int*) x)[i32]; }
+// (Lapilli) the same of a matrix's weights (weight_load.cuh)
+__device__ __forceinline__ int get_weight_b2(const void* x, const int& i32) {
+    const uint16_t* x16 = (const uint16_t*) x;
+    int x32 = basalt::volta::ld_weight(x16 + 2 * i32 + 0) << 0;
+    x32 |= basalt::volta::ld_weight(x16 + 2 * i32 + 1) << 16;
+    return x32;
+}
+__device__ __forceinline__ int get_weight_b4(const void* x, const int& i32) { return basalt::volta::ld_weight((const int*) x + i32); }
 // A word from bytes: MXFP4's blocks are 17 bytes, so its qs is not word-aligned
 __device__ __forceinline__ int get_int_b1(const void* x, const int& i32) {
     const uint8_t* x8 = (const uint8_t*) x;
@@ -1422,8 +1431,8 @@ template<> struct Split<8> {   // Q8_0
         const block_q8_0* bq8_0 = (const block_q8_0*) vbq + kbx;
         W r;
 #pragma unroll
-        for (int i = 0; i < VDR_Q8_0; ++i) r.q[i] = get_int_b2(bq8_0->qs, iqs + i);
-        r.d = __half2float(bq8_0->d);
+        for (int i = 0; i < VDR_Q8_0; ++i) r.q[i] = get_weight_b2(bq8_0->qs, iqs + i);
+        r.d = __half2float(basalt::volta::ld_weight(&bq8_0->d));
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -1443,8 +1452,8 @@ template<> struct Split<40> {   // NVFP4: vec_dot_nvfp4_q8_1 split; the per-expe
         const block_nvfp4* b = (const block_nvfp4*) vbq + kbx;
         W r;
 #pragma unroll
-        for (int i = 0; i < 2; ++i) r.v[i] = get_int_from_table_16(get_int_b4(b->qs, 2 * iqs + i), kvalues_fp4);
-        r.d4 = nvfp4_scale_dev(b->d[iqs]);
+        for (int i = 0; i < 2; ++i) r.v[i] = get_int_from_table_16(get_weight_b4(b->qs, 2 * iqs + i), kvalues_fp4);
+        r.d4 = nvfp4_scale_dev(basalt::volta::ld_weight((const unsigned char*) &b->d[iqs]));
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -2703,6 +2712,186 @@ __global__ void __launch_bounds__(256, MINB) native_down_sub8_mb_kernel(const un
     down_sub8_body<TD, DEP>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
 
+// ---------------------------------------------------------------- (Lapilli, V100) NVFP4 experts, a lane a block
+// An NVFP4 expert's rows with a lane a whole block of 64 values, eight lanes a row and four rows a warp: a block's 36 bytes are five
+// aligned 8-byte loads (its four calls made twelve small ones), its activations four 16-byte reads of shared memory, where a block
+// of threads stages its entries in the nibbles' order (a column's calls read twenty words of them from global memory), and the loads
+// of a row leave before anything waits.  A lane holds, per column, the chains of four of row_dot_multi's lanes: call k = 4 kbx + j
+// is lane 4 (kbx % 8) + j's there, and a lane's blocks kbx = g + 8 i come in the same order; the warp's tree is then the exchanges
+// of the eight lanes by 4, 2 and 1 and the four chains' own sums: the same bits.
+constexpr int kEv70Rows = 4, kEv70Warps = 4, kEv70Cols = 8;   // rows a warp, warps a block, entries a pass
+struct Ev70Block {
+    uint2 w[5];   // the aligned 8-byte words from the block's first word or the one before it
+};
+__device__ __forceinline__ Ev70Block ev70_fetch(const uint8_t* block) {
+    const uint2* p = reinterpret_cast<const uint2*>(reinterpret_cast<uintptr_t>(block) & ~(uintptr_t) 7);
+    Ev70Block b;
+#pragma unroll
+    for (int i = 0; i < 5; ++i) b.w[i] = basalt::volta::ld_weight(p + i);
+    return b;
+}
+__device__ __forceinline__ unsigned ev70_prmt(unsigned a, unsigned b, unsigned s) {
+    unsigned r;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(s));
+    return r;
+}
+// a word's eight E2M1 codes as INT8 (twice their values, kvalues_fp4), .x its nibbles 0 to 3, .y 4 to 7
+__device__ __forceinline__ int2 ev70_codes(unsigned w) {
+    const unsigned m = w & 0x77777777u, sel = 0x32103210u | ((w >> 1) & 0x44444444u), m1 = m >> 16, sel1 = sel >> 16;
+    const unsigned p0 = ev70_prmt(0x03020100u, 0x0C080604u, m), n0 = ev70_prmt(0xFDFEFF00u, 0xF4F8FAFCu, m);
+    const unsigned p1 = ev70_prmt(0x03020100u, 0x0C080604u, m1), n1 = ev70_prmt(0xFDFEFF00u, 0xF4F8FAFCu, m1);
+    return make_int2((int) ev70_prmt(p0, n0, sel), (int) ev70_prmt(p1, n1, sel1));
+}
+// shared memory of a pass: the entries' values [entry][call of a block (4)][block] as int4, then their q8_1 scales [entry][half of a
+// block (2)][block] as floats
+constexpr size_t ev70_smem(int nb) { return (size_t) kEv70Cols * (size_t) nb * (64 + 8); }
+// entry c of the pass (nb blocks of 64 values, 2 nb q8_1 blocks at x) into place, by the block's threads
+template<int NB>
+__device__ __forceinline__ void ev70_stage(const block_q8_1* x, int c, char* smem) {
+    int4* sq = reinterpret_cast<int4*>(smem) + (size_t) c * 4 * NB;
+    float* sd = reinterpret_cast<float*>(smem + (size_t) kEv70Cols * NB * 64) + (size_t) c * 2 * NB;
+    for (int s = threadIdx.x; s < 4 * NB; s += kEv70Warps * 32) {   // 16 values: half (s & 1) of q8_1 block s / 2
+        const block_q8_1* b = x + (s >> 1);
+        const unsigned* q = reinterpret_cast<const unsigned*>(b->qs) + 4 * (s & 1);
+        const unsigned q0 = q[0], q1 = q[1], q2 = q[2], q3 = q[3];
+        sq[(size_t) (s & 3) * NB + (s >> 2)] = make_int4((int) ev70_prmt(q0, q2, 0x5140u), (int) ev70_prmt(q0, q2, 0x7362u),
+                                                         (int) ev70_prmt(q1, q3, 0x5140u), (int) ev70_prmt(q1, q3, 0x7362u));
+        if ((s & 1) == 0) sd[(size_t) ((s >> 1) & 1) * NB + (s >> 2)] = __low2float(b->ds);
+    }
+}
+// `q`: the lane's first kEv70Ahead blocks on their way (block g + 8 i at wr + 36 (g + 8 i)), one more sent for each one used: a compact
+// loop (a V100 fetches a small kernel's code from the memory, 0.3 us a KiB of it)
+constexpr int kEv70Ahead = 3;
+template<int NB, int NC>
+__device__ __forceinline__ void ev70_rows(Ev70Block (&q)[kEv70Ahead], const uint8_t* wr, const char* smem, int g, bool odd, float (&out)[NC]) {
+    constexpr int IT = (NB + 7) / 8;
+    const int4* sq = reinterpret_cast<const int4*>(smem);
+    const float* sd = reinterpret_cast<const float*>(smem + (size_t) kEv70Cols * NB * 64);
+    const int last = (NB - 1 - g) / 8;   // the lane's last block's i
+    float acc[NC][4];
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[c][j] = 0.0f;
+#pragma unroll 1
+    for (int i = 0; i < IT; ++i) {
+        const Ev70Block r = q[0];
+#pragma unroll
+        for (int k = 0; k + 1 < kEv70Ahead; ++k) q[k] = q[k + 1];
+        q[kEv70Ahead - 1] = ev70_fetch(wr + 36 * (g + 8 * min(i + kEv70Ahead, last)));   // the last one again: no branch
+        const int kbx = g + 8 * i;
+        if (i <= last) {
+            uint32_t v[9];
+#pragma unroll
+            for (int k = 0; k < 9; ++k) {
+                const uint32_t ev = (k & 1) ? r.w[k >> 1].y : r.w[k >> 1].x, od = (k & 1) ? r.w[(k + 1) >> 1].x : r.w[k >> 1].y;
+                v[k] = odd ? od : ev;
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int2 va = ev70_codes(v[1 + 2 * j]), vb = ev70_codes(v[2 + 2 * j]);
+                const float d4 = nvfp4_scale_dev((v[0] >> (8 * j)) & 0xffu);
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    const int4 a = sq[(size_t) (c * 4 + j) * NB + kbx];
+                    int sumi = ggml_cuda_dp4a(va.x, a.x, 0);
+                    sumi = ggml_cuda_dp4a(va.y, a.y, sumi);
+                    sumi = ggml_cuda_dp4a(vb.x, a.z, sumi);
+                    sumi = ggml_cuda_dp4a(vb.y, a.w, sumi);
+                    acc[c][j] += sd[(size_t) (c * 2 + (j >> 1)) * NB + kbx] * d4 * (float) sumi;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+#pragma unroll
+        for (int m = 4; m; m >>= 1)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[c][j] += __shfl_xor_sync(0xffffffffu, acc[c][j], m);
+        out[c] = (acc[c][0] + acc[c][2]) + (acc[c][1] + acc[c][3]);
+    }
+}
+// the pass's n entries: every lane of a row then holds each one's dot, scaled by the tensor's scale; lane g of the row stores entry g
+template<int NB, int NC, class Put>
+__device__ __forceinline__ void ev70_pass(Ev70Block (&q)[kEv70Ahead], const uint8_t* wr, const char* smem, int g, bool odd, int n, float sc, const Put& put) {
+    float s[NC];
+    ev70_rows<NB, NC>(q, wr, smem, g, odd, s);
+    float mine = 0.0f;
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+        if (c == g) mine = s[c];
+    if (g < n) put(g, mine * sc);
+}
+// the gate and up rows (GU) or the down rows of the groups, as native_gu_multi_kernel and native_down_sub8_kernel; `ent`: the entries'
+// token (GU) or destination rows
+template<int NB, bool GU>
+__global__ void __launch_bounds__(kEv70Warps * 32, 3) native_experts_v70_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                       const int32_t* __restrict__ grp_start,
+                                                                       const int32_t* __restrict__ n_groups,
+                                                                       const int32_t* __restrict__ ent, const block_q8_1* __restrict__ x,
+                                                                       NativeExpertLayout L, float* __restrict__ out, float* __restrict__ up) {
+    extern __shared__ __align__(16) char smem[];
+    const int ng = *n_groups;
+    if ((int) blockIdx.y >= ng) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane & 7;
+    const int row = (int) blockIdx.x * (kEv70Warps * kEv70Rows) + warp * kEv70Rows + (lane >> 3);
+    const bool is_up = GU && row >= (int) L.n_ff;
+    const int r = is_up ? row - (int) L.n_ff : row;
+    const size_t w_off = GU ? (is_up ? L.up_off : 0) + (size_t) r * L.gu_row : L.down_off + (size_t) r * L.d_row;
+    for (int gr = blockIdx.y; gr < ng; gr += gridDim.y) {
+        const uint8_t* wr = (const uint8_t*) grp_ptr[gr] + w_off;
+        const int e0 = grp_start[gr], e1 = grp_start[gr + 1];
+        const bool odd = (reinterpret_cast<uintptr_t>(wr + 36 * g) & 4) != 0;
+        for (int c0 = e0; c0 < e1; c0 += kEv70Cols) {
+            Ev70Block q[kEv70Ahead];
+#pragma unroll
+            for (int i = 0; i < kEv70Ahead; ++i) q[i] = ev70_fetch(wr + 36 * (g + 8 * min(i, (NB - 1 - g) / 8)));
+            const int n = min(kEv70Cols, e1 - c0);
+            if (gr != (int) blockIdx.y || c0 != e0) __syncthreads();   // the entries before are read
+#pragma unroll 1
+            for (int c = 0; c < n; ++c) ev70_stage<NB>(x + (size_t) (GU ? ent[c0 + c] : c0 + c) * (2 * NB), c, smem);
+            const float sc = expert_out_scale<40>(grp_ptr[gr], L, GU ? (is_up ? 1 : 0) : 2);
+            __syncthreads();
+            const auto put = [&](int c, float v) {
+                if constexpr (GU) (is_up ? up : out)[(size_t) (c0 + c) * L.n_ff + r] = v;
+                else out[(size_t) ent[c0 + c] * L.n_embd + r] = v;
+            };
+            if (n == 1) ev70_pass<NB, 1>(q, wr, smem, g, odd, n, sc, put);
+            else if (n == 2) ev70_pass<NB, 2>(q, wr, smem, g, odd, n, sc, put);
+            else if (n <= 4) ev70_pass<NB, 4>(q, wr, smem, g, odd, n, sc, put);
+            else ev70_pass<NB, kEv70Cols>(q, wr, smem, g, odd, n, sc, put);
+        }
+    }
+}
+// Whether the kernel above takes a call's NVFP4 experts: a V100's, of 2304 values a gate row and 1152 a down row (Inkling 2 Mini's), from
+// kEv70Entries entries (three rows of eight experts; in a decode window, a layer's gate and up then down, us, before it / with it: 3 rows
+// 86 + 55 / 83 + 49, 4: 107 + 68 / 99 + 59, 6: 147 + 92 / 133 + 80; at 1 and 2 rows 39 + 25 / 43 + 25 and 62 + 37 / 64 + 37).
+// BASALT_EXPERTS_V70=0 (read once): never; native_grouped_set_experts_v70 (tests): 1 never, 2 always, 0 as the environment says
+constexpr int kEv70Entries = 24;
+int g_experts_v70 = 0;
+bool ev70_takes(const NativeExpertLayout& L, int64_t cap_entries) {
+    static const bool env_on = [] { const char* e = std::getenv("BASALT_EXPERTS_V70"); return !(e && e[0] == '0' && e[1] == 0); }();
+    if (L.gu_type != 40 || L.up_type != 40 || L.d_type != 40 || L.n_embd != 2304 || L.n_ff != 1152) return false;
+    if (g_experts_v70 != 0) return g_experts_v70 == 2;
+    if (!env_on || cap_entries < kEv70Entries) return false;
+    static std::atomic<int> major[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int m = major[dev].load(std::memory_order_relaxed);
+    if (m == 0) {
+        if (cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || m <= 0) {
+            (void) cudaGetLastError();
+            m = -1;
+        }
+        major[dev].store(m, std::memory_order_relaxed);
+    }
+    return m == 7;
+}
+
 // ---------------------------------------------------------------- q8_1 (quantize.cu)
 // value i of a q8_1 row set (the warp holds block i / 32, lane = i % 32)
 __device__ __forceinline__ void q8_1_store(const float xi, block_q8_1* __restrict__ y, const long long i) {
@@ -3824,6 +4013,7 @@ void native_expert_set_mode(int mode, int phase) {
 
 void native_grouped_set_v1(bool v1) { g_grouped_v1 = v1; }
 void native_grouped_set_unroll1536(int mode) { g_u1536 = mode; }
+void native_grouped_set_experts_v70(int mode) { g_experts_v70 = mode; }
 void native_grouped_set_minb(int gu, int down) {   // gu 1..4, down 0..4 (0: its original bounds); gu 0: as the environment says
     g_minb_gu = gu;
     g_minb_down = gu == 0 ? 0 : down + 10;
@@ -3946,6 +4136,9 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     } else if (!v1 && !g_old_kernels && L.gu_type == 40 && cap_entries >= kStreamWide && cap_groups <= kNvMaxGroups &&
                L.n_embd == 2304 && L.n_ff % 16 == 0 && stream_card()) {
         launch_gu_stream<40, 2>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+    } else if (!v1 && !g_old_kernels && ev70_takes(L, cap_entries)) {   // (Lapilli, V100)
+        const dim3 gx((unsigned) (2 * L.n_ff / (kEv70Warps * kEv70Rows)), ggu.y);
+        native_experts_v70_kernel<36, true><<<gx, kEv70Warps * 32, ev70_smem(36), s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     } else if (!v1 && !g_old_kernels && L.gu_type == 46 && cap_groups <= kNvMaxGroups && L.n_embd == 2304 && L.n_ff % 16 == 0 &&
                stream_card()) {
         gu_stream<46>(cap_entries, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);   // every row count: its bits
@@ -4006,6 +4199,9 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     } else if (!v1 && !g_old_kernels && L.d_type == 46 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 16 == 0 &&
                stream_card()) {
         down_stream<46>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
+    } else if (!v1 && !g_old_kernels && ev70_takes(L, cap_entries)) {   // (Lapilli, V100)
+        const dim3 gx((unsigned) (L.n_embd / (kEv70Warps * kEv70Rows)), (unsigned) gy);
+        native_experts_v70_kernel<18, false><<<gx, kEv70Warps * 32, ev70_smem(18), s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, nullptr);
     } else switch (L.d_type) {
 #define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, chain); break;
         D_FMTS(DOWN_CASE)
