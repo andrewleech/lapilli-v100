@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 859" width="960" height="859" role="img" aria-label="A short turn at the end of a long conversation">
+<title>A short turn at the end of a long conversation</title>
+<desc>The time to read a new message of about 70 tokens after that many tokens of conversation, in milliseconds.</desc>
+<style>
+text { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; }
+.t1 { fill: #1c1917; } .t2 { fill: #57534e; } .t3 { fill: #6f6862; }
+.grid { stroke: #ebe6df; } .base { stroke: #c9c2b9; }
+.over { paint-order: stroke; stroke: #fbf9f6; stroke-width: 4px; stroke-linejoin: round; }
+.c-lapilli { fill: #ea580c; } .c-llamacpp { fill: #257de0; } .c-ninfer { fill: #00b894; } .c-previous { fill: #7d6bb8; }
+</style>
+<defs><pattern id="hatch-lapilli-light" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)"><rect width="6" height="6" fill="#fbf9f6"/><line x1="0" y1="0" x2="0" y2="6" stroke="#ea580c" stroke-width="3"/></pattern><pattern id="hatch-llamacpp-light" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)"><rect width="6" height="6" fill="#fbf9f6"/><line x1="0" y1="0" x2="0" y2="6" stroke="#257de0" stroke-width="3"/></pattern><pattern id="hatch-ninfer-light" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)"><rect width="6" height="6" fill="#dff5ef"/><line x1="0" y1="0" x2="0" y2="6" stroke="#00b894" stroke-width="3"/></pattern><pattern id="hatch-previous-light" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)"><rect width="6" height="6" fill="#fbf9f6"/><line x1="0" y1="0" x2="0" y2="6" stroke="#7d6bb8" stroke-width="3"/></pattern></defs>
+<rect x="0.5" y="0.5" width="959" height="858" rx="12" fill="#fbf9f6" stroke="rgba(28,25,23,0.10)"/>
+<path d="M52.5,51.5 L43.0,57.0 L33.5,51.5 L33.5,40.5 L43.0,35.0 L52.5,40.5 Z" class="c-lapilli"/>
+<path d="M64.2,41.0 L59.0,44.0 L53.8,41.0 L53.8,35.0 L59.0,32.0 L64.2,35.0 Z" class="c-lapilli" opacity="0.75"/>
+<path d="M63.5,56.0 L60.0,58.0 L56.5,56.0 L56.5,52.0 L60.0,50.0 L63.5,52.0 Z" class="c-lapilli" opacity="0.6"/>
+<text x="76.0" y="54.0" class="t1" font-size="22" font-weight="700">A short turn at the end of a long conversation</text>
+<text x="32.0" y="86.0" class="t2" font-size="14">The time to read a new message of about 70 tokens after that many tokens of conversation, in milliseconds.</text>
+<text x="32.0" y="122.0" class="t1" font-size="16" font-weight="650">Qwen3.8-27B</text>
+<rect x="32.0" y="142.0" width="12" height="12" rx="3" class="c-lapilli"/>
+<text x="52.0" y="152.5" class="t2" font-size="13">Lapilli v0.11</text>
+<rect x="152.7" y="142.0" width="12" height="12" rx="3" class="c-previous"/>
+<text x="172.7" y="152.5" class="t2" font-size="13">Lapilli v0.10, measured the same day</text>
+<line x1="170.3" y1="164.0" x2="170.3" y2="304.0" class="base" stroke-width="1"/>
+<text x="170.3" y="320.0" class="t3" font-size="12" text-anchor="middle">0</text>
+<line x1="349.3" y1="164.0" x2="349.3" y2="304.0" class="grid" stroke-width="1"/>
+<text x="349.3" y="320.0" class="t3" font-size="12" text-anchor="middle">200</text>
+<line x1="528.3" y1="164.0" x2="528.3" y2="304.0" class="grid" stroke-width="1"/>
+<text x="528.3" y="320.0" class="t3" font-size="12" text-anchor="middle">400</text>
+<line x1="707.2" y1="164.0" x2="707.2" y2="304.0" class="grid" stroke-width="1"/>
+<text x="707.2" y="320.0" class="t3" font-size="12" text-anchor="middle">600</text>
+<line x1="886.2" y1="164.0" x2="886.2" y2="304.0" class="grid" stroke-width="1"/>
+<text x="886.2" y="320.0" class="t3" font-size="12" text-anchor="middle">800</text>
+<text x="158.3" y="191.5" class="t2" font-size="13" text-anchor="end">after 16.7K tokens</text>
+<path d="M170.3,170.0 H306.7 Q310.7,170.0 310.7,174.0 V182.0 Q310.7,186.0 306.7,186.0 H170.3 Z" class="c-lapilli"><title>Lapilli v0.11, after 16.7K tokens: 157</title></path>
+<text x="316.7" y="182.5" class="t1 over" font-size="12.5" font-weight="650">157</text>
+<path d="M170.3,188.0 H387.6 Q391.6,188.0 391.6,192.0 V200.0 Q391.6,204.0 387.6,204.0 H170.3 Z" class="c-previous"><title>Lapilli v0.10, measured the same day, after 16.7K tokens: 247</title></path>
+<text x="397.6" y="200.5" class="t2 over" font-size="12.5">247</text>
+<text x="158.3" y="239.5" class="t2" font-size="13" text-anchor="end">after 66.6K tokens</text>
+<path d="M170.3,218.0 H343.0 Q347.0,218.0 347.0,222.0 V230.0 Q347.0,234.0 343.0,234.0 H170.3 Z" class="c-lapilli"><title>Lapilli v0.11, after 66.6K tokens: 197</title></path>
+<text x="353.0" y="230.5" class="t1 over" font-size="12.5" font-weight="650">197</text>
+<path d="M170.3,236.0 H548.2 Q552.2,236.0 552.2,240.0 V248.0 Q552.2,252.0 548.2,252.0 H170.3 Z" class="c-previous"><title>Lapilli v0.10, measured the same day, after 66.6K tokens: 427</title></path>
+<text x="558.2" y="248.5" class="t2 over" font-size="12.5">427</text>
+<text x="158.3" y="287.5" class="t2" font-size="13" text-anchor="end">after 133K tokens</text>
+<path d="M170.3,266.0 H391.0 Q395.0,266.0 395.0,270.0 V278.0 Q395.0,282.0 391.0,282.0 H170.3 Z" class="c-lapilli"><title>Lapilli v0.11, after 133K tokens: 251</title></path>
+<text x="401.0" y="278.5" class="t1 over" font-size="12.5" font-weight="650">251</text>
+<path d="M170.3,284.0 H767.7 Q771.7,284.0 771.7,288.0 V296.0 Q771.7,300.0 767.7,300.0 H170.3 Z" class="c-previous"><title>Lapilli v0.10, measured the same day, after 133K tokens: 672</title></path>
+<text x="777.7" y="296.5" class="t2 over" font-size="12.5">672</text>
+<text x="886.2" y="336.0" class="t3" font-size="12" text-anchor="end">milliseconds, lower is better</text>
+<text x="32.0" y="382.0" class="t1" font-size="16" font-weight="650">Gemma 4 26B A4B</text>
+<rect x="32.0" y="402.0" width="12" height="12" rx="3" class="c-lapilli"/>
+<text x="52.0" y="412.5" class="t2" font-size="13">Lapilli v0.11</text>
+<rect x="152.7" y="402.0" width="12" height="12" rx="3" class="c-previous"/>
+<text x="172.7" y="412.5" class="t2" font-size="13">Lapilli v0.10, measured the same day</text>
+<line x1="170.3" y1="424.0" x2="170.3" y2="516.0" class="base" stroke-width="1"/>
+<text x="170.3" y="532.0" class="t3" font-size="12" text-anchor="middle">0</text>
+<line x1="309.5" y1="424.0" x2="309.5" y2="516.0" class="grid" stroke-width="1"/>
+<text x="309.5" y="532.0" class="t3" font-size="12" text-anchor="middle">5,000</text>
+<line x1="448.7" y1="424.0" x2="448.7" y2="516.0" class="grid" stroke-width="1"/>
+<text x="448.7" y="532.0" class="t3" font-size="12" text-anchor="middle">10,000</text>
+<line x1="587.9" y1="424.0" x2="587.9" y2="516.0" class="grid" stroke-width="1"/>
+<text x="587.9" y="532.0" class="t3" font-size="12" text-anchor="middle">15,000</text>
+<line x1="727.1" y1="424.0" x2="727.1" y2="516.0" class="grid" stroke-width="1"/>
+<text x="727.1" y="532.0" class="t3" font-size="12" text-anchor="middle">20,000</text>
+<line x1="866.3" y1="424.0" x2="866.3" y2="516.0" class="grid" stroke-width="1"/>
+<text x="866.3" y="532.0" class="t3" font-size="12" text-anchor="middle">25,000</text>
+<text x="158.3" y="451.5" class="t2" font-size="13" text-anchor="end">after 16.7K tokens</text>
+<path d="M170.3,430.0 H171.9 Q173.4,430.0 173.4,431.6 V444.4 Q173.4,446.0 171.9,446.0 H170.3 Z" class="c-lapilli"><title>Lapilli v0.11, after 16.7K tokens: 112</title></path>
+<text x="179.4" y="442.5" class="t1 over" font-size="12.5" font-weight="650">112</text>
+<path d="M170.3,448.0 H831.0 Q835.0,448.0 835.0,452.0 V460.0 Q835.0,464.0 831.0,464.0 H170.3 Z" class="c-previous"><title>Lapilli v0.10, measured the same day, after 16.7K tokens: 23,875</title></path>
+<text x="841.0" y="460.5" class="t2 over" font-size="12.5">23,875</text>
+<text x="158.3" y="499.5" class="t2" font-size="13" text-anchor="end">after 66.6K tokens</text>
+<path d="M170.3,478.0 H173.1 Q176.0,478.0 176.0,480.8 V491.2 Q176.0,494.0 173.1,494.0 H170.3 Z" class="c-lapilli"><title>Lapilli v0.11, after 66.6K tokens: 204</title></path>
+<text x="182.0" y="490.5" class="t1 over" font-size="12.5" font-weight="650">204</text>
+<text x="176.3" y="508.0" class="t3 over" font-size="11.5">not run</text>
+<text x="866.3" y="548.0" class="t3" font-size="12" text-anchor="end">milliseconds, lower is better</text>
+<text x="32.0" y="594.0" class="t1" font-size="16" font-weight="650">Qwen3.6-35B-A3B</text>
+<rect x="32.0" y="614.0" width="12" height="12" rx="3" class="c-lapilli"/>
+<text x="52.0" y="624.5" class="t2" font-size="13">Lapilli v0.11</text>
+<line x1="170.3" y1="636.0" x2="170.3" y2="722.0" class="base" stroke-width="1"/>
+<text x="170.3" y="738.0" class="t3" font-size="12" text-anchor="middle">0</text>
+<line x1="312.7" y1="636.0" x2="312.7" y2="722.0" class="grid" stroke-width="1"/>
+<text x="312.7" y="738.0" class="t3" font-size="12" text-anchor="middle">20</text>
+<line x1="455.1" y1="636.0" x2="455.1" y2="722.0" class="grid" stroke-width="1"/>
+<text x="455.1" y="738.0" class="t3" font-size="12" text-anchor="middle">40</text>
+<line x1="597.5" y1="636.0" x2="597.5" y2="722.0" class="grid" stroke-width="1"/>
+<text x="597.5" y="738.0" class="t3" font-size="12" text-anchor="middle">60</text>
+<line x1="739.8" y1="636.0" x2="739.8" y2="722.0" class="grid" stroke-width="1"/>
+<text x="739.8" y="738.0" class="t3" font-size="12" text-anchor="middle">80</text>
+<line x1="882.2" y1="636.0" x2="882.2" y2="722.0" class="grid" stroke-width="1"/>
+<text x="882.2" y="738.0" class="t3" font-size="12" text-anchor="middle">100</text>
+<text x="158.3" y="654.5" class="t2" font-size="13" text-anchor="end">after 16.7K tokens</text>
+<path d="M170.3,642.0 H597.7 Q601.7,642.0 601.7,646.0 V654.0 Q601.7,658.0 597.7,658.0 H170.3 Z" class="c-lapilli"><title>Lapilli v0.11, after 16.7K tokens: 60.6</title></path>
+<text x="607.7" y="654.5" class="t1 over" font-size="12.5" font-weight="650">60.6</text>
+<text x="158.3" y="684.5" class="t2" font-size="13" text-anchor="end">after 66.6K tokens</text>
+<path d="M170.3,672.0 H703.8 Q707.8,672.0 707.8,676.0 V684.0 Q707.8,688.0 703.8,688.0 H170.3 Z" class="c-lapilli"><title>Lapilli v0.11, after 66.6K tokens: 75.5</title></path>
+<text x="713.8" y="684.5" class="t1 over" font-size="12.5" font-weight="650">75.5</text>
+<text x="158.3" y="714.5" class="t2" font-size="13" text-anchor="end">after 133K tokens</text>
+<path d="M170.3,702.0 H855.4 Q859.4,702.0 859.4,706.0 V714.0 Q859.4,718.0 855.4,718.0 H170.3 Z" class="c-lapilli"><title>Lapilli v0.11, after 133K tokens: 96.8</title></path>
+<text x="865.4" y="714.5" class="t1 over" font-size="12.5" font-weight="650">96.8</text>
+<text x="882.2" y="754.0" class="t3" font-size="12" text-anchor="end">milliseconds, lower is better</text>
+<text x="32.0" y="796.0" class="t3" font-size="12">The server&#x27;s prompt_ms, the median of three turns of each length; one card at 300 W, 8-bit context (Gemma 4: its default, fp16). v0.10 read</text>
+<text x="32.0" y="813.0" class="t3" font-size="12">Gemma 4&#x27;s whole conversation again at every turn (its template writes the start of a finished answer another way); Qwen3.6-35B-A3B is new in</text>
+<text x="32.0" y="830.0" class="t3" font-size="12">v0.11.</text>
+</svg>

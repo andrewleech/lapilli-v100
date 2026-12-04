@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 1058" width="960" height="1058" role="img" aria-label="Inkling 2 Mini on one V100 32 GB">
+<title>Inkling 2 Mini on one V100 32 GB</title>
+<desc>A looped mixture of experts (48 layer visits a token), one card at 200 W, against NInfer&#x27;s published figures on our prompts.</desc>
+<style>
+text { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; }
+.t1 { fill: #1c1917; } .t2 { fill: #57534e; } .t3 { fill: #6f6862; }
+.grid { stroke: #ebe6df; } .base { stroke: #c9c2b9; }
+.over { paint-order: stroke; stroke: #fbf9f6; stroke-width: 4px; stroke-linejoin: round; }
+.c-lapilli { fill: #ea580c; } .c-llamacpp { fill: #257de0; } .c-ninfer { fill: #00b894; } .c-previous { fill: #7d6bb8; }
+</style>
+<defs><pattern id="hatch-lapilli-light" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)"><rect width="6" height="6" fill="#fbf9f6"/><line x1="0" y1="0" x2="0" y2="6" stroke="#ea580c" stroke-width="3"/></pattern><pattern id="hatch-llamacpp-light" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)"><rect width="6" height="6" fill="#fbf9f6"/><line x1="0" y1="0" x2="0" y2="6" stroke="#257de0" stroke-width="3"/></pattern><pattern id="hatch-ninfer-light" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)"><rect width="6" height="6" fill="#dff5ef"/><line x1="0" y1="0" x2="0" y2="6" stroke="#00b894" stroke-width="3"/></pattern><pattern id="hatch-previous-light" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)"><rect width="6" height="6" fill="#fbf9f6"/><line x1="0" y1="0" x2="0" y2="6" stroke="#7d6bb8" stroke-width="3"/></pattern></defs>
+<rect x="0.5" y="0.5" width="959" height="1057" rx="12" fill="#fbf9f6" stroke="rgba(28,25,23,0.10)"/>
+<path d="M52.5,51.5 L43.0,57.0 L33.5,51.5 L33.5,40.5 L43.0,35.0 L52.5,40.5 Z" class="c-lapilli"/>
+<path d="M64.2,41.0 L59.0,44.0 L53.8,41.0 L53.8,35.0 L59.0,32.0 L64.2,35.0 Z" class="c-lapilli" opacity="0.75"/>
+<path d="M63.5,56.0 L60.0,58.0 L56.5,56.0 L56.5,52.0 L60.0,50.0 L63.5,52.0 Z" class="c-lapilli" opacity="0.6"/>
+<text x="76.0" y="54.0" class="t1" font-size="22" font-weight="700">Inkling 2 Mini on one V100 32 GB</text>
+<text x="32.0" y="86.0" class="t2" font-size="14">A looped mixture of experts (48 layer visits a token), one card at 200 W, against NInfer&#x27;s published figures on our prompts.</text>
+<text x="32.0" y="122.0" class="t1" font-size="16" font-weight="650">Writing with the DFlash 2 drafter (the prompts of basalt-bench, seed 7)</text>
+<rect x="32.0" y="142.0" width="12" height="12" rx="3" class="c-lapilli"/>
+<text x="52.0" y="152.5" class="t2" font-size="13">Lapilli v0.11, measured here</text>
+<rect x="259.9" y="142.0" width="12" height="12" rx="3" style="fill: url(#hatch-ninfer-light)"/>
+<text x="279.9" y="152.5" class="t2" font-size="13">NInfer, as published</text>
+<line x1="134.0" y1="164.0" x2="134.0" y2="304.0" class="base" stroke-width="1"/>
+<text x="134.0" y="320.0" class="t3" font-size="12" text-anchor="middle">0</text>
+<line x1="358.0" y1="164.0" x2="358.0" y2="304.0" class="grid" stroke-width="1"/>
+<text x="358.0" y="320.0" class="t3" font-size="12" text-anchor="middle">100</text>
+<line x1="582.0" y1="164.0" x2="582.0" y2="304.0" class="grid" stroke-width="1"/>
+<text x="582.0" y="320.0" class="t3" font-size="12" text-anchor="middle">200</text>
+<line x1="806.1" y1="164.0" x2="806.1" y2="304.0" class="grid" stroke-width="1"/>
+<text x="806.1" y="320.0" class="t3" font-size="12" text-anchor="middle">300</text>
+<text x="122.0" y="191.5" class="t2" font-size="13" text-anchor="end">conversation</text>
+<path d="M134.0,170.0 H463.8 Q467.8,170.0 467.8,174.0 V182.0 Q467.8,186.0 463.8,186.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, measured here, conversation: 149</title></path>
+<text x="473.8" y="182.5" class="t1 over" font-size="12.5" font-weight="650">149</text>
+<path d="M134.0,188.0 H359.2 Q363.2,188.0 363.2,192.0 V200.0 Q363.2,204.0 359.2,204.0 H134.0 Z" style="fill: url(#hatch-ninfer-light)"><title>NInfer, as published, conversation: 102</title></path>
+<text x="369.2" y="200.5" class="t2 over" font-size="12.5">102</text>
+<text x="122.0" y="239.5" class="t2" font-size="13" text-anchor="end">JSON</text>
+<path d="M134.0,218.0 H708.0 Q712.0,218.0 712.0,222.0 V230.0 Q712.0,234.0 708.0,234.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, measured here, JSON: 258</title></path>
+<text x="718.0" y="230.5" class="t1 over" font-size="12.5" font-weight="650">258</text>
+<path d="M134.0,236.0 H531.0 Q535.0,236.0 535.0,240.0 V248.0 Q535.0,252.0 531.0,252.0 H134.0 Z" style="fill: url(#hatch-ninfer-light)"><title>NInfer, as published, JSON: 179</title></path>
+<text x="541.0" y="248.5" class="t2 over" font-size="12.5">179</text>
+<text x="122.0" y="287.5" class="t2" font-size="13" text-anchor="end">prose</text>
+<path d="M134.0,266.0 H441.4 Q445.4,266.0 445.4,270.0 V278.0 Q445.4,282.0 441.4,282.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, measured here, prose: 139</title></path>
+<text x="451.4" y="278.5" class="t1 over" font-size="12.5" font-weight="650">139</text>
+<path d="M134.0,284.0 H338.1 Q342.1,284.0 342.1,288.0 V296.0 Q342.1,300.0 338.1,300.0 H134.0 Z" style="fill: url(#hatch-ninfer-light)"><title>NInfer, as published, prose: 92.9 (92.7 to 93.1)</title></path>
+<text x="348.1" y="296.5" class="t2 over" font-size="12.5">92.9</text>
+<text x="382.0" y="296.5" class="t3 over" font-size="11.5">92.7 to 93.1</text>
+<text x="806.1" y="336.0" class="t3" font-size="12" text-anchor="end">tokens per second, higher is better</text>
+<text x="32.0" y="382.0" class="t1" font-size="16" font-weight="650">Writing with the DSpark drafter (the official pack&#x27;s)</text>
+<rect x="32.0" y="402.0" width="12" height="12" rx="3" class="c-lapilli"/>
+<text x="52.0" y="412.5" class="t2" font-size="13">Lapilli v0.11, DSpark (the official pack)</text>
+<rect x="326.1" y="402.0" width="12" height="12" rx="3" style="fill: url(#hatch-ninfer-light)"/>
+<text x="346.1" y="412.5" class="t2" font-size="13">NInfer, as published</text>
+<line x1="134.0" y1="424.0" x2="134.0" y2="564.0" class="base" stroke-width="1"/>
+<text x="134.0" y="580.0" class="t3" font-size="12" text-anchor="middle">0</text>
+<line x1="358.0" y1="424.0" x2="358.0" y2="564.0" class="grid" stroke-width="1"/>
+<text x="358.0" y="580.0" class="t3" font-size="12" text-anchor="middle">100</text>
+<line x1="582.0" y1="424.0" x2="582.0" y2="564.0" class="grid" stroke-width="1"/>
+<text x="582.0" y="580.0" class="t3" font-size="12" text-anchor="middle">200</text>
+<line x1="806.1" y1="424.0" x2="806.1" y2="564.0" class="grid" stroke-width="1"/>
+<text x="806.1" y="580.0" class="t3" font-size="12" text-anchor="middle">300</text>
+<text x="122.0" y="451.5" class="t2" font-size="13" text-anchor="end">conversation</text>
+<path d="M134.0,430.0 H438.0 Q442.0,430.0 442.0,434.0 V442.0 Q442.0,446.0 438.0,446.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, DSpark (the official pack), conversation: 138</title></path>
+<text x="448.0" y="442.5" class="t1 over" font-size="12.5" font-weight="650">138</text>
+<path d="M134.0,448.0 H330.5 Q334.5,448.0 334.5,452.0 V460.0 Q334.5,464.0 330.5,464.0 H134.0 Z" style="fill: url(#hatch-ninfer-light)"><title>NInfer, as published, conversation: 89.5 (88 to 91)</title></path>
+<text x="340.5" y="460.5" class="t2 over" font-size="12.5">89.5</text>
+<text x="374.3" y="460.5" class="t3 over" font-size="11.5">88 to 91</text>
+<text x="122.0" y="499.5" class="t2" font-size="13" text-anchor="end">JSON</text>
+<path d="M134.0,478.0 H721.4 Q725.4,478.0 725.4,482.0 V490.0 Q725.4,494.0 721.4,494.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, DSpark (the official pack), JSON: 264</title></path>
+<text x="731.4" y="490.5" class="t1 over" font-size="12.5" font-weight="650">264</text>
+<path d="M134.0,496.0 H468.3 Q472.3,496.0 472.3,500.0 V508.0 Q472.3,512.0 468.3,512.0 H134.0 Z" style="fill: url(#hatch-ninfer-light)"><title>NInfer, as published, JSON: 151</title></path>
+<text x="478.3" y="508.5" class="t2 over" font-size="12.5">151</text>
+<text x="122.0" y="547.5" class="t2" font-size="13" text-anchor="end">prose</text>
+<path d="M134.0,526.0 H395.5 Q399.5,526.0 399.5,530.0 V538.0 Q399.5,542.0 395.5,542.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, DSpark (the official pack), prose: 119</title></path>
+<text x="405.5" y="538.5" class="t1 over" font-size="12.5" font-weight="650">119</text>
+<path d="M134.0,544.0 H299.6 Q303.6,544.0 303.6,548.0 V556.0 Q303.6,560.0 299.6,560.0 H134.0 Z" style="fill: url(#hatch-ninfer-light)"><title>NInfer, as published, prose: 75.7 (75.6 to 75.8)</title></path>
+<text x="309.6" y="556.5" class="t2 over" font-size="12.5">75.7</text>
+<text x="343.4" y="556.5" class="t3 over" font-size="11.5">75.6 to 75.8</text>
+<text x="806.1" y="596.0" class="t3" font-size="12" text-anchor="end">tokens per second, higher is better</text>
+<text x="32.0" y="642.0" class="t1" font-size="16" font-weight="650">Reading a prompt</text>
+<text x="32.0" y="665.0" class="t3" font-size="12.5">NInfer: its chunk of 2,048 rows at 1K, 8,192 at 8K (2,170 at its default chunk).</text>
+<rect x="32.0" y="680.0" width="12" height="12" rx="3" class="c-lapilli"/>
+<text x="52.0" y="690.5" class="t2" font-size="13">Lapilli v0.11, measured here</text>
+<rect x="259.9" y="680.0" width="12" height="12" rx="3" style="fill: url(#hatch-ninfer-light)"/>
+<text x="279.9" y="690.5" class="t2" font-size="13">NInfer, as published</text>
+<line x1="134.0" y1="702.0" x2="134.0" y2="938.0" class="base" stroke-width="1"/>
+<text x="134.0" y="954.0" class="t3" font-size="12" text-anchor="middle">0</text>
+<line x1="319.1" y1="702.0" x2="319.1" y2="938.0" class="grid" stroke-width="1"/>
+<text x="319.1" y="954.0" class="t3" font-size="12" text-anchor="middle">1,000</text>
+<line x1="504.1" y1="702.0" x2="504.1" y2="938.0" class="grid" stroke-width="1"/>
+<text x="504.1" y="954.0" class="t3" font-size="12" text-anchor="middle">2,000</text>
+<line x1="689.2" y1="702.0" x2="689.2" y2="938.0" class="grid" stroke-width="1"/>
+<text x="689.2" y="954.0" class="t3" font-size="12" text-anchor="middle">3,000</text>
+<line x1="874.3" y1="702.0" x2="874.3" y2="938.0" class="grid" stroke-width="1"/>
+<text x="874.3" y="954.0" class="t3" font-size="12" text-anchor="middle">4,000</text>
+<text x="122.0" y="729.5" class="t2" font-size="13" text-anchor="end">1K</text>
+<path d="M134.0,708.0 H605.4 Q609.4,708.0 609.4,712.0 V720.0 Q609.4,724.0 605.4,724.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, measured here, 1K: 2,569</title></path>
+<text x="615.4" y="720.5" class="t1 over" font-size="12.5" font-weight="650">2,569</text>
+<path d="M134.0,726.0 H493.1 Q497.1,726.0 497.1,730.0 V738.0 Q497.1,742.0 493.1,742.0 H134.0 Z" style="fill: url(#hatch-ninfer-light)"><title>NInfer, as published, 1K: 1,962</title></path>
+<text x="503.1" y="738.5" class="t2 over" font-size="12.5">1,962</text>
+<text x="122.0" y="777.5" class="t2" font-size="13" text-anchor="end">4K</text>
+<path d="M134.0,756.0 H687.4 Q691.4,756.0 691.4,760.0 V768.0 Q691.4,772.0 687.4,772.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, measured here, 4K: 3,012</title></path>
+<text x="697.4" y="768.5" class="t1 over" font-size="12.5" font-weight="650">3,012</text>
+<text x="140.0" y="786.0" class="t3 over" font-size="11.5">not published</text>
+<text x="122.0" y="825.5" class="t2" font-size="13" text-anchor="end">8K</text>
+<path d="M134.0,804.0 H666.0 Q670.0,804.0 670.0,808.0 V816.0 Q670.0,820.0 666.0,820.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, measured here, 8K: 2,896</title></path>
+<text x="676.0" y="816.5" class="t1 over" font-size="12.5" font-weight="650">2,896</text>
+<path d="M134.0,822.0 H634.7 Q638.7,822.0 638.7,826.0 V834.0 Q638.7,838.0 634.7,838.0 H134.0 Z" style="fill: url(#hatch-ninfer-light)"><title>NInfer, as published, 8K: 2,727</title></path>
+<text x="644.7" y="834.5" class="t2 over" font-size="12.5">2,727</text>
+<text x="122.0" y="873.5" class="t2" font-size="13" text-anchor="end">16K</text>
+<path d="M134.0,852.0 H632.1 Q636.1,852.0 636.1,856.0 V864.0 Q636.1,868.0 632.1,868.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, measured here, 16K: 2,713</title></path>
+<text x="642.1" y="864.5" class="t1 over" font-size="12.5" font-weight="650">2,713</text>
+<text x="140.0" y="882.0" class="t3 over" font-size="11.5">not published</text>
+<text x="122.0" y="921.5" class="t2" font-size="13" text-anchor="end">32K</text>
+<path d="M134.0,900.0 H578.4 Q582.4,900.0 582.4,904.0 V912.0 Q582.4,916.0 578.4,916.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, measured here, 32K: 2,423</title></path>
+<text x="588.4" y="912.5" class="t1 over" font-size="12.5" font-weight="650">2,423</text>
+<text x="140.0" y="930.0" class="t3 over" font-size="11.5">not published</text>
+<text x="874.3" y="970.0" class="t3" font-size="12" text-anchor="end">prompt tokens per second, higher is better</text>
+<text x="32.0" y="1012.0" class="t3" font-size="12">NInfer: ashalliants/ninfer-3090 @ beed6429, docs/tesla-v100.md (2026-11-29): its own weights (23.9 GB in Q8, ours 20.4 GB: the release&#x27;s NVFP4</text>
+<text x="32.0" y="1029.0" class="t3" font-size="12">experts), a V100-PCIE-32GB at 200 W, its drafter DFlash 2 or DSpark, on the prompts of our basalt-bench.</text>
+</svg>

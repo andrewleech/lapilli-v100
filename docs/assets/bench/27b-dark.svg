@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 1007" width="960" height="1007" role="img" aria-label="Qwen3.8-27B on one V100 32 GB">
+<title>Qwen3.8-27B on one V100 32 GB</title>
+<desc>A dense model of 27 billion parameters, NVFP4 weights, one card at 200 W, against NInfer&#x27;s published figures.</desc>
+<style>
+text { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; }
+.t1 { fill: #f5f2ee; } .t2 { fill: #c9c2ba; } .t3 { fill: #a8a097; }
+.grid { stroke: #33302c; } .base { stroke: #4f4a44; }
+.over { paint-order: stroke; stroke: #1c1a18; stroke-width: 4px; stroke-linejoin: round; }
+.c-lapilli { fill: #f0712c; } .c-llamacpp { fill: #338ced; } .c-ninfer { fill: #00a888; } .c-previous { fill: #8f7fd0; }
+</style>
+<defs><pattern id="hatch-lapilli-dark" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)"><rect width="6" height="6" fill="#1c1a18"/><line x1="0" y1="0" x2="0" y2="6" stroke="#f0712c" stroke-width="3"/></pattern><pattern id="hatch-llamacpp-dark" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)"><rect width="6" height="6" fill="#1c1a18"/><line x1="0" y1="0" x2="0" y2="6" stroke="#338ced" stroke-width="3"/></pattern><pattern id="hatch-ninfer-dark" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)"><rect width="6" height="6" fill="#123a32"/><line x1="0" y1="0" x2="0" y2="6" stroke="#00a888" stroke-width="3"/></pattern><pattern id="hatch-previous-dark" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)"><rect width="6" height="6" fill="#1c1a18"/><line x1="0" y1="0" x2="0" y2="6" stroke="#8f7fd0" stroke-width="3"/></pattern></defs>
+<rect x="0.5" y="0.5" width="959" height="1006" rx="12" fill="#1c1a18" stroke="rgba(255,255,255,0.10)"/>
+<path d="M52.5,51.5 L43.0,57.0 L33.5,51.5 L33.5,40.5 L43.0,35.0 L52.5,40.5 Z" class="c-lapilli"/>
+<path d="M64.2,41.0 L59.0,44.0 L53.8,41.0 L53.8,35.0 L59.0,32.0 L64.2,35.0 Z" class="c-lapilli" opacity="0.75"/>
+<path d="M63.5,56.0 L60.0,58.0 L56.5,56.0 L56.5,52.0 L60.0,50.0 L63.5,52.0 Z" class="c-lapilli" opacity="0.6"/>
+<text x="76.0" y="54.0" class="t1" font-size="22" font-weight="700">Qwen3.8-27B on one V100 32 GB</text>
+<text x="32.0" y="86.0" class="t2" font-size="14">A dense model of 27 billion parameters, NVFP4 weights, one card at 200 W, against NInfer&#x27;s published figures.</text>
+<text x="32.0" y="122.0" class="t1" font-size="16" font-weight="650">Writing</text>
+<text x="32.0" y="145.0" class="t3" font-size="12.5">One text per prompt: from one text to another, the speed of a drafted answer moves by about 10 %.</text>
+<rect x="32.0" y="160.0" width="12" height="12" rx="3" class="c-lapilli"/>
+<text x="52.0" y="170.5" class="t2" font-size="13">Lapilli v0.11, measured here</text>
+<rect x="259.9" y="160.0" width="12" height="12" rx="3" style="fill: url(#hatch-ninfer-dark)"/>
+<text x="279.9" y="170.5" class="t2" font-size="13">NInfer, its best mode for each prompt, as published</text>
+<line x1="134.0" y1="182.0" x2="134.0" y2="562.0" class="base" stroke-width="1"/>
+<text x="134.0" y="578.0" class="t3" font-size="12" text-anchor="middle">0</text>
+<line x1="283.7" y1="182.0" x2="283.7" y2="562.0" class="grid" stroke-width="1"/>
+<text x="283.7" y="578.0" class="t3" font-size="12" text-anchor="middle">50</text>
+<line x1="433.3" y1="182.0" x2="433.3" y2="562.0" class="grid" stroke-width="1"/>
+<text x="433.3" y="578.0" class="t3" font-size="12" text-anchor="middle">100</text>
+<line x1="582.9" y1="182.0" x2="582.9" y2="562.0" class="grid" stroke-width="1"/>
+<text x="582.9" y="578.0" class="t3" font-size="12" text-anchor="middle">150</text>
+<line x1="732.6" y1="182.0" x2="732.6" y2="562.0" class="grid" stroke-width="1"/>
+<text x="732.6" y="578.0" class="t3" font-size="12" text-anchor="middle">200</text>
+<line x1="882.2" y1="182.0" x2="882.2" y2="562.0" class="grid" stroke-width="1"/>
+<text x="882.2" y="578.0" class="t3" font-size="12" text-anchor="middle">250</text>
+<text x="122.0" y="209.5" class="t2" font-size="13" text-anchor="end">thinking</text>
+<path d="M134.0,188.0 H531.7 Q535.7,188.0 535.7,192.0 V200.0 Q535.7,204.0 531.7,204.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, measured here, thinking: 134</title></path>
+<text x="541.7" y="200.5" class="t1 over" font-size="12.5" font-weight="650">134</text>
+<path d="M134.0,206.0 H478.7 Q482.7,206.0 482.7,210.0 V218.0 Q482.7,222.0 478.7,222.0 H134.0 Z" style="fill: url(#hatch-ninfer-dark)"><title>NInfer, its best mode for each prompt, as published, thinking: 117</title></path>
+<text x="488.7" y="218.5" class="t2 over" font-size="12.5">117</text>
+<text x="122.0" y="257.5" class="t2" font-size="13" text-anchor="end">code</text>
+<path d="M134.0,236.0 H514.0 Q518.0,236.0 518.0,240.0 V248.0 Q518.0,252.0 514.0,252.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, measured here, code: 128</title></path>
+<text x="524.0" y="248.5" class="t1 over" font-size="12.5" font-weight="650">128</text>
+<path d="M134.0,254.0 H570.0 Q574.0,254.0 574.0,258.0 V266.0 Q574.0,270.0 570.0,270.0 H134.0 Z" style="fill: url(#hatch-ninfer-dark)"><title>NInfer, its best mode for each prompt, as published, code: 147</title></path>
+<text x="580.0" y="266.5" class="t2 over" font-size="12.5">147</text>
+<text x="122.0" y="305.5" class="t2" font-size="13" text-anchor="end">JSON</text>
+<path d="M134.0,284.0 H814.8 Q818.8,284.0 818.8,288.0 V296.0 Q818.8,300.0 814.8,300.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, measured here, JSON: 229</title></path>
+<text x="824.8" y="296.5" class="t1 over" font-size="12.5" font-weight="650">229</text>
+<path d="M134.0,302.0 H698.7 Q702.7,302.0 702.7,306.0 V314.0 Q702.7,318.0 698.7,318.0 H134.0 Z" style="fill: url(#hatch-ninfer-dark)"><title>NInfer, its best mode for each prompt, as published, JSON: 190</title></path>
+<text x="708.7" y="314.5" class="t2 over" font-size="12.5">190</text>
+<text x="122.0" y="353.5" class="t2" font-size="13" text-anchor="end">conversation</text>
+<path d="M134.0,332.0 H375.4 Q379.4,332.0 379.4,336.0 V344.0 Q379.4,348.0 375.4,348.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, measured here, conversation: 82.0</title></path>
+<text x="385.4" y="344.5" class="t1 over" font-size="12.5" font-weight="650">82.0</text>
+<path d="M134.0,350.0 H439.8 Q443.8,350.0 443.8,354.0 V362.0 Q443.8,366.0 439.8,366.0 H134.0 Z" style="fill: url(#hatch-ninfer-dark)"><title>NInfer, its best mode for each prompt, as published, conversation: 104</title></path>
+<text x="449.8" y="362.5" class="t2 over" font-size="12.5">104</text>
+<text x="122.0" y="401.5" class="t2" font-size="13" text-anchor="end">French</text>
+<path d="M134.0,380.0 H340.7 Q344.7,380.0 344.7,384.0 V392.0 Q344.7,396.0 340.7,396.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, measured here, French: 70.4</title></path>
+<text x="350.7" y="392.5" class="t1 over" font-size="12.5" font-weight="650">70.4</text>
+<path d="M134.0,398.0 H366.2 Q370.2,398.0 370.2,402.0 V410.0 Q370.2,414.0 366.2,414.0 H134.0 Z" style="fill: url(#hatch-ninfer-dark)"><title>NInfer, its best mode for each prompt, as published, French: 78.9</title></path>
+<text x="376.2" y="410.5" class="t2 over" font-size="12.5">78.9</text>
+<text x="122.0" y="449.5" class="t2" font-size="13" text-anchor="end">Chinese</text>
+<path d="M134.0,428.0 H338.9 Q342.9,428.0 342.9,432.0 V440.0 Q342.9,444.0 338.9,444.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, measured here, Chinese: 69.8</title></path>
+<text x="348.9" y="440.5" class="t1 over" font-size="12.5" font-weight="650">69.8</text>
+<path d="M134.0,446.0 H350.0 Q354.0,446.0 354.0,450.0 V458.0 Q354.0,462.0 350.0,462.0 H134.0 Z" style="fill: url(#hatch-ninfer-dark)"><title>NInfer, its best mode for each prompt, as published, Chinese: 73.5</title></path>
+<text x="360.0" y="458.5" class="t2 over" font-size="12.5">73.5</text>
+<text x="122.0" y="497.5" class="t2" font-size="13" text-anchor="end">story</text>
+<path d="M134.0,476.0 H328.7 Q332.7,476.0 332.7,480.0 V488.0 Q332.7,492.0 328.7,492.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, measured here, story: 66.4</title></path>
+<text x="338.7" y="488.5" class="t1 over" font-size="12.5" font-weight="650">66.4</text>
+<path d="M134.0,494.0 H345.2 Q349.2,494.0 349.2,498.0 V506.0 Q349.2,510.0 345.2,510.0 H134.0 Z" style="fill: url(#hatch-ninfer-dark)"><title>NInfer, its best mode for each prompt, as published, story: 71.9</title></path>
+<text x="355.2" y="506.5" class="t2 over" font-size="12.5">71.9</text>
+<text x="122.0" y="545.5" class="t2" font-size="13" text-anchor="end">prose</text>
+<path d="M134.0,524.0 H359.9 Q363.9,524.0 363.9,528.0 V536.0 Q363.9,540.0 359.9,540.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, measured here, prose: 76.8</title></path>
+<text x="369.9" y="536.5" class="t1 over" font-size="12.5" font-weight="650">76.8</text>
+<text x="140.0" y="554.0" class="t3 over" font-size="11.5">not published</text>
+<text x="882.2" y="594.0" class="t3" font-size="12" text-anchor="end">tokens per second, higher is better</text>
+<text x="32.0" y="640.0" class="t1" font-size="16" font-weight="650">Reading a prompt</text>
+<rect x="32.0" y="660.0" width="12" height="12" rx="3" class="c-lapilli"/>
+<text x="52.0" y="670.5" class="t2" font-size="13">Lapilli v0.11, measured here</text>
+<rect x="259.9" y="660.0" width="12" height="12" rx="3" style="fill: url(#hatch-ninfer-dark)"/>
+<text x="279.9" y="670.5" class="t2" font-size="13">NInfer, its best mode for each prompt, as published</text>
+<line x1="134.0" y1="682.0" x2="134.0" y2="870.0" class="base" stroke-width="1"/>
+<text x="134.0" y="886.0" class="t3" font-size="12" text-anchor="middle">0</text>
+<line x1="277.2" y1="682.0" x2="277.2" y2="870.0" class="grid" stroke-width="1"/>
+<text x="277.2" y="886.0" class="t3" font-size="12" text-anchor="middle">250</text>
+<line x1="420.5" y1="682.0" x2="420.5" y2="870.0" class="grid" stroke-width="1"/>
+<text x="420.5" y="886.0" class="t3" font-size="12" text-anchor="middle">500</text>
+<line x1="563.7" y1="682.0" x2="563.7" y2="870.0" class="grid" stroke-width="1"/>
+<text x="563.7" y="886.0" class="t3" font-size="12" text-anchor="middle">750</text>
+<line x1="706.9" y1="682.0" x2="706.9" y2="870.0" class="grid" stroke-width="1"/>
+<text x="706.9" y="886.0" class="t3" font-size="12" text-anchor="middle">1,000</text>
+<line x1="850.2" y1="682.0" x2="850.2" y2="870.0" class="grid" stroke-width="1"/>
+<text x="850.2" y="886.0" class="t3" font-size="12" text-anchor="middle">1,250</text>
+<text x="122.0" y="709.5" class="t2" font-size="13" text-anchor="end">4K</text>
+<path d="M134.0,688.0 H832.8 Q836.8,688.0 836.8,692.0 V700.0 Q836.8,704.0 832.8,704.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, measured here, 4K: 1,227</title></path>
+<text x="842.8" y="700.5" class="t1 over" font-size="12.5" font-weight="650">1,227</text>
+<path d="M134.0,706.0 H678.7 Q682.7,706.0 682.7,710.0 V718.0 Q682.7,722.0 678.7,722.0 H134.0 Z" style="fill: url(#hatch-ninfer-dark)"><title>NInfer, its best mode for each prompt, as published, 4K: 958 (4.2K)</title></path>
+<text x="688.7" y="718.5" class="t2 over" font-size="12.5">958</text>
+<text x="718.6" y="718.5" class="t3 over" font-size="11.5">4.2K</text>
+<text x="122.0" y="757.5" class="t2" font-size="13" text-anchor="end">16K</text>
+<path d="M134.0,736.0 H793.0 Q797.0,736.0 797.0,740.0 V748.0 Q797.0,752.0 793.0,752.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, measured here, 16K: 1,157</title></path>
+<text x="803.0" y="748.5" class="t1 over" font-size="12.5" font-weight="650">1,157</text>
+<path d="M134.0,754.0 H671.8 Q675.8,754.0 675.8,758.0 V766.0 Q675.8,770.0 671.8,770.0 H134.0 Z" style="fill: url(#hatch-ninfer-dark)"><title>NInfer, its best mode for each prompt, as published, 16K: 946 (13.4K)</title></path>
+<text x="681.8" y="766.5" class="t2 over" font-size="12.5">946</text>
+<text x="711.7" y="766.5" class="t3 over" font-size="11.5">13.4K</text>
+<text x="122.0" y="805.5" class="t2" font-size="13" text-anchor="end">32K</text>
+<path d="M134.0,784.0 H734.2 Q738.2,784.0 738.2,788.0 V796.0 Q738.2,800.0 734.2,800.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, measured here, 32K: 1,055</title></path>
+<text x="744.2" y="796.5" class="t1 over" font-size="12.5" font-weight="650">1,055</text>
+<text x="140.0" y="814.0" class="t3 over" font-size="11.5">not published</text>
+<text x="122.0" y="853.5" class="t2" font-size="13" text-anchor="end">64K</text>
+<path d="M134.0,832.0 H638.6 Q642.6,832.0 642.6,836.0 V844.0 Q642.6,848.0 638.6,848.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, measured here, 64K: 888</title></path>
+<text x="648.6" y="844.5" class="t1 over" font-size="12.5" font-weight="650">888</text>
+<text x="140.0" y="862.0" class="t3 over" font-size="11.5">not published</text>
+<text x="850.2" y="902.0" class="t3" font-size="12" text-anchor="end">prompt tokens per second, higher is better</text>
+<text x="32.0" y="944.0" class="t3" font-size="12">NInfer: ashalliants/ninfer-3090 @ beed6429, docs/tesla-v100.md: a V100-PCIE-32GB at 200 W, its own weights (19.0 GB, ours 21.1 GB) and its own</text>
+<text x="32.0" y="961.0" class="t3" font-size="12">prompts for story, code, Chinese, French and thinking; conversation and JSON are our prompts. Their bar is the faster of their two settings (DFlash 2</text>
+<text x="32.0" y="978.0" class="t3" font-size="12">with n-gram copies, or MTP with 3 drafts) for each prompt; ours is one setting.</text>
+</svg>

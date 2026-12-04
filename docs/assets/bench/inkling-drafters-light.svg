@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 647" width="960" height="647" role="img" aria-label="Inkling 2 Mini: DSpark or DFlash 2">
+<title>Inkling 2 Mini: DSpark or DFlash 2</title>
+<desc>The same engine, the same weights, the same texts: only the drafter changes. One V100 at 300 W.</desc>
+<style>
+text { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; }
+.t1 { fill: #1c1917; } .t2 { fill: #57534e; } .t3 { fill: #6f6862; }
+.grid { stroke: #ebe6df; } .base { stroke: #c9c2b9; }
+.over { paint-order: stroke; stroke: #fbf9f6; stroke-width: 4px; stroke-linejoin: round; }
+.c-lapilli { fill: #ea580c; } .c-llamacpp { fill: #257de0; } .c-ninfer { fill: #00b894; } .c-previous { fill: #7d6bb8; }
+</style>
+<defs><pattern id="hatch-lapilli-light" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)"><rect width="6" height="6" fill="#fbf9f6"/><line x1="0" y1="0" x2="0" y2="6" stroke="#ea580c" stroke-width="3"/></pattern><pattern id="hatch-llamacpp-light" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)"><rect width="6" height="6" fill="#fbf9f6"/><line x1="0" y1="0" x2="0" y2="6" stroke="#257de0" stroke-width="3"/></pattern><pattern id="hatch-ninfer-light" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)"><rect width="6" height="6" fill="#dff5ef"/><line x1="0" y1="0" x2="0" y2="6" stroke="#00b894" stroke-width="3"/></pattern><pattern id="hatch-previous-light" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)"><rect width="6" height="6" fill="#fbf9f6"/><line x1="0" y1="0" x2="0" y2="6" stroke="#7d6bb8" stroke-width="3"/></pattern></defs>
+<rect x="0.5" y="0.5" width="959" height="646" rx="12" fill="#fbf9f6" stroke="rgba(28,25,23,0.10)"/>
+<path d="M52.5,51.5 L43.0,57.0 L33.5,51.5 L33.5,40.5 L43.0,35.0 L52.5,40.5 Z" class="c-lapilli"/>
+<path d="M64.2,41.0 L59.0,44.0 L53.8,41.0 L53.8,35.0 L59.0,32.0 L64.2,35.0 Z" class="c-lapilli" opacity="0.75"/>
+<path d="M63.5,56.0 L60.0,58.0 L56.5,56.0 L56.5,52.0 L60.0,50.0 L63.5,52.0 Z" class="c-lapilli" opacity="0.6"/>
+<text x="76.0" y="54.0" class="t1" font-size="22" font-weight="700">Inkling 2 Mini: DSpark or DFlash 2</text>
+<text x="32.0" y="86.0" class="t2" font-size="14">The same engine, the same weights, the same texts: only the drafter changes. One V100 at 300 W.</text>
+<text x="32.0" y="122.0" class="t1" font-size="16" font-weight="650">Writing, eight prompts</text>
+<rect x="32.0" y="142.0" width="12" height="12" rx="3" class="c-lapilli"/>
+<text x="52.0" y="152.5" class="t2" font-size="13">with the DFlash 2 drafter (added to the pack)</text>
+<rect x="369.0" y="142.0" width="12" height="12" rx="3" class="c-previous"/>
+<text x="389.0" y="152.5" class="t2" font-size="13">with the DSpark drafter (the official pack)</text>
+<line x1="134.0" y1="164.0" x2="134.0" y2="544.0" class="base" stroke-width="1"/>
+<text x="134.0" y="560.0" class="t3" font-size="12" text-anchor="middle">0</text>
+<line x1="383.4" y1="164.0" x2="383.4" y2="544.0" class="grid" stroke-width="1"/>
+<text x="383.4" y="560.0" class="t3" font-size="12" text-anchor="middle">100</text>
+<line x1="632.8" y1="164.0" x2="632.8" y2="544.0" class="grid" stroke-width="1"/>
+<text x="632.8" y="560.0" class="t3" font-size="12" text-anchor="middle">200</text>
+<line x1="882.2" y1="164.0" x2="882.2" y2="544.0" class="grid" stroke-width="1"/>
+<text x="882.2" y="560.0" class="t3" font-size="12" text-anchor="middle">300</text>
+<text x="122.0" y="191.5" class="t2" font-size="13" text-anchor="end">thinking</text>
+<path d="M134.0,170.0 H608.9 Q612.9,170.0 612.9,174.0 V182.0 Q612.9,186.0 608.9,186.0 H134.0 Z" class="c-lapilli"><title>with the DFlash 2 drafter (added to the pack), thinking: 192</title></path>
+<text x="618.9" y="182.5" class="t1 over" font-size="12.5" font-weight="650">192</text>
+<path d="M134.0,188.0 H536.3 Q540.3,188.0 540.3,192.0 V200.0 Q540.3,204.0 536.3,204.0 H134.0 Z" class="c-previous"><title>with the DSpark drafter (the official pack), thinking: 163</title></path>
+<text x="546.3" y="200.5" class="t2 over" font-size="12.5">163</text>
+<text x="122.0" y="239.5" class="t2" font-size="13" text-anchor="end">code</text>
+<path d="M134.0,218.0 H673.2 Q677.2,218.0 677.2,222.0 V230.0 Q677.2,234.0 673.2,234.0 H134.0 Z" class="c-lapilli"><title>with the DFlash 2 drafter (added to the pack), code: 218</title></path>
+<text x="683.2" y="230.5" class="t1 over" font-size="12.5" font-weight="650">218</text>
+<path d="M134.0,236.0 H682.7 Q686.7,236.0 686.7,240.0 V248.0 Q686.7,252.0 682.7,252.0 H134.0 Z" class="c-previous"><title>with the DSpark drafter (the official pack), code: 222</title></path>
+<text x="692.7" y="248.5" class="t2 over" font-size="12.5">222</text>
+<text x="122.0" y="287.5" class="t2" font-size="13" text-anchor="end">JSON</text>
+<path d="M134.0,266.0 H838.6 Q842.6,266.0 842.6,270.0 V278.0 Q842.6,282.0 838.6,282.0 H134.0 Z" class="c-lapilli"><title>with the DFlash 2 drafter (added to the pack), JSON: 284</title></path>
+<text x="848.6" y="278.5" class="t1 over" font-size="12.5" font-weight="650">284</text>
+<path d="M134.0,284.0 H817.4 Q821.4,284.0 821.4,288.0 V296.0 Q821.4,300.0 817.4,300.0 H134.0 Z" class="c-previous"><title>with the DSpark drafter (the official pack), JSON: 276</title></path>
+<text x="827.4" y="296.5" class="t2 over" font-size="12.5">276</text>
+<text x="122.0" y="335.5" class="t2" font-size="13" text-anchor="end">conversation</text>
+<path d="M134.0,314.0 H494.1 Q498.1,314.0 498.1,318.0 V326.0 Q498.1,330.0 494.1,330.0 H134.0 Z" class="c-lapilli"><title>with the DFlash 2 drafter (added to the pack), conversation: 146</title></path>
+<text x="504.1" y="326.5" class="t1 over" font-size="12.5" font-weight="650">146</text>
+<path d="M134.0,332.0 H467.7 Q471.7,332.0 471.7,336.0 V344.0 Q471.7,348.0 467.7,348.0 H134.0 Z" class="c-previous"><title>with the DSpark drafter (the official pack), conversation: 135</title></path>
+<text x="477.7" y="344.5" class="t2 over" font-size="12.5">135</text>
+<text x="122.0" y="383.5" class="t2" font-size="13" text-anchor="end">French</text>
+<path d="M134.0,362.0 H480.4 Q484.4,362.0 484.4,366.0 V374.0 Q484.4,378.0 480.4,378.0 H134.0 Z" class="c-lapilli"><title>with the DFlash 2 drafter (added to the pack), French: 141</title></path>
+<text x="490.4" y="374.5" class="t1 over" font-size="12.5" font-weight="650">141</text>
+<path d="M134.0,380.0 H376.4 Q380.4,380.0 380.4,384.0 V392.0 Q380.4,396.0 376.4,396.0 H134.0 Z" class="c-previous"><title>with the DSpark drafter (the official pack), French: 98.8</title></path>
+<text x="386.4" y="392.5" class="t2 over" font-size="12.5">98.8</text>
+<text x="122.0" y="431.5" class="t2" font-size="13" text-anchor="end">Chinese</text>
+<path d="M134.0,410.0 H431.3 Q435.3,410.0 435.3,414.0 V422.0 Q435.3,426.0 431.3,426.0 H134.0 Z" class="c-lapilli"><title>with the DFlash 2 drafter (added to the pack), Chinese: 121</title></path>
+<text x="441.3" y="422.5" class="t1 over" font-size="12.5" font-weight="650">121</text>
+<path d="M134.0,428.0 H381.7 Q385.7,428.0 385.7,432.0 V440.0 Q385.7,444.0 381.7,444.0 H134.0 Z" class="c-previous"><title>with the DSpark drafter (the official pack), Chinese: 101</title></path>
+<text x="391.7" y="440.5" class="t2 over" font-size="12.5">101</text>
+<text x="122.0" y="479.5" class="t2" font-size="13" text-anchor="end">story</text>
+<path d="M134.0,458.0 H466.5 Q470.5,458.0 470.5,462.0 V470.0 Q470.5,474.0 466.5,474.0 H134.0 Z" class="c-lapilli"><title>with the DFlash 2 drafter (added to the pack), story: 135</title></path>
+<text x="476.5" y="470.5" class="t1 over" font-size="12.5" font-weight="650">135</text>
+<path d="M134.0,476.0 H421.3 Q425.3,476.0 425.3,480.0 V488.0 Q425.3,492.0 421.3,492.0 H134.0 Z" class="c-previous"><title>with the DSpark drafter (the official pack), story: 117</title></path>
+<text x="431.3" y="488.5" class="t2 over" font-size="12.5">117</text>
+<text x="122.0" y="527.5" class="t2" font-size="13" text-anchor="end">prose</text>
+<path d="M134.0,506.0 H460.2 Q464.2,506.0 464.2,510.0 V518.0 Q464.2,522.0 460.2,522.0 H134.0 Z" class="c-lapilli"><title>with the DFlash 2 drafter (added to the pack), prose: 132</title></path>
+<text x="470.2" y="518.5" class="t1 over" font-size="12.5" font-weight="650">132</text>
+<path d="M134.0,524.0 H409.8 Q413.8,524.0 413.8,528.0 V536.0 Q413.8,540.0 409.8,540.0 H134.0 Z" class="c-previous"><title>with the DSpark drafter (the official pack), prose: 112</title></path>
+<text x="419.8" y="536.5" class="t2 over" font-size="12.5">112</text>
+<text x="882.2" y="576.0" class="t3" font-size="12" text-anchor="end">tokens per second, higher is better</text>
+<text x="32.0" y="618.0" class="t3" font-size="12">The texts are the same with either drafter and without any, letter for letter (SHA-256 of each answer).</text>
+</svg>

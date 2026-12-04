@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 732" width="960" height="732" role="img" aria-label="Gemma 4 26B A4B on one V100 32 GB">
+<title>Gemma 4 26B A4B on one V100 32 GB</title>
+<desc>The same pack, the same card at 300 W, the same night: v0.11 and v0.10.</desc>
+<style>
+text { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; }
+.t1 { fill: #f5f2ee; } .t2 { fill: #c9c2ba; } .t3 { fill: #a8a097; }
+.grid { stroke: #33302c; } .base { stroke: #4f4a44; }
+.over { paint-order: stroke; stroke: #1c1a18; stroke-width: 4px; stroke-linejoin: round; }
+.c-lapilli { fill: #f0712c; } .c-llamacpp { fill: #338ced; } .c-ninfer { fill: #00a888; } .c-previous { fill: #8f7fd0; }
+</style>
+<defs><pattern id="hatch-lapilli-dark" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)"><rect width="6" height="6" fill="#1c1a18"/><line x1="0" y1="0" x2="0" y2="6" stroke="#f0712c" stroke-width="3"/></pattern><pattern id="hatch-llamacpp-dark" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)"><rect width="6" height="6" fill="#1c1a18"/><line x1="0" y1="0" x2="0" y2="6" stroke="#338ced" stroke-width="3"/></pattern><pattern id="hatch-ninfer-dark" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)"><rect width="6" height="6" fill="#123a32"/><line x1="0" y1="0" x2="0" y2="6" stroke="#00a888" stroke-width="3"/></pattern><pattern id="hatch-previous-dark" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)"><rect width="6" height="6" fill="#1c1a18"/><line x1="0" y1="0" x2="0" y2="6" stroke="#8f7fd0" stroke-width="3"/></pattern></defs>
+<rect x="0.5" y="0.5" width="959" height="731" rx="12" fill="#1c1a18" stroke="rgba(255,255,255,0.10)"/>
+<path d="M52.5,51.5 L43.0,57.0 L33.5,51.5 L33.5,40.5 L43.0,35.0 L52.5,40.5 Z" class="c-lapilli"/>
+<path d="M64.2,41.0 L59.0,44.0 L53.8,41.0 L53.8,35.0 L59.0,32.0 L64.2,35.0 Z" class="c-lapilli" opacity="0.75"/>
+<path d="M63.5,56.0 L60.0,58.0 L56.5,56.0 L56.5,52.0 L60.0,50.0 L63.5,52.0 Z" class="c-lapilli" opacity="0.6"/>
+<text x="76.0" y="54.0" class="t1" font-size="22" font-weight="700">Gemma 4 26B A4B on one V100 32 GB</text>
+<text x="32.0" y="86.0" class="t2" font-size="14">The same pack, the same card at 300 W, the same night: v0.11 and v0.10.</text>
+<text x="32.0" y="122.0" class="t1" font-size="16" font-weight="650">Writing</text>
+<rect x="32.0" y="142.0" width="12" height="12" rx="3" class="c-lapilli"/>
+<text x="52.0" y="152.5" class="t2" font-size="13">Lapilli v0.11</text>
+<rect x="152.7" y="142.0" width="12" height="12" rx="3" class="c-previous"/>
+<text x="172.7" y="152.5" class="t2" font-size="13">Lapilli v0.10, measured the same day</text>
+<line x1="134.0" y1="164.0" x2="134.0" y2="304.0" class="base" stroke-width="1"/>
+<text x="134.0" y="320.0" class="t3" font-size="12" text-anchor="middle">0</text>
+<line x1="321.1" y1="164.0" x2="321.1" y2="304.0" class="grid" stroke-width="1"/>
+<text x="321.1" y="320.0" class="t3" font-size="12" text-anchor="middle">100</text>
+<line x1="508.1" y1="164.0" x2="508.1" y2="304.0" class="grid" stroke-width="1"/>
+<text x="508.1" y="320.0" class="t3" font-size="12" text-anchor="middle">200</text>
+<line x1="695.2" y1="164.0" x2="695.2" y2="304.0" class="grid" stroke-width="1"/>
+<text x="695.2" y="320.0" class="t3" font-size="12" text-anchor="middle">300</text>
+<line x1="882.2" y1="164.0" x2="882.2" y2="304.0" class="grid" stroke-width="1"/>
+<text x="882.2" y="320.0" class="t3" font-size="12" text-anchor="middle">400</text>
+<text x="122.0" y="191.5" class="t2" font-size="13" text-anchor="end">conversation</text>
+<path d="M134.0,170.0 H542.5 Q546.5,170.0 546.5,174.0 V182.0 Q546.5,186.0 542.5,186.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, conversation: 221</title></path>
+<text x="552.5" y="182.5" class="t1 over" font-size="12.5" font-weight="650">221</text>
+<path d="M134.0,188.0 H330.2 Q334.2,188.0 334.2,192.0 V200.0 Q334.2,204.0 330.2,204.0 H134.0 Z" class="c-previous"><title>Lapilli v0.10, measured the same day, conversation: 107</title></path>
+<text x="340.2" y="200.5" class="t2 over" font-size="12.5">107</text>
+<text x="122.0" y="239.5" class="t2" font-size="13" text-anchor="end">JSON</text>
+<path d="M134.0,218.0 H784.7 Q788.7,218.0 788.7,222.0 V230.0 Q788.7,234.0 784.7,234.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, JSON: 350</title></path>
+<text x="794.7" y="230.5" class="t1 over" font-size="12.5" font-weight="650">350</text>
+<path d="M134.0,236.0 H333.9 Q337.9,236.0 337.9,240.0 V248.0 Q337.9,252.0 333.9,252.0 H134.0 Z" class="c-previous"><title>Lapilli v0.10, measured the same day, JSON: 109</title></path>
+<text x="343.9" y="248.5" class="t2 over" font-size="12.5">109</text>
+<text x="122.0" y="287.5" class="t2" font-size="13" text-anchor="end">prose</text>
+<path d="M134.0,266.0 H453.6 Q457.6,266.0 457.6,270.0 V278.0 Q457.6,282.0 453.6,282.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, prose: 173</title></path>
+<text x="463.6" y="278.5" class="t1 over" font-size="12.5" font-weight="650">173</text>
+<path d="M134.0,284.0 H309.6 Q313.6,284.0 313.6,288.0 V296.0 Q313.6,300.0 309.6,300.0 H134.0 Z" class="c-previous"><title>Lapilli v0.10, measured the same day, prose: 96.0</title></path>
+<text x="319.6" y="296.5" class="t2 over" font-size="12.5">96.0</text>
+<text x="882.2" y="336.0" class="t3" font-size="12" text-anchor="end">tokens per second, higher is better</text>
+<text x="32.0" y="382.0" class="t1" font-size="16" font-weight="650">Reading a prompt</text>
+<rect x="32.0" y="402.0" width="12" height="12" rx="3" class="c-lapilli"/>
+<text x="52.0" y="412.5" class="t2" font-size="13">Lapilli v0.11</text>
+<rect x="152.7" y="402.0" width="12" height="12" rx="3" class="c-previous"/>
+<text x="172.7" y="412.5" class="t2" font-size="13">Lapilli v0.10, measured the same day</text>
+<line x1="134.0" y1="424.0" x2="134.0" y2="612.0" class="base" stroke-width="1"/>
+<text x="134.0" y="628.0" class="t3" font-size="12" text-anchor="middle">0</text>
+<line x1="282.1" y1="424.0" x2="282.1" y2="612.0" class="grid" stroke-width="1"/>
+<text x="282.1" y="628.0" class="t3" font-size="12" text-anchor="middle">1,000</text>
+<line x1="430.1" y1="424.0" x2="430.1" y2="612.0" class="grid" stroke-width="1"/>
+<text x="430.1" y="628.0" class="t3" font-size="12" text-anchor="middle">2,000</text>
+<line x1="578.2" y1="424.0" x2="578.2" y2="612.0" class="grid" stroke-width="1"/>
+<text x="578.2" y="628.0" class="t3" font-size="12" text-anchor="middle">3,000</text>
+<line x1="726.2" y1="424.0" x2="726.2" y2="612.0" class="grid" stroke-width="1"/>
+<text x="726.2" y="628.0" class="t3" font-size="12" text-anchor="middle">4,000</text>
+<line x1="874.3" y1="424.0" x2="874.3" y2="612.0" class="grid" stroke-width="1"/>
+<text x="874.3" y="628.0" class="t3" font-size="12" text-anchor="middle">5,000</text>
+<text x="122.0" y="451.5" class="t2" font-size="13" text-anchor="end">1K</text>
+<path d="M134.0,430.0 H794.2 Q798.2,430.0 798.2,434.0 V442.0 Q798.2,446.0 794.2,446.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, 1K: 4,486</title></path>
+<text x="804.2" y="442.5" class="t1 over" font-size="12.5" font-weight="650">4,486</text>
+<text x="140.0" y="460.0" class="t3 over" font-size="11.5">not run</text>
+<text x="122.0" y="499.5" class="t2" font-size="13" text-anchor="end">4K</text>
+<path d="M134.0,478.0 H786.3 Q790.3,478.0 790.3,482.0 V490.0 Q790.3,494.0 786.3,494.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, 4K: 4,433</title></path>
+<text x="796.3" y="490.5" class="t1 over" font-size="12.5" font-weight="650">4,433</text>
+<text x="140.0" y="508.0" class="t3 over" font-size="11.5">not run</text>
+<text x="122.0" y="547.5" class="t2" font-size="13" text-anchor="end">16K</text>
+<path d="M134.0,526.0 H700.8 Q704.8,526.0 704.8,530.0 V538.0 Q704.8,542.0 700.8,542.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, 16K: 3,855</title></path>
+<text x="710.8" y="538.5" class="t1 over" font-size="12.5" font-weight="650">3,855</text>
+<path d="M134.0,544.0 H233.7 Q237.7,544.0 237.7,548.0 V556.0 Q237.7,560.0 233.7,560.0 H134.0 Z" class="c-previous"><title>Lapilli v0.10, measured the same day, 16K: 700</title></path>
+<text x="243.7" y="556.5" class="t2 over" font-size="12.5">700</text>
+<text x="122.0" y="595.5" class="t2" font-size="13" text-anchor="end">32K</text>
+<path d="M134.0,574.0 H599.3 Q603.3,574.0 603.3,578.0 V586.0 Q603.3,590.0 599.3,590.0 H134.0 Z" class="c-lapilli"><title>Lapilli v0.11, 32K: 3,170</title></path>
+<text x="609.3" y="586.5" class="t1 over" font-size="12.5" font-weight="650">3,170</text>
+<path d="M134.0,592.0 H211.6 Q215.6,592.0 215.6,596.0 V604.0 Q215.6,608.0 211.6,608.0 H134.0 Z" class="c-previous"><title>Lapilli v0.10, measured the same day, 32K: 551</title></path>
+<text x="221.6" y="604.5" class="t2 over" font-size="12.5">551</text>
+<text x="874.3" y="644.0" class="t3" font-size="12" text-anchor="end">prompt tokens per second, higher is better</text>
+<text x="32.0" y="686.0" class="t3" font-size="12">basalt-bench, seed 7, three passes a round, two rounds for v0.11; v0.10 measured at 16K and 32K for the reading. The text with the drafter is the</text>
+<text x="32.0" y="703.0" class="t3" font-size="12">text without it, on the eight prompts of the bench.</text>
+</svg>

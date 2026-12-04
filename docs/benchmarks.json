@@ -1,0 +1,1316 @@
+{
+ "meta": {
+  "engine": "Lapilli v0.11",
+  "measured": "December 3 and 4, 2026, on two V100-SXM2-32GB; the conditions: docs/benchmarks.md#method"
+ },
+ "series": {
+  "lapilli": {
+   "label": "Lapilli v0.11, measured here",
+   "color": "lapilli"
+  },
+  "ninfer": {
+   "label": "NInfer, its best mode for each prompt, as published",
+   "color": "ninfer",
+   "reported": true
+  },
+  "ninfer_pub": {
+   "label": "NInfer, as published",
+   "color": "ninfer",
+   "reported": true
+  },
+  "llamacpp": {
+   "label": "llama.cpp b12919 (MTP, 2 drafts: its best single setting here), measured here",
+   "color": "llamacpp"
+  },
+  "llamacpp_lire": {
+   "label": "llama.cpp b12919, its fastest setting for each length, measured here",
+   "color": "llamacpp"
+  },
+  "ratio": {
+   "label": "Lapilli v0.11 over v0.10, measured the same day",
+   "color": "lapilli"
+  },
+  "v011": {
+   "label": "Lapilli v0.11",
+   "color": "lapilli"
+  },
+  "v010": {
+   "label": "Lapilli v0.10, measured the same day",
+   "color": "previous"
+  },
+  "dspark": {
+   "label": "with the DSpark drafter (the official pack)",
+   "color": "previous"
+  },
+  "df2": {
+   "label": "with the DFlash 2 drafter (added to the pack)",
+   "color": "lapilli"
+  },
+  "ink_ds": {
+   "label": "Lapilli v0.11, DSpark (the official pack)",
+   "color": "lapilli"
+  }
+ },
+ "charts": [
+  {
+   "name": "a3b-writing",
+   "title": "Qwen3.6-35B-A3B on one V100 32 GB",
+   "subtitle": "One mixture of experts, one card, one request at a time. The writing speed of eight prompts.",
+   "footer": "Lapilli and llama.cpp: one V100-SXM2-32GB, Windows, the same client, the same prompts, one warm-up thrown away, three passes a round, medians; llama.cpp b12919 with ggml-org's Q4_K_M and its MTP head in Q8_0, the best of four settings. NInfer: its published figures (ashalliants/ninfer-3090 @ beed6429, docs/tesla-v100.md, a V100-PCIE at 200 W), its own prompts for story, code, Chinese, French and thinking; conversation and JSON are our prompts.",
+   "panels": [
+    {
+     "title": "At 250 W: Lapilli against llama.cpp, on our cards",
+     "note": "Three alternating rounds. Greedy, 300 tokens (conversation and prose 1,200 at temperature 0.6, JSON up to 8,192). One setting per engine for every prompt.",
+     "axis": "tokens per second, higher is better",
+     "series": [
+      "lapilli",
+      "llamacpp"
+     ],
+     "rows": [
+      {
+       "label": "thinking",
+       "values": {
+        "lapilli": 372.1,
+        "llamacpp": 186.2
+       },
+       "details": {}
+      },
+      {
+       "label": "code",
+       "values": {
+        "lapilli": 337.8,
+        "llamacpp": 178.3
+       },
+       "details": {}
+      },
+      {
+       "label": "JSON",
+       "values": {
+        "lapilli": 497.1,
+        "llamacpp": 197.0
+       },
+       "details": {}
+      },
+      {
+       "label": "conversation",
+       "values": {
+        "lapilli": 284.9,
+        "llamacpp": 163.3
+       },
+       "details": {}
+      },
+      {
+       "label": "French",
+       "values": {
+        "lapilli": 250.2,
+        "llamacpp": 151.0
+       },
+       "details": {}
+      },
+      {
+       "label": "Chinese",
+       "values": {
+        "lapilli": 243.6,
+        "llamacpp": 143.1
+       },
+       "details": {}
+      },
+      {
+       "label": "story",
+       "values": {
+        "lapilli": 232.2,
+        "llamacpp": 154.7
+       },
+       "details": {}
+      },
+      {
+       "label": "prose",
+       "values": {
+        "lapilli": 253.4,
+        "llamacpp": 153.6
+       },
+       "details": {}
+      }
+     ]
+    },
+    {
+     "title": "At 200 W: Lapilli against NInfer's published figures",
+     "note": "The same power limit as NInfer's. Their bars are copied from their page, not run by us; each is the faster of their two modes for that prompt.",
+     "axis": "tokens per second, higher is better",
+     "series": [
+      "lapilli",
+      "ninfer"
+     ],
+     "rows": [
+      {
+       "label": "thinking",
+       "values": {
+        "lapilli": 377.8,
+        "ninfer": 265.0
+       },
+       "details": {}
+      },
+      {
+       "label": "code",
+       "values": {
+        "lapilli": 339.2,
+        "ninfer": 253.7
+       },
+       "details": {}
+      },
+      {
+       "label": "JSON",
+       "values": {
+        "lapilli": 496.4,
+        "ninfer": 319.1
+       },
+       "details": {}
+      },
+      {
+       "label": "conversation",
+       "values": {
+        "lapilli": 286.1,
+        "ninfer": 192.7
+       },
+       "details": {}
+      },
+      {
+       "label": "French",
+       "values": {
+        "lapilli": 251.6,
+        "ninfer": 191.0
+       },
+       "details": {}
+      },
+      {
+       "label": "Chinese",
+       "values": {
+        "lapilli": 244.0,
+        "ninfer": 189.5
+       },
+       "details": {}
+      },
+      {
+       "label": "story",
+       "values": {
+        "lapilli": 232.2,
+        "ninfer": 172.6
+       },
+       "details": {}
+      },
+      {
+       "label": "prose",
+       "values": {
+        "lapilli": 253.0,
+        "ninfer": null
+       },
+       "details": {
+        "ninfer": "not published"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "a3b-reading",
+   "title": "Qwen3.6-35B-A3B: reading a long prompt",
+   "subtitle": "The reading speed, by the length of the prompt.",
+   "footer": "The same conditions as the chart above. llama.cpp: the fastest of its settings for each length (with and without its drafter, flash attention on or automatic, micro-batch 2,048 or 4,096). NInfer's prompts are 4.2K, 13.4K and 40.2K tokens long.",
+   "panels": [
+    {
+     "title": "At 250 W: Lapilli against llama.cpp, on our cards",
+     "note": "",
+     "axis": "prompt tokens per second, higher is better",
+     "series": [
+      "lapilli",
+      "llamacpp_lire"
+     ],
+     "rows": [
+      {
+       "label": "4K",
+       "values": {
+        "lapilli": 6140.7,
+        "llamacpp_lire": 2835.9
+       },
+       "details": {}
+      },
+      {
+       "label": "16K",
+       "values": {
+        "lapilli": 5403.3,
+        "llamacpp_lire": 1615.2
+       },
+       "details": {}
+      },
+      {
+       "label": "32K",
+       "values": {
+        "lapilli": 4594.7,
+        "llamacpp_lire": 998.9
+       },
+       "details": {}
+      },
+      {
+       "label": "64K",
+       "values": {
+        "lapilli": 3506.7,
+        "llamacpp_lire": 560.4
+       },
+       "details": {}
+      }
+     ]
+    },
+    {
+     "title": "At 200 W: Lapilli against NInfer's published figures",
+     "note": "",
+     "axis": "prompt tokens per second, higher is better",
+     "series": [
+      "lapilli",
+      "ninfer"
+     ],
+     "rows": [
+      {
+       "label": "4K",
+       "values": {
+        "lapilli": 5931.6,
+        "ninfer": 3984
+       },
+       "details": {
+        "ninfer": "4.2K"
+       }
+      },
+      {
+       "label": "16K",
+       "values": {
+        "lapilli": 5301.4,
+        "ninfer": 3866
+       },
+       "details": {
+        "ninfer": "13.4K"
+       }
+      },
+      {
+       "label": "32K",
+       "values": {
+        "lapilli": 4515.6,
+        "ninfer": 3118
+       },
+       "details": {
+        "ninfer": "40.2K"
+       }
+      },
+      {
+       "label": "64K",
+       "values": {
+        "lapilli": 3454.8,
+        "ninfer": null
+       },
+       "details": {
+        "ninfer": "not published"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "27b",
+   "title": "Qwen3.8-27B on one V100 32 GB",
+   "subtitle": "A dense model of 27 billion parameters, NVFP4 weights, one card at 200 W, against NInfer's published figures.",
+   "footer": "NInfer: ashalliants/ninfer-3090 @ beed6429, docs/tesla-v100.md: a V100-PCIE-32GB at 200 W, its own weights (19.0 GB, ours 21.1 GB) and its own prompts for story, code, Chinese, French and thinking; conversation and JSON are our prompts. Their bar is the faster of their two settings (DFlash 2 with n-gram copies, or MTP with 3 drafts) for each prompt; ours is one setting.",
+   "panels": [
+    {
+     "title": "Writing",
+     "note": "One text per prompt: from one text to another, the speed of a drafted answer moves by about 10 %.",
+     "axis": "tokens per second, higher is better",
+     "series": [
+      "lapilli",
+      "ninfer"
+     ],
+     "rows": [
+      {
+       "label": "thinking",
+       "values": {
+        "lapilli": 134.2,
+        "ninfer": 116.5
+       },
+       "details": {}
+      },
+      {
+       "label": "code",
+       "values": {
+        "lapilli": 128.3,
+        "ninfer": 147.0
+       },
+       "details": {}
+      },
+      {
+       "label": "JSON",
+       "values": {
+        "lapilli": 228.8,
+        "ninfer": 190.0
+       },
+       "details": {}
+      },
+      {
+       "label": "conversation",
+       "values": {
+        "lapilli": 82.0,
+        "ninfer": 103.5
+       },
+       "details": {}
+      },
+      {
+       "label": "French",
+       "values": {
+        "lapilli": 70.4,
+        "ninfer": 78.9
+       },
+       "details": {}
+      },
+      {
+       "label": "Chinese",
+       "values": {
+        "lapilli": 69.8,
+        "ninfer": 73.5
+       },
+       "details": {}
+      },
+      {
+       "label": "story",
+       "values": {
+        "lapilli": 66.4,
+        "ninfer": 71.9
+       },
+       "details": {}
+      },
+      {
+       "label": "prose",
+       "values": {
+        "lapilli": 76.8,
+        "ninfer": null
+       },
+       "details": {
+        "ninfer": "not published"
+       }
+      }
+     ]
+    },
+    {
+     "title": "Reading a prompt",
+     "note": "",
+     "axis": "prompt tokens per second, higher is better",
+     "series": [
+      "lapilli",
+      "ninfer"
+     ],
+     "rows": [
+      {
+       "label": "4K",
+       "values": {
+        "lapilli": 1226.7,
+        "ninfer": 957.7
+       },
+       "details": {
+        "ninfer": "4.2K"
+       }
+      },
+      {
+       "label": "16K",
+       "values": {
+        "lapilli": 1157.2,
+        "ninfer": 945.7
+       },
+       "details": {
+        "ninfer": "13.4K"
+       }
+      },
+      {
+       "label": "32K",
+       "values": {
+        "lapilli": 1054.5,
+        "ninfer": null
+       },
+       "details": {
+        "ninfer": "not published"
+       }
+      },
+      {
+       "label": "64K",
+       "values": {
+        "lapilli": 887.7,
+        "ninfer": null
+       },
+       "details": {
+        "ninfer": "not published"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "27b-depth",
+   "title": "Qwen3.8-27B: writing after a long context",
+   "subtitle": "256 tokens written after a prompt of that many tokens, 8-bit context, one card at 200 W.",
+   "footer": "Lapilli: three texts for each length, their tokens over their time (the slowest and the fastest text are in the table). NInfer: its published figures (@ beed6429, docs/tesla-v100.md), one text for each length, the faster of its two drafters (with drafts) and none (without), with its own weights (14.6 GiB, ours 18.8 GiB).",
+   "panels": [
+    {
+     "title": "With drafts",
+     "note": "From one text to another the speed of a drafted answer moves by half: the text decides.",
+     "axis": "tokens per second, higher is better",
+     "series": [
+      "lapilli",
+      "ninfer_pub"
+     ],
+     "rows": [
+      {
+       "label": "4,215 tokens",
+       "values": {
+        "lapilli": 93.4,
+        "ninfer_pub": 85.4
+       },
+       "details": {
+        "lapilli": "81 to 127",
+        "ninfer_pub": "DFlash 2; MTP 84.6 to 84.7"
+       }
+      },
+      {
+       "label": "42,663 tokens",
+       "values": {
+        "lapilli": 113.3,
+        "ninfer_pub": 69.5
+       },
+       "details": {
+        "lapilli": "94 to 128"
+       }
+      },
+      {
+       "label": "172,487 tokens",
+       "values": {
+        "lapilli": 52.8,
+        "ninfer_pub": 56.7
+       },
+       "details": {
+        "lapilli": "47 to 68"
+       }
+      }
+     ]
+    },
+    {
+     "title": "Without drafts, one token at a time",
+     "note": "",
+     "axis": "tokens per second, higher is better",
+     "series": [
+      "lapilli",
+      "ninfer_pub"
+     ],
+     "rows": [
+      {
+       "label": "4,215 tokens",
+       "values": {
+        "lapilli": 37.6,
+        "ninfer_pub": 43.7
+       },
+       "details": {
+        "lapilli": "37 to 40"
+       }
+      },
+      {
+       "label": "42,663 tokens",
+       "values": {
+        "lapilli": 33.8,
+        "ninfer_pub": 36.1
+       },
+       "details": {
+        "lapilli": "33 to 35"
+       }
+      },
+      {
+       "label": "172,487 tokens",
+       "values": {
+        "lapilli": 25.0,
+        "ninfer_pub": 24.1
+       },
+       "details": {
+        "ninfer_pub": "24.1 to 24.2"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "inkling",
+   "title": "Inkling 2 Mini on one V100 32 GB",
+   "subtitle": "A looped mixture of experts (48 layer visits a token), one card at 200 W, against NInfer's published figures on our prompts.",
+   "footer": "NInfer: ashalliants/ninfer-3090 @ beed6429, docs/tesla-v100.md (2026-11-29): its own weights (23.9 GB in Q8, ours 20.4 GB: the release's NVFP4 experts), a V100-PCIE-32GB at 200 W, its drafter DFlash 2 or DSpark, on the prompts of our basalt-bench.",
+   "panels": [
+    {
+     "title": "Writing with the DFlash 2 drafter (the prompts of basalt-bench, seed 7)",
+     "note": "",
+     "axis": "tokens per second, higher is better",
+     "series": [
+      "lapilli",
+      "ninfer_pub"
+     ],
+     "rows": [
+      {
+       "label": "conversation",
+       "values": {
+        "lapilli": 149.0,
+        "ninfer_pub": 102.3
+       },
+       "details": {}
+      },
+      {
+       "label": "JSON",
+       "values": {
+        "lapilli": 258.0,
+        "ninfer_pub": 179.0
+       },
+       "details": {}
+      },
+      {
+       "label": "prose",
+       "values": {
+        "lapilli": 139.0,
+        "ninfer_pub": 92.9
+       },
+       "details": {
+        "ninfer_pub": "92.7 to 93.1"
+       }
+      }
+     ]
+    },
+    {
+     "title": "Writing with the DSpark drafter (the official pack's)",
+     "note": "",
+     "axis": "tokens per second, higher is better",
+     "series": [
+      "ink_ds",
+      "ninfer_pub"
+     ],
+     "rows": [
+      {
+       "label": "conversation",
+       "values": {
+        "ink_ds": 137.5,
+        "ninfer_pub": 89.5
+       },
+       "details": {
+        "ninfer_pub": "88 to 91"
+       }
+      },
+      {
+       "label": "JSON",
+       "values": {
+        "ink_ds": 264.0,
+        "ninfer_pub": 151.0
+       },
+       "details": {}
+      },
+      {
+       "label": "prose",
+       "values": {
+        "ink_ds": 118.5,
+        "ninfer_pub": 75.7
+       },
+       "details": {
+        "ninfer_pub": "75.6 to 75.8"
+       }
+      }
+     ]
+    },
+    {
+     "title": "Reading a prompt",
+     "note": "NInfer: its chunk of 2,048 rows at 1K, 8,192 at 8K (2,170 at its default chunk).",
+     "axis": "prompt tokens per second, higher is better",
+     "series": [
+      "lapilli",
+      "ninfer_pub"
+     ],
+     "rows": [
+      {
+       "label": "1K",
+       "values": {
+        "lapilli": 2569.0,
+        "ninfer_pub": 1962.0
+       },
+       "details": {}
+      },
+      {
+       "label": "4K",
+       "values": {
+        "lapilli": 3012.0,
+        "ninfer_pub": null
+       },
+       "details": {
+        "ninfer_pub": "not published"
+       }
+      },
+      {
+       "label": "8K",
+       "values": {
+        "lapilli": 2896.0,
+        "ninfer_pub": 2727.0
+       },
+       "details": {}
+      },
+      {
+       "label": "16K",
+       "values": {
+        "lapilli": 2713.0,
+        "ninfer_pub": null
+       },
+       "details": {
+        "ninfer_pub": "not published"
+       }
+      },
+      {
+       "label": "32K",
+       "values": {
+        "lapilli": 2423.0,
+        "ninfer_pub": null
+       },
+       "details": {
+        "ninfer_pub": "not published"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "inkling-drafters",
+   "title": "Inkling 2 Mini: DSpark or DFlash 2",
+   "subtitle": "The same engine, the same weights, the same texts: only the drafter changes. One V100 at 300 W.",
+   "footer": "The texts are the same with either drafter and without any, letter for letter (SHA-256 of each answer).",
+   "panels": [
+    {
+     "title": "Writing, eight prompts",
+     "note": "",
+     "axis": "tokens per second, higher is better",
+     "series": [
+      "df2",
+      "dspark"
+     ],
+     "rows": [
+      {
+       "label": "thinking",
+       "values": {
+        "df2": 192.0,
+        "dspark": 162.9
+       },
+       "details": {}
+      },
+      {
+       "label": "code",
+       "values": {
+        "df2": 217.8,
+        "dspark": 221.6
+       },
+       "details": {}
+      },
+      {
+       "label": "JSON",
+       "values": {
+        "df2": 284.1,
+        "dspark": 275.6
+       },
+       "details": {}
+      },
+      {
+       "label": "conversation",
+       "values": {
+        "df2": 146.0,
+        "dspark": 135.4
+       },
+       "details": {}
+      },
+      {
+       "label": "French",
+       "values": {
+        "df2": 140.5,
+        "dspark": 98.8
+       },
+       "details": {}
+      },
+      {
+       "label": "Chinese",
+       "values": {
+        "df2": 120.8,
+        "dspark": 100.9
+       },
+       "details": {}
+      },
+      {
+       "label": "story",
+       "values": {
+        "df2": 134.9,
+        "dspark": 116.8
+       },
+       "details": {}
+      },
+      {
+       "label": "prose",
+       "values": {
+        "df2": 132.4,
+        "dspark": 112.2
+       },
+       "details": {}
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "gemma4",
+   "title": "Gemma 4 26B A4B on one V100 32 GB",
+   "subtitle": "The same pack, the same card at 300 W, the same night: v0.11 and v0.10.",
+   "footer": "basalt-bench, seed 7, three passes a round, two rounds for v0.11; v0.10 measured at 16K and 32K for the reading. The text with the drafter is the text without it, on the eight prompts of the bench.",
+   "panels": [
+    {
+     "title": "Writing",
+     "note": "",
+     "axis": "tokens per second, higher is better",
+     "series": [
+      "v011",
+      "v010"
+     ],
+     "rows": [
+      {
+       "label": "conversation",
+       "values": {
+        "v011": 220.5,
+        "v010": 107.0
+       },
+       "details": {}
+      },
+      {
+       "label": "JSON",
+       "values": {
+        "v011": 350.0,
+        "v010": 109.0
+       },
+       "details": {}
+      },
+      {
+       "label": "prose",
+       "values": {
+        "v011": 173.0,
+        "v010": 96.0
+       },
+       "details": {}
+      }
+     ]
+    },
+    {
+     "title": "Reading a prompt",
+     "note": "",
+     "axis": "prompt tokens per second, higher is better",
+     "series": [
+      "v011",
+      "v010"
+     ],
+     "rows": [
+      {
+       "label": "1K",
+       "values": {
+        "v011": 4486.0,
+        "v010": null
+       },
+       "details": {
+        "v010": "not run"
+       }
+      },
+      {
+       "label": "4K",
+       "values": {
+        "v011": 4433.0,
+        "v010": null
+       },
+       "details": {
+        "v010": "not run"
+       }
+      },
+      {
+       "label": "16K",
+       "values": {
+        "v011": 3855.0,
+        "v010": 700.0
+       },
+       "details": {}
+      },
+      {
+       "label": "32K",
+       "values": {
+        "v011": 3170.0,
+        "v010": 551.0
+       },
+       "details": {}
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "turns",
+   "title": "A short turn at the end of a long conversation",
+   "subtitle": "The time to read a new message of about 70 tokens after that many tokens of conversation, in milliseconds.",
+   "footer": "The server's prompt_ms, the median of three turns of each length; one card at 300 W, 8-bit context (Gemma 4: its default, fp16). v0.10 read Gemma 4's whole conversation again at every turn (its template writes the start of a finished answer another way); Qwen3.6-35B-A3B is new in v0.11.",
+   "panels": [
+    {
+     "title": "Qwen3.8-27B",
+     "note": "",
+     "axis": "milliseconds, lower is better",
+     "series": [
+      "v011",
+      "v010"
+     ],
+     "rows": [
+      {
+       "label": "after 16.7K tokens",
+       "values": {
+        "v011": 156.9,
+        "v010": 247.3
+       },
+       "details": {}
+      },
+      {
+       "label": "after 66.6K tokens",
+       "values": {
+        "v011": 197.4,
+        "v010": 426.8
+       },
+       "details": {}
+      },
+      {
+       "label": "after 133K tokens",
+       "values": {
+        "v011": 251.1,
+        "v010": 672.0
+       },
+       "details": {}
+      }
+     ]
+    },
+    {
+     "title": "Gemma 4 26B A4B",
+     "note": "",
+     "axis": "milliseconds, lower is better",
+     "series": [
+      "v011",
+      "v010"
+     ],
+     "rows": [
+      {
+       "label": "after 16.7K tokens",
+       "values": {
+        "v011": 111.5,
+        "v010": 23875.0
+       },
+       "details": {}
+      },
+      {
+       "label": "after 66.6K tokens",
+       "values": {
+        "v011": 203.5,
+        "v010": null
+       },
+       "details": {
+        "v010": "not run"
+       }
+      }
+     ]
+    },
+    {
+     "title": "Qwen3.6-35B-A3B",
+     "note": "",
+     "axis": "milliseconds, lower is better",
+     "series": [
+      "v011"
+     ],
+     "rows": [
+      {
+       "label": "after 16.7K tokens",
+       "values": {
+        "v011": 60.6
+       },
+       "details": {}
+      },
+      {
+       "label": "after 66.6K tokens",
+       "values": {
+        "v011": 75.5
+       },
+       "details": {}
+      },
+      {
+       "label": "after 133K tokens",
+       "values": {
+        "v011": 96.8
+       },
+       "details": {}
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "releases",
+   "title": "Lapilli v0.11 against v0.10",
+   "subtitle": "The eight models of v0.10, the same machine, in alternation, at 300 W.",
+   "footer": "1.0 is v0.10's speed. The Flash-Next, Tinfield-1, the DeepSeek Coder and Hy4-flash place their experts as a conversation goes: from one run to the next, their speeds move by a few percent. Hy4-flash's and Inkling's reading were measured again after the last change to their router's loads, against v0.10 the same day.",
+   "panels": [
+    {
+     "title": "Writing",
+     "note": "",
+     "axis": "times v0.10's speed",
+     "ratio": true,
+     "series": [
+      "ratio"
+     ],
+     "rows": [
+      {
+       "label": "Qwen3.8-27B, conversation",
+       "values": {
+        "ratio": 0.962
+       },
+       "details": {
+        "ratio": "86 to 83 tokens/s"
+       }
+      },
+      {
+       "label": "Qwen3.8-27B, JSON",
+       "values": {
+        "ratio": 1.274
+       },
+       "details": {
+        "ratio": "184 to 234 tokens/s"
+       }
+      },
+      {
+       "label": "Qwen3.8-27B, prose",
+       "values": {
+        "ratio": 1.138
+       },
+       "details": {
+        "ratio": "65 to 74 tokens/s"
+       }
+      },
+      {
+       "label": "DaisyRose-27B, conversation",
+       "values": {
+        "ratio": 1.006
+       },
+       "details": {
+        "ratio": "85 to 85 tokens/s"
+       }
+      },
+      {
+       "label": "DaisyRose-27B, JSON",
+       "values": {
+        "ratio": 1.168
+       },
+       "details": {
+        "ratio": "173 to 203 tokens/s"
+       }
+      },
+      {
+       "label": "DaisyRose-27B, prose",
+       "values": {
+        "ratio": 0.98
+       },
+       "details": {
+        "ratio": "61 to 60 tokens/s"
+       }
+      },
+      {
+       "label": "Inkling 2 Mini (DSpark), conversation",
+       "values": {
+        "ratio": 1.139
+       },
+       "details": {
+        "ratio": "121 to 138 tokens/s"
+       }
+      },
+      {
+       "label": "Inkling 2 Mini (DSpark), JSON",
+       "values": {
+        "ratio": 1.224
+       },
+       "details": {
+        "ratio": "216 to 264 tokens/s"
+       }
+      },
+      {
+       "label": "Inkling 2 Mini (DSpark), prose",
+       "values": {
+        "ratio": 1.129
+       },
+       "details": {
+        "ratio": "105 to 119 tokens/s"
+       }
+      },
+      {
+       "label": "Gemma 4 26B A4B, conversation",
+       "values": {
+        "ratio": 2.05
+       },
+       "details": {
+        "ratio": "108 to 221 tokens/s"
+       }
+      },
+      {
+       "label": "Gemma 4 26B A4B, JSON",
+       "values": {
+        "ratio": 3.204
+       },
+       "details": {
+        "ratio": "109 to 350 tokens/s"
+       }
+      },
+      {
+       "label": "Gemma 4 26B A4B, prose",
+       "values": {
+        "ratio": 1.818
+       },
+       "details": {
+        "ratio": "95 to 173 tokens/s"
+       }
+      },
+      {
+       "label": "Qwen3.8-Flash-Next, a short answer",
+       "values": {
+        "ratio": 1.088
+       },
+       "details": {
+        "ratio": "92 to 100 tokens/s"
+       }
+      },
+      {
+       "label": "Qwen3.8-Flash-Next, a long answer",
+       "values": {
+        "ratio": 1.031
+       },
+       "details": {
+        "ratio": "129 to 133 tokens/s"
+       }
+      },
+      {
+       "label": "Tinfield-1, a short answer",
+       "values": {
+        "ratio": 1.131
+       },
+       "details": {
+        "ratio": "91 to 103 tokens/s"
+       }
+      },
+      {
+       "label": "Tinfield-1, a long answer",
+       "values": {
+        "ratio": 1.09
+       },
+       "details": {
+        "ratio": "128 to 139 tokens/s"
+       }
+      },
+      {
+       "label": "DeepSeek-V4.1-Flash Coder, code",
+       "values": {
+        "ratio": 1.001
+       },
+       "details": {
+        "ratio": "97 to 97 tokens/s"
+       }
+      },
+      {
+       "label": "DeepSeek-V4.1-Flash Coder, text",
+       "values": {
+        "ratio": 0.977
+       },
+       "details": {
+        "ratio": "65 to 63 tokens/s"
+       }
+      },
+      {
+       "label": "Hy4-flash, code",
+       "values": {
+        "ratio": 0.984
+       },
+       "details": {
+        "ratio": "82 to 80 tokens/s"
+       }
+      },
+      {
+       "label": "Hy4-flash, text",
+       "values": {
+        "ratio": 1.031
+       },
+       "details": {
+        "ratio": "58 to 60 tokens/s"
+       }
+      },
+      {
+       "label": "Hy4-flash, a long answer",
+       "values": {
+        "ratio": 1.015
+       },
+       "details": {
+        "ratio": "79 to 80 tokens/s"
+       }
+      }
+     ]
+    },
+    {
+     "title": "Reading a prompt",
+     "note": "",
+     "axis": "times v0.10's speed",
+     "ratio": true,
+     "series": [
+      "ratio"
+     ],
+     "rows": [
+      {
+       "label": "Qwen3.8-27B, 16K",
+       "values": {
+        "ratio": 1.189
+       },
+       "details": {
+        "ratio": "979 to 1,164 tokens/s"
+       }
+      },
+      {
+       "label": "Qwen3.8-27B, 32K",
+       "values": {
+        "ratio": 1.2
+       },
+       "details": {
+        "ratio": "886 to 1,063 tokens/s"
+       }
+      },
+      {
+       "label": "Qwen3.8-27B, 64K",
+       "values": {
+        "ratio": 1.212
+       },
+       "details": {
+        "ratio": "740 to 897 tokens/s"
+       }
+      },
+      {
+       "label": "DaisyRose-27B, 16K",
+       "values": {
+        "ratio": 1.453
+       },
+       "details": {
+        "ratio": "814 to 1,183 tokens/s"
+       }
+      },
+      {
+       "label": "DaisyRose-27B, 32K",
+       "values": {
+        "ratio": 1.429
+       },
+       "details": {
+        "ratio": "748 to 1,069 tokens/s"
+       }
+      },
+      {
+       "label": "Inkling 2 Mini (DSpark), 16K",
+       "values": {
+        "ratio": 1.837
+       },
+       "details": {
+        "ratio": "1,584 to 2,910 tokens/s"
+       }
+      },
+      {
+       "label": "Inkling 2 Mini (DSpark), 32K",
+       "values": {
+        "ratio": 1.774
+       },
+       "details": {
+        "ratio": "1,454 to 2,580 tokens/s"
+       }
+      },
+      {
+       "label": "Gemma 4 26B A4B, 16K",
+       "values": {
+        "ratio": 5.644
+       },
+       "details": {
+        "ratio": "693 to 3,911 tokens/s"
+       }
+      },
+      {
+       "label": "Gemma 4 26B A4B, 32K",
+       "values": {
+        "ratio": 5.923
+       },
+       "details": {
+        "ratio": "548 to 3,246 tokens/s"
+       }
+      },
+      {
+       "label": "Qwen3.8-Flash-Next, 4K",
+       "values": {
+        "ratio": 1.009
+       },
+       "details": {
+        "ratio": "1,176 to 1,187 tokens/s"
+       }
+      },
+      {
+       "label": "Qwen3.8-Flash-Next, 16K",
+       "values": {
+        "ratio": 1.001
+       },
+       "details": {
+        "ratio": "1,447 to 1,448 tokens/s"
+       }
+      },
+      {
+       "label": "Tinfield-1, 4K",
+       "values": {
+        "ratio": 1.006
+       },
+       "details": {
+        "ratio": "1,174 to 1,182 tokens/s"
+       }
+      },
+      {
+       "label": "Tinfield-1, 16K",
+       "values": {
+        "ratio": 1.0
+       },
+       "details": {
+        "ratio": "1,448 to 1,447 tokens/s"
+       }
+      },
+      {
+       "label": "Hy4-flash, 4K",
+       "values": {
+        "ratio": 0.999
+       },
+       "details": {
+        "ratio": "629 to 628 tokens/s"
+       }
+      },
+      {
+       "label": "Hy4-flash, 16K",
+       "values": {
+        "ratio": 1.0
+       },
+       "details": {
+        "ratio": "819 to 819 tokens/s"
+       }
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}
