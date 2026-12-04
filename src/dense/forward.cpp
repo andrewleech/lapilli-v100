@@ -7,6 +7,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
+#include "basalt/kernels/moe_hgemm.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -315,9 +316,21 @@ int hgemm_min_rows() {
     }();
     return n;
 }
+// (Lapilli, V100) BASALT_DENSE_HGEMM_Q8 (read once; default 1): the Q8_0 prompt products on the FP16 route too; 0 keeps them on
+// MMQ (an A/B on the same binary, the NVFP4 ones unchanged)
+bool hgemm_q8_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_DENSE_HGEMM_Q8");
+        return !(e && *e == '0');
+    }();
+    return on;
+}
 bool hgemm_route(Model& m, int type, int64_t cols, int T) {
     const int min_rows = hgemm_min_rows();
-    if (type != kTypeNvfp4 || min_rows < 0 || T < min_rows || cols % 256 != 0 || fp4_hardware()) return false;
+    // (Lapilli, V100) NVFP4 and Q8_0 (Qwen3.6-35B-A3B's dense matrices, DaisyRose-27B's attention and GDN turned from F8):
+    // MMQ runs Q8_0 on dp4a with the activations rounded to 8 bits, the FP16 tensor cores with them rounded to 16
+    const bool typed = type == kTypeNvfp4 || (type == kTypeQ8_0 && hgemm_q8_on());
+    if (!typed || min_rows < 0 || T < min_rows || cols % 256 != 0 || fp4_hardware()) return false;
     if (!m.hg) {
         const Geometry& g = m.g;
         const int64_t widest = std::max<int64_t>({(int64_t) g.n_embd * 2, (int64_t) g.n_ff, (int64_t) g.value_width(),
@@ -325,7 +338,7 @@ bool hgemm_route(Model& m, int type, int64_t cols, int T) {
         int64_t w_elems = 0;
         for (const Layer& L : m.w.layers)
             for (const Linear* l : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down})
-                if (l->type == kTypeNvfp4) w_elems = std::max<int64_t>(w_elems, l->rows * l->cols);
+                if (l->type == kTypeNvfp4 || l->type == kTypeQ8_0) w_elems = std::max<int64_t>(w_elems, l->rows * l->cols);
         m.hg = std::make_unique<Hgemm>();
         m.hg->ready((size_t) kChunk * (size_t) widest, (size_t) std::max<int64_t>(w_elems, widest * 256));
     }
@@ -345,7 +358,7 @@ void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t s) {
         return;
     }
     if (hgemm_route(m, l.type, l.cols, T)) {   // the activations chunk_act left in the FP16 image
-        m.hg->product(l.w, l.rows, l.cols, y, l.rows, T, s);
+        m.hg->product(l.w, l.rows, l.cols, y, l.rows, T, s, l.type);
         return;
     }
     prefill::mmq::Product p;
@@ -503,7 +516,48 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
         if (n >= kMoeGrouped) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);   // a chunk: the tensor-core projection
         else kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
         kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
-        if (n >= kMoeGrouped && ms.grouped_mmq) {
+        if (n >= kMoeGrouped && ms.grouped_mmq && kernels::moe_hgemm::enabled() && n >= kernels::moe_hgemm::min_rows()) {
+            // (Lapilli, V100) the pairs by expert through two products on the FP16 tensor cores (kernels/moe_hgemm.hpp: the
+            // NVFP4 weights decoded exactly to FP16 in shared memory, the rows rounded to FP16 once, FP32 sums along the
+            // whole row; a row's bits whatever its expert's row count).  The FP16 rows live in buffers the MMQ products use:
+            // the gathered rows in y (written only by the down product, after them), the SwiGLU rows in h.
+            namespace hg = kernels::moe_hgemm;
+            const int pairs = n * K;
+            kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
+            hg::plan(ms.bounds, E, ms.tile_off, s);
+            uint16_t* a16 = reinterpret_cast<uint16_t*>(ms.y);
+            hg::gather_f16(x, H, ms.tok, pairs, H, a16, s);
+            hg::Product p;
+            p.a16 = a16;
+            p.lda = H;
+            p.base = L.experts;
+            p.expert_bytes = ex.blob;
+            p.w_rows = 2 * F;
+            p.w_cols = H;
+            p.n_expert = E;
+            p.bounds = ms.bounds;
+            p.tile_off = ms.tile_off;
+            p.max_tiles = hg::max_tiles(pairs, E);
+            p.y = ms.gu;
+            p.ldy = 2 * F;
+            hg::run(p, s);
+            uint16_t* h16 = reinterpret_cast<uint16_t*>(ms.h);
+            hg::swiglu_f16(ms.gu, pairs, F, ms.exp, L.experts, ex.blob, kernels::moe::tail_offset(H, F), h16, s);
+            hg::Product d = p;
+            d.a16 = h16;
+            d.lda = F;
+            d.w_off = 2 * (size_t) F * ((size_t) H / 64 * 36);
+            d.w_rows = H;
+            d.w_cols = F;
+            d.ids = ms.dst;
+            d.y = ms.y;
+            d.ldy = H;
+            d.tail_off = kernels::moe::tail_offset(H, F);
+            d.tail_m = 2;   // s_down, on the output (the SwiGLU rows carry s_gate and s_up only)
+            hg::run(d, s);
+            if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
+            kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
+        } else if (n >= kMoeGrouped && ms.grouped_mmq) {
             // (Lapilli, V100) a chunk without FP4 tensor cores: the pairs by expert through two MMQ products, as Basalt ran
             // them before bafb83b9 (its FP4 kernels stop at once on this card)
             const int pairs = n * K;

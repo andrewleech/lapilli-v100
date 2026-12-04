@@ -1,4 +1,4 @@
-// src/dense/hgemm.cpp - (Lapilli, V100) a prompt chunk's NVFP4 products on cuBLAS's FP16 tensor-core GEMM (hgemm.hpp).
+// src/dense/hgemm.cpp - (Lapilli, V100) a prompt chunk's NVFP4 and Q8_0 products on cuBLAS's FP16 tensor-core GEMM (hgemm.hpp).
 #include "hgemm.hpp"
 
 #include "basalt/kernels/elementwise.hpp"
@@ -15,7 +15,7 @@ namespace basalt::dense {
 
 namespace {
 constexpr int kTypeNvfp4 = 40;              // ggml NVFP4: 64 values in a 36-byte block (4 UE4M3 scales, 32 bytes of E2M1)
-constexpr int64_t kNvfp4Block = 64, kNvfp4BlockBytes = 36;
+constexpr int kTypeQ8_0 = 8;                // ggml Q8_0: 32 values in a 34-byte block (an FP16 scale, 32 int8)
 
 }  // namespace
 
@@ -48,7 +48,7 @@ bool Hgemm::ready(size_t x_elems, size_t w_elems) {
     x_elems_ = x_elems;
     w_elems_ = w_elems;
     ok_ = true;
-    basalt::log::info("basalt dense", "prompt hgemm: NVFP4 prompt products on the FP16 tensor cores (%.0f MiB of FP16 images)",
+    basalt::log::info("basalt dense", "prompt hgemm: NVFP4 and Q8_0 prompt products on the FP16 tensor cores (%.0f MiB of FP16 images)",
                       (double) (x_elems + w_elems) * 2 / 1048576.0);
     return true;
 }
@@ -64,14 +64,15 @@ void Hgemm::act(const float* x, int64_t T, int64_t cols, void* stream) {
     x_cols_ = cols;
 }
 
-void Hgemm::product(const void* w, int64_t rows, int64_t cols, float* y, int64_t ldy, int64_t T, void* stream) {
-    if (!try_product(w, rows, cols, y, ldy, T, stream)) std::exit(1);
+void Hgemm::product(const void* w, int64_t rows, int64_t cols, float* y, int64_t ldy, int64_t T, void* stream, int type) {
+    if (!try_product(w, rows, cols, y, ldy, T, stream, type)) std::exit(1);
 }
 
-bool Hgemm::try_product(const void* w, int64_t rows, int64_t cols, float* y, int64_t ldy, int64_t T, void* stream) {
-    if (T != x_rows_ || cols != x_cols_ || cols % kNvfp4Block != 0) {
-        basalt::log::error("basalt dense", "prompt hgemm: a %lld x %lld product on %lld x %lld activations", (long long) rows,
-                           (long long) cols, (long long) x_rows_, (long long) x_cols_);
+bool Hgemm::try_product(const void* w, int64_t rows, int64_t cols, float* y, int64_t ldy, int64_t T, void* stream, int type) {
+    // a slice of 4 rows decodes 4 cols values: whole 256-value groups for iq_dequant_f16 when cols is a multiple of 64
+    if (T != x_rows_ || cols != x_cols_ || cols % 64 != 0 || (type != kTypeNvfp4 && type != kTypeQ8_0)) {
+        basalt::log::error("basalt dense", "prompt hgemm: a %lld x %lld product of type %d on %lld x %lld activations",
+                           (long long) rows, (long long) cols, type, (long long) x_rows_, (long long) x_cols_);
         std::exit(1);
     }
     cublasHandle_t h = (cublasHandle_t) blas_;
@@ -79,11 +80,11 @@ bool Hgemm::try_product(const void* w, int64_t rows, int64_t cols, float* y, int
     // the weight rows decoded a slice at a time (a multiple of 4 rows: iq_dequant_f16 takes whole 256-value groups)
     const int64_t fit = (int64_t) (w_elems_ / (size_t) cols) / 4 * 4;
     const int64_t slice = std::max<int64_t>(4, std::min<int64_t>(rows, fit));
-    const size_t row_bytes = (size_t) (cols / kNvfp4Block) * kNvfp4BlockBytes;
+    const size_t row_bytes = kernels::iq_row_bytes(type, cols);
     const float one = 1.0f, zero = 0.0f;
     for (int64_t r0 = 0; r0 < rows; r0 += slice) {
         const int64_t n = std::min<int64_t>(slice, rows - r0);
-        kernels::iq_dequant_f16(kTypeNvfp4, (const uint8_t*) w + (size_t) r0 * row_bytes, n * cols, w_, stream, nullptr);
+        kernels::iq_dequant_f16(type, (const uint8_t*) w + (size_t) r0 * row_bytes, n * cols, w_, stream, nullptr);
         // column-major view: Y^T[n, T] (rows r0.. of each output row) = W_slice[n, K] . X^T[K, T]
         const cublasStatus_t st = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n, (int) T, (int) cols, &one, w_, CUDA_R_16F,
                                                (int) cols, x_, CUDA_R_16F, (int) cols, &zero, y + r0, CUDA_R_32F, (int) ldy,

@@ -1,4 +1,4 @@
-// src/dense/hgemm.hpp - (Lapilli, V100) a prompt chunk's NVFP4 products on cuBLAS's FP16 tensor-core GEMM.
+// src/dense/hgemm.hpp - (Lapilli, V100) a prompt chunk's NVFP4 and Q8_0 products on cuBLAS's FP16 tensor-core GEMM.
 //
 // The V100 has no FP4 tensor cores: MMQ emulates the int8 products on tiles of HMMA and rescales every 16 values (one
 // UE4M3 scale per 16 E2M1 values), which held the 27B's prompt read at ~49 TFLOPS of the card's 125 (72 % of a 16K read,
@@ -28,11 +28,13 @@ public:
     /// x: T rows of `cols` FP32 values (ld = cols) into the FP16 activation image (saturated at +-65504).
     void act(const float* x, int64_t T, int64_t cols, void* stream);
 
-    /// y [T][rows] (ld = ldy) = W . x for W the NVFP4 matrix (ggml type 40, rows x cols, row-major blocks) and the
-    /// activation image `act` left: the product without the matrix's tensor scale, as MMQ leaves it.
-    void product(const void* w, int64_t rows, int64_t cols, float* y, int64_t ldy, int64_t T, void* stream);
+    /// y [T][rows] (ld = ldy) = W . x for W an NVFP4 matrix (ggml type 40, rows x cols, row-major blocks) or (Lapilli) a
+    /// Q8_0 one (ggml type 8: each value an int8 times its 32-value block's FP16 scale, that product rounded to FP16 once
+    /// decoded, where MMQ keeps it exact but rounds the activations to 8 bits) and the activation image `act` left: the
+    /// product without the matrix's tensor scale, as MMQ leaves it.
+    void product(const void* w, int64_t rows, int64_t cols, float* y, int64_t ldy, int64_t T, void* stream, int type = 40);
     /// product, false on a cuBLAS error instead of stopping the process (the parity test tries every algorithm)
-    bool try_product(const void* w, int64_t rows, int64_t cols, float* y, int64_t ldy, int64_t T, void* stream);
+    bool try_product(const void* w, int64_t rows, int64_t cols, float* y, int64_t ldy, int64_t T, void* stream, int type = 40);
 
     /// The cublasGemmAlgo_t of the products, the same at every shape: CUBLAS_GEMM_ALGO4_TENSOR_OP (104) unless
     /// BASALT_DENSE_HGEMM_ALGO=N picks CUBLAS_GEMM_ALGO<N>_TENSOR_OP (100 + N), or =99 cuBLAS's own pick at each shape

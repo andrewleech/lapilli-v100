@@ -829,6 +829,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/gdn_prompt.cu
                         src/kernels/cuda/dense_ops.cu
                         src/kernels/cuda/moe_ffn.cu
+                        src/kernels/cuda/moe_hgemm.cu
                         src/kernels/cuda/gqa_attn.cu
                         src/kernels/cuda/nvfp4_planes.cu
                         src/kernels/cuda/dense_mmvq.cu
@@ -1319,6 +1320,13 @@ if(TARGET dense)
   target_link_libraries(dense_hgemm_rows_parity PRIVATE dense ${_gpu_runtime_target})
   basalt_gpu_test(NAME dense_hgemm_rows_parity COMMAND dense_hgemm_rows_parity)
   set_tests_properties(dense_hgemm_rows_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # (Lapilli, V100) a prompt chunk's expert products on the FP16 tensor cores: against a reference, a row's bits whatever its
+  # expert's row count (rule "C"), and timed against the grouped MMQ products
+  add_executable(kernels_moe_hgemm_parity tests/kernels/moe_hgemm_parity.cpp)
+  target_include_directories(kernels_moe_hgemm_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(kernels_moe_hgemm_parity PRIVATE dense ${_gpu_runtime_target})
+  basalt_gpu_test(NAME kernels_moe_hgemm_parity COMMAND kernels_moe_hgemm_parity)
+  set_tests_properties(kernels_moe_hgemm_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 # a cache split in two places (K/V streaming): every attention kernel and the cache writes bitwise their one-buffer launches
 add_executable(gqa_far_parity tests/kernels/gqa_far_parity.cpp)
