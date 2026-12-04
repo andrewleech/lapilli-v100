@@ -217,11 +217,11 @@ struct PeerStateDeleter {
 };
 /// One conversation's device state.
 /// The vocabulary rows the MTP drafter's head scores: its pick is a proposal the full head verifies, so on an F8 or NVFP4
-/// planes head the first kMtpVocab rows do (the drafter's logits row keeps -inf beyond them).
-inline int64_t mtp_vocab(const Model& m) {
-    const Linear& hd = m.w.head;
-    return (hd.type == kTypeF8 || hd.type == kTypeNvfp4Planes) && hd.rows > kMtpVocab ? kMtpVocab : m.g.n_vocab;
-}
+/// planes head the first kMtpVocab rows do (the drafter's logits row keeps -inf beyond them). (Lapilli, V100) A Q8_0 head on
+/// a card without FP8 tensor cores is the pack's F8 head turned at load, its rows in the same order: its drafter scores its
+/// first BASALT_MTP_VOCAB rows (read once; a multiple of 128; unset or 0: all of them, as before), a proposal as on the
+/// card the pack was made for (model.cpp).
+int64_t mtp_vocab(const Model& m);
 
 struct SessionState {
     cudaStream_t stream = nullptr;

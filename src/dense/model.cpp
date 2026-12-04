@@ -442,12 +442,79 @@ void Model::vision_detach() {
 // decode windows, which it reads in a fraction of MMQ's time: copies, made once the weights have landed (attach_drafter).  Other
 // models read the weights as they are.
 namespace {
+// (Lapilli, V100) the MTP drafter reads the NVFP4 copy of its head (v100_mtp_head) unless BASALT_MTP_HEAD_NVFP4=0 (read once).
+// Measured on the A3B (the shared bench's eight decode prompts, two alternating rounds): 5.7 to 8.4 % faster on
+// every one of them (JSON 318.9 -> 345.8, conversation 190.9 -> 202.4, Chinese 179.4 -> 190.1, French 177.8 -> 189.4 tok/s),
+// the same texts.
+bool mtp_head_nvfp4_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_MTP_HEAD_NVFP4");
+        return !(e != nullptr && e[0] == '0' && e[1] == 0);
+    }();
+    return on;
+}
+// (Lapilli, V100) The MTP drafter's head as ggml NVFP4 blocks, from the Q8_0 head (the pack's F8 head turned at load): 36
+// bytes a 64 values against 68, which each draft step's head reads (a sixth of the A3B's decode on a V100, nvprof), for the
+// drafts' precision only: every draft is verified by the Q8_0 head, so the output does not change. Upstream makes the same
+// rounding as NVFP4 planes on a card with FP4 tensor cores (decode_planes below); here nvfp4p::from_q8 rounds the Q8_0 head
+// (a global scale, UE4M3 scales per 16 values, E2M1 codes) into planes, then nvfp4p::to_blocks lays them out for dense_mmvq's
+// route, once the weights have landed (attach_drafter), the planes in a scratch of their own. No room: the drafter keeps
+// the Q8_0 head (said once).
+void v100_mtp_head(Model& m) {
+    if (m.o.drafter != Drafter::Mtp || !mtp_head_nvfp4_on()) return;
+    const Linear& hd = m.w.head;
+    const int64_t nv = mtp_vocab(m);
+    if (hd.type != kTypeQ8_0 || hd.w == nullptr || !kernels::nvfp4p::fits(nv, hd.cols)) return;
+    const size_t bytes = kernels::nvfp4p::bytes(nv, hd.cols);
+    void *blocks = nullptr, *sc = nullptr;
+    if (cudaMalloc(&blocks, bytes) != cudaSuccess || cudaMalloc(&sc, 16) != cudaSuccess) {
+        if (blocks) cudaFree(blocks);
+        (void) cudaGetLastError();
+        basalt::log::warn("basalt dense", "the MTP drafter's NVFP4 head: no room for %.0f MiB: the drafter reads the Q8_0 head",
+                          (double) bytes / 1048576.0);
+        return;
+    }
+    m.owned.push_back(blocks);
+    m.owned.push_back(sc);
+    m.mtp_head = hd;
+    m.mtp_head.w = blocks;
+    m.mtp_head.rows = nv;
+    m.mtp_head.type = kTypeNvfp4;
+    m.mtp_head.scale = (const float*) sc;
+    m.mtp_head.row_scales = nullptr;
+    const void* w = hd.w;
+    const int64_t cols = hd.cols;
+    Model* mp = &m;
+    m.drafter_steps.push_back([=](void*) {
+        void* planes = nullptr;
+        if (cudaMalloc(&planes, bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            mp->mtp_head = Linear{};   // the drafter reads the Q8_0 head
+            basalt::log::warn("basalt dense", "the MTP drafter's NVFP4 head: no room for its %.0f MiB of planes: the drafter "
+                              "reads the Q8_0 head", (double) bytes / 1048576.0);
+            return true;
+        }
+        kernels::nvfp4p::from_q8(w, nv, cols, planes, (float*) sc, nullptr);
+        kernels::nvfp4p::to_blocks(planes, nv, cols, blocks, nullptr);
+        const bool ok = cudaDeviceSynchronize() == cudaSuccess;
+        cudaFree(planes);
+        if (ok)
+            basalt::log::info("basalt dense", "the MTP drafter reads an NVFP4 copy of the head (%lld rows, %.0f MiB)", (long long) nv,
+                              (double) bytes / 1048576.0);
+        return ok;
+    });
+}
+
 bool decode_planes(Model& m, std::string& err) {
     m.wd = m.w;
     if (m.g.moe_experts <= 0) return true;
     // (Lapilli, V100) the window gemm's Q8 planes stop at once on a card without FP4 / FP8 tensor cores (window_gemm_parity
-    // skips there): decode windows read the Q8_0 blocks themselves, on dense_mmvq's dp4a route as the 27B's do
-    if (!fp4_hardware()) return true;
+    // skips there): decode windows read the Q8_0 blocks themselves, on dense_mmvq's dp4a route as the 27B's do; the MTP
+    // drafter's head may read an NVFP4 copy (v100_mtp_head)
+    if (!fp4_hardware()) {
+        v100_mtp_head(m);
+        return true;
+    }
     namespace wg = kernels::wgemm;
     std::vector<std::function<bool(void*)>>& steps = m.drafter_steps;
     bool ok = true;
@@ -907,6 +974,22 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         return nullptr;
     }
     return m;
+}
+
+int64_t mtp_vocab(const Model& m) {
+    const Linear& hd = m.w.head;
+    if ((hd.type == kTypeF8 || hd.type == kTypeNvfp4Planes) && hd.rows > kMtpVocab) return kMtpVocab;
+    if (hd.type == kTypeQ8_0 && !fp4_hardware()) {   // (Lapilli, V100) the pack's F8 head turned to Q8_0 at load
+        static const int64_t rows = [] {
+            const char* e = std::getenv("BASALT_MTP_VOCAB");
+            if (e == nullptr || *e == 0) return (int64_t) 0;
+            char* end = nullptr;
+            const long long n = std::strtoll(e, &end, 10);
+            return end != nullptr && *end == 0 && n > 0 ? (int64_t) ((n + 127) / 128 * 128) : (int64_t) 0;
+        }();
+        if (rows > 0 && hd.rows > rows) return rows;
+    }
+    return m.g.n_vocab;
 }
 
 bool fp4_hardware() {
