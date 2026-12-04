@@ -1,5 +1,6 @@
 // src/dense/model.cpp - the dense stack's shared scratch and geometry checks.
 #include "basalt/core/device_copy.hpp"
+#include "head_index.hpp"
 #include "internal.hpp"
 
 #include "basalt/kernels/gdn_prompt.hpp"
@@ -17,6 +18,7 @@
 #include "basalt/vision/mmproj.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 
 namespace basalt::dense {
@@ -461,8 +463,49 @@ bool mtp_head_nvfp4_on() {
 // (a global scale, UE4M3 scales per 16 values, E2M1 codes) into planes, then nvfp4p::to_blocks lays them out for dense_mmvq's
 // route, once the weights have landed (attach_drafter), the planes in a scratch of their own. No room: the drafter keeps
 // the Q8_0 head (said once).
+// (Lapilli, V100) The MTP drafter's picks from an index of the Q8_0 head (basalt/kernels/head_index.hpp) instead of all its
+// rows: the NVFP4 copy below took two thirds of a draft step on the A3B (389 of about 600 us), an index's pick an eighth of
+// that, with more of the head's best rows (99.4 % against 97.1 %) and 270 MiB less.  Built once the weights have landed; every
+// draft is verified by the head itself, so the output does not change.  BASALT_MTP_INDEX=0 (read once): the NVFP4 copy.
+bool mtp_index_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_MTP_INDEX");
+        return !(e != nullptr && e[0] == '0' && e[1] == 0);
+    }();
+    return on;
+}
+bool v100_mtp_index(Model& m) {
+    const Linear& hd = m.w.head;
+    if (!mtp_index_on() || hd.type != kTypeQ8_0 || hd.w == nullptr || mtp_vocab(m) != hd.rows || !head_index_fits(hd.rows, hd.cols))
+        return false;
+    const size_t bytes = head_index_bytes(hd.rows, hd.cols);
+    void* mem = nullptr;
+    if (cudaMalloc(&mem, bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    m.owned.push_back(mem);
+    const void* w = hd.w;
+    const int64_t rows = hd.rows, cols = hd.cols;
+    Model* mp = &m;
+    m.drafter_steps.push_back([=](void*) {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::string why;
+        if (!build_head_index(w, rows, cols, mem, mp->head_ix, why)) {
+            basalt::log::warn("basalt dense", "the MTP drafter's index of the head: %s: the drafter reads the whole head", why.c_str());
+            return true;
+        }
+        basalt::log::info("basalt dense", "the MTP drafter picks from an index of the head (%lld rows in %d blocks of tiles, %.0f MiB, "
+                          "built in %.1f s)", (long long) rows, mp->head_ix.blocks, (double) bytes / 1048576.0,
+                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        return true;
+    });
+    return true;
+}
+
 void v100_mtp_head(Model& m) {
-    if (m.o.drafter != Drafter::Mtp || !mtp_head_nvfp4_on()) return;
+    if (m.o.drafter != Drafter::Mtp) return;
+    if (v100_mtp_index(m) || !mtp_head_nvfp4_on()) return;
     const Linear& hd = m.w.head;
     const int64_t nv = mtp_vocab(m);
     if (hd.type != kTypeQ8_0 || hd.w == nullptr || !kernels::nvfp4p::fits(nv, hd.cols)) return;

@@ -1749,6 +1749,12 @@ void mtp_body(Model& m, SessionState& st, const float* hid, const int32_t* tok, 
     win_attn(m, d.layer, st.mtp_kc, st.mtp_vc, n, c0, s);
     if (out) {
         win_ffn(m, d.layer, n, s);
+        if (m.head_ix.blocks > 0 && n == 1 && route(m.w.head.type, H, 1) == Route::Dense) {   // (Lapilli, V100) the pick from the head's index
+            const void* hq = wnorm(m, b.x, d.norm, b.xn, m.w.head.type, H, 1, g.eps, s);
+            kernels::head_index_pick(m.head_ix, hq, lp_row, s);
+            cudaMemcpyAsync(out, b.xn, (size_t) H * sizeof(float), cudaMemcpyDeviceToDevice, s);
+            return;
+        }
         // the head's first rows (scaled), of which the last is read: the drafter's pick is a proposal, so it scores fewer rows
         const int64_t nv = mtp_vocab(m);
         const Linear& hd = m.mtp_head.w ? m.mtp_head : m.w.head;   // (its NVFP4 copy has the nv rows alone)
