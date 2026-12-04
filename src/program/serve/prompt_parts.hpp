@@ -47,6 +47,15 @@ inline int64_t turn_on_grid(int64_t turn_at, int64_t start, int64_t grid) {
     return moved > start ? moved : -1;
 }
 
+/// (Lapilli) The first of the prompt's last `head` tokens: the start of the reply as the prompt writes it, which the chat's
+/// next turn writes another way (a request's `head=K`: a template that drops the thinking block of the answers that are over,
+/// an empty one too).  The turn checkpoint goes before them, or the next turn could not start from it.  -1 when nothing is to
+/// be set apart: no such token, only the last one (the checkpoint sits before it anyway), or a prompt under `min_tokens`
+/// tokens, read again in a tenth of a second.
+inline int64_t reply_head_at(int64_t n, int64_t head, int64_t min_tokens) {
+    return head > 1 && head < n && n >= min_tokens ? n - head : -1;
+}
+
 /// The checkpoints a batch slot keeps at admission, moved out of `checks`: the conversation's shortest (the system prompt,
 /// which other requests may share) and longest (its next turn).  Includes a checkpoint whose length equals `live.size()`,
 /// which is where `in_slot` admissions leave `live` when the turn checkpoint sits at `n - 1` before any decode step runs.

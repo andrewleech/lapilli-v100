@@ -56,7 +56,7 @@ from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
 from serve.engine.flags import flag_value
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, WakeBlocked, split_err
 from serve.engine.slots import AdmissionQueue
-from serve.prompt import REPLY_KEY, PromptText, room_error
+from serve.prompt import REPLY_KEY, PromptText, head_key, room_error
 from serve.util import vram
 from serve.util.console import tagged
 from serve.util.loglevel import STAMP_FORMAT, unstamp
@@ -1370,7 +1370,7 @@ class ProcessEngine:
                     pass
 
     def _generate_batched(self, ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon):
-        keys = self.sampling_keys(sampling or {})
+        keys = self.sampling_keys(sampling or {}) + head_key(ids)
         out: list[int] = []
         pending: list[int] = []
         left = int(max_new)
@@ -1923,6 +1923,7 @@ class ProcessEngine:
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         text = ids if isinstance(ids, PromptText) else None
+        opens = head_key(ids)
         if text is not None and (embeddings or not self.info.get("text_prompt")):
             ids, max_new = text.resolve(int(max_new), self.max_context)    # this engine takes ids
             text = None
@@ -1932,15 +1933,15 @@ class ProcessEngine:
         self.progress = None
         self._reset_read()
         self.prefill_tok_s_mean = None
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})}{opens} {embeddings}" if embeddings else \
+            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}{opens}"
         try:
             if text is not None:
                 body = text.text
                 spans = text.byte_spans()
                 plain = " plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else ""
                 clip = " clip=1" if text.clip else ""
-                self.proc.stdin.write(f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip} "
+                self.proc.stdin.write(f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{opens}{clip} "
                                       f"{len(body.encode('utf-8'))}{plain}\n{body}")
             else:
                 self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")

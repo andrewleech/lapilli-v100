@@ -131,6 +131,17 @@ int main() {
         check(turn_on_grid(4096, 0, 4096) == 4096, "a turn exactly on the grid stays there");
         check(turn_on_grid(4095, 0, 4096) == -1, "a turn before the first grid point past the start: none");
     }
+    {   // (Lapilli) the reply's first tokens, which the chat's next turn writes another way: the turn checkpoint goes before them
+        using basalt::program::serve::reply_head_at;
+        check(reply_head_at(3000, 0, 512) == -1, "no such tokens: the turn checkpoint stays on the prompt's last token");
+        check(reply_head_at(3000, 1, 512) == -1, "only the prompt's last token: the checkpoint sits before it anyway");
+        check(reply_head_at(3000, 2, 512) == 2998, "an open thinking block (two tokens): the checkpoint before it");
+        check(reply_head_at(3000, 4, 512) == 2996, "an empty thinking block (four tokens): the checkpoint before it");
+        check(reply_head_at(512, 4, 512) == 508, "a prompt of the minimum length");
+        check(reply_head_at(511, 4, 512) == -1, "a shorter prompt: read again in a tenth of a second, nothing set apart");
+        check(reply_head_at(4, 4, 0) == -1 && reply_head_at(4, 9, 0) == -1, "never the whole prompt");
+        check(reply_head_at(3000, -3, 512) == -1, "a negative count is none");
+    }
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }

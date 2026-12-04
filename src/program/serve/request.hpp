@@ -45,6 +45,7 @@ protected:
     bool req_bias_present{};
     int64_t req_gprompt{};
     int64_t req_reply{};   ///< reply=N: the first N ids are the prompt, the rest the reply being written (no turn begins there)
+    int64_t req_head{};    ///< (Lapilli) head=K: the prompt's last K ids open the reply, and the chat's next turn writes them another way
     std::string req_grammar_text{};   // grammar=<compact ASCII JSON, spaces as \u0020>: the request's grammar (--grammar on)
     int req_cvec{};
     float req_relax{};
@@ -130,6 +131,7 @@ protected:
     int64_t turn_at{};
     int64_t root_at{};
     int64_t media_at{};
+    int64_t head_at{-1};   ///< (Lapilli) where the reply's first tokens begin (head=K, prompt_parts.hpp reply_head_at); -1: not set apart
     /// Whether the read stops at `to` with a conversation checkpoint: the root, the end of the last picture, the turn.
     bool part_checkpoint(int64_t to) const { return to == turn_at || to == root_at || to == media_at; }
     int64_t at{};
@@ -140,6 +142,8 @@ protected:
     /// A text part this short before the prompt's last token is read as decode windows (both the solo request and a batch
     /// slot, so their replies are the same): many slots' prompts then share one pass over the weights.
     static constexpr int64_t kWindowReadMax = 128;
+    /// (Lapilli) The shortest prompt whose reply's first tokens (head=K) are set apart.
+    static constexpr int64_t kReplyHeadMin = 512;
     double prompt_ms{};
     bool starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs);
     /// The prompt, with the ids a held conversation wrote standing for the tokens that spell the same bytes.

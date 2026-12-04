@@ -65,7 +65,11 @@ Flow Request::read_prompt() {
     if (runtime_.o.prompt_cache > 0 && runtime_.o.turn_token >= 0)
         for (int64_t i = turn_end - 1; i > resume; --i)
             if (ids[(size_t) i] == runtime_.o.turn_token) { turn_at = i; break; }
-    if (runtime_.o.prompt_cache > 0 && turn_checkpoint_at_last_token() && turn_end - 1 > resume) turn_at = turn_end - 1;
+    // (Lapilli) a template that writes the reply's first tokens another way once the reply is over (head=K): the checkpoint
+    // goes before them
+    head_at = turn_checkpoint_at_last_token() && turn_end == n ? reply_head_at(n, req_head, kReplyHeadMin) : -1;
+    const int64_t turn_stop = head_at >= 0 ? head_at : turn_end - 1;
+    if (runtime_.o.prompt_cache > 0 && turn_checkpoint_at_last_token() && turn_stop > resume) turn_at = turn_stop;
     // (opt-in) a short turn of --tail-role-token's role right before the new assistant turn (the server's
     // trailing reasoning-effort turn) stays out of the checkpoint, so the next request - another effort, or the
     // next turn of the chat - finds the conversation without it
@@ -110,7 +114,7 @@ Flow Request::read_prompt() {
     fold_p0 = n - 1;
     defer_read = -1;
     prompt_parts_begin();
-    for (const int64_t to : {root_at, media_at, turn_at, n - 1}) {
+    for (const int64_t to : {root_at, media_at, turn_at, head_at, n - 1}) {
         if (to <= at) continue;
         const Flow flow = read_to(to);
         if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled

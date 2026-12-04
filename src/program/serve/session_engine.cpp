@@ -745,7 +745,8 @@ public:
     Flow decode_begin() { return Flow::proceed; }
     void seed_tiers() {}
     void decode_state_begin() {
-        draws_ = 0;
+        // the reply's first draw is draw 0: the rows its window holds before it (head=K) count back from there
+        draws_ = head_at >= 0 && !batch_first ? (uint64_t) 0 - (uint64_t) (n - 1 - fold_p0) : 0;
         n_draft_ = 0;
         hybrid_drafts_ = false;
         if (rt_.choice) rt_.choice->begin();
@@ -821,7 +822,8 @@ public:
         d.tokens = window.data();
         d.n_tokens = T;
         d.pos = p;
-        const bool tail_only = e0 == T - 1 && T > 1 && req_logprobs < 0 && (gguard == nullptr || !gguard->on()) && ppl == nullptr;
+        // (Lapilli) a window that begins with the reply's first tokens (head=K) draws every row, each by its own index
+        const bool tail_only = e0 == T - 1 && T > 1 && head_at < 0 && req_logprobs < 0 && (gguard == nullptr || !gguard->on()) && ppl == nullptr;
         d.drawn_drafts = own_drafts_ && e0 == 0 && ppl == nullptr && T > 1;
         if (tail_only) d.next_token = &outv[(size_t) e0];
         else (T > 1 ? d.row_tokens : d.next_token) = outv.data();
@@ -1210,6 +1212,17 @@ Flow SessionRequest::read_to(int64_t to) {
     }
     if (at == read_from)
         for (next_block_ = 0; next_block_ < blocks_.size() && blocks_[next_block_].at < at;) ++next_block_;
+    // (Lapilli) the reply's first tokens (head=K), past the turn checkpoint: the first window reads them with the prompt's last
+    // token.  A request whose first token a batch slot writes, and a session whose windows are too short for them, read them
+    // here in windows of their own: a row gives the same bits in any window, so the reply is the same.
+    if (to == n - 1 && head_at >= 0 && at >= head_at && next_block_ >= blocks_.size() && ppl == nullptr) {
+        if (!batch_first && runtime_.admit_slot < 0 && n - at <= max_window()) {
+            fold_p0 = at;
+            at = to;
+            return Flow::proceed;
+        }
+        return read_windows(to, max_window());
+    }
     const int fw = rt_.session().prompt_fold_window();
     if (fw > 1 && to == n - 1 && to > at && to - at <= kWindowReadMax && next_block_ >= blocks_.size() && ppl == nullptr) {
         // the slot reads it in the batch windows, its turn checkpoint after them; slot 0 too, being the solo session
@@ -1335,7 +1348,7 @@ Flow SessionRequest::read_to(int64_t to) {
     // the prompt's last token, the default) holds its copy to the host until the request ends (ckd_settle): run during the
     // writing, it slowed a turn's first answer by about 2 % (measured, BASALT_CKD_SYNC); one on the prompt grid
     // (--exact-resume) goes on as before, during the rest of the read
-    const bool hold = to != root_at && to >= n - 2;
+    const bool hold = to != root_at && (to >= n - 2 || to == head_at);
     if (part_checkpoint(to) &&
         !rt_.checkpoint_at(to, to == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, ids, hold)) {
         std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());

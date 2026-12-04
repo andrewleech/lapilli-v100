@@ -5,6 +5,7 @@ import collections
 import contextlib
 import ctypes
 import inspect
+import json
 import os
 import subprocess
 import threading
@@ -23,7 +24,7 @@ from serve.util import vram
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
 from serve.models import Dialect, dialect_for
-from serve.prompt import CTX_SLACK, REPLY_KEY, PromptIds, PromptText, overflow_error, room_error
+from serve.prompt import CTX_SLACK, REPLY_KEY, PromptIds, PromptText, overflow_error, reply_head, room_error
 from serve.util.text import Detokenizer, StopMatcher, control_literals, stop_strings
 from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused, ImageSources
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_MAX_TOKENS, VIDEO_REQUEST_BYTES, Vision
@@ -150,6 +151,7 @@ class Service:
         # the last turn (its prompt text, its prompt tokens when known, their count, the generated tokens), so that the next
         # turn of the conversation resumes the engine's cache for sure (_exact_resume)
         self.last_turn = None
+        self.reply_heads: dict = {}                     # (Lapilli) reply_head of each template and setting a request used
         self.logs = LogBuffer()                         # server and engine output
         # origins allowed to call /v1/* (CORS; "*" = any); empty: no CORS headers
         self.cors_origins: list[str] = []
@@ -1520,13 +1522,30 @@ class Service:
                 self.embeddings.path = None
             raise
 
+    def _reply_head(self, kwargs) -> tuple[int, list[int], str]:
+        """(Lapilli) How a prompt of this template with these settings ends in tokens the chat's next turn does not keep
+        (serve.prompt.reply_head), measured once. A template that cannot be measured so has none."""
+        key = (id(self.template), json.dumps(kwargs, sort_keys=True, default=str))
+        if key not in self.reply_heads:
+            try:
+                self.reply_heads[key] = reply_head(lambda messages: self.render_prompt(messages, None, kwargs),
+                                                   lambda text: self.tok.encode(text, parse_special=True),
+                                                   kwargs.get("enable_thinking", True) is not False)
+            except Exception as e:                      # a template with demands of its own on a chat
+                print(f"[server] the reply's first tokens were not measured: {e}", flush=True)
+                self.reply_heads[key] = (0, [], "")
+        return self.reply_heads[key]
+
     def _prepare_text(self, messages, tools, kwargs, max_new, force, fit=False, continued=None):
         """The text path: the engine tokenizes, so the server sends the rendered prompt as it is and settles the
         answer cap with the engine (clip: cut to the room the context leaves)."""
         text, plain = self.render_text(messages, tools, kwargs, continued)
         tail = self.dialect.nothink_lead + force if force and kwargs.get("enable_thinking", True) is False else ""
+        count, _, opens = self._reply_head(kwargs) if continued is None else (0, [], "")
+        head = count + len(self.tok.encode(tail, parse_special=True) if tail else []) if count and text.endswith(opens) else 0
         resumed = self._exact_resume(text, plain, tail)        # a follow-up reuses the whole engine cache
         if resumed is not None:
+            resumed.head = head
             return self._fit(resumed, kwargs, max_new, fit)
         ctx = self.engine.max_context
         if ctx <= 0:
@@ -1540,6 +1559,7 @@ class Service:
             max_new = ctx - CTX_SLACK
         prompt = PromptText(self.tok, text + tail, plain, tail, clip=unset or self.fit_max_tokens or fit)
         prompt.max_new = max_new
+        prompt.head = head
         return prompt, kwargs.get("enable_thinking", True) is not False, max_new
 
     def _exact_resume(self, text, plain, tail):
@@ -1618,10 +1638,17 @@ class Service:
             # each video's marker becomes its groups' text before the prompt is tokenized
             spliced = [self.dialect.video_text(r.times, r.rows) for r in results if not isinstance(r, int)] if videos else None
         ids = self.encode_prompt(messages, tools, kwargs, spliced, continued)
+        count, opens, _ = self._reply_head(kwargs) if continued is None else (0, [], "")
+        head = count if count and ids[len(ids) - count:] == opens else 0
         if force and kwargs.get("enable_thinking", True) is False:
-            ids = ids + self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
+            lead = self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
+            ids = ids + lead
+            head += len(lead) if head else 0
         if images:
             ids = self._expand_images(ids, [r for r in results if isinstance(r, int)])
+        if head:
+            ids = PromptIds(ids)
+            ids.head = head
         return self._fit(ids, kwargs, max_new, fit)
 
     def _encode_media(self, media, images, videos, image_access) -> list:

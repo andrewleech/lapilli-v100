@@ -29,9 +29,44 @@ def overflow_error(n: int, max_new: int, ctx: int) -> ValueError:
                       "model entry of the --config file) to shorten it to the room left")
 
 
+HEAD_MOST = 32              # a reply's first tokens are a few: past this, the template changed more than them
+_REPLIES = ("Answer", "1", "**A**", "`a`", "\u00c9")
+
+
+def reply_head(render, encode, thinks: bool) -> tuple[int, list[int], str]:
+    """(Lapilli) The last tokens of a prompt that the chat's next turn does not start with: their count, ids and text. They are
+    the reply's first ones, as the prompt writes them, when the template writes a reply that is over another way: Qwen3.6
+    and Gemma 4 leave the thinking block of the earlier answers out, an empty one too. The engine puts the turn's checkpoint
+    before them (`head=`), so the next turn finds the conversation there instead of reading all of it again.
+    Measured on a short chat, written as the request and as its next turn (`render(messages)`, `encode(text)`; `thinks`: the
+    reply thought). (0, [], "") when the next turn starts with the whole prompt, or all of it but its last token."""
+    asked = [{"role": "user", "content": "2"}]
+    now = render(asked)
+    ids = encode(now)
+    count, text = 0, ""
+    for reply in _REPLIES:
+        answer = {"role": "assistant", "content": reply, **({"reasoning_content": "3"} if thinks else {})}
+        then = render([*asked, answer, {"role": "user", "content": "4"}])
+        same = next((i for i, (a, b) in enumerate(zip(ids, encode(then))) if a != b), len(ids))
+        if len(ids) - same > count:
+            count = len(ids) - same
+            at = next((i for i, (a, b) in enumerate(zip(now, then)) if a != b), len(now))
+            text = now[at:]
+    if not 1 < count <= HEAD_MOST or not text:
+        return 0, [], ""
+    return count, ids[len(ids) - count:], text
+
+
+def head_key(prompt) -> str:
+    """The request key that says a prompt's last tokens open the reply and change in the chat's next turn."""
+    head = getattr(prompt, "head", 0)
+    return f" head={head}" if head > 1 else ""
+
+
 class PromptIds(list):
     """A prompt as tokens that keeps the text it tokenizes (the exact resume of a follow-up: Service._exact_resume)."""
     text = ""
+    head = 0                    # (Lapilli) how many of its last tokens open the reply and change in the next turn (reply_head)
 
 
 class PromptText:
@@ -42,6 +77,7 @@ class PromptText:
         self.tail = tail            # the forced opening of a call, encoded on its own like the engine does
         self.plain = list(plain)    # character spans of `body` where special-token text stays text
         self.clip = clip            # max_new is a cap: cut to the room the context leaves
+        self.head = 0               # (Lapilli) how many of its last tokens open the reply and change in the next turn (reply_head)
         self.n: int | None = None   # prompt tokens, from the engine's PT line
         self.max_new: int | None = None   # the answer cap the engine settled on
         self._ids: list[int] | None = None

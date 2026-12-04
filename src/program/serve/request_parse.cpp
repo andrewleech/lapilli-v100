@@ -47,6 +47,7 @@ Flow Request::parse() {
     req_smooth_curve = 1.0f;
     req_bias_present = false;
     req_reply = -1;         // reply=N: the ids past the first N are the reply this request continues, the server's close tokens included
+    req_head = 0;           // head=K: the prompt's last K ids open the reply, and the chat's next turn writes them another way
     req_gprompt = -1;       // gprompt=N: the first N ids are the prompt, the rest tokens the request has already generated
     req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
     req_relax = default_relax();   // relax=P: this request's --relaxed-drafting (0 = exact)
@@ -74,6 +75,7 @@ Flow Request::parse() {
             if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
             else if (key == "grammar") req_grammar_text = tok.substr(eq + 1);
             else if (key == "reply") req_reply = std::atoll(tok.c_str() + eq + 1);
+            else if (key == "head") req_head = std::atoll(tok.c_str() + eq + 1);
             else if (key == "gprompt") req_gprompt = std::atoll(tok.c_str() + eq + 1);
             else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
             else if (key == "temperature") req_temperature = fv;
