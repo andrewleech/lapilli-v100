@@ -380,7 +380,10 @@ void gating(Model& m, const float* x, const Layer& L, int T, cudaStream_t s) {
         return;
     }
     kernels::bf16_rows_dot(x, L.w_ab, m.cs.ab, T, 2 * HV, H, s);
-    kernels::gdn_gates(m.cs.ab, L.dt, L.ssm_a, m.cs.gate, m.cs.beta, T, s);
+    // (Lapilli, V100) the layer's own value-head count: gdn_gates defaults to 48 (the 27B's). With 32 (Qwen3.6-35B-A3B) that
+    // default read ab at the wrong stride and dt and ssm_a past their ends, and wrote gate and beta 48 wide over the buffers
+    // after them: wrong gates, and after a long prompt a recurrent state that was no longer finite
+    kernels::gdn_gates(m.cs.ab, L.dt, L.ssm_a, m.cs.gate, m.cs.beta, T, s, (int) HV);
 }
 
 // a prompt chunk's FP32 rows x readied for products of `type`: E4M3 (a scale per row) or MMQ's blocks in cs.xq; for NVFP4
@@ -500,7 +503,46 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
         if (n >= kMoeGrouped) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);   // a chunk: the tensor-core projection
         else kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
         kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
-        if (n >= kMoeGrouped) {   // a chunk: the pairs by expert through two FP4 block-scaled products
+        if (n >= kMoeGrouped && ms.grouped_mmq) {
+            // (Lapilli, V100) a chunk without FP4 tensor cores: the pairs by expert through two MMQ products, as Basalt ran
+            // them before bafb83b9 (its FP4 kernels stop at once on this card)
+            const int pairs = n * K;
+            kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
+            mmq::quantize(x, ms.tok, ms.mx, kTypeNvfp4Blocks, H, H, pairs, s);
+            mmq::Product p;
+            p.w = L.experts;
+            p.type = kTypeNvfp4Blocks;
+            p.w_rows = 2 * F;
+            p.w_cols = H;
+            p.expert_bytes = ex.blob;
+            p.n = E;
+            p.xq = ms.mx;
+            p.bounds = ms.bounds;
+            p.ids = ms.ident;
+            p.total_rows = pairs;
+            p.max_rows = n;
+            p.opt_rows = (pairs + E - 1) / E;
+            p.dst = ms.gu;
+            p.ld_dst = 2 * F;
+            m.mmq->run(p, s);
+            // each NVFP4 blob ends in its {s_gate, s_up, s_down, 0}: the SwiGLU applies them (s_down too, so the down
+            // product's rows carry it)
+            mmq::SwigluForm form;
+            form.row_expert = ms.exp;
+            form.tail_stride = ex.blob;
+            mmq::swiglu(ms.gu, ms.h, pairs, F, false, s, (const float*) (L.experts + kernels::moe::tail_offset(H, F)), nullptr, 0, form);
+            mmq::quantize(ms.h, nullptr, ms.mx, kTypeNvfp4Blocks, F, F, pairs, s);
+            mmq::Product d = p;
+            d.w = L.experts + 2 * (size_t) F * ((size_t) H / 64 * 36);
+            d.w_rows = H;
+            d.w_cols = F;
+            d.ids = ms.dst;
+            d.dst = ms.y;
+            d.ld_dst = H;
+            m.mmq->run(d, s);
+            if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
+            kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
+        } else if (n >= kMoeGrouped && fp4_hardware()) {   // a chunk: the pairs by expert through two FP4 block-scaled products
             namespace fp4 = prefill::fp4;
             const int pairs = n * K;
             kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);

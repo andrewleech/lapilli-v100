@@ -94,6 +94,12 @@ constexpr int kMoeTile = 4096;   // one prompt chunk: about 128 rows an expert, 
 constexpr int kMoeGrouped = 64;               // rows from which a chunk's experts run as grouped FP4 products
 constexpr int kTypeNvfp4Blocks = 40;          // ggml NVFP4: 64 values in 36 bytes (the routed experts' matrices)
 struct MoeScratch {
+    // (Lapilli, V100) a card without FP4 tensor cores runs a chunk's experts on the grouped MMQ products Basalt ran before
+    // bafb83b9 (the FP4 kernels stop at once there): their activation rows and an identity row map; gu is then FP32
+    // [tile * used][2 ff]
+    bool grouped_mmq = false;
+    void* mx = nullptr;
+    int32_t* ident = nullptr;
     float* gu = nullptr;         // [tile * used][2 ff]: the grouped products' FP16 SwiGLU rows (in expert order)
     void* a4x = nullptr;         // the chunk's rows as FP4 token planes, and their token scales
     float* gsx = nullptr;

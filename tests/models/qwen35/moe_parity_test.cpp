@@ -87,47 +87,53 @@ int main(int argc, char** argv) {
     moe::down(ex, dh, didx, N, K, dy_old, nullptr);
     CK(cudaDeviceSynchronize());
 
-    // the grouped path (as forward.cpp's moe_apply runs it)
+    // the grouped MMQ path (as forward.cpp's moe_apply runs it on a card without FP4 tensor cores, and as Basalt ran it
+    // before bafb83b9), for the first n tokens: y by pair index
     mmq::load(kType, 2 * F);
     mmq::load(kType, H);
     mmq::Context ctx;
-    moe::group(didx, N, K, E, dbounds, dtok, ddst, dexp, nullptr);
-    mmq::quantize(dx, dtok, dmx, kType, H, H, P, nullptr);
-    mmq::Product p;
-    p.w = dev;
-    p.type = kType;
-    p.w_rows = 2 * F;
-    p.w_cols = H;
-    p.expert_bytes = blob;
-    p.n = E;
-    p.xq = dmx;
-    p.bounds = dbounds;
-    p.ids = dident;
-    p.total_rows = P;
-    p.max_rows = N;
-    p.opt_rows = (P + E - 1) / E;
-    p.dst = dgu;
-    p.ld_dst = 2 * F;
-    ctx.run(p, nullptr);
-    mmq::SwigluForm form;
-    form.row_expert = dexp;
-    form.tail_stride = blob;
-    mmq::swiglu(dgu, dh, P, F, false, nullptr, (const float*) (dev + moe::tail_offset(H, F)), nullptr, 0, form);
-    CK(cudaDeviceSynchronize());
-    mmq::quantize(dh, nullptr, dmx, kType, F, F, P, nullptr);
-    mmq::Product d = p;
-    d.w = dev + 2 * (size_t) F * ((size_t) H / 64 * 36);
-    d.w_rows = H;
-    d.w_cols = F;
-    d.ids = ddst;
-    d.dst = dy_new;
-    d.ld_dst = H;
-    ctx.run(d, nullptr);
-    CK(cudaDeviceSynchronize());
-
-    std::vector<float> y_old((size_t) P * H), y_new((size_t) P * H);
+    const auto run_mmq = [&](int n, std::vector<float>& y) {
+        const int pairs = n * K;
+        moe::group(didx, n, K, E, dbounds, dtok, ddst, dexp, nullptr);
+        mmq::quantize(dx, dtok, dmx, kType, H, H, pairs, nullptr);
+        mmq::Product p;
+        p.w = dev;
+        p.type = kType;
+        p.w_rows = 2 * F;
+        p.w_cols = H;
+        p.expert_bytes = blob;
+        p.n = E;
+        p.xq = dmx;
+        p.bounds = dbounds;
+        p.ids = dident;
+        p.total_rows = pairs;
+        p.max_rows = n;
+        p.opt_rows = (pairs + E - 1) / E;
+        p.dst = dgu;
+        p.ld_dst = 2 * F;
+        ctx.run(p, nullptr);
+        mmq::SwigluForm form;
+        form.row_expert = dexp;
+        form.tail_stride = blob;
+        mmq::swiglu(dgu, dh, pairs, F, false, nullptr, (const float*) (dev + moe::tail_offset(H, F)), nullptr, 0, form);
+        mmq::quantize(dh, nullptr, dmx, kType, F, F, pairs, nullptr);
+        mmq::Product d = p;
+        d.w = dev + 2 * (size_t) F * ((size_t) H / 64 * 36);
+        d.w_rows = H;
+        d.w_cols = F;
+        d.ids = ddst;
+        d.dst = dy_new;
+        d.ld_dst = H;
+        ctx.run(d, nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) return false;
+        y.resize((size_t) pairs * H);
+        cudaMemcpy(y.data(), dy_new, y.size() * 4, cudaMemcpyDeviceToHost);
+        return true;
+    };
+    std::vector<float> y_new;
+    if (!run_mmq(N, y_new)) { std::printf("mmq run failed\n"); return 1; }
+    std::vector<float> y_old((size_t) P * H);
     CK(cudaMemcpy(y_old.data(), dy_old, y_old.size() * 4, cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(y_new.data(), dy_new, y_new.size() * 4, cudaMemcpyDeviceToHost));
     double yn = 0, yd = 0, ymax = 0;
     for (size_t i = 0; i < y_old.size(); ++i) {
         const double a = y_old[i], b = y_new[i];
@@ -195,8 +201,22 @@ int main(int argc, char** argv) {
         cudaMemcpy(y.data(), dy_fp4, y.size() * 4, cudaMemcpyDeviceToHost);
         return true;
     };
+    // (Lapilli, V100) the FP4 block-scaled kernels stop at once below compute capability 10.0, and the engine takes MMQ there:
+    // the chunk path checked below is the one the engine runs on this card
+    int dev_id = 0, cc_major = 0, cc_minor = 0;
+    cudaGetDevice(&dev_id);
+    cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev_id);
+    cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, dev_id);
+    const bool fp4_cores = cc_major >= 10;
     std::vector<float> y_fp4;
-    if (!run_fp4(N, y_fp4)) { std::printf("fp4 run failed\n"); return 1; }
+    if (fp4_cores) {
+        if (!run_fp4(N, y_fp4)) { std::printf("fp4 run failed\n"); return 1; }
+    } else {
+        std::printf("fp4 : skipped below compute capability 10.0 (%d.%d here): the engine runs a chunk's experts on MMQ\n", cc_major, cc_minor);
+    }
+    const std::vector<float>& y_chunk = fp4_cores ? y_fp4 : y_new;
+    const auto run_chunk = [&](int n, std::vector<float>& y) { return fp4_cores ? run_fp4(n, y) : run_mmq(n, y); };
+    const char* chunk_name = fp4_cores ? "fp4" : "mmq";
     const auto diff = [&](const std::vector<float>& a, const std::vector<float>& b, const char* what) {
         double n2 = 0, d2 = 0, mx = 0;
         for (size_t i = 0; i < a.size(); ++i) {
@@ -204,10 +224,10 @@ int main(int argc, char** argv) {
             d2 += (double) b[i] * b[i];
             mx = std::max(mx, std::fabs((double) a[i] - b[i]));
         }
-        std::printf("y   : fp4 vs %-8s relative RMS difference = %.5f, max abs = %.4f\n", what, std::sqrt(n2 / d2), mx);
+        std::printf("y   : %s vs %-8s relative RMS difference = %.5f, max abs = %.4f\n", chunk_name, what, std::sqrt(n2 / d2), mx);
         return std::sqrt(n2 / d2);
     };
-    const double r_pair = diff(y_fp4, y_old, "per-pair"), r_mmq = diff(y_fp4, y_new, "mmq");
+    const double r_pair = diff(y_chunk, y_old, "per-pair"), r_mmq = fp4_cores ? diff(y_fp4, y_new, "mmq") : 0.0;
 
     // a double-precision host reference (dequantize the blob, accumulate in double) of 24 pairs, every column of y
     {
@@ -239,23 +259,23 @@ int main(int argc, char** argv) {
             for (int c = 0; c < H; ++c) {
                 double y = 0;
                 for (int r = 0; r < F; ++r) y += wv(b + down_off + (size_t) c * (F / 64) * 36, r) * h[r];
-                const double a = y_fp4[(size_t) p * H + c], o = y_old[(size_t) p * H + c];
+                const double a = y_chunk[(size_t) p * H + c], o = y_old[(size_t) p * H + c];
                 fn += (a - y) * (a - y);
                 pn += (o - y) * (o - y);
                 fd += y * y;
                 fmx = std::max(fmx, std::fabs(a - y));
             }
         }
-        std::printf("y   : vs host double reference (24 pairs): fp4 relative RMS = %.5f (max abs %.4f), per-pair int8 = %.5f\n",
-                    std::sqrt(fn / fd), fmx, std::sqrt(pn / fd));
+        std::printf("y   : vs host double reference (24 pairs): %s relative RMS = %.5f (max abs %.4f), per-pair int8 = %.5f\n",
+                    chunk_name, std::sqrt(fn / fd), fmx, std::sqrt(pn / fd));
     }
 
     // a token's rows do not depend on the other tokens: the first half of the tokens alone gives the same bits
     {
         std::vector<float> y_half;
-        if (!run_fp4(N / 2, y_half)) { std::printf("fp4 half run failed\n"); return 1; }
+        if (!run_chunk(N / 2, y_half)) { std::printf("%s half run failed\n", chunk_name); return 1; }
         size_t bad = 0;
-        for (size_t i = 0; i < y_half.size(); ++i) bad += std::memcmp(&y_half[i], &y_fp4[i], 4) != 0;
+        for (size_t i = 0; i < y_half.size(); ++i) bad += std::memcmp(&y_half[i], &y_chunk[i], 4) != 0;
         std::printf("bits: %zu of %zu values of the first %d tokens differ between a batch of %d and of %d tokens\n", bad, y_half.size(), N / 2, N, N / 2);
         if (bad != 0) return 1;
     }

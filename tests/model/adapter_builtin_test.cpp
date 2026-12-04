@@ -48,6 +48,12 @@ int main() {
 #else
     expect("qwen35", false);
 #endif
+    // (Lapilli) the routed-expert variant registers its own id (src/models/qwen35/adapter.cpp: basalt::models::qwen35moe)
+#ifdef BASALT_MODEL_QWEN35MOE
+    expect("qwen35moe", true);
+#else
+    expect("qwen35moe", false);
+#endif
 #ifdef BASALT_MODEL_HY4FLASH
     expect("hy4flash", true);
     // and under the architecture its test pack (made from the AngelSlim GGUF) carries

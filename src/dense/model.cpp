@@ -445,6 +445,9 @@ namespace {
 bool decode_planes(Model& m, std::string& err) {
     m.wd = m.w;
     if (m.g.moe_experts <= 0) return true;
+    // (Lapilli, V100) the window gemm's Q8 planes stop at once on a card without FP4 / FP8 tensor cores (window_gemm_parity
+    // skips there): decode windows read the Q8_0 blocks themselves, on dense_mmvq's dp4a route as the 27B's do
+    if (!fp4_hardware()) return true;
     namespace wg = kernels::wgemm;
     std::vector<std::function<bool(void*)>>& steps = m.drafter_steps;
     bool ok = true;
@@ -586,6 +589,10 @@ bool Model::ready_products(std::string& err) {
             return false;
         }
         prefill::mmq::load(l->type, l->rows);
+    }
+    if (g.moe_experts > 0 && moe.grouped_mmq) {   // (Lapilli, V100) the routed experts' NVFP4 matrices: gate and up as one, and down
+        prefill::mmq::load(kTypeNvfp4Blocks, 2 * g.moe_ff);
+        prefill::mmq::load(kTypeNvfp4Blocks, g.n_embd);
     }
     return true;
 }
@@ -734,9 +741,16 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         const size_t R = kMoeTile, E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
         const size_t F = (size_t) g.moe_ff, P = R * K;
         const size_t floats = R * (E + 1) + P + P * F + P * H + P * 2 * F;
-        const size_t a4x = prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H), a4h = prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E);
-        const size_t gsx = R, gsh = prefill::fp4::scale_count((int64_t) P, (int) E);
-        if (!m->moe_arena.reserve(floats * 4 + 4 * P * 4 + 2 * (E + 1) * 4 + R * H + R * H / 4 + a4x + a4h + (gsx + gsh) * 4 + 16 * 256)) {
+        // (Lapilli, V100) without FP4 tensor cores a chunk's experts run on the grouped MMQ products (moe_apply): their
+        // activation rows and an identity map in place of the FP4 planes; MMQ without a tile for them leaves the per-pair kernels
+        const bool fp4 = fp4_hardware();
+        const bool grouped_mmq = !fp4 && prefill::mmq::built() && prefill::mmq::supported(kTypeNvfp4Blocks) &&
+                                 prefill::mmq::fits(kTypeNvfp4Blocks, 2 * (int64_t) F) && prefill::mmq::fits(kTypeNvfp4Blocks, (int64_t) H);
+        const size_t mx = grouped_mmq ? std::max(prefill::mmq::q8_bytes((int64_t) P, (int64_t) H), prefill::mmq::q8_bytes((int64_t) P, (int64_t) F)) : 0;
+        const size_t a4x = fp4 ? prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H) : 0,
+                     a4h = fp4 ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
+        const size_t gsx = fp4 ? R : 0, gsh = fp4 ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
+        if (!m->moe_arena.reserve(floats * 4 + 5 * P * 4 + 2 * (E + 1) * 4 + R * H + R * H / 4 + a4x + a4h + (gsx + gsh) * 4 + mx + 16 * 256)) {
             err = o.arch + ": out of device memory for the routed experts' scratch";
             return nullptr;
         }
@@ -749,16 +763,25 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         ms.h = m->moe_arena.take<float>(P * F);
         ms.y = m->moe_arena.take<float>(P * H);
         ms.gu = m->moe_arena.take<float>(P * 2 * F);
-        ms.a4x = m->moe_arena.take_bytes(a4x);
-        ms.a4h = m->moe_arena.take_bytes(a4h);
-        ms.gsx = m->moe_arena.take<float>(gsx);
-        ms.gsh = m->moe_arena.take<float>(gsh);
+        if (fp4) {
+            ms.a4x = m->moe_arena.take_bytes(a4x);
+            ms.a4h = m->moe_arena.take_bytes(a4h);
+            ms.gsx = m->moe_arena.take<float>(gsx);
+            ms.gsh = m->moe_arena.take<float>(gsh);
+        }
         ms.bounds = m->moe_arena.take<int32_t>(E + 1);
         ms.tile_off = m->moe_arena.take<int32_t>(E + 1);
         ms.blk_off = m->moe_arena.take<int32_t>(E + 1);
         ms.tok = m->moe_arena.take<int32_t>(P);
         ms.dst = m->moe_arena.take<int32_t>(P);
         ms.exp = m->moe_arena.take<int32_t>(P);
+        ms.grouped_mmq = grouped_mmq;
+        if (grouped_mmq) {
+            ms.mx = m->moe_arena.take_bytes(mx);
+            ms.ident = m->moe_arena.take<int32_t>(P);
+            prefill::mmq::iota(ms.ident, (int64_t) P, nullptr);
+            cudaDeviceSynchronize();
+        }
     }
     if (!m->dec_arena.reserve(window_bytes(g, o.drafter == Drafter::Block ? w.dflash : BlockDrafter{}, o.max_context))) {
         err = o.arch + ": out of device memory for the decode scratch";
