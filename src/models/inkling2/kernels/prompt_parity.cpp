@@ -835,16 +835,19 @@ void test_experts(int type) {
     mmq::load(type, 2 * F);
     mmq::load(type, E);
     mmq::Context ctx;
+    // the experts a chunk reads and the bytes between two of them: the main card's layout, or the second card's (below)
+    const uint8_t* lay = blobs;
+    size_t lay_stride = ex.stride;
     const auto prompt = [&](int rows, const int32_t* ids_r, const float* x_r, const float* w_r, float* y_r) {
         const int pairs = rows * K;
         bk::moe_sort(ids_r, rows, K, NE, scr, bounds, tok, dst, rexp, S);
         mmq::quantize(x_r, tok, xq, type, E, E, pairs, S);
         mmq::Product p;
-        p.w = blobs;
+        p.w = lay;
         p.type = type;
         p.w_rows = 2 * F;
         p.w_cols = E;
-        p.expert_bytes = ex.stride;
+        p.expert_bytes = lay_stride;
         p.n = NE;
         p.xq = xq;
         p.bounds = bounds;
@@ -859,11 +862,11 @@ void test_experts(int type) {
         form.gate_softcap = 4.f;
         form.up_softcap = 25.f;
         form.row_expert = rexp;
-        form.tail_stride = ex.stride;   // the tails read in the blobs, as the engine reads them
-        mmq::swiglu(gu, h, pairs, F, false, S, type == 40 ? (const float*) (blobs + ex.L.bytes - 16) : nullptr, nullptr, 0, form);
+        form.tail_stride = lay_stride;   // the tails read in the blobs, as the engine reads them
+        mmq::swiglu(gu, h, pairs, F, false, S, type == 40 ? (const float*) (lay + ex.L.bytes - 16) : nullptr, nullptr, 0, form);
         mmq::quantize(h, nullptr, xq, type, F, F, pairs, S);
         mmq::Product d = p;
-        d.w = blobs + ex.L.down_off;
+        d.w = lay + ex.L.down_off;
         d.w_rows = E;
         d.w_cols = F;
         d.ids = dst;
@@ -940,6 +943,44 @@ void test_experts(int type) {
     const bool same = std::memcmp(g2.data(), got.data(), g2.size() * 4) == 0;
     std::printf("%-44s %s\n", "  rows 0..99 as a chunk of their own", same ? "bitwise" : "differ (MMQ's split of K follows the chunk)");
     if (!same) report("    the difference", g2, std::vector<float>(got.begin(), got.begin() + 100 * E), 1e-5);
+    // (Lapilli) `gpu-mode peer`: the second card holds its experts peer_stride(l) apart and runs a prompt chunk's rows on them
+    // through these same products, which step from one expert to the next in whole blocks (expert_bytes / type size). At the
+    // second card's stride, the main card's rounded up to whole blocks and 256 bytes (native_expert_stride with 256: what
+    // peer_stride gives a layer of one type), the same experts give the main card's bits, row for row. At v0.11's stride,
+    // rounded up to 256 bytes only, the experts after the first are read a few bytes off their blocks when that is not whole
+    // blocks: the rows must differ there, or this check could not see that defect.
+    {
+        const size_t block = type == 40 ? 36 : 34;
+        const auto moved_to = [&](size_t stride) {   // the experts copied `stride` bytes apart, the 256-row chunk run on them
+            uint8_t* moved = zeros<uint8_t>((size_t) NE * stride + (1u << 20));   // zeros after the last: MMQ reads past it
+            cudaMemcpy2DAsync(moved, stride, blobs, ex.stride, ex.L.bytes, NE, cudaMemcpyDeviceToDevice, S);
+            float* out = zeros<float>((size_t) R * E);
+            lay = moved;
+            lay_stride = stride;
+            prompt(R, dids, dx, dw, out);
+            const std::vector<float> rows = host(out, (size_t) R * E);
+            lay = blobs;
+            lay_stride = ex.stride;
+            cudaFree(moved);
+            cudaFree(out);
+            return rows;
+        };
+        const size_t peer = bk::native_expert_stride(type, ex.stride, 256), old = (ex.stride + 255) / 256 * 256;
+        char what[96];
+        std::snprintf(what, sizeof what, "  experts moved, the main card's stride %zu", ex.stride);
+        same_bits(what, moved_to(ex.stride).data(), got.data(), got.size() * 4);
+        std::snprintf(what, sizeof what, "  the second card's stride %zu", peer);
+        same_bits(what, moved_to(peer).data(), got.data(), got.size() * 4);
+        const bool whole = peer % 256 == 0 && peer % block == 0 && peer >= ex.stride;
+        if (!whole) std::printf("    FAIL: %zu is not whole %zu-byte blocks on 256 bytes\n", peer, block);
+        failures += !whole;
+        const bool old_whole = old % block == 0;
+        const bool old_differs = std::memcmp(moved_to(old).data(), got.data(), got.size() * 4) != 0;
+        std::snprintf(what, sizeof what, "  v0.11's second-card stride %zu", old);
+        std::printf("%-44s %s\n", what, old_whole ? "whole blocks: no defect for this type" :
+                                         old_differs ? "differ (the defect this check guards against)" : "FAIL: the same bits");
+        failures += !old_whole && !old_differs;
+    }
     // timing at a 2,048-row chunk's shape: 16,384 pairs over the 128 experts
     {
         const int RR = 2048, PP = RR * K;
