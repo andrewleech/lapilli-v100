@@ -47,18 +47,25 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ float4 load_w4(const float* __restrict__ p, int i) {
-    return basalt::volta::ld_weight(reinterpret_cast<const float4*>(p) + i);
+// A gate row's weights, four at a time.  S: with the cache-streaming hint (weight_load.cuh), for a window's few tokens, whose launch
+// reads a row once or twice.  A prompt's launch reads a row again for every kMaxTok of its tokens: the hint would make the lines it
+// reads again the first to leave the L2, so a prompt's loads are plain.  The bits are the same.
+template <bool S, typename T> __device__ __forceinline__ T gate_load(const T* p) {
+    if constexpr (S) return basalt::volta::ld_weight(p);
+    else return *p;
 }
-__device__ __forceinline__ float4 load_w4(const uint16_t* __restrict__ p, int i) {
-    const uint2 u = basalt::volta::ld_weight(reinterpret_cast<const uint2*>(p) + i);
+template <bool S> __device__ __forceinline__ float4 load_w4(const float* __restrict__ p, int i) {
+    return gate_load<S>(reinterpret_cast<const float4*>(p) + i);
+}
+template <bool S> __device__ __forceinline__ float4 load_w4(const uint16_t* __restrict__ p, int i) {
+    const uint2 u = gate_load<S>(reinterpret_cast<const uint2*>(p) + i);
     return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u),
                        __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
 }
 
 // Stage: one gate row against up to kMaxTok token vectors. The row is loaded once into registers, each thread owns
 // fixed columns, and the warp and block sums run in a fixed order for every token.
-template <typename W>
+template <bool S, typename W>
 __device__ void router_logits_row(const W* __restrict__ gate_row, const float* __restrict__ x, int n_embd,
                                   int n_tokens, float* __restrict__ logits, int n_expert, int row, float* red) {
     const int n4 = n_embd >> 2;
@@ -66,7 +73,7 @@ __device__ void router_logits_row(const W* __restrict__ gate_row, const float* _
 #pragma unroll
     for (int c = 0; c < kMaxVec; ++c) {
         const int i = threadIdx.x + c * kLogitThreads;
-        if (i < n4) w[c] = load_w4(gate_row, i);
+        if (i < n4) w[c] = load_w4<S>(gate_row, i);
     }
     // the gate row is constant: it is read while the kernel before finishes (inside a PdlScope)
     pdl_wait();
@@ -100,7 +107,7 @@ __device__ void router_logits_row(const W* __restrict__ gate_row, const float* _
     }
 }
 
-template <typename W>
+template <typename W, bool S>
 __global__ void __launch_bounds__(kLogitThreads)
 router_logits_kernel(const float* __restrict__ x, const W* __restrict__ gate, int n_embd, int n_expert,
                      int n_tokens, float* __restrict__ logits) {
@@ -108,7 +115,7 @@ router_logits_kernel(const float* __restrict__ x, const W* __restrict__ gate, in
     const int row = blockIdx.x;
     // blockIdx.y: a group of kMaxTok tokens of the launch
     const int t0 = blockIdx.y * kMaxTok;
-    router_logits_row(gate + (size_t) row * n_embd, x + (size_t) t0 * n_embd, n_embd, min(kMaxTok, n_tokens - t0), logits + (size_t) t0 * n_expert,
+    router_logits_row<S>(gate + (size_t) row * n_embd, x + (size_t) t0 * n_embd, n_embd, min(kMaxTok, n_tokens - t0), logits + (size_t) t0 * n_expert,
                       n_expert, row, red);
 }
 
@@ -126,7 +133,7 @@ router_logits_rows_kernel(const float* __restrict__ x, const W* __restrict__ gat
 #pragma unroll
     for (int g = 0; g < G; ++g)
 #pragma unroll
-        for (int c = 0; c < NV; ++c) w[g][c] = load_w4(gate + (size_t) (r0 + g) * n_embd, threadIdx.x + c * kLogitThreads);
+        for (int c = 0; c < NV; ++c) w[g][c] = load_w4<false>(gate + (size_t) (r0 + g) * n_embd, threadIdx.x + c * kLogitThreads);
     for (int t = 0; t < nt; ++t) {
         const float4* xv = reinterpret_cast<const float4*>(x + (size_t) (t0 + t) * n_embd);
         float acc[G];
@@ -270,7 +277,7 @@ __global__ void router_select_kernel(const float* __restrict__ logits, const flo
 // G gate rows per block for n_embd == 2304 (576 float4s = 2 * 256 + 64) with PDL overlap: a block reads its tokens'
 // activations once for G rows (2 for a decode window, 8 for a batch window, where those reads bound the launch) while
 // preserving router_logits_row's exact FP32 summation order bit-for-bit, whatever G.
-template <int G>
+template <int G, bool S>
 __global__ void __launch_bounds__(kLogitThreads)
 router_logits_2304_kernel(const float* __restrict__ x, const float* __restrict__ gate, int n_expert, int n_tokens,
                           float* __restrict__ logits) {
@@ -282,9 +289,9 @@ router_logits_2304_kernel(const float* __restrict__ x, const float* __restrict__
 #pragma unroll
     for (int g = 0; g < G; ++g) {
         const float4* gr = reinterpret_cast<const float4*>(gate + (size_t) (r0 + g) * n_embd);
-        w[g][0] = basalt::volta::ld_weight(gr + tid);
-        w[g][1] = basalt::volta::ld_weight(gr + tid + kLogitThreads);
-        if (tid + 2 * kLogitThreads < n4) w[g][2] = basalt::volta::ld_weight(gr + tid + 2 * kLogitThreads);
+        w[g][0] = gate_load<S>(gr + tid);
+        w[g][1] = gate_load<S>(gr + tid + kLogitThreads);
+        if (tid + 2 * kLogitThreads < n4) w[g][2] = gate_load<S>(gr + tid + 2 * kLogitThreads);
     }
     pdl_wait();
     pdl_launch_dependents();
@@ -425,6 +432,7 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
         throw std::invalid_argument("router: unsupported geometry");
     cudaStream_t st = (cudaStream_t) stream;
     constexpr int kLaunchTok = kMaxTok * 65535;   // grid.y limit
+    const bool window = n_tokens < kRowsMinTok;   // a window's loads of the gate: gate_load
     // a prompt's many tokens: gate rows four to a block where a thread's columns fit (the same bits, a quarter of the reads of x)
     constexpr int kRowsG = 4;
     const bool rows4 = n_tokens >= kRowsMinTok && a.n_embd == 4 * 3 * kLogitThreads && a.n_expert % kRowsG == 0;
@@ -444,18 +452,20 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
         }
         if constexpr (std::is_same_v<W, float>) {
             if (rows2_2304 && nt >= kWideTok && a.n_expert % 8 == 0) {
-                launch_pdl(router_logits_2304_kernel<8>, dim3(a.n_expert / 8, (nt + kMaxTok - 1) / kMaxTok), dim3(kLogitThreads), 0, st,
+                launch_pdl(window ? router_logits_2304_kernel<8, true> : router_logits_2304_kernel<8, false>,
+                           dim3(a.n_expert / 8, (nt + kMaxTok - 1) / kMaxTok), dim3(kLogitThreads), 0, st,
                            x + (size_t) t0 * a.n_embd, gate, a.n_expert, nt, logits + (size_t) t0 * a.n_expert);
                 continue;
             }
             if (rows2_2304) {
-                launch_pdl(router_logits_2304_kernel<2>, dim3(a.n_expert / 2, (nt + kMaxTok - 1) / kMaxTok), dim3(kLogitThreads), 0, st,
+                launch_pdl(window ? router_logits_2304_kernel<2, true> : router_logits_2304_kernel<2, false>,
+                           dim3(a.n_expert / 2, (nt + kMaxTok - 1) / kMaxTok), dim3(kLogitThreads), 0, st,
                            x + (size_t) t0 * a.n_embd, gate, a.n_expert, nt, logits + (size_t) t0 * a.n_expert);
                 continue;
             }
         }
-        launch_pdl(router_logits_kernel<W>, dim3(a.n_expert, (nt + kMaxTok - 1) / kMaxTok), dim3(kLogitThreads), 0, st,
-                   x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, logits + (size_t) t0 * a.n_expert);
+        launch_pdl(window ? router_logits_kernel<W, true> : router_logits_kernel<W, false>, dim3(a.n_expert, (nt + kMaxTok - 1) / kMaxTok),
+                   dim3(kLogitThreads), 0, st, x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, logits + (size_t) t0 * a.n_expert);
     }
 }
 
