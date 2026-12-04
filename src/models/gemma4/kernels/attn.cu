@@ -6,6 +6,7 @@
 #include "basalt/models/gemma4/kernels.hpp"
 
 #include "attn_split.cuh"
+#include "attn_v70.hpp"   // (Lapilli, V100) the decode attention on Volta's own tensor cores
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
 
@@ -249,6 +250,7 @@ void attn_decode(const Attn& a, int rows, void* stream) {
     if (rows <= 0) return;
     check_shape(a.sh);
     cudaStream_t st = (cudaStream_t) stream;
+    if (attn_v70_on() && attn_decode_v70(a, rows, st)) return;   // (Lapilli, V100)
     attn_chunks(a, rows, st);
     bk::launch_pdl(attn_merge_kernel, dim3((unsigned) (rows * a.sh.n_head)), dim3(128), 0, st, a, rows);
     check("attn_merge");

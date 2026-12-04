@@ -2,9 +2,11 @@
 // preparation and decode attention (a window layer's ring past its wrap, a full layer whose keys are its values), the glue;
 // a batch window of two conversations bitwise equal to each alone; the prompt attention against the decode attention and
 // split anywhere bitwise equal; a picture's rows read as one span (both ways at the window layers); the fused glue; an
-// MXFP8 expert layer, decode and prompt; and microbench lines of the decode and prompt attention and the glue.
+// MXFP8 expert layer, decode and prompt; (Lapilli, V100) an NVFP4 one in decode windows; and microbench lines of the decode and
+// prompt attention and the glue.
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"   // (Lapilli, V100) the experts' rows
 #include "basalt/models/gemma4/kernels.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 
@@ -25,6 +27,13 @@ using namespace basalt::models::gemma4;
 namespace {
 
 int failures = 0;
+
+// (Lapilli) the card has the V100's own kernels (attn_v70.cu)
+bool v100() {
+    int major = 0, minor = 0;
+    return cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess &&
+           cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0) == cudaSuccess && major == 7 && minor < 5;
+}
 
 void expect(bool ok, const char* what, double err) {
     std::printf("%-58s %s (max err %.3g)\n", what, ok ? "ok" : "FAIL", err);
@@ -498,7 +507,11 @@ void prompt_case(const char* name, const LayerShape& sh, int past, int C, KvType
         return host(ref, (size_t) C * qd);
     };
     const int c1 = C / 3 + 5;
-    if (expect_bitwise(split_at(c1), o, "  split in two calls: bitwise the same", qd, hd).differ) {
+    if (v100() && kv == KvType::F8) {   // (Lapilli) on a V100 an fp8 cache is read by upstream's kernel, whose rows then depend on
+        // the split by a rounding (the cache is fp16 by default, and the server cuts a conversation's turns on the chunks' grid)
+        const Diff d = diff_of(split_at(c1), o);
+        expect(d.nan_got == 0 && d.max_abs < 1e-6, "  split in two calls, an fp8 cache on a V100: within a rounding", d.max_abs);
+    } else if (expect_bitwise(split_at(c1), o, "  split in two calls: bitwise the same", qd, hd).differ) {
         // (Lapilli) where a split stays bitwise: after one row, at a key tile (16 rows), at a block's rows (a block reads 128
         // (head, position) rows: 64 positions of a group of 2 heads, 32 of 4), half way, and next to the first split
         for (const int cs : {1, 16, 32, 64, 128, C / 2, c1 + 1}) {
@@ -517,7 +530,21 @@ void prompt_case(const char* name, const LayerShape& sh, int past, int C, KvType
         ad.kv = {k16, v16 ? v16 : ck, cap}, ad.sh.one = false, ad.kv_type = KvType::F16, ad.out = ref;
         attn_prompt(ad, C, nullptr);
         const std::vector<float> dk16 = host(ref, (size_t) C * qd);
-        expect(std::memcmp(dk16.data(), o.data(), o.size() * 4) == 0, "  derive_keys then fp16 tiles in place: bitwise the same", 0.0);
+        if (v100()) {   // (Lapilli) derived keys take the V100's own kernel (a prompt always derives them): against the decode attention, and split
+            double e16 = 0;
+            for (size_t i = 0; i < r.size(); ++i) {
+                const double e = std::fabs((double) r[i] - (double) dk16[i]);
+                e16 = std::isnan(e) ? INFINITY : std::max(e16, e);
+            }
+            expect(e16 < 5e-2, "  derive_keys then fp16 tiles in place", e16);
+            AttnPrompt d1 = ad, d2 = ad;
+            d2.q = qp + (size_t) c1 * qd, d2.pos0 = past + c1, d2.out = ref + (size_t) c1 * qd;
+            attn_prompt(d1, c1, nullptr);
+            attn_prompt(d2, C - c1, nullptr);
+            expect_bitwise(host(ref, (size_t) C * qd), dk16, "  and split in two calls: bitwise the same", qd, hd);
+        } else {
+            expect(std::memcmp(dk16.data(), o.data(), o.size() * 4) == 0, "  derive_keys then fp16 tiles in place: bitwise the same", 0.0);
+        }
         cudaFree(k16);
         if (v16) cudaFree(v16);
     }
@@ -1037,6 +1064,102 @@ void experts_mxfp8_checks(std::mt19937& rng) {
     cudaFree(dw);
 }
 
+// (Lapilli, V100) NVFP4 experts at the model's geometry in decode windows: the V100's own kernel against the grouped kernels it
+// stands in for, the same bits for any number of rows (a row's do not depend on its window), and the time of each.
+void experts_v70_checks() {
+    namespace bk = basalt::kernels;
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess || major != 7) return;
+    constexpr int E = 2816, F = 704, NE = 64, K = 8;
+    uint64_t x = 88172645463325252ull;
+    const auto next = [&] {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        return x * 0x2545F4914F6CDD1Dull;
+    };
+    bk::NativeExpertLayout L = bk::native_expert_layout(40, 40, E, F);
+    L.gelu = true;
+    std::vector<uint8_t> blobs((size_t) NE * L.bytes);
+    for (int e = 0; e < NE; ++e) {
+        uint8_t* b = blobs.data() + (size_t) e * L.bytes;
+        for (size_t i = 0; i + 8 <= L.bytes; i += 8) {
+            const uint64_t v = next();
+            std::memcpy(b + i, &v, 8);
+        }
+        const auto scales = [&](uint8_t* p, int rows, size_t row_bytes) {   // E4M3 scales small and finite
+            for (int r = 0; r < rows; ++r)
+                for (size_t o = 0; o < row_bytes; o += 36) {
+                    const uint64_t v = next();
+                    for (int i = 0; i < 4; ++i) p[(size_t) r * row_bytes + o + i] = (uint8_t) ((((v >> (8 * i)) % 7) + 1) << 3 | ((v >> (8 * i + 4)) & 7));
+                }
+        };
+        scales(b, F, L.gu_row);
+        scales(b + L.up_off, F, L.gu_row);
+        scales(b + L.down_off, E, L.d_row);
+        const float tail[4] = {0.03f, 0.03f, 0.03f, 0.f};
+        std::memcpy(b + L.bytes - 16, tail, 16);
+    }
+    uint8_t* d_blobs = dev(blobs);
+    std::vector<unsigned long long> table(NE);
+    for (int e = 0; e < NE; ++e) table[(size_t) e] = (unsigned long long) (d_blobs + (size_t) e * L.bytes);
+    unsigned long long* d_table = dev(table);
+    cudaStream_t st = nullptr;
+    cudaStreamCreate(&st);
+    std::normal_distribution<float> nd;
+    std::mt19937 rng(3);
+    for (const int R : {1, 2, 3, 4, 5, 6, 7, 8, 16}) {
+        const int P = R * K;
+        std::vector<int32_t> ids((size_t) P);
+        for (int r = 0; r < R; ++r)
+            for (int k = 0; k < K; ++k) ids[(size_t) (r * K + k)] = (int32_t) ((next() % (NE / K)) * K + k);   // distinct in a row
+        std::vector<float> xs((size_t) R * E);
+        for (float& v : xs) v = nd(rng);
+        int32_t *d_ids = dev(ids), *start = dev(std::vector<int32_t>((size_t) P + 2, 0)), *ng = dev(std::vector<int32_t>(4, 0)),
+                *dst = dev(std::vector<int32_t>((size_t) P, 0)), *tok = dev(std::vector<int32_t>((size_t) P, 0));
+        unsigned long long* ptr = dev(std::vector<unsigned long long>((size_t) P, 0));
+        float *dx = dev(xs), *out = dev(std::vector<float>((size_t) P * E, 0.f));
+        void *xq = nullptr, *scr = nullptr;
+        cudaMalloc(&xq, bk::native_q8_1_bytes(E, R));
+        cudaMalloc(&scr, bk::native_expert_scratch_bytes(P, F));
+        bk::native_quantize_q8_1(dx, xq, E, R, st);
+        bk::moe_plan(d_ids, R, K, NE, d_table, ptr, start, ng, dst, tok, st);
+        const auto run = [&] { bk::native_expert_grouped(L, ptr, start, ng, dst, tok, std::min(P, NE), P, xq, scr, out, st); };
+        std::vector<float> y[2];
+        double us[2] = {0, 0};
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0);
+        cudaEventCreate(&e1);
+        for (int mode = 1; mode <= 2; ++mode) {   // 1: never the V100's, 2: always
+            bk::native_grouped_set_experts_v70(mode);
+            cudaMemset(out, 0x55, (size_t) P * E * 4);
+            run();
+            cudaStreamSynchronize(st);
+            y[mode - 1] = host(out, (size_t) P * E);
+            for (int i = 0; i < 3; ++i) run();
+            cudaEventRecord(e0, st);
+            for (int i = 0; i < 100; ++i) run();
+            cudaEventRecord(e1, st);
+            cudaEventSynchronize(e1);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, e0, e1);
+            us[mode - 1] = 10.0 * ms;
+        }
+        bk::native_grouped_set_experts_v70(0);
+        const Diff d = diff_of(y[1], y[0]);
+        char what[128];
+        std::snprintf(what, sizeof what, "NVFP4 experts, %d rows: the V100's kernel, bitwise", R);
+        expect(d.differ == 0 && d.nan_got == 0, what, d.max_abs);
+        std::printf("    %d rows: %.1f us, the V100's %.1f us\n", R, us[0], us[1]);
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+        for (void* p : {(void*) d_ids, (void*) start, (void*) ng, (void*) dst, (void*) tok, (void*) ptr, (void*) dx, (void*) out, xq, scr}) cudaFree(p);
+    }
+    cudaStreamDestroy(st);
+    cudaFree(d_blobs);
+    cudaFree(d_table);
+}
+
 }  // namespace
 
 int main() {
@@ -1075,6 +1198,7 @@ int main() {
     glue_checks(rng);
     fused_checks(rng);
     experts_mxfp8_checks(rng);
+    experts_v70_checks();
     bench(rng);
     prompt_bench("window layer (16x256, 8 kv, window 1024) 2048 rows after 8192", {16, 8, 256, 128, 1024, false}, 8192, 2048, rng);
     prompt_bench("full layer (16x512, 2 kv, one cache) 2048 rows after 8192", {16, 2, 512, 64, 0, true}, 8192, 2048, rng);

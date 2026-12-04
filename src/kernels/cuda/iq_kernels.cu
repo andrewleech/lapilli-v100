@@ -2864,17 +2864,21 @@ __global__ void __launch_bounds__(kEv70Warps * 32, 3) native_experts_v70_kernel(
         }
     }
 }
-// Whether the kernel above takes a call's NVFP4 experts: a V100's, of 2304 values a gate row and 1152 a down row, from
+// Whether the kernel above takes a call's NVFP4 experts: a V100's, of 2304 values a gate row and 1152 a down row (or 2816 and 704:
+// a MoE of 26B with 128 experts a layer), from
 // kEv70Entries entries (three rows of eight experts; in a decode window, a layer's gate and up then down, us, before it / with it: 3 rows
 // 86 + 55 / 83 + 49, 4: 107 + 68 / 99 + 59, 6: 147 + 92 / 133 + 80; at 1 and 2 rows 39 + 25 / 43 + 25 and 62 + 37 / 64 + 37).
 // BASALT_EXPERTS_V70=0 (read once): never; native_grouped_set_experts_v70 (tests): 1 never, 2 always, 0 as the environment says
 constexpr int kEv70Entries = 24;
+constexpr int kEv70EntriesNarrow = 8;   // 2816 and 704: from one row (us, the gate, up and down rows, before it / with it: 66 / 62 at 1
+                                        // row, 110 / 100 at 2, 163 / 143 at 3, 271 / 235 at 7, 487 / 373 at 16)
 int g_experts_v70 = 0;
 bool ev70_takes(const NativeExpertLayout& L, int64_t cap_entries) {
     static const bool env_on = [] { const char* e = std::getenv("BASALT_EXPERTS_V70"); return !(e && e[0] == '0' && e[1] == 0); }();
-    if (L.gu_type != 40 || L.up_type != 40 || L.d_type != 40 || L.n_embd != 2304 || L.n_ff != 1152) return false;
+    if (L.gu_type != 40 || L.up_type != 40 || L.d_type != 40) return false;
+    if (!(L.n_embd == 2304 && L.n_ff == 1152) && !(L.n_embd == 2816 && L.n_ff == 704)) return false;
     if (g_experts_v70 != 0) return g_experts_v70 == 2;
-    if (!env_on || cap_entries < kEv70Entries) return false;
+    if (!env_on || cap_entries < (L.n_ff == 704 ? kEv70EntriesNarrow : kEv70Entries)) return false;
     static std::atomic<int> major[64];
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
@@ -4138,7 +4142,10 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         launch_gu_stream<40, 2>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     } else if (!v1 && !g_old_kernels && ev70_takes(L, cap_entries)) {   // (Lapilli, V100)
         const dim3 gx((unsigned) (2 * L.n_ff / (kEv70Warps * kEv70Rows)), ggu.y);
-        native_experts_v70_kernel<36, true><<<gx, kEv70Warps * 32, ev70_smem(36), s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        if (L.n_embd == 2304)
+            native_experts_v70_kernel<36, true><<<gx, kEv70Warps * 32, ev70_smem(36), s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        else
+            native_experts_v70_kernel<44, true><<<gx, kEv70Warps * 32, ev70_smem(44), s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     } else if (!v1 && !g_old_kernels && L.gu_type == 46 && cap_groups <= kNvMaxGroups && L.n_embd == 2304 && L.n_ff % 16 == 0 &&
                stream_card()) {
         gu_stream<46>(cap_entries, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);   // every row count: its bits
@@ -4201,7 +4208,10 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         down_stream<46>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
     } else if (!v1 && !g_old_kernels && ev70_takes(L, cap_entries)) {   // (Lapilli, V100)
         const dim3 gx((unsigned) (L.n_embd / (kEv70Warps * kEv70Rows)), (unsigned) gy);
-        native_experts_v70_kernel<18, false><<<gx, kEv70Warps * 32, ev70_smem(18), s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, nullptr);
+        if (L.n_ff == 1152)
+            native_experts_v70_kernel<18, false><<<gx, kEv70Warps * 32, ev70_smem(18), s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, nullptr);
+        else
+            native_experts_v70_kernel<11, false><<<gx, kEv70Warps * 32, ev70_smem(11), s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, nullptr);
     } else switch (L.d_type) {
 #define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, chain); break;
         D_FMTS(DOWN_CASE)

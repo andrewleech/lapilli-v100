@@ -14,6 +14,7 @@
 // current one is computed, and each tile is converted to fp16 key and value tiles first (a full layer whose keys are its
 // values derives K = rope(V * k_norm) there). The softmax is online, in fp32, base 2.
 #include "attn_split.cuh"
+#include "attn_v70.hpp"   // (Lapilli, V100) the same attention on Volta's own tensor cores
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/volta_compat.cuh"   // (Lapilli) the V100's ldmatrix, mma.sync and cp.async
 #include "basalt/models/gemma4/kernels.hpp"
@@ -429,6 +430,14 @@ void check_shape(const LayerShape& sh) {
 void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     if (rows <= 0) return;
     check_shape(p.sh);
+    if (attn_v70_on() && p.kv_type == KvType::F16 && !p.sh.one) {   // (Lapilli, V100)
+        PromptV70 v;
+        v.q = p.q, v.k = static_cast<const __half*>(p.kv.k), v.v = static_cast<const __half*>(p.kv.v), v.out = p.out;
+        v.pos0 = p.pos0, v.span_end = p.span ? p.pos0 + rows : 0, v.cap = p.kv.cap;
+        v.n_head = p.sh.n_head, v.n_kv = p.sh.n_kv, v.window = p.sh.window;
+        attn_prompt_v70(v, p.sh.hd, rows, (cudaStream_t) stream);
+        return;
+    }
     MmaArgs a;
     a.q = p.q, a.pos0 = p.pos0, a.k_norm = p.k_norm, a.rope = p.rope, a.sh = p.sh, a.kv_type = p.kv_type, a.out = p.out;
     a.span_end = p.span ? p.pos0 + rows : 0;

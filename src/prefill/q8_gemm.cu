@@ -503,7 +503,8 @@ constexpr int V70_ROWS = 64, V70_TOK = 16, V70_THREADS = 256;
 __global__ void __launch_bounds__(V70_THREADS) gemm_v70_kernel(const int8_t* __restrict__ w, const __half* __restrict__ w_sc,
                                                               int w_sc_ld, int w_rows, const int8_t* __restrict__ a,
                                                               const float* __restrict__ a_sc, int a_sc_ld, int ntok,
-                                                              int k_cols, float* __restrict__ dst, int64_t ld, int epi) {
+                                                              int k_cols, float* __restrict__ dst, int64_t ld, int epi,
+                                                              const float* __restrict__ scale) {
     __shared__ int ws[V70_ROWS][9];   // a K block's 32 codes of each row (8 words), padded: no bank conflict
     __shared__ int xs[V70_TOK][8];
     __shared__ float wsc[V70_ROWS], asc[V70_TOK];
@@ -537,12 +538,14 @@ __global__ void __launch_bounds__(V70_THREADS) gemm_v70_kernel(const int8_t* __r
     }
     const int row = row0 + n;
     if (row >= w_rows) return;
+    const float f = scale ? *scale : 1.0f;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int tk = tok0 + 4 * tq + i;
         if (tk >= ntok) continue;
         float* d = dst + (int64_t) tk * ld + row;
-        *d = epi == (int) Epilogue::Add ? *d + acc[i] : acc[i];
+        const float v = __fmul_rn(f, acc[i]);
+        *d = epi == (int) Epilogue::Add ? *d + v : v;
     }
 }
 
@@ -591,7 +594,8 @@ __device__ __forceinline__ void h70_put16(__half* dst, uint4 v) {
 __global__ void __launch_bounds__(H70_THREADS, 2) gemm_v70_hmma_kernel(const int8_t* __restrict__ w, const __half* __restrict__ w_sc,
                                                                      int w_sc_ld, int w_rows, const int8_t* __restrict__ a,
                                                                      const float* __restrict__ a_sc, int a_sc_ld, int ntok,
-                                                                     int k_cols, float* __restrict__ dst, int64_t ld, int epi) {
+                                                                     int k_cols, float* __restrict__ dst, int64_t ld, int epi,
+                                                                     const float* __restrict__ scale) {
     using namespace nvcuda;
     __shared__ __align__(128) unsigned char raw[sizeof(H70Tiles)];   // WMMA's pointers: 32-byte aligned (rows of 144 bytes)
     H70Tiles& sm = *reinterpret_cast<H70Tiles*>(raw);
@@ -688,6 +692,7 @@ __global__ void __launch_bounds__(H70_THREADS, 2) gemm_v70_hmma_kernel(const int
                         acc[i][j].x[e] = fmaf(dot[i][j].x[e], sa[i][(e >> 1) & 1] * sw[j][(e & 1) + 2 * (e >> 2)], acc[i][j].x[e]);
         }
     }
+    const float f = scale ? *scale : 1.0f;
 #pragma unroll
     for (int i = 0; i < 2; ++i)
 #pragma unroll
@@ -698,7 +703,8 @@ __global__ void __launch_bounds__(H70_THREADS, 2) gemm_v70_hmma_kernel(const int
                 const int row = row0 + 32 * wn + 16 * j + c0 + (e & 1) + 4 * (e >> 2);
                 if (tk >= ntok || row >= w_rows) continue;
                 float* d = dst + (int64_t) tk * ld + row;
-                *d = epi == (int) Epilogue::Add ? *d + acc[i][j].x[e] : acc[i][j].x[e];
+                const float v = __fmul_rn(f, acc[i][j].x[e]);
+                *d = epi == (int) Epilogue::Add ? *d + v : v;
             }
 }
 
@@ -803,13 +809,13 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
                 gemm_v70_hmma_kernel<<<grid, H70_THREADS, 0, (cudaStream_t) stream>>>(
                     s.w, reinterpret_cast<const __half*>(s.w_scales_t), (int) scale_plane_ld(s.rows), (int) s.rows,
                     static_cast<const int8_t*>(act), a_sc, (int) act_scale_ld(rows), (int) rows, (int) w_cols, s.dst, s.ld_dst,
-                    (int) epi);
+                    (int) epi, s.scale);
             } else {
                 const dim3 grid((unsigned) ((s.rows + V70_ROWS - 1) / V70_ROWS), (unsigned) ((rows + V70_TOK - 1) / V70_TOK));
                 gemm_v70_kernel<<<grid, V70_THREADS, 0, (cudaStream_t) stream>>>(
                     s.w, reinterpret_cast<const __half*>(s.w_scales_t), (int) scale_plane_ld(s.rows), (int) s.rows,
                     static_cast<const int8_t*>(act), a_sc, (int) act_scale_ld(rows), (int) rows, (int) w_cols, s.dst, s.ld_dst,
-                    (int) epi);
+                    (int) epi, s.scale);
             }
         }
         ck("gemm (V100)");
@@ -826,7 +832,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     int tiles_128 = 0;
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
-        if (s.rows <= 0 || s.rows % 2 != 0 || !s.w_scales_t || ((uintptr_t) s.w & 15) != 0 ||
+        if (s.rows <= 0 || s.rows % 2 != 0 || s.scale || !s.w_scales_t || ((uintptr_t) s.w & 15) != 0 ||
             ((uintptr_t) s.w_scales_t & 15) != 0 || ((uintptr_t) s.dst & 7) != 0 || s.ld_dst % 2 != 0 ||
             s.ld_dst < s.rows) {
             basalt::log::error("basalt", "prefill q8: segment %d: [%lld x %lld] matrix, ld %lld", i, (long long) s.rows,

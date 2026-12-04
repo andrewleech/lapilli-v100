@@ -149,6 +149,26 @@ __global__ void e4m3_to_q8_kernel(const uint8_t* __restrict__ codes, const float
 #pragma unroll
     for (int j = 0; j < 32; ++j) blk[2 + j] = (uint8_t) (int8_t) roundf(x[j] * id);
 }
+// (Lapilli, V100) e4m3_to_q8_kernel's rounding in place: 32 codes of a row a thread
+__global__ void e4m3_to_q8_cols_kernel(uint8_t* __restrict__ codes, int64_t rows, int64_t K, __half* __restrict__ scales, int64_t ld) {
+    const int64_t nb = K / 32;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * nb) return;
+    uint8_t* c = codes + i * 32;
+    float x[32];
+    float amax = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        x[j] = __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) c[j], __NV_E4M3)));
+        amax = fmaxf(amax, fabsf(x[j]));
+    }
+    const float d = amax / 127.0f;
+    const float id = d > 0.0f ? 1.0f / d : 0.0f;
+    const int64_t r = i / nb;
+    scales[(i - r * nb) * ld + r] = __float2half(d);
+#pragma unroll
+    for (int j = 0; j < 32; ++j) c[j] = (uint8_t) (int8_t) roundf(x[j] * id);
+}
 template <class V>
 void round_planes(V val, int64_t rows, int64_t K, void* planes, float* scale, cudaStream_t s) {
     unsigned* amax = reinterpret_cast<unsigned*>(scale);   // the scale's word holds the maximum first
@@ -172,6 +192,22 @@ void e4m3_to_q8(const void* codes, const float* row_scales, const float* scale, 
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "nvfp4p::e4m3_to_q8: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+void e4m3_to_q8_cols(void* codes, int64_t rows, int64_t K, uint16_t* scales, int64_t ld, void* stream) {
+    if (rows <= 0 || K <= 0 || K % 32 != 0 || ld < rows) {
+        basalt::log::error("basalt", "nvfp4p::e4m3_to_q8_cols: a [%lld x %lld] matrix, ld %lld", (long long) rows, (long long) K,
+                           (long long) ld);
+        std::exit(1);
+    }
+    const int64_t n = rows * (K / 32);
+    e4m3_to_q8_cols_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        (uint8_t*) codes, rows, K, reinterpret_cast<__half*>(scales), ld);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "nvfp4p::e4m3_to_q8_cols: %s", cudaGetErrorString(e));
         std::exit(1);
     }
 }

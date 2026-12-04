@@ -48,12 +48,14 @@ void gather_f16(const float* x, int64_t ldx, const int32_t* tok, int64_t rows, i
 /// scale_e is 1 or, with tail_m >= 0, the expert's FP32 tail value tail_m (the tail at base + e * expert_bytes + tail_off).
 /// ids null: y row i.  w_rows a multiple of kTileCols, w_cols of kStep; a16 rows `lda` values apart, y rows `ldy` values.
 /// a_rows [rows] (device): grouped row i reads a16 row a_rows[i] in place of row i (the pairs of a token share its row).
+/// blobs [n_expert] (device): expert e's bytes are at blobs[e] in place of base + e * expert_bytes (experts anywhere on the card).
 struct Product {
     const uint16_t* a16 = nullptr;
     int64_t lda = 0;
     const int32_t* a_rows = nullptr;
     const uint8_t* base = nullptr;
     size_t expert_bytes = 0;
+    const unsigned long long* blobs = nullptr;
     size_t w_off = 0;
     int w_rows = 0, w_cols = 0;
     const Tile* tiles = nullptr;   // [max_tiles], device (plan)
@@ -73,13 +75,16 @@ void run(const Product& p, void* stream);
 /// a small tensor scale into FP16's subnormal range).  gu FP32 [rows][2 ff]; ff a multiple of 2.
 /// `caps`: the softcapped SwiGLU when either cap is > 0, h = gate_softcap tanh(g / gate_softcap) sigmoid(g)
 /// up_softcap tanh(u / up_softcap) of the tail-scaled g and u (a cap of 0 leaves its factor as it is): moe_mmq.hpp's
-/// SwigluForm, the native kernels' expression, again without s_down.  `live` (device): the rows from *live on are left
-/// alone (a sort that leaves out the pairs another card computes counts the rest in its last bound).
+/// SwigluForm, the native kernels' expression, again without s_down; `gelu`: the gate is GELU in its tanh form instead (the
+/// native kernels' expression, without s_down; no caps).  `live` (device): the rows from *live on are left alone (a sort that
+/// leaves out the pairs another card computes counts the rest in its last bound).  `blobs`: Product::blobs.
 struct SwigluCaps {
     float gate_softcap = 0.0f, up_softcap = 0.0f;
+    bool gelu = false;
 };
 void swiglu_f16(const float* gu, int64_t rows, int ff, const int32_t* row_expert, const uint8_t* base, size_t expert_bytes,
-                size_t tail_off, uint16_t* h16, void* stream, const SwigluCaps& caps = {}, const int32_t* live = nullptr);
+                size_t tail_off, uint16_t* h16, void* stream, const SwigluCaps& caps = {}, const int32_t* live = nullptr,
+                const unsigned long long* blobs = nullptr);
 
 /// BASALT_MOE_HGEMM=0 turns the FP16 expert products off (the grouped MMQ products run, as before); read once.
 bool enabled();

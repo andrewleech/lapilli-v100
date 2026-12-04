@@ -59,5 +59,9 @@ void to_blocks(const void* planes, int64_t rows, int64_t K, void* blocks, void* 
 /// cores, whose products then run on MMQ.
 void e4m3_to_q8(const void* codes, const float* row_scales, const float* scale, int64_t rows, int64_t K, void* q8_blocks,
                 void* stream);
+/// (Lapilli, V100) The same rounding where the codes stand, no scale: E4M3 codes [rows][K] (K % 32 == 0) become Q8_0's int8
+/// codes [rows][K], each 32 values' FP16 scale at scales[(k / 32) * ld + row] (window_gemm.hpp's Format::Q8Cols, ld its
+/// stride; nothing past `rows` is written).
+void e4m3_to_q8_cols(void* codes, int64_t rows, int64_t K, uint16_t* scales, int64_t ld, void* stream);
 
 }  // namespace basalt::kernels::nvfp4p

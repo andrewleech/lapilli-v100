@@ -7,11 +7,12 @@
 // buffer the attention reads in place. A chunk leaves the caches as decode windows of the same tokens would: a window
 // layer's ring holds the window and a chunk, so the chunk's keys go straight to their cells. A picture's rows take the place
 // of the token embeddings and are read as one chunk whose window layers attend both ways among its rows.
-// (Lapilli, V100) On a card without FP8 / FP4 tensor cores (fp8_cores()) the F8 matrices are Q8_0 blocks and their products
-// run on MMQ (v70_product), and the experts take the decode path's grouped kernels over the same blobs (v70_experts).
+// (Lapilli, V100) On a card without FP8 / FP4 tensor cores (fp8_cores()) the F8 matrices are Q8 (wgemm::Format::Q8Cols) and their
+// products run on the FP16 tensor cores (prefill/q8_gemm.hpp), as the experts' do for a chunk of some rows (v70_experts_f16;
+// the decode path's grouped kernels over the same blobs for fewer: v70_experts).
 #pragma once
 
-#include "basalt/prefill/moe_mmq.hpp"   // (Lapilli, V100) mmq::Context
+#include "basalt/kernels/moe_hgemm.hpp"   // (Lapilli, V100) v70_experts_f16's tiles
 #include <memory>
 #include "basalt/models/gemma4/kernels.hpp"
 
@@ -72,13 +73,11 @@ private:
     float *q_ = nullptr, *k_ = nullptr, *v_ = nullptr, *qp_ = nullptr, *att_ = nullptr;
     float *g_ = nullptr, *u_ = nullptr;                                       // [C][n_ff_pad]
     void* act_ = nullptr;                                                     // FP8 activations
-    // (Lapilli, V100) the F8 matrices as Q8_0 blocks (Gemma4Model::q8_blocks): their products on MMQ, the activations as q8_1
-    // rows, one expert of the chunk's rows (bounds {0, rows}, staged with the positions; ids the identity)
-    std::unique_ptr<basalt::prefill::mmq::Context> mmq_;
+    // (Lapilli, V100) the F8 matrices as Q8 (Gemma4Model::q8_cols): the chunk's rows as int8 (prefill::q8::quantize), read by
+    // the products of up to three matrices
+    bool v70_ = false;
     void* v70_xq_ = nullptr;
-    int32_t *v70_bounds_ = nullptr, *v70_ids_ = nullptr;
-    void v70_quantize(const float* x, int64_t K, int rows, cudaStream_t st);
-    void v70_product(const Mat& w, int64_t K, int rows, float* y, cudaStream_t st);
+    void v70_products(const Mat* const* w, float* const* y, int n, int64_t K, int rows, cudaStream_t st);
     // (Lapilli, V100) the experts without FP4 tensor cores: the decode path's grouped kernels (native_expert_grouped, the
     // GELU gate) over tabs_, kernels::kPlanMaxPairs pairs a call (moe_plan's bound): the chunk's normed rows as q8_1, a
     // call's groups (blob, first entry, count) and the kernels' scratch; carved only on such a card (null elsewhere)
@@ -87,6 +86,10 @@ private:
     int32_t *v70_start_ = nullptr, *v70_ng_ = nullptr;
     void* v70_scr_ = nullptr;
     void v70_experts(const LayerWeights& w, int l, int rows, cudaStream_t st);
+    // (Lapilli, V100) and on the FP16 tensor cores (kernels/moe_hgemm.hpp): a chunk's tiles
+    size_t v70_xq_bytes_ = 0;
+    basalt::kernels::moe_hgemm::Tile* v70_tiles_ = nullptr;
+    bool v70_experts_f16(const LayerWeights& w, int l, int rows, cudaStream_t st);
     void* a4m_ = nullptr;                                                     // an NVFP4 MLP's FP4 activations
     float* gsm_ = nullptr;                                                    // and their token scales [C]
     float *rlog_ = nullptr, *rw_ = nullptr;

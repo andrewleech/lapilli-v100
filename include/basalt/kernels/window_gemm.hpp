@@ -25,10 +25,17 @@ enum class Format {
     Bf16,    // [rows][K]
     Q8,      // Q8_0 in planes: int8 codes [rows][K], then fp16 scales [rows][K / 32] (q8_planes); a code times its scale
              // rounds to bf16
-    Q8Blocks,  // (Lapilli, V100) ggml's Q8_0 blocks [rows][K / 32] of 34 bytes, for a card without bf16 multiplies (a V100):
-               // the products on iq_mmvq (dp4a against q8_1 rows), the epilogue by small kernels, the scales as for F8
-               // (`scale` or `row_scales`); needs the Workspace's v70 buffers
+    Q8Cols,  // (Lapilli, V100) Q8_0 for a card without bf16 multiplies (a V100): int8 codes [rows][K], then their fp16 scales by
+             // K block, [K / 32][q8_cols_ld(rows)] (the planes prefill::q8 reads: a prompt's products use the same matrix), K a
+             // multiple of kQ8ColsK. The window's rows are rounded to int8 (32 values a scale), the products on dp4a, the scales
+             // as for F8 (`scale` or `row_scales`); no SwiGLU, no workspace
 };
+
+/// (Lapilli, V100) Format::Q8Cols: the K a product reads at a time, and the stride of its scales.
+constexpr int kQ8ColsK = 128;
+inline int64_t q8_cols_ld(int64_t rows) { return (rows + 127) & ~int64_t(127); }
+/// The bytes of a [rows x K] matrix: its codes, then its scales.
+inline int64_t q8_cols_bytes(int64_t rows, int64_t K) { return rows * K + K / 32 * q8_cols_ld(rows) * 2; }
 
 /// Q8_0 blocks (rows x K, ggml's 34-byte blocks) into Q8 planes, the same bytes, `planes` distinct from `blocks`.
 void q8_planes(const void* blocks, int64_t rows, int64_t K, void* planes, void* stream);
@@ -47,12 +54,6 @@ struct Workspace {
     float* partial = nullptr;    // [slices][16][rows] of the product in flight
     int32_t* tickets = nullptr;  // per row tile, back to 0 after each product
     std::size_t partial_floats = 0, tickets_n = 0;
-    // (Lapilli, V100) Format::Q8Blocks: the activations as floats [T][K] and as q8_1 rows, and the products' rows [T][rows]
-    // when the epilogue is not a plain store (sized by the model, allocated once: nothing is allocated during a capture)
-    float* v70_x = nullptr;
-    void* v70_q = nullptr;
-    float* v70_y = nullptr;
-    std::size_t v70_x_floats = 0, v70_q_bytes = 0, v70_y_floats = 0;
 };
 
 /// One matrix of a call: W [rows][K], its output y[t * ld_y + r], `scale` a device fp32 scalar or null; an F8 matrix may

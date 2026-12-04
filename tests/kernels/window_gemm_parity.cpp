@@ -586,8 +586,8 @@ int main(int argc, char** argv) {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
     {   // (Lapilli) the window products' F8, NVFP4 and Q8-plane formats are upstream's Blackwell products (FP8 / FP4 and
-        // bf16 multiplies; their first launch fails on a V100); a V100 runs Gemma 4's windows as Q8Blocks, checked by
-        // q8_blocks_window_test
+        // bf16 multiplies; their first launch fails on a V100); a V100 runs Gemma 4's windows as Q8Cols, checked by
+        // q8_cols_window_test
         int major = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess) (void) cudaGetLastError();
         if (major < 10) {

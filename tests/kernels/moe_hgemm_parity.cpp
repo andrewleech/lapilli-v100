@@ -6,7 +6,9 @@
 //     the pairs' rows gathered in FP16, the plain SwiGLU;
 //   - Inkling 2 Mini (hidden 2304, ff 1152, 128 experts, 8 a token): sorted by kernels::moe_sort (inkling2/prompt.cpp's
 //     producer) with about an eighth of the pairs left to another card (their ids -1, out of the sort), the chunk's token
-//     rows in FP16 read through Product::a_rows, the softcapped SwiGLU (caps 4 and 25) stopped at the sort's last bound.
+//     rows in FP16 read through Product::a_rows, the softcapped SwiGLU (caps 4 and 25) stopped at the sort's last bound;
+//   - Gemma 4 26B A4B (hidden 2816, ff 704, 128 experts, 8 a token, a chunk of 2048): as Inkling's, with GELU's tanh form and each
+//     expert's bytes through Product::blobs (gemma4/prompt.cpp's tables).
 // Checked for each:
 //   1. gate/up: rows of the chunk against sum_k fp16(x) w in double (w decoded here from the blob's bytes, its own code),
 //      within 1e-4 of the sum of the terms' magnitudes (FP32 accumulation over the hidden width on the tensor cores);
@@ -53,6 +55,7 @@ struct Case {
     int H, F, E, K, T;
     float cap_g, cap_u;   // the SwiGLU's softcaps (0: the plain SwiGLU)
     bool inkling;         // moe_sort with pairs left out and the token rows through a_rows; else moe::group, gathered rows
+    bool gelu = false;    // GELU's tanh form, the experts through Product::blobs
 };
 
 void ck(cudaError_t e, const char* what) {
@@ -105,6 +108,7 @@ uint16_t h16(float v) {
 
 // the SwiGLU of the tail-scaled g and u: moe_mmq.hpp's expression (softcapped when a cap is > 0), without s_down
 float swiglu_ref(const Case& c, float g, float u) {
+    if (c.gelu) return 0.5f * g * (1.0f + std::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g))) * u;
     if (c.cap_g <= 0.0f && c.cap_u <= 0.0f) return g / (1.0f + std::exp(-g)) * u;
     const float gc = c.cap_g > 0.0f ? c.cap_g * std::tanh(g / c.cap_g) : g;
     const float uc = c.cap_u > 0.0f ? c.cap_u * std::tanh(u / c.cap_u) : u;
@@ -162,7 +166,8 @@ int fail(const char* what) {
 
 int run_case(const Case& c, std::mt19937& rng) {
     std::printf("== %s: hidden %d, ff %d, %d experts, %d a token, %d tokens%s\n", c.name, c.H, c.F, c.E, c.K, c.T,
-                c.inkling ? ", moe_sort with pairs left out, token rows, softcapped SwiGLU" : ", moe::group, gathered rows");
+                c.gelu ? ", moe_sort with pairs left out, token rows, GELU, the experts by their table"
+                : c.inkling ? ", moe_sort with pairs left out, token rows, softcapped SwiGLU" : ", moe::group, gathered rows");
     Experts ex = make_experts(c, rng);
     const int P = c.T * c.K;
     // the chunk: normal rows, K distinct experts a token
@@ -207,6 +212,14 @@ int run_case(const Case& c, std::mt19937& rng) {
     hg::SwigluCaps caps;
     caps.gate_softcap = c.cap_g;
     caps.up_softcap = c.cap_u;
+    caps.gelu = c.gelu;
+    unsigned long long* d_blobs = nullptr;
+    if (c.gelu) {
+        std::vector<unsigned long long> tab(c.E);
+        for (int e = 0; e < c.E; ++e) tab[e] = (unsigned long long) (ex.d + (size_t) e * ex.stride);
+        d_blobs = dev<unsigned long long>(c.E);
+        up(d_blobs, tab);
+    }
 
     auto sort = [&]() {
         if (c.inkling) bk::moe_sort(d_idx, c.T, c.K, c.E, d_scr, d_bounds, d_tok, d_dst, d_exp, s);
@@ -221,8 +234,12 @@ int run_case(const Case& c, std::mt19937& rng) {
         p.a16 = d_a16;
         p.lda = c.H;
         p.a_rows = c.inkling ? d_tok : nullptr;
-        p.base = ex.d;
-        p.expert_bytes = ex.stride;
+        if (d_blobs) {
+            p.blobs = d_blobs;
+        } else {
+            p.base = ex.d;
+            p.expert_bytes = ex.stride;
+        }
         p.w_rows = 2 * c.F;
         p.w_cols = c.H;
         p.tiles = d_tiles;
@@ -230,7 +247,8 @@ int run_case(const Case& c, std::mt19937& rng) {
         p.y = d_gu;
         p.ldy = 2 * c.F;
         hg::run(p, s);
-        hg::swiglu_f16(d_gu, P, c.F, d_exp, ex.d, ex.stride, ex.tail, d_h16, s, caps, c.inkling ? d_bounds + c.E : nullptr);
+        hg::swiglu_f16(d_gu, P, c.F, d_exp, d_blobs ? nullptr : ex.d, d_blobs ? 0 : ex.stride, ex.tail, d_h16, s, caps,
+                       c.inkling ? d_bounds + c.E : nullptr, d_blobs);
         hg::Product d = p;
         d.a16 = d_h16;
         d.lda = c.F;
@@ -473,7 +491,7 @@ int run_case(const Case& c, std::mt19937& rng) {
         ck(cudaEventElapsedTime(&ms_f16, a, b), "elapsed");
         ms_f16 /= reps;
         std::printf("FP16 chunk (sort, plan, FP16 rows, gate/up, SwiGLU, down): %.2f ms, %.1f TFLOPS\n", ms_f16, flop / ms_f16 * 1e-9);
-        if (mmq::built() && mmq::supported(kNvfp4) && mmq::fits(kNvfp4, 2 * c.F) && mmq::fits(kNvfp4, c.H)) {
+        if (!c.gelu && mmq::built() && mmq::supported(kNvfp4) && mmq::fits(kNvfp4, 2 * c.F) && mmq::fits(kNvfp4, c.H)) {
             mmq::load(kNvfp4, 2 * c.F);
             mmq::load(kNvfp4, c.H);
             mmq::Context ctx;
@@ -528,7 +546,7 @@ int run_case(const Case& c, std::mt19937& rng) {
                         flop / ms_mmq * 1e-9);
             std::printf("FP16 / MMQ: x%.2f\n", ms_mmq / ms_f16);
         } else {
-            std::printf("MMQ: not in this build or no tile on this card: no comparison\n");
+            std::printf("MMQ: %s: no comparison\n", c.gelu ? "no GELU form" : "not in this build or no tile on this card");
         }
         cudaEventDestroy(a);
         cudaEventDestroy(b);
@@ -550,6 +568,7 @@ int main() {
     const Case cases[] = {
         {"Qwen3.6-35B-A3B", 2048, 512, 256, 8, 4096, 0.0f, 0.0f, false},
         {"Inkling 2 Mini", 2304, 1152, 128, 8, 4096, 4.0f, 25.0f, true},
+        {"Gemma 4 26B A4B", 2816, 704, 128, 8, 2048, 0.0f, 0.0f, true, true},
     };
     for (const Case& c : cases)
         if (run_case(c, rng) != 0) return 1;

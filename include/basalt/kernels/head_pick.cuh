@@ -51,25 +51,27 @@ __device__ __forceinline__ int2 fp4_int8(uint32_t q4) {
 }
 
 // A block's shared memory: the activations (CH chunks, filled by the kernel), the centres' scores, the slots kept, the warps' bests.
+template<int CH> constexpr int kTop = head_index_top(CH * kDenseChunk);
 template<int CH>
 struct alignas(16) Shared {
     uint8_t x[CH * kChunkBytes];
     float score[kHeadSlots];
-    int slot[kHeadTop];
+    int slot[kTop<CH>];
     float v[32], e[32];
     int i[32];
 };
 
 // One block a group of kHeadSlots tiles, 32 warps, the activations in sh.x.  (1) warp w the centres of slots 4 w .. 4 w + 3:
-// dense_mmvq's NVFP4 calls (k = lane + 32 i, the same floats added in the same order).  (2) the kHeadTop best slots, ties to the
-// lower.  (3) warp w the rows kHeadTop w .. of those tiles' 32 kHeadTop rows, and a kHeadHot / 32 of the head's first ones:
-// dense_mmvq's Q8_0 calls.  (4) the block's best row and the sum of exp(score - best) go to part[block]; the last block merges
+// dense_mmvq's NVFP4 calls (k = lane + 32 i, the same floats added in the same order).  (2) the TOP best slots, ties to the
+// lower.  (3) warp w the rows TOP w .. of those tiles' 32 TOP rows (but the ones of `recent`, when there is one: ix.recent,
+// ix.recent_bits), and a kHeadHot / 32 of the head's first ones or of `recent`: dense_mmvq's Q8_0 calls.  (4) the block's best row and the sum of exp(score - best) go to part[block]; the last block merges
 // them.  ROWS: at<CH>(id) a row, load(row, b, p) the words and the scale of quarter p of its block b of 32 values, words(part, p)
 // their eight int8.  OUT(best score, sum of exp(score - best), id) writes the pick.
 template<int CH, class ROWS, class OUT>
 __device__ __forceinline__ void pick_block(Shared<CH>& sh, const uint8_t* __restrict__ centres, const int32_t* __restrict__ ids,
-                                           const ROWS& head, int blocks, int hot, float* part, uint32_t* ticket, const OUT& out) {
-    constexpr int kRows = kHeadSlots / 32, TOP = kHeadTop, HOT = kHeadHot / 32, R3 = TOP + HOT;
+                                           const ROWS& head, int blocks, int hot, const int32_t* __restrict__ recent,
+                                           const uint32_t* __restrict__ recent_bits, float* part, uint32_t* ticket, const OUT& out) {
+    constexpr int kRows = kHeadSlots / 32, TOP = kTop<CH>, HOT = kHeadHot / 32, R3 = TOP + HOT;
     constexpr int kCentreBytes = CH * kDenseChunk / 64 * kNvBlock;
     static_assert(kHeadTile == 32, "a tile's rows over the 32 warps");
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
@@ -136,9 +138,10 @@ __device__ __forceinline__ void pick_block(Shared<CH>& sh, const uint8_t* __rest
             if (j < TOP) {
                 const int n = w * TOP + j;
                 id[j] = __ldg(ids + (slot0 + (size_t) sh.slot[n >> 5]) * kHeadTile + (n & 31));
+                if (recent_bits && id[j] >= 0 && (__ldg(recent_bits + (id[j] >> 5)) >> (id[j] & 31) & 1u)) id[j] = -1;
             } else {
                 id[j] = (int) (blockIdx.x * 32 + w) * HOT + (j - TOP);
-                if (id[j] >= hot) id[j] = -1;
+                if (id[j] >= hot) id[j] = recent && id[j] - hot < kHeadRecent ? __ldg(recent + (id[j] - hot)) : -1;
             }
             rr[j] = head.template at<CH>(max(id[j], 0));
             t[j] = 0.0f;

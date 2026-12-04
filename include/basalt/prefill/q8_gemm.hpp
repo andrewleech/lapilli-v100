@@ -44,6 +44,7 @@ struct Segment {
     const uint16_t* w_scales_t;
     float* dst;
     int64_t ld_dst;
+    const float* scale = nullptr;   ///< (Lapilli, V100's kernels only) a device scalar the product is multiplied by
 };
 
 /// One product over up to three Q8 weight matrices that share `act` (e.g. attention Q/K/V): every segment gets what a

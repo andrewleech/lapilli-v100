@@ -71,13 +71,26 @@ struct LogProbs {
 template<int CH>
 __global__ void __launch_bounds__(hpick::kThreads) pick_kernel(const uint8_t* __restrict__ head, const uint8_t* __restrict__ centres,
                                                                const int32_t* __restrict__ ids, const uint8_t* __restrict__ x,
-                                                               int blocks, int hot, float* part, uint32_t* ticket, float* out, float* host) {
+                                                               int blocks, int hot, const int32_t* __restrict__ recent,
+                                                               const uint32_t* __restrict__ recent_bits, float* part,
+                                                               uint32_t* ticket, float* out, float* host) {
     constexpr int V = CH * hpick::kChunkBytes / 16;
     static_assert(V <= hpick::kThreads, "the activations over the threads");
     __shared__ hpick::Shared<CH> sh;
     if (threadIdx.x < V) ((int4*) sh.x)[threadIdx.x] = __ldg((const int4*) x + threadIdx.x);
     __syncthreads();
-    hpick::pick_block<CH>(sh, centres, ids, BlockRows{head}, blocks, hot, part, ticket, LogProbs{out, host});
+    hpick::pick_block<CH>(sh, centres, ids, BlockRows{head}, blocks, hot, recent, recent_bits, part, ticket, LogProbs{out, host});
+}
+
+// the latest tokens' changes: what leaves the bits, then what comes
+__global__ void recent_kernel(int32_t* recent, uint32_t* bits, HeadRecentBatch u) {
+    const int i = threadIdx.x;
+    if (i < u.n && u.old[i] >= 0) atomicAnd(bits + (u.old[i] >> 5), ~(1u << (u.old[i] & 31)));
+    __syncthreads();
+    if (i < u.n && u.slot[i] >= 0) {
+        recent[u.slot[i]] = u.now[i];
+        if (u.now[i] >= 0) atomicOr(bits + (u.now[i] >> 5), 1u << (u.now[i] & 31));
+    }
 }
 
 // ---------------------------------------------------------------- the build
@@ -188,6 +201,7 @@ void means(const void* head, int64_t cols, const float* inv, const int32_t* orde
     const uint8_t* h = (const uint8_t*) head;
     uint8_t* d = (uint8_t*) dst;
     switch (cols) {
+        case 1024: means_kernel<UNIT, 2><<<(unsigned) k, 512, 0, s>>>(h, inv, order, off, d); break;
         case 2048: means_kernel<UNIT, 4><<<(unsigned) k, 512, 0, s>>>(h, inv, order, off, d); break;
         case 2560: means_kernel<UNIT, 5><<<(unsigned) k, 512, 0, s>>>(h, inv, order, off, d); break;
         case 4096: means_kernel<UNIT, 8><<<(unsigned) k, 512, 0, s>>>(h, inv, order, off, d); break;
@@ -198,6 +212,12 @@ void means(const void* head, int64_t cols, const float* inv, const int32_t* orde
 }
 
 }  // namespace
+
+void head_recent_apply(int32_t* recent, uint32_t* bits, const HeadRecentBatch& u, void* stream) {
+    if (u.n <= 0) return;
+    recent_kernel<<<1, kHeadRecentBatch, 0, (cudaStream_t) stream>>>(recent, bits, u);
+    check("head_recent_apply");
+}
 
 void head_index_pick(const HeadIndex& ix, const void* xq, float* out, float* host, void* stream) {
     if (ix.blocks <= 0 || ix.blocks > kHeadMaxBlocks || !head_index_cols(ix.cols)) {
@@ -210,10 +230,11 @@ void head_index_pick(const HeadIndex& ix, const void* xq, float* out, float* hos
     const cudaStream_t s = (cudaStream_t) stream;
     const unsigned n = (unsigned) ix.blocks;
     switch (ix.cols) {
-        case 2048: pick_kernel<4><<<n, hpick::kThreads, 0, s>>>(h, c, ix.ids, x, ix.blocks, ix.hot, ix.part, ix.ticket, out, host); break;
-        case 2560: pick_kernel<5><<<n, hpick::kThreads, 0, s>>>(h, c, ix.ids, x, ix.blocks, ix.hot, ix.part, ix.ticket, out, host); break;
-        case 4096: pick_kernel<8><<<n, hpick::kThreads, 0, s>>>(h, c, ix.ids, x, ix.blocks, ix.hot, ix.part, ix.ticket, out, host); break;
-        default: pick_kernel<10><<<n, hpick::kThreads, 0, s>>>(h, c, ix.ids, x, ix.blocks, ix.hot, ix.part, ix.ticket, out, host);
+        case 1024: pick_kernel<2><<<n, hpick::kThreads, 0, s>>>(h, c, ix.ids, x, ix.blocks, ix.hot, ix.recent, ix.recent_bits, ix.part, ix.ticket, out, host); break;
+        case 2048: pick_kernel<4><<<n, hpick::kThreads, 0, s>>>(h, c, ix.ids, x, ix.blocks, ix.hot, ix.recent, ix.recent_bits, ix.part, ix.ticket, out, host); break;
+        case 2560: pick_kernel<5><<<n, hpick::kThreads, 0, s>>>(h, c, ix.ids, x, ix.blocks, ix.hot, ix.recent, ix.recent_bits, ix.part, ix.ticket, out, host); break;
+        case 4096: pick_kernel<8><<<n, hpick::kThreads, 0, s>>>(h, c, ix.ids, x, ix.blocks, ix.hot, ix.recent, ix.recent_bits, ix.part, ix.ticket, out, host); break;
+        default: pick_kernel<10><<<n, hpick::kThreads, 0, s>>>(h, c, ix.ids, x, ix.blocks, ix.hot, ix.recent, ix.recent_bits, ix.part, ix.ticket, out, host);
     }
     check("head_index_pick");
 }

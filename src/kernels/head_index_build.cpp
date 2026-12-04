@@ -63,7 +63,7 @@ size_t head_index_bytes(int64_t rows, int64_t cols) {
     return round_up(nvfp4_bytes(slots, cols)) + round_up((size_t) slots * kHeadTile * 4) + round_up((size_t) most_blocks(rows) * 16) + 256;
 }
 
-bool build_head_index(const void* head, int64_t rows, int64_t cols, void* mem, HeadIndex& ix, std::string& why) {
+bool build_head_index(const void* head, int64_t rows, int64_t cols, void* mem, HeadIndex& ix, std::string& why, int recent) {
     const int64_t k = clusters(rows);
     Device inv, cent, slice, y, of_d, order_d, off_d;
     Blas blas;
@@ -128,7 +128,7 @@ bool build_head_index(const void* head, int64_t rows, int64_t cols, void* mem, H
     // the tiles of the rows no block always scores (a cluster's rows by id, so the first ids come first in it), dealt to the
     // blocks in cluster order; fewer blocks always score fewer rows
     std::vector<std::pair<int32_t, int32_t>> tiles;   // the rows order[first .. first + second)
-    int64_t hot = most_blocks(rows) * kHeadHot, blocks = 0;
+    int64_t hot = most_blocks(rows) * kHeadHot - recent, blocks = 0;
     for (;;) {
         tiles.clear();
         for (int64_t c = 0; c < k; ++c) {
@@ -137,8 +137,12 @@ bool build_head_index(const void* head, int64_t rows, int64_t cols, void* mem, H
             for (; a < off[(size_t) c + 1]; a += kHeadTile) tiles.emplace_back(a, std::min<int32_t>(kHeadTile, off[(size_t) c + 1] - a));
         }
         blocks = ((int64_t) tiles.size() + kHeadSlots - 1) / kHeadSlots;
-        if (blocks * kHeadHot >= hot) break;
-        hot = blocks * kHeadHot;
+        if (blocks * kHeadHot >= hot + recent) break;
+        hot = blocks * kHeadHot - recent;
+        if (hot < 0) {
+            why = "too few rows";
+            return false;
+        }
     }
     const int64_t nt = (int64_t) tiles.size(), slots = blocks * kHeadSlots;
     if (blocks > most_blocks(rows) || blocks > kHeadMaxBlocks) {

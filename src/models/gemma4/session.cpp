@@ -9,7 +9,9 @@
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/graph.hpp"
+#include "basalt/kernels/dense_mmvq.hpp"   // (Lapilli, V100) the drafter's head: the index's activations
 #include "basalt/kernels/expert_plan.hpp"
+#include "basalt/kernels/head_recent.hpp"   // (Lapilli, V100) the drafter's head: the conversation's tokens
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -99,17 +101,6 @@ struct Shared {
         blog = f(R * g.n_vocab);
         io = (int32_t*) a(2 * R * 4);
         mlp_workspace(g, F, m.mlp_nvfp4(), ws.partial_floats, ws.tickets_n);
-        if (m.q8_blocks()) {   // (Lapilli, V100) the Q8_0 products' activations and rows (wgemm::Format::Q8Blocks): a window's
-            // widest input and two of its widest outputs, with room for the drafter's (its pre-projection reads 2 E values;
-            // a product past these sizes is refused by wgemm, never written past them)
-            const int64_t kmax = 4 * std::max({E, qmax, F}), rmax = 2 * std::max({E, qmax, F});
-            ws.v70_x_floats = (size_t) R * (size_t) kmax;
-            ws.v70_x = f((int64_t) ws.v70_x_floats);
-            ws.v70_q_bytes = (size_t) R * (size_t) (kmax / 32) * 36;
-            ws.v70_q = a(ws.v70_q_bytes);
-            ws.v70_y_floats = 2 * (size_t) R * (size_t) rmax;
-            ws.v70_y = f((int64_t) ws.v70_y_floats);
-        }
         if (ws.tickets_n) {
             ws.partial = f((int64_t) ws.partial_floats);
             ws.tickets = (int32_t*) a(ws.tickets_n * 4);
@@ -151,6 +142,10 @@ struct Drafts {
     float *gt = nullptr, *up = nullptr, *h = nullptr, *mlp = nullptr, *logits = nullptr, *lp = nullptr, *lp_scr = nullptr;
     float* attn_scr = nullptr;
     void* act = nullptr;
+    bk::HeadIndex ix;               // (Lapilli, V100) the index of its head, with this session's part and ticket (blocks 0: none)
+    bk::HeadRecent recent;          // the tokens of the conversation its picks always score,
+    size_t noted = 0;               // the history's tokens it has
+    void* xq = nullptr;             // and a step's normed state as a pick reads it
     int32_t* io = nullptr;          // [0] pos, [1] pos - 1, [2..] the anchor then each draft
     int32_t* io_h = nullptr;        // pinned
     float* lp_h = nullptr;          // pinned: each draft's log probability row
@@ -200,6 +195,16 @@ public:
             ds_.lp = f((int64_t) kRows * bk::kLogprobStride), ds_.lp_scr = f((int64_t) bk::row_logprobs_scratch_floats(1, g_.n_vocab));
             ds_.attn_scr = f((int64_t) attn_scratch_floats(1, dw->layers[0].sh.n_head, std::max(g_.hd_swa, g_.hd_full)));
             ds_.act = alloc(wg::act_bytes(std::max({2 * E, qmax, F})), ok);
+            if (dw->index.blocks > 0) {   // (Lapilli, V100)
+                ds_.ix = dw->index;
+                const size_t parts = (size_t) ds_.ix.blocks * 16;
+                uint8_t* p = (uint8_t*) alloc(parts + 256, ok);
+                if (ok && cudaMemset(p, 0, parts + 256) != cudaSuccess) ok = false;
+                ds_.ix.part = (float*) p, ds_.ix.ticket = (uint32_t*) (p + parts);
+                ds_.xq = alloc(bk::dense_q8_bytes(DE, 1), ok);
+                void* r = alloc(bk::HeadRecent::bytes(g_.n_vocab), ok);
+                if (ok && !ds_.recent.init(r, g_.n_vocab, ds_.ix)) ok = false;
+            }
             ds_.io = (int32_t*) alloc((2 + kRows + 1) * 4, ok);
             if (ok && cudaMallocHost((void**) &ds_.io_h, (2 + kRows + 1) * 4) != cudaSuccess) ok = false;
             else if (ok) pinned_.push_back(ds_.io_h);
@@ -482,6 +487,15 @@ public:
         if (!m_.drafter()) return {model::Status::NotImplemented, "gemma4: the pack has no drafter"};
         n = std::min(n, kRows - 1);
         if (n < 1 || pos < 1 || pos - 1 < win_pos_ || pos - 1 >= win_pos_ + win_rows_) return {};   // no state for the row before
+        if (ds_.ix.blocks > 0) {   // (Lapilli, V100) the conversation's tokens since the last chain, the anchor last
+            constexpr size_t kMost = 4096;
+            ds_.noted = std::min(ds_.noted, hist_.size());
+            if (hist_.size() - ds_.noted > kMost) ds_.noted = hist_.size() - kMost;
+            ds_.recent.note(hist_.data() + ds_.noted, hist_.size() - ds_.noted);
+            ds_.noted = hist_.size();
+            ds_.recent.note(&anchor, 1);
+            ds_.recent.flush(stream_);
+        }
         ds_.io_h[0] = (int32_t) pos;
         ds_.io_h[1] = (int32_t) pos - 1;
         ds_.io_h[2] = anchor;
@@ -517,8 +531,10 @@ public:
         if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the drafter failed"};
         n = std::min(ds_.pending, max_n);
         for (int i = 0; i < n; ++i) {
-            ids[i] = ds_.io_h[3 + i];
-            conf[i] = std::exp(ds_.lp_h[(size_t) i * bk::kLogprobStride]);
+            const float* lp = ds_.lp_h + (size_t) i * bk::kLogprobStride;
+            if (ds_.ix.blocks > 0) std::memcpy(&ids[i], lp + 2, 4);   // (Lapilli, V100) the index's pick
+            else ids[i] = ds_.io_h[3 + i];
+            conf[i] = std::exp(lp[0]);
         }
         ds_.pending = 0;
         return {};
@@ -767,7 +783,7 @@ private:
             const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd;
             {
                 wg::Call c;
-                c.fmt = w.q.fmt;   // (Lapilli) Q8 planes on a V100 (Gemma4Model::to_q8)
+                c.fmt = w.q.fmt;   // (Lapilli) Q8Cols on a V100 (Gemma4Model::to_q8)
                 c.K = E;
                 c.m[0] = {w.q.w, w.q.rows, w.q.scale, x.q, qd};
                 c.m[1] = {w.k.w, w.k.rows, w.k.scale, x.k, kd};
@@ -841,7 +857,7 @@ private:
         {
             const Mat& hm = m_.head();
             wg::Call c;
-            c.fmt = hm.fmt;   // (Lapilli) Q8 planes on a V100 (Gemma4Model::to_q8)
+            c.fmt = hm.fmt;   // (Lapilli) Q8Cols on a V100 (Gemma4Model::to_q8)
             c.K = hm.K;
             c.m[0] = {hm.w, hm.rows, nullptr, logits, (int64_t) g_.n_vocab};
             c.m[0].row_scales = hm.scale;
@@ -854,7 +870,7 @@ private:
     void dproduct(const Mat& m, const float* x, int64_t ld_x, float* y, bool row_scales = false) {
         wg::pack(x, ld_x, m.K, 1, ds_.act, stream_);
         wg::Call c;
-        c.fmt = m.fmt;   // (Lapilli) Q8 planes on a V100 (Gemma4Model::to_q8)
+        c.fmt = m.fmt;   // (Lapilli) Q8Cols on a V100 (Gemma4Model::to_q8)
         c.K = m.K;
         c.m[0] = {m.w, m.rows, row_scales ? nullptr : m.scale, y, m.rows};
         if (row_scales) c.m[0].row_scales = m.scale;
@@ -874,13 +890,15 @@ private:
         greedy.greedy = true;
         greedy.temperature = 0.f;
         for (int j = 0; j < n; ++j) {
-            embed_rows(m_.embedding(), ds_.io + 2 + j, 1, E, g_.embed_scale, ds_.in, stream_);
+            // (Lapilli, V100) with the head's index a step's pick stands in its row of `lp`
+            const int32_t* tok = j > 0 && ds_.ix.blocks > 0 ? (const int32_t*) (ds_.lp + (size_t) (j - 1) * bk::kLogprobStride + 2) : ds_.io + 2 + j;
+            embed_rows(m_.embedding(), tok, 1, E, g_.embed_scale, ds_.in, stream_);
             dproduct(dw.pre, ds_.in, 2 * E, ds_.hs);
             for (const DrafterLayer& w : dw.layers) {
                 const int64_t qd = (int64_t) w.sh.n_head * w.sh.hd;
                 wg::norm_pack(ds_.hs, w.attn_norm, g_.rms_eps, DE, 1, ds_.act, nullptr, stream_);
                 wg::Call c;
-                c.fmt = w.q.fmt;   // (Lapilli) Q8 planes on a V100 (Gemma4Model::to_q8)
+                c.fmt = w.q.fmt;   // (Lapilli) Q8Cols on a V100 (Gemma4Model::to_q8)
                 c.K = DE;
                 c.m[0] = {w.q.w, w.q.rows, w.q.scale, ds_.q, qd};
                 c.n = 1;
@@ -899,7 +917,7 @@ private:
                 add_norm(ds_.hs, ds_.tmp, w.post_attn, g_.rms_eps, 1, DE, stream_);
                 wg::norm_pack(ds_.hs, w.ffn_norm, g_.rms_eps, DE, 1, ds_.act, nullptr, stream_);
                 wg::Call gu;
-                gu.fmt = w.gate.fmt;   // (Lapilli) Q8 planes on a V100 (Gemma4Model::to_q8)
+                gu.fmt = w.gate.fmt;   // (Lapilli) Q8Cols on a V100 (Gemma4Model::to_q8)
                 gu.K = DE;
                 gu.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, ds_.gt, dw.n_ff_pad};
                 gu.m[1] = {w.up.w, w.up.rows, w.up.scale, ds_.up, dw.n_ff_pad};
@@ -912,10 +930,17 @@ private:
                 ffn_end(fe, 1, DE, stream_);
             }
             bk::rms_norm_rows(ds_.hs, dw.out_norm, 1, DE, g_.rms_eps, ds_.xn, stream_);
+            float* lp = ds_.lp + (size_t) j * bk::kLogprobStride;
+            if (ds_.ix.blocks > 0) {   // (Lapilli, V100) the likeliest token among the rows of the index's tiles, its chance beside it
+                bk::dense_quantize_q8(ds_.xn, 1, DE, ds_.xq, stream_);
+                bk::head_index_pick(ds_.ix, ds_.xq, lp, nullptr, stream_);
+                dproduct(dw.post, ds_.xn, DE, ds_.in + E);
+                continue;
+            }
             dproduct(dw.head, ds_.xn, DE, ds_.logits, true);
             dproduct(dw.post, ds_.xn, DE, ds_.in + E);
             bk::sample_tokens(ds_.logits, 1, g_.n_vocab, nullptr, 0, greedy, ds_.io + 3 + j, stream_);
-            bk::row_logprobs(ds_.logits, 1, g_.n_vocab, ds_.io + 3 + j, 0, ds_.lp + (size_t) j * bk::kLogprobStride, ds_.lp_scr, stream_);
+            bk::row_logprobs(ds_.logits, 1, g_.n_vocab, ds_.io + 3 + j, 0, lp, ds_.lp_scr, stream_);
         }
     }
 

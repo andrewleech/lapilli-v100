@@ -1,16 +1,19 @@
 // tests/dense/head_index_parity.cpp - (Lapilli, V100) the drafter's pick through the index of a Q8_0 head
 // (kernels/head_index.hpp) against the index searched on the host:
 //   - the build deals every row of the head but the first ones, which every pick scores, to exactly one tile;
-//   - a pick is, bit for bit, the best row (ties to the lower id) of the tiles the search keeps: each block's kHeadTop tiles
+//   - a pick is, bit for bit, the best row (ties to the lower id) of the tiles the search keeps: each block's best tiles (head_index_top)
 //     by the scores dense_mmvq gives their NVFP4 centres, their rows and the head's first ones by the scores dense_mmvq gives the
 //     Q8_0 head; its log probability is that row's among the rows scored; a second search of the same row gives the same four floats;
+//   - with the latest tokens (a head of 1,024 columns: every row searched leaves the whole head's best row as the conversation's
+//     next token): the list and its bits on the device are the host's, the picks score it and their tiles leave it out;
 //   - the share of rows whose pick is the whole head's best row, and the time of a pick against the whole head's product.
-// Without arguments: a made-up head of 65,536 x 2,048 (rows around 1,024 directions), 256 rows to search.  With them: a
-// head's Q8_0 blocks and rows to search, as raw files:
+// Without arguments: a made-up head of 65,536 x 2,048 (rows around 1,024 directions), 256 rows to search (`- COLS`: of that
+// width).  With them: a head's Q8_0 blocks and rows to search, as raw files:
 //   head_index_parity HEAD.bin COLS ROWS.bin FLOATS_A_ROW [MOST ROWS]
 // Exit 1 on a difference, 77 without a GPU.
 #include "basalt/kernels/dense_mmvq.hpp"
 #include "basalt/kernels/head_index_build.hpp"
+#include "basalt/kernels/head_recent.hpp"
 
 #include <cuda_runtime.h>
 
@@ -126,8 +129,14 @@ int main(int argc, char** argv) {
     k::HeadIndex ix;
     std::string why;
     const auto t0 = std::chrono::steady_clock::now();
-    if (!k::build_head_index(hd, V, H, mem, ix, why)) { std::printf("BUILD FAILED: %s\n", why.c_str()); return 1; }
+    const bool with_recent = H == 1024;
+    if (!k::build_head_index(hd, V, H, mem, ix, why, with_recent ? k::kHeadRecent : 0)) { std::printf("BUILD FAILED: %s\n", why.c_str()); return 1; }
     const double build_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    k::HeadRecent recent;
+    std::vector<int32_t> list((size_t) k::kHeadRecent, -1);   // the list as the host keeps it
+    std::vector<uint8_t> in_list((size_t) V, 0);
+    size_t list_next = 0;
+    if (with_recent && !recent.init(device<uint8_t>(k::HeadRecent::bytes(V)), V, ix)) { std::printf("the latest tokens' list failed\n"); return 1; }
     const int slots = ix.blocks * k::kHeadSlots;
     std::vector<int32_t> ids((size_t) slots * k::kHeadTile);
     cudaMemcpy(ids.data(), ix.ids, ids.size() * 4, cudaMemcpyDeviceToHost);
@@ -168,6 +177,7 @@ int main(int argc, char** argv) {
         k::dense_quantize_q8(x, 1, H, xq, st);
         k::dense_mmvq(40, ix.centres, xq, yc, H, slots, 1, st);
         k::dense_mmvq(8, hd, xq, yh, H, (int) V, 1, st);
+        if (with_recent) recent.flush(st);
         k::head_index_pick(ix, xq, out, nullptr, st);
         k::head_index_pick(ix, xq, out + 4, host, st);
         cudaStreamSynchronize(st);
@@ -183,16 +193,29 @@ int main(int argc, char** argv) {
             for (int s = b * k::kHeadSlots; s < (b + 1) * k::kHeadSlots; ++s)
                 if (ids[(size_t) s * k::kHeadTile] >= 0) in.push_back(s);
             std::stable_sort(in.begin(), in.end(), [&](int a, int c) { return sc[(size_t) a] > sc[(size_t) c]; });
-            for (size_t t = 0; t < in.size() && t < (size_t) k::kHeadTop; ++t)
+            for (size_t t = 0; t < in.size() && t < (size_t) k::head_index_top(H); ++t)
                 for (int j = 0; j < k::kHeadTile; ++j)
-                    if (const int32_t id = ids[(size_t) in[t] * k::kHeadTile + (size_t) j]; id >= 0) {
+                    if (const int32_t id = ids[(size_t) in[t] * k::kHeadTile + (size_t) j]; id >= 0 && !in_list[(size_t) id]) {
                         rows.push_back(id);
                         if (best < 0 || sh[(size_t) id] > sh[(size_t) best] || (sh[(size_t) id] == sh[(size_t) best] && id < best)) best = id;
                     }
         }
-        for (int32_t id = 0; id < ix.hot; ++id) {
+        std::vector<int32_t> always((size_t) ix.hot);
+        for (int32_t id = 0; id < ix.hot; ++id) always[(size_t) id] = id;
+        for (int32_t id : list)
+            if (id >= 0) always.push_back(id);
+        for (int32_t id : always) {
             rows.push_back(id);
             if (best < 0 || sh[(size_t) id] > sh[(size_t) best] || (sh[(size_t) id] == sh[(size_t) best] && id < best)) best = id;
+        }
+        if (with_recent && i % 64 == 0) {   // the list and its bits on the device
+            std::vector<int32_t> l(list.size());
+            std::vector<uint32_t> bits((size_t) (V + 31) / 32);
+            cudaMemcpy(l.data(), ix.recent, l.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(bits.data(), ix.recent_bits, bits.size() * 4, cudaMemcpyDeviceToHost);
+            bool ok = l == list;
+            for (int64_t r = 0; r < V; ++r) ok = ok && (int) (bits[(size_t) (r >> 5)] >> (r & 31) & 1u) == (int) in_list[(size_t) r];
+            if (!ok && ++differ <= 5) std::printf("row %lld: the latest tokens on the device are not the host's\n", (long long) i);
         }
         double sum = 0;
         for (int32_t id : rows) sum += std::exp((double) sh[(size_t) id] - (double) sh[(size_t) best]);
@@ -216,6 +239,20 @@ int main(int argc, char** argv) {
         }
         const bool right = std::max_element(sh.begin(), sh.end()) - sh.begin() == got;
         hit += right;
+        if (with_recent) {   // the conversation's next token, and sometimes many at once (a prompt)
+            std::vector<int32_t> used{(int32_t) (std::max_element(sh.begin(), sh.end()) - sh.begin())};
+            if (argc <= 4 && i % 50 == 49)
+                for (int j = 0; j < 700; ++j) used.push_back((int32_t) ((uint64_t) (i * 7919 + j * 104729) % (uint64_t) V));
+            recent.note(used.data(), used.size());
+            for (int32_t t : used) {
+                if (t < ix.hot || in_list[(size_t) t]) continue;
+                int32_t& slot = list[list_next];
+                list_next = (list_next + 1) % list.size();
+                if (slot >= 0) in_list[(size_t) slot] = 0;
+                slot = t;
+                in_list[(size_t) t] = 1;
+            }
+        }
         if (!right) ++missed[(int32_t) (std::max_element(sh.begin(), sh.end()) - sh.begin())];
         int bin = 0;
         while (bin < 8 && chance[(size_t) i] >= edges[bin]) ++bin;

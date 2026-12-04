@@ -7,7 +7,8 @@
 //   1. the two kernels' outputs bitwise equal, Store and Add, at 1 to 4096 tokens; the columns past each row untouched;
 //   2. a sample of outputs against a double reference (the integer dots exact, then a_scale * w_scale);
 //   3. a row's bits at 17, 257 and 4096 tokens alike (the chunk length does not change them);
-//   4. three segments in one gemm_segmented call against three gemm calls, bitwise;
+//   4. three segments in one gemm_segmented call against three gemm calls, bitwise; a segment's scale against the product's
+//      values times it;
 //   5. timing at 16 to 4096 tokens, the dp4a kernel against the tensor cores (the same bits: the faster one can be picked
 //      by size at no cost to the numbers).
 // Exit 77 on anything but a V100 (compute capability 7.x), 1 on the first failure.
@@ -240,6 +241,26 @@ void check_segments(std::mt19937& rng) {
         if (std::memcmp(a1.data(), a2.data(), a1.size() * 4) != 0) fail("a segment against its gemm alone");
     }
     std::printf("three segments (6552, 1056, 1056 x 2304) in one gemm_segmented: each its gemm's bits\n");
+    // a segment's scale: the product's values times it, rounded once, on both kernels
+    float* d_f = nullptr;
+    const float f = 0.7853981f;
+    ck(cudaMalloc(&d_f, 4), "malloc");
+    ck(cudaMemcpy(d_f, &f, 4, cudaMemcpyHostToDevice), "cpy");
+    for (const int mode : {1, 2}) {
+        q8::set_v70_kernel(mode);
+        q8::Segment sc = segs[1];
+        sc.scale = d_f;
+        q8::gemm_segmented(&sc, 1, cols, a.d, n, q8::Epilogue::Store, nullptr);
+        ck(cudaDeviceSynchronize(), "scaled");
+        std::vector<float> a1((size_t) (n * 1056)), a2(a1.size());
+        ck(cudaMemcpy(a1.data(), y1, a1.size() * 4, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(a2.data(), s1, a2.size() * 4, cudaMemcpyDeviceToHost), "d2h");
+        for (float& v : a1) v *= f;
+        if (std::memcmp(a1.data(), a2.data(), a1.size() * 4) != 0) fail("a scaled segment against its product times the scale");
+    }
+    q8::set_v70_kernel(2);
+    std::printf("a segment's scale: its product's values times it (both kernels)\n");
+    cudaFree(d_f);
     for (float* p : {y0, y1, y2, s0, s1, s2}) cudaFree(p);
     free_weight(w0);
     free_weight(w1);

@@ -59,7 +59,7 @@ __global__ void __launch_bounds__(hpick::kThreads) q80_index_kernel(const uint8_
         }
     }
     __syncthreads();
-    hpick::pick_block<kCh>(sh, centres, ids, PlaneRows{head}, blocks, hot, part, ticket, TokenAndChance{out_id, out_prob});
+    hpick::pick_block<kCh>(sh, centres, ids, PlaneRows{head}, blocks, hot, nullptr, nullptr, part, ticket, TokenAndChance{out_id, out_prob});
 }
 
 }  // namespace

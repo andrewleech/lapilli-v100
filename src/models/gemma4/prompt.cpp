@@ -4,6 +4,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/moe_hgemm.hpp"     // (Lapilli, V100) the experts' products on the FP16 tensor cores
 #include "basalt/kernels/native_mmvq.hpp"   // (Lapilli, V100) native_quantize_q8_1 for v70_experts
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
@@ -11,6 +12,7 @@
 #include "basalt/prefill/fp8_gemm.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/prefill/q8_gemm.hpp"       // (Lapilli, V100) the Q8 matrices' products
 #include "models/gemma4/experts.hpp"
 #include "models/gemma4/model.hpp"
 
@@ -23,6 +25,7 @@ namespace fp8 = basalt::prefill::fp8;
 namespace fp4 = basalt::prefill::fp4;
 namespace mx8 = basalt::prefill::mxfp8;
 namespace fp4d = basalt::prefill::fp4_dense;
+namespace q8 = basalt::prefill::q8;
 
 constexpr int kTypeMxfp8 = 46;
 
@@ -48,9 +51,10 @@ void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, 
         kmax = std::max(kmax, (size_t) s.n_kv * s.hd);
     }
     io_ = c.take<int32_t>(2 * C);
-    // (Lapilli, V100) MMQ's q8_1 rows of the widest product input, its bounds and identity rows (carved on every card: small)
-    v70_xq_ = c.take<uint8_t>(basalt::prefill::mmq::q8_bytes((int64_t) C, (int64_t) std::max({E, qmax, (size_t) F})));
-    v70_bounds_ = c.take<int32_t>(2), v70_ids_ = c.take<int32_t>(C);
+    if (!fp8_cores()) {   // (Lapilli, V100) the Q8 products' rows as int8, of the widest input
+        v70_xq_bytes_ = q8::act_bytes((int64_t) C, (int64_t) std::max({E, qmax, (size_t) F}));
+        v70_xq_ = c.take<uint8_t>(v70_xq_bytes_);
+    }
     x_ = c.take<float>(C * E), tmp_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E), xn_ = c.take<float>(C * E);
     q_ = c.take<float>(C * qmax), qp_ = c.take<float>(C * qmax), k_ = c.take<float>(C * kmax), v_ = c.take<float>(C * kmax);
     g_ = c.take<float>(C * (size_t) F), u_ = c.take<float>(C * (size_t) F);
@@ -79,6 +83,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, 
         v70_ptr_ = c.take<unsigned long long>(calls);
         v70_start_ = c.take<int32_t>(calls + 2), v70_ng_ = c.take<int32_t>(1);
         v70_scr_ = c.take<uint8_t>(bk::native_expert_scratch_bytes((int64_t) calls, (int64_t) Fe));
+        v70_tiles_ = c.take<bk::moe_hgemm::Tile>((size_t) bk::moe_hgemm::max_tiles((int64_t) P, (int) NE));
     }
     if (!mxfp8) return;
     const size_t Fk = (Fe + 127) / 128 * 128;   // an MXFP8 down reads whole 128-value blocks: H's columns past Fe stay zero
@@ -106,7 +111,7 @@ PromptPath::~PromptPath() {
 
 bool PromptPath::init(const Gemma4Model& m, std::string& err) {
     m_ = &m;
-    if (cudaMallocHost((void**) &io_h_, (2 * (size_t) kChunk + 2) * 4) != cudaSuccess ||   // (Lapilli) + the V100 bounds
+    if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
         cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess ||
         cudaEventCreateWithFlags(&copied_[0], cudaEventDisableTiming) != cudaSuccess ||
@@ -140,44 +145,18 @@ bool PromptPath::unpark(std::string& err) {
     c = Carve{static_cast<uint8_t*>(base_)};
     layout(c, m.geo(), m.n_ff_pad(), m.mlp_nvfp4(), m.context(), m.kv_type(), m.mxfp8_experts());
     if (h16_) cudaMemset(h16_, 0, (size_t) kChunk * m.geo().n_used * ((m.geo().n_ff_exp + 127) / 128 * 128) * 2);   // the pad columns stay zero
-    if (m.q8_blocks()) {   // (Lapilli, V100) MMQ for the Q8_0 products, its identity rows written again on every unpark
-        if (!mmq_) mmq_ = std::make_unique<basalt::prefill::mmq::Context>();
-        std::vector<int32_t> iota((size_t) kChunk);
-        for (int i = 0; i < kChunk; ++i) iota[(size_t) i] = i;
-        if (cudaMemcpy(v70_ids_, iota.data(), iota.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
-            cudaGetLastError();
-            err = "the prompt path\x27s V100 rows could not be written";
-            return false;
-        }
-    }
+    v70_ = m.q8_cols();
     return true;
 }
 
-// (Lapilli, V100) a chunk's rows (K values each, fp32) as MMQ's q8_1 rows for Q8_0 weights, read by v70_product
-void PromptPath::v70_quantize(const float* x, int64_t K, int rows, cudaStream_t st) {
-    basalt::prefill::mmq::quantize(x, nullptr, v70_xq_, 8, K, K, rows, st);
-}
-// (Lapilli, V100) y [rows][w.rows] = scale W x on MMQ: the Q8_0 blocks Gemma4Model::to_q8 made of an F8 matrix, the rows
-// v70_quantize left, the matrix's tensor scale after (F8's per-matrix scale; no prompt product has a scale per row)
-void PromptPath::v70_product(const Mat& w, int64_t K, int rows, float* y, cudaStream_t st) {
-    namespace mmq = basalt::prefill::mmq;
-    mmq::Product p;
-    p.w = w.w;
-    p.type = 8;
-    p.w_rows = w.rows;
-    p.w_cols = K;
-    p.expert_bytes = mmq::matrix_bytes(8, w.rows, K);
-    p.n = 1;
-    p.xq = v70_xq_;
-    p.bounds = v70_bounds_;
-    p.ids = v70_ids_;
-    p.total_rows = rows;
-    p.max_rows = rows;
-    p.opt_rows = rows;
-    p.dst = y;
-    p.ld_dst = w.rows;
-    mmq_->run(p, st);
-    if (w.scale) bk::scale_values(y, w.scale, (int64_t) rows * w.rows, st);
+// (Lapilli, V100) y[i] [rows][w[i].rows] = scale W x for n matrices of K columns (Gemma4Model::to_q8's), the rows
+// q8::quantize left in v70_xq_, each matrix's tensor scale in the product (no prompt product has a scale per row)
+void PromptPath::v70_products(const Mat* const* w, float* const* y, int n, int64_t K, int rows, cudaStream_t st) {
+    q8::Segment s[3];
+    for (int i = 0; i < n; ++i)
+        s[i] = {reinterpret_cast<const int8_t*>(w[i]->w), w[i]->rows, reinterpret_cast<const uint16_t*>(w[i]->w + w[i]->rows * K), y[i],
+                w[i]->rows, w[i]->scale};
+    q8::gemm_segmented(s, n, K, v70_xq_, rows, q8::Epilogue::Store, st);
 }
 
 // (Lapilli, V100) layer l's experts over the chunk's `rows` rows (xn_: the pre_ffw2-normed rows; ids_: the router's choices)
@@ -204,6 +183,45 @@ void PromptPath::v70_experts(const LayerWeights& w, int l, int rows, cudaStream_
                                   static_cast<const uint8_t*>(v70_xq8_) + (size_t) r0 * row_q8, v70_scr_,
                                   ex_ + (size_t) r0 * k * E, st);
     }
+}
+
+// (Lapilli, V100) the same experts on the FP16 tensor cores (kernels/moe_hgemm.hpp), for NVFP4 experts and a chunk of
+// moe_hgemm::min_rows() rows or more: the chunk's normed rows rounded to FP16 once (in the Q8 products' activations' place: free
+// until the next layer), the pairs by expert, the gate and up rows of each pair (in its output rows' place: spent before the down
+// product writes them), the GELU into FP16 rows (in h_), the down product into the pairs' rows of ex_. A row's bits do not
+// depend on its chunk (choice "C"; moe_hgemm_parity). False: not this chunk (v70_experts). BASALT_MOE_HGEMM=0: never.
+bool PromptPath::v70_experts_f16(const LayerWeights& w, int l, int rows, cudaStream_t st) {
+    namespace mh = bk::moe_hgemm;
+    const Geometry& g = m_->geo();
+    const int E = g.n_embd, k = g.n_used, NE = g.n_expert, Fe = g.n_ff_exp, P = rows * k;
+    constexpr int kNvfp4 = 40;
+    if (!mh::enabled() || rows < mh::min_rows() || w.gu_type != kNvfp4 || w.d_type != kNvfp4 || (2 * Fe) % mh::kTileCols ||
+        E % mh::kTileCols || E % mh::kStep || Fe % mh::kStep || 2 * Fe > E || NE > 512 || (size_t) rows * E * 2 > v70_xq_bytes_)
+        return false;
+    const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, Fe);
+    const unsigned long long* blobs = tabs_ + (size_t) l * NE;
+    auto* a16 = static_cast<uint16_t*>(v70_xq_);
+    auto* h16 = reinterpret_cast<uint16_t*>(h_);
+    if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);   // the layer's experts off the card are in their staging
+    bk::moe_sort(ids_, rows, k, NE, sort_scr_, bounds_, tok_, dst_, exp_, st);
+    mh::plan(bounds_, NE, v70_tiles_, mh::max_tiles(P, NE), st);
+    mh::gather_f16(xn_, E, nullptr, rows, E, a16, st);
+    mh::Product gu;
+    gu.a16 = a16, gu.lda = E, gu.a_rows = tok_;
+    gu.blobs = blobs, gu.w_off = 0, gu.w_rows = 2 * Fe, gu.w_cols = E;
+    gu.tiles = v70_tiles_, gu.max_tiles = mh::max_tiles(P, NE);
+    gu.y = ex_, gu.ldy = 2 * Fe;
+    mh::run(gu, st);
+    mh::SwigluCaps gelu;
+    gelu.gelu = true;
+    mh::swiglu_f16(ex_, P, Fe, exp_, nullptr, 0, L.bytes - 16, h16, st, gelu, nullptr, blobs);
+    mh::Product dn = gu;
+    dn.a16 = h16, dn.lda = Fe, dn.a_rows = nullptr;
+    dn.w_off = L.down_off, dn.w_rows = E, dn.w_cols = Fe;
+    dn.ids = dst_, dn.y = ex_, dn.ldy = E;
+    dn.tail_off = L.bytes - 16, dn.tail_m = 2;
+    mh::run(dn, st);
+    return true;
 }
 
 bool PromptPath::begin(cudaStream_t st, std::string& err) {
@@ -293,11 +311,6 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
     }
     if (tokens) cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    if (mmq_) {   // (Lapilli, V100) the MMQ products' one expert: rows [0, rows), staged as the positions are
-        io_h_[2 * kChunk] = 0;
-        io_h_[2 * kChunk + 1] = rows;
-        cudaMemcpyAsync(v70_bounds_, io_h_ + 2 * kChunk, 2 * 4, cudaMemcpyHostToDevice, st);
-    }
     cudaEventRecord(staged_, st);
 }
 
@@ -328,12 +341,12 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         const LayerShape& s = w.sh;
         const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd;
         // attention
-        if (mmq_) {   // (Lapilli, V100) the Q8_0 projections on MMQ
+        if (v70_) {   // (Lapilli, V100) the Q8 projections on the FP16 tensor cores
             bk::rms_norm_rows(x_, w.attn_norm, rows, E, eps, xn_, st);
-            v70_quantize(xn_, E, rows, st);
-            v70_product(w.q, E, rows, q_, st);
-            v70_product(w.k, E, rows, k_, st);
-            if (!s.one) v70_product(w.v, E, rows, v_, st);
+            q8::quantize(xn_, rows, E, E, v70_xq_, st);
+            const Mat* const qkv[3] = {&w.q, &w.k, &w.v};
+            float* const to[3] = {q_, k_, v_};
+            v70_products(qkv, to, s.one ? 2 : 3, E, rows, st);
         } else {
             fp8::rms_norm_quantize(x_, w.attn_norm, eps, rows, E, act_, nullptr, st);
             const fp8::Segment qkv[3] = {{w.q.w, w.q.rows, w.q.scale, q_, qd}, {w.k.w, w.k.rows, w.k.scale, k_, kd},
@@ -358,9 +371,10 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         }
         a.out = q_;   // the projections are spent
         attn_prompt(a, rows, st);
-        if (mmq_) {   // (Lapilli, V100)
-            v70_quantize(q_, qd, rows, st);
-            v70_product(w.o, qd, rows, tmp_, st);
+        if (v70_) {   // (Lapilli, V100)
+            q8::quantize(q_, rows, qd, qd, v70_xq_, st);
+            const Mat* const o = &w.o;
+            v70_products(&o, &tmp_, 1, qd, rows, st);
         } else {
             fp8::quantize(q_, rows, qd, qd, act_, st);
             fp8::gemm(w.o.w, E, qd, w.o.scale, act_, rows, tmp_, E, fp8::Epilogue::Store, st);
@@ -374,14 +388,16 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
             gelu_mul(g_, u_, rows, g.n_ff, F, F, g_, st);
             fp4d::quantize(g_, rows, F, F, a4m_, gsm_, st);
             fp4d::product(w.down.w, w.down.scale, E, F, a4m_, gsm_, rows, mlp_, E, false, st);
-        } else if (mmq_) {   // (Lapilli, V100) the MLP's Q8_0 products on MMQ, GELU between them as for FP8
+        } else if (v70_) {   // (Lapilli, V100) the MLP's Q8 products there too, GELU between them as for FP8
             bk::rms_norm_rows(x_, w.ffn_norm, rows, E, eps, xn_, st);
-            v70_quantize(xn_, E, rows, st);
-            v70_product(w.gate, E, rows, g_, st);
-            v70_product(w.up, E, rows, u_, st);
+            q8::quantize(xn_, rows, E, E, v70_xq_, st);
+            const Mat* const gu[2] = {&w.gate, &w.up};
+            float* const to[2] = {g_, u_};
+            v70_products(gu, to, 2, E, rows, st);
             gelu_mul(g_, u_, rows, g.n_ff, F, F, g_, st);
-            v70_quantize(g_, F, rows, st);
-            v70_product(w.down, F, rows, mlp_, st);
+            q8::quantize(g_, rows, F, F, v70_xq_, st);
+            const Mat* const down = &w.down;
+            v70_products(&down, &mlp_, 1, F, rows, st);
         } else {
             fp8::rms_norm_quantize(x_, w.ffn_norm, eps, rows, E, act_, nullptr, st);
             const fp8::Segment gu[2] = {{w.gate.w, w.gate.rows, w.gate.scale, g_, F}, {w.up.w, w.up.rows, w.up.scale, u_, F}};
@@ -400,8 +416,8 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
             ra.n_expert = NE, ra.n_embd = E, ra.k = k, ra.weight_scale = 1.f, ra.gate = bk::RouterGate::Softmax;
             bk::router_select(rlog_, nullptr, rows, ra, ids_, rw_, st);
             bk::rms_norm_rows(x_, w.pre_ffw2, rows, E, eps, xn_, st);
-            if (v70_scr_) {   // (Lapilli, V100) no FP4 tensor cores: the decode path's grouped kernels (v70_experts)
-                v70_experts(w, l, rows, st);
+            if (v70_scr_) {   // (Lapilli, V100) no FP4 tensor cores: the FP16 ones, or the decode path's grouped kernels
+                if (!v70_experts_f16(w, l, rows, st)) v70_experts(w, l, rows, st);
             } else {
                 bk::moe_sort(ids_, rows, k, NE, sort_scr_, bounds_, tok_, dst_, exp_, st);
                 const unsigned long long* blobs = tabs_ + (size_t) l * NE;

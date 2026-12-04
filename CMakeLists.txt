@@ -272,7 +272,7 @@ endif()
 endif()
 
 if(BASALT_MODEL_GEMMA4)
-add_library(gemma4_kernels STATIC src/models/gemma4/kernels/attn.cu src/models/gemma4/kernels/attn_mma.cu
+add_library(gemma4_kernels STATIC src/models/gemma4/kernels/attn.cu src/models/gemma4/kernels/attn_mma.cu src/models/gemma4/kernels/attn_v70.cu
   src/models/gemma4/kernels/glue.cu)
 target_include_directories(gemma4_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(gemma4_kernels PUBLIC ${_gpu_runtime_target})
@@ -280,18 +280,19 @@ add_library(model_gemma4 STATIC src/models/gemma4/adapter.cpp src/models/gemma4/
   src/models/gemma4/prompt.cpp src/models/gemma4/session.cpp src/models/gemma4/vision.cpp src/models/gemma4/vision_encoder.cpp
   src/models/gemma4/experts.cpp)
 target_include_directories(model_gemma4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
-target_link_libraries(model_gemma4 PUBLIC model engine_session gemma4_kernels expert_tier tiers kernels kernels_cpu window_gemm prefill_fp8 prefill_fp4 prefill_mxfp8 core
+target_link_libraries(model_gemma4 PUBLIC model engine_session gemma4_kernels expert_tier tiers kernels kernels_cpu head_index window_gemm prefill_fp8 prefill_fp4 prefill_mxfp8 prefill_q8 core
   vision_cuda ${_gpu_runtime_target})
 if(BUILD_TESTING)
   add_executable(gemma4_kernels_parity src/models/gemma4/kernels/kernels_parity.cpp)
   target_include_directories(gemma4_kernels_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(gemma4_kernels_parity PRIVATE gemma4_kernels kernels prefill_mxfp8 ${_gpu_runtime_target})
   basalt_gpu_test(NAME gemma4_kernels_parity COMMAND gemma4_kernels_parity)
-  # (Lapilli) the window products of Gemma 4 on a V100 (wgemm::Format::Q8Blocks): every epilogue and scale against double
-  add_executable(q8_blocks_window_test tests/kernels/q8_blocks_window_test.cpp)
-  target_link_libraries(q8_blocks_window_test PRIVATE window_gemm kernels ${_gpu_runtime_target})
-  basalt_gpu_test(NAME q8_blocks_window_test COMMAND q8_blocks_window_test)
-  set_tests_properties(q8_blocks_window_test PROPERTIES SKIP_RETURN_CODE 77)
+  # (Lapilli) the window products of Gemma 4 on a V100 (wgemm::Format::Q8Cols): every epilogue and scale against double
+  add_executable(q8_cols_window_test tests/kernels/q8_cols_window_test.cpp)
+  target_include_directories(q8_cols_window_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(q8_cols_window_test PRIVATE window_gemm kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME q8_cols_window_test COMMAND q8_cols_window_test)
+  set_tests_properties(q8_cols_window_test PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(gemma4_vision_test src/models/gemma4/vision_test.cpp src/models/gemma4/vision.cpp)
   target_include_directories(gemma4_vision_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(gemma4_vision_test PRIVATE vision_core warnings)
@@ -843,7 +844,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/ngram/ple_reader.cpp)
 target_link_libraries(kernels PUBLIC core artifact)
 # (Lapilli, V100) the index a drafter's picks come from, built once at load through cuBLAS
-add_library(head_index STATIC src/kernels/head_index_build.cpp)
+add_library(head_index STATIC src/kernels/head_index_build.cpp src/kernels/head_recent.cpp)
 target_include_directories(head_index PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(head_index PUBLIC kernels ${_gpu_runtime_target} ${_gpu_blas_target})
 if(BASALT_MODEL_QWEN4EXP)
@@ -1347,6 +1348,8 @@ if(TARGET dense)
   target_link_libraries(dense_head_index_parity PRIVATE dense ${_gpu_runtime_target})
   basalt_gpu_test(NAME dense_head_index_parity COMMAND dense_head_index_parity)
   set_tests_properties(dense_head_index_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  basalt_gpu_test(NAME dense_head_index_parity_1024 COMMAND dense_head_index_parity - 1024)   # Gemma 4's drafter's width
+  set_tests_properties(dense_head_index_parity_1024 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # (Lapilli, V100) a prompt chunk's expert products on the FP16 tensor cores: against a reference, a row's bits whatever its
   # expert's row count (rule "C"), and timed against the grouped MMQ products
   add_executable(kernels_moe_hgemm_parity tests/kernels/moe_hgemm_parity.cpp)
@@ -2341,7 +2344,7 @@ if(BUILD_TESTING)
 endif()
 # a decode window's products against FP8 and NVFP4 matrices (the NVFP4 codes convert with sm_120a instructions)
 add_library(window_gemm STATIC src/kernels/cuda/window_gemm.cu src/kernels/cuda/window_gemm_f8.cu
-                               src/kernels/cuda/window_gemm_nvfp4.cu)
+                               src/kernels/cuda/window_gemm_nvfp4.cu src/kernels/cuda/window_gemm_v70.cu)
 set_target_properties(window_gemm PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(window_gemm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(window_gemm PUBLIC core ${_gpu_runtime_target})

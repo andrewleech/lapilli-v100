@@ -5,6 +5,7 @@
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/kernels/head_index.hpp"   // (Lapilli, V100) the drafter's head
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
@@ -73,6 +74,9 @@ struct DrafterWeights {
     Mat pre, post, head;
     const float* out_norm = nullptr;
     std::vector<DrafterLayer> layers;
+    void* index_mem = nullptr;             ///< (Lapilli, V100) the room of the index of its head,
+    basalt::kernels::HeadIndex index;      ///< and the index its picks come from (blocks 0: none, the whole head; its part and
+                                           ///< ticket are a session's own)
 };
 
 class PromptPath;
@@ -98,7 +102,7 @@ public:
     const float* ones() const { return ones_; }               ///< [n_embd] of 1: the router input's unweighted norm
     int64_t n_ff_pad() const { return n_ff_pad_; }            ///< the MLP's inner width as the products read it
     bool mlp_nvfp4() const { return mlp_nvfp4_; }             ///< the MLP's projections are NVFP4 planes (else FP8)
-    bool q8_blocks() const { return q8_; }                    ///< (Lapilli, V100) the F8 matrices became Q8_0 blocks
+    bool q8_cols() const { return q8_; }                      ///< (Lapilli, V100) the F8 matrices became Q8 (wgemm::Format::Q8Cols)
     KvType kv_type() const { return kv_; }
     int device() const { return device_; }
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
@@ -140,18 +144,21 @@ private:
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err,
              bool per_row = false, bool nvfp4 = false);
     void* device_buf(uint64_t bytes);
-    // (Lapilli, V100) A card without FP8 tensor cores: an F8 matrix lands at the start of a region of its Q8_0 size (mat())
-    // and becomes Q8_0 blocks at attach (to_q8), the codes rounded per 32 values (d = amax / 127); its Mat then says
-    // Q8Blocks and keeps its tensor or row scale, which the products apply as for F8. A step names the device memory only.
+    // (Lapilli, V100) A card without FP8 tensor cores: an F8 matrix's codes land in a region with their Q8 scales' room (mat())
+    // and become Q8 where they stand at attach (to_q8), rounded per 32 values (d = amax / 127); its Mat then says Q8Cols and
+    // keeps its tensor or row scale, which the products apply as for F8. A step names the device memory only.
     struct Q8Step {
         std::string name;
         void* w = nullptr;
         int64_t rows = 0, K = 0;
-        uint64_t region = 0;   ///< the Q8_0 bytes and MMQ's read-past room, zeroed at attach
     };
     std::vector<Q8Step> q8_steps_;
-    bool q8_ = false;   ///< (Lapilli, V100) the F8 matrices are Q8_0 blocks: the products' workspace needs its v70 buffers
+    bool q8_ = false;   ///< (Lapilli, V100) the F8 matrices are Q8
     bool to_q8(std::string& err);
+    /// (Lapilli, V100) The drafter's picks from an index of its head (basalt/kernels/head_index.hpp): the head's rows then stay as
+    /// Q8_0 blocks, their scales in them. A pick is a proposal the model verifies: the output does not change. Without the room,
+    /// or with BASALT_MTP_INDEX=0, the whole head.
+    void draft_index();
 
     Pack pack_;
     model::ModelDesc desc_;

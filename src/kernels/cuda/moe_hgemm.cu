@@ -61,7 +61,7 @@ __global__ void __launch_bounds__(kThreads, 2) product_kernel(const Product p) {
     if (rows == 0) return;
     const int c0 = blockIdx.x * kTileCols;
     const size_t row_bytes = (size_t) (p.w_cols / 64) * 36;
-    const uint8_t* expert = p.base + (size_t) e * p.expert_bytes;
+    const uint8_t* expert = p.blobs != nullptr ? reinterpret_cast<const uint8_t*>(__ldg(p.blobs + e)) : p.base + (size_t) e * p.expert_bytes;
     const int tid = threadIdx.x, warp = tid >> 5;
     const int wm = warp >> 2, wn = warp & 3;   // the warp's 32 x 32: rows 32 wm, columns 32 wn
     const int live = rows > 32 * wm + 16 ? 2 : rows > 32 * wm ? 1 : 0;   // its 16-row pieces that hold a row (most tiles of an expert's last rows are part empty)
@@ -212,10 +212,16 @@ __device__ __forceinline__ float swiglu_capped(float g, float u, float cg, float
     return __fmul_rn(__fmul_rn(gc, 1.0f / (1.0f + expf(-g))), uc);
 }
 
-template <bool CAP>
+// GELU's tanh form times up, as iq_kernels.cu's gelu_q8_1_entries_kernel
+__device__ __forceinline__ float gelu_gate(float g, float u) {
+    return __fmul_rn(0.5f * g * (1.0f + tanhf(0.7978845608028654f * (g + 0.044715f * g * g * g))), u);
+}
+
+enum class Form { Silu, Capped, Gelu };
+template <Form FORM>
 __global__ void swiglu_kernel(const float* __restrict__ gu, int64_t rows, int ff, const int32_t* __restrict__ row_expert,
                               const uint8_t* __restrict__ base, size_t expert_bytes, size_t tail_off, uint32_t* __restrict__ h,
-                              float cg, float cu, const int32_t* __restrict__ live) {
+                              float cg, float cu, const int32_t* __restrict__ live, const unsigned long long* __restrict__ blobs) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // a pair of values
     const int64_t pairs = ff / 2;
     if (i >= rows * pairs) return;
@@ -223,11 +229,15 @@ __global__ void swiglu_kernel(const float* __restrict__ gu, int64_t rows, int ff
     if (live != nullptr && r >= __ldg(live)) return;   // a pair the sort left out (another card's): nothing to read
     const float* row = gu + (size_t) r * 2 * ff;
     const float2 g = *reinterpret_cast<const float2*>(row + k), u = *reinterpret_cast<const float2*>(row + ff + k);
-    const float* tail = reinterpret_cast<const float*>(base + (size_t) __ldg(row_expert + r) * expert_bytes + tail_off);
+    const int e = __ldg(row_expert + r);
+    const uint8_t* expert = blobs != nullptr ? reinterpret_cast<const uint8_t*>(__ldg(blobs + e)) : base + (size_t) e * expert_bytes;
+    const float* tail = reinterpret_cast<const float*>(expert + tail_off);
     const float sg = __ldg(tail), su = __ldg(tail + 1);
     const float g0 = g.x * sg, g1 = g.y * sg;   // as moe_mmq.cu's swiglu_kernel, without its s_down
-    if constexpr (CAP) {
+    if constexpr (FORM == Form::Capped) {
         h[i] = h16x2(swiglu_capped(g0, u.x * su, cg, cu), swiglu_capped(g1, u.y * su, cg, cu));
+    } else if constexpr (FORM == Form::Gelu) {
+        h[i] = h16x2(gelu_gate(g0, u.x * su), gelu_gate(g1, u.y * su));
     } else {
         const float h0 = g0 / (1.0f + __expf(-g0)) * (u.x * su), h1 = g1 / (1.0f + __expf(-g1)) * (u.y * su);
         h[i] = h16x2(h0, h1);
@@ -283,18 +293,23 @@ void run(const Product& p, void* stream) {
 }
 
 void swiglu_f16(const float* gu, int64_t rows, int ff, const int32_t* row_expert, const uint8_t* base, size_t expert_bytes,
-                size_t tail_off, uint16_t* h16, void* stream, const SwigluCaps& caps, const int32_t* live) {
+                size_t tail_off, uint16_t* h16, void* stream, const SwigluCaps& caps, const int32_t* live,
+                const unsigned long long* blobs) {
     if (rows <= 0) return;
     if (ff % 2 != 0 || (uintptr_t) gu % 8 != 0 || (uintptr_t) h16 % 4 != 0 || tail_off % 4 != 0) refuse("swiglu_f16: shapes");
     const int64_t n = rows * (ff / 2);
     const unsigned grid = (unsigned) ((n + 255) / 256);
     uint32_t* h = reinterpret_cast<uint32_t*>(h16);
     const cudaStream_t s = (cudaStream_t) stream;
-    if (caps.gate_softcap > 0.0f || caps.up_softcap > 0.0f)
-        swiglu_kernel<true><<<grid, 256, 0, s>>>(gu, rows, ff, row_expert, base, expert_bytes, tail_off, h, caps.gate_softcap,
-                                                 caps.up_softcap, live);
+    const bool capped = caps.gate_softcap > 0.0f || caps.up_softcap > 0.0f;
+    if (caps.gelu && capped) refuse("swiglu_f16: GELU has no caps");
+    if (caps.gelu)
+        swiglu_kernel<Form::Gelu><<<grid, 256, 0, s>>>(gu, rows, ff, row_expert, base, expert_bytes, tail_off, h, 0.0f, 0.0f, live, blobs);
+    else if (capped)
+        swiglu_kernel<Form::Capped><<<grid, 256, 0, s>>>(gu, rows, ff, row_expert, base, expert_bytes, tail_off, h, caps.gate_softcap,
+                                                         caps.up_softcap, live, blobs);
     else
-        swiglu_kernel<false><<<grid, 256, 0, s>>>(gu, rows, ff, row_expert, base, expert_bytes, tail_off, h, 0.0f, 0.0f, live);
+        swiglu_kernel<Form::Silu><<<grid, 256, 0, s>>>(gu, rows, ff, row_expert, base, expert_bytes, tail_off, h, 0.0f, 0.0f, live, blobs);
     check("swiglu_f16");
 }
 

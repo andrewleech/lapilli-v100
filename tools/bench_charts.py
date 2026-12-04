@@ -11,7 +11,7 @@ differs from what the data gives (a chart or a table edited by hand, or the data
 
 The data file:
     {"meta": {...},
-     "series": {"<key>": {"label": "...", "color": "lapilli|llamacpp|ninfer", "reported": false}, ...},
+     "series": {"<key>": {"label": "...", "color": "lapilli|llamacpp|ninfer|previous", "reported": false}, ...},
      "charts": [{"name": "...", "title": "...", "subtitle": "...", "footer": "...",
                  "panels": [{"title": "...", "note": "...", "axis": "tokens per second, higher is better",
                              "series": ["<key>", ...],
@@ -39,10 +39,10 @@ FONT = "system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, s
 THEMES = {
     "light": {"surface": "#fbf9f6", "ring": "rgba(28,25,23,0.10)", "t1": "#1c1917", "t2": "#57534e", "t3": "#6f6862",
               "grid": "#ebe6df", "base": "#c9c2b9",
-              "lapilli": "#ea580c", "llamacpp": "#257de0", "ninfer": "#00b894", "hatch_bg": "#dff5ef"},
+              "lapilli": "#ea580c", "llamacpp": "#257de0", "ninfer": "#00b894", "previous": "#7d6bb8", "hatch_bg": "#dff5ef"},
     "dark": {"surface": "#1c1a18", "ring": "rgba(255,255,255,0.10)", "t1": "#f5f2ee", "t2": "#c9c2ba", "t3": "#a8a097",
              "grid": "#33302c", "base": "#4f4a44",
-             "lapilli": "#f0712c", "llamacpp": "#338ced", "ninfer": "#00a888", "hatch_bg": "#123a32"},
+             "lapilli": "#f0712c", "llamacpp": "#338ced", "ninfer": "#00a888", "previous": "#8f7fd0", "hatch_bg": "#123a32"},
 }
 
 BAR = 16          # bar thickness (px)
@@ -243,7 +243,7 @@ def draw_chart(chart, series, meta, theme_name):
         y += 17
     height = math.ceil(y + PAD - 8)
     patterns = []
-    for name in ("lapilli", "llamacpp", "ninfer"):
+    for name in ("lapilli", "llamacpp", "ninfer", "previous"):
         patterns.append(
             f'<pattern id="hatch-{name}-{theme_name}" patternUnits="userSpaceOnUse" width="6" height="6" '
             f'patternTransform="rotate(45)"><rect width="6" height="6" fill="{th["hatch_bg"] if name == "ninfer" else th["surface"]}"/>'
@@ -256,7 +256,8 @@ def draw_chart(chart, series, meta, theme_name):
             f'text {{ font-family: {FONT}; }}\n'
             f'.t1 {{ fill: {th["t1"]}; }} .t2 {{ fill: {th["t2"]}; }} .t3 {{ fill: {th["t3"]}; }}\n'
             f'.grid {{ stroke: {th["grid"]}; }} .base {{ stroke: {th["base"]}; }}\n'
-            f'.c-lapilli {{ fill: {th["lapilli"]}; }} .c-llamacpp {{ fill: {th["llamacpp"]}; }} .c-ninfer {{ fill: {th["ninfer"]}; }}\n'
+            f'.c-lapilli {{ fill: {th["lapilli"]}; }} .c-llamacpp {{ fill: {th["llamacpp"]}; }} .c-ninfer {{ fill: {th["ninfer"]}; }} '
+            f'.c-previous {{ fill: {th["previous"]}; }}\n'
             f'</style>\n<defs>{"".join(patterns)}</defs>\n'
             f'<rect x="0.5" y="0.5" width="{WIDTH - 1}" height="{height - 1}" rx="12" fill="{th["surface"]}" '
             f'stroke="{th["ring"]}"/>\n')
