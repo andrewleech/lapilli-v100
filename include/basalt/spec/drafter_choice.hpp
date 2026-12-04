@@ -7,7 +7,7 @@
 //
 // So the choice follows the tokens the windows commit, smoothed over the last windows: below kLow the chain drafts, above
 // kHigh the block drafts again; a reply begins with the block, so code and data never wait for it.  No trials and no
-// clocks: the same windows give the same choices.  Set on the Qwen3.8-27B's windows (two full recordings of the shared
+// clocks: the same windows give the same choices.  Set on a 27B model's windows (two full recordings of the shared
 // bench, each with one drafter: eight prompts, the same texts): simulated on them, the choice writes 99.7 % of what the
 // better drafter of each prompt writes, 99.0 % at worst, and leaves code, data and thinking to the block.  Beginning a reply
 // with the last one's drafter cost code 2.8 % after a reply in Chinese.  The tokens the windows

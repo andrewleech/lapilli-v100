@@ -34,6 +34,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/q5k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
+#include "basalt/models/qwen4exp/kernels/q80_index.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_proxy.hpp"
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/models/qwen4exp/kernels/rope.hpp"

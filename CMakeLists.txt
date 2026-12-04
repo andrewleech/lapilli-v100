@@ -433,9 +433,9 @@ if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE)
 # The shared dense stack (hybrid GDN / gated attention layers, dense FFN) and the model built on it; qwen35 is its
 # only model, so the stack is built with it
 add_library(dense STATIC src/dense/model.cpp src/dense/forward.cpp src/dense/session.cpp src/dense/stage.cpp
-            src/dense/hgemm.cpp src/dense/head_index.cpp)
+            src/dense/hgemm.cpp)
 target_include_directories(dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
-target_link_libraries(dense PUBLIC model kernels window_gemm mmq prefill_fp4 prefill_fp8 core warnings ${_gpu_runtime_target}
+target_link_libraries(dense PUBLIC model kernels head_index window_gemm mmq prefill_fp4 prefill_fp8 core warnings ${_gpu_runtime_target}
                       ${_gpu_blas_target})
 add_library(model_qwen35 STATIC src/models/qwen35/adapter.cpp)
 target_include_directories(model_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
@@ -842,6 +842,10 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/row_norm.cu
                         src/ngram/ple_reader.cpp)
 target_link_libraries(kernels PUBLIC core artifact)
+# (Lapilli, V100) the index a drafter's picks come from, built once at load through cuBLAS
+add_library(head_index STATIC src/kernels/head_index_build.cpp)
+target_include_directories(head_index PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
+target_link_libraries(head_index PUBLIC kernels ${_gpu_runtime_target} ${_gpu_blas_target})
 if(BASALT_MODEL_QWEN4EXP)
 # the tensor-core prompt attention vs the FP32 kernel and FP64 (GPU, synthetic, no model); with
 if(BUILD_TESTING)
@@ -1779,6 +1783,11 @@ add_executable(q80_proxy_parity tests/models/qwen4exp/kernels/q80_proxy_parity.c
 target_include_directories(q80_proxy_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(q80_proxy_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME q80_proxy_parity COMMAND q80_proxy_parity 100000 200)
+add_executable(q80_index_parity tests/models/qwen4exp/kernels/q80_index_parity.cpp)
+target_include_directories(q80_index_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(q80_index_parity PRIVATE model_qwen4exp_kernels head_index ${_gpu_runtime_target})
+basalt_gpu_test(NAME q80_index_parity COMMAND q80_index_parity)
+set_tests_properties(q80_index_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 add_executable(q80_vhead_parity tests/models/qwen4exp/kernels/q80_vhead_parity.cpp)
 target_include_directories(q80_vhead_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(q80_vhead_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})

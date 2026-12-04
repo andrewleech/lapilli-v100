@@ -1,5 +1,7 @@
 #pragma once
 
+#include "basalt/kernels/head_index.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -20,11 +22,17 @@ public:
     NativeHead(const NativeHead&) = delete;
     NativeHead& operator=(const NativeHead&) = delete;
 
-    /// Allocates the head and queues its rows' read in `reads` (the caller's pass places them).
-    bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, LoadPlan& reads, std::string& err);
+    /// Allocates the head and queues its rows' read in `reads` (the caller's pass places them).  `drafts`: a drafter reads this
+    /// head too, so finish() also builds its index (index()).
+    bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, LoadPlan& reads, std::string& err, bool drafts = false);
     /// Once the rows have landed: the forms some kernels read are made from them (a Q8_0 head's bit planes, a Q6_K
     /// head's 2-bit copy).
     bool finish(std::string& err);
+    /// (Lapilli, V100) The index of a Q8_0 head that a drafter picks its tokens from, whatever the vocabulary (q80_index.hpp); null
+    /// when it has none (another card, another format, no room, BASALT_MTP_INDEX=0).  index_bytes: its device bytes when such a head
+    /// would have one here, else 0.
+    const basalt::kernels::HeadIndex* index() const { return index_.blocks > 0 ? &index_ : nullptr; }
+    static uint64_t index_bytes(int type, int64_t n_in, int64_t n_out);
     /// The bytes `load` uploads for `output.weight`, from the GGUF headers only.
     static bool plan_bytes(const std::vector<std::string>& shards, uint64_t& out, std::string& err);
     bool run(const float* mixed, float* logits, void* stream, std::string& err) const;
@@ -49,6 +57,9 @@ private:
     int n_in_ = 0, n_out_ = 0;
     int type_ = -1;
     bool planes_ = false;
+    bool drafts_ = false;
+    void* index_mem_ = nullptr;
+    basalt::kernels::HeadIndex index_;
 };
 
 /// `token_embd.weight` in its GGUF form (the IQ model files), in mapped pinned host memory: a row

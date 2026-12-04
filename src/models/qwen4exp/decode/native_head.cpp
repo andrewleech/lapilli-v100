@@ -3,6 +3,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/kernels/head_index_build.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
@@ -10,15 +11,42 @@
 #include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
+#include <chrono>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include "basalt/log.hpp"
 
 namespace basalt::core {
 
+namespace {
+// The index is a V100's (sm_70): the current card.  BASALT_MTP_INDEX=0 (read once): the pack's draft subset instead.
+bool draft_index_on() {
+    static const bool off = [] {
+        const char* e = std::getenv("BASALT_MTP_INDEX");
+        return e != nullptr && e[0] == '0' && e[1] == 0;
+    }();
+    int dev = 0, major = 0, minor = 0;
+    if (off || cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return major == 7 && minor < 5;
+}
+}  // namespace
+
+uint64_t NativeHead::index_bytes(int type, int64_t n_in, int64_t n_out) {
+    if (type != 8 || !basalt::kernels::q80p_supported((int) n_in, 1) || !basalt::kernels::head_index_fits(n_out, n_in) || !draft_index_on())
+        return 0;
+    return basalt::kernels::head_index_bytes(n_out, n_in);
+}
+
 NativeHead::~NativeHead() {
+    if (index_mem_) cudaFree(index_mem_);
     if (vproxy_) cudaFree(vproxy_);
     if (scratch_) cudaFree(scratch_);
     if (weights_) cudaFree(weights_);
@@ -43,7 +71,7 @@ bool NativeHead::plan_bytes(const std::vector<std::string>& shards, uint64_t& ou
     }
 }
 
-bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, LoadPlan& reads, std::string& err) {
+bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, LoadPlan& reads, std::string& err, bool drafts) {
     if (loaded()) { err = "native head is already loaded"; return false; }
     if (n_in <= 0 || n_out <= 0 || n_in > INT_MAX || n_out > INT_MAX || n_in % 256) {
         err = "native head requires positive int32 dimensions and whole 256-value rows";
@@ -95,6 +123,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
+        drafts_ = drafts;
         // the verify head's 2-bit copy (packed by finish(); without it the exact head runs), held now with the rows
         if (type_ == 14 && basalt::kernels::q6k_vhead_supported((int) n_in, (int) n_out, 1)) {
             if (cudaMalloc(&vproxy_, basalt::kernels::q6k_vproxy_bytes(n_out)) != cudaSuccess) vproxy_ = nullptr;
@@ -109,6 +138,26 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
 
 bool NativeHead::finish(std::string& err) {
     if (!loaded()) return true;
+    // the index of a head a drafter reads, from the rows as they landed (its clusters, then each tile's centre); the picks read
+    // the rows in planes
+    if (const uint64_t bytes = drafts_ ? index_bytes(type_, n_in_, n_out_) : 0; bytes > 0) {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::string why = "no room for it";
+        if (cudaMalloc(&index_mem_, bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            index_mem_ = nullptr;
+        }
+        if (index_mem_ == nullptr || !basalt::kernels::build_head_index(weights_, n_out_, n_in_, index_mem_, index_, why)) {
+            if (index_mem_) cudaFree(index_mem_);
+            index_mem_ = nullptr;
+            index_ = {};
+            basalt::log::warn("basalt mtp", "the drafter's index of the head: %s: the drafts come from the pack's subset", why.c_str());
+        } else {
+            basalt::log::info("basalt mtp", "the drafts come from an index of the whole head (%d rows in %d blocks of tiles, %.0f MiB, "
+                              "built in %.1f s)", n_out_, index_.blocks, (double) bytes / 1048576.0,
+                              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        }
+    }
     // a Q8_0 head in bit planes, rewritten in place: the same bytes per row, read by every kernel of this head
     if (type_ == 8 && basalt::kernels::q80p_supported(n_in_, 1)) {
         basalt::kernels::q80p_pack(weights_, n_out_, nullptr);

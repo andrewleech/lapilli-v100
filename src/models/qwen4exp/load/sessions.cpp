@@ -419,7 +419,7 @@ int sessions(Context& context) {
     basalt::core::NativeHead native_head;
     basalt::core::NativeHead mtp_head;   // a layer split: the drafter's copy of the head on CUDA0
     if (multi_gpu && mtp_on) {
-        if (!mtp_head.load(o.native_shards, g.n_embd, n_vocab, *context.reads, err)) {
+        if (!mtp_head.load(o.native_shards, g.n_embd, n_vocab, *context.reads, err, true)) {
             basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;
         }
@@ -430,7 +430,7 @@ int sessions(Context& context) {
     }
     if (!multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
-        if (!native_head.load(o.native_shards, g.n_embd, n_vocab, *context.reads, err)) {
+        if (!native_head.load(o.native_shards, g.n_embd, n_vocab, *context.reads, err, mtp_on)) {
             basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;
         }

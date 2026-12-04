@@ -565,7 +565,7 @@ struct H70Tiles {
 };
 
 // lane's element e of a 16 x 16 FP32 accumulator on Volta: row r0 + (e & 2) with r0 = (lane & 1) + 8 ((lane >> 2) & 1) +
-// 4 ((lane >> 4) & 1), column 8 ((lane >> 3) & 1) + (lane & 2) + (e & 1) + 4 (e >> 2) (measured: gqa_attn.cu, hy4flash mla.cu)
+// 4 ((lane >> 4) & 1), column 8 ((lane >> 3) & 1) + (lane & 2) + (e & 1) + 4 (e >> 2) (measured: gqa_attn.cu)
 __device__ __forceinline__ int h70_row0(int lane) { return (lane & 1) + 8 * ((lane >> 2) & 1) + 4 * ((lane >> 4) & 1); }
 __device__ __forceinline__ int h70_col0(int lane) { return 8 * ((lane >> 3) & 1) + (lane & 2); }
 

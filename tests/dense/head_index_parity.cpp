@@ -10,7 +10,7 @@
 //   head_index_parity HEAD.bin COLS ROWS.bin FLOATS_A_ROW [MOST ROWS]
 // Exit 1 on a difference, 77 without a GPU.
 #include "basalt/kernels/dense_mmvq.hpp"
-#include "dense/head_index.hpp"
+#include "basalt/kernels/head_index_build.hpp"
 
 #include <cuda_runtime.h>
 
@@ -119,14 +119,14 @@ int main(int argc, char** argv) {
             chance.push_back(1.0f);
         }
     }
-    if (!basalt::dense::head_index_fits(V, H)) { std::printf("a head of %lld x %d has no index\n", (long long) V, H); return 1; }
+    if (!k::head_index_fits(V, H)) { std::printf("a head of %lld x %d has no index\n", (long long) V, H); return 1; }
     uint8_t* hd = device<uint8_t>(head.size());
     cudaMemcpy(hd, head.data(), head.size(), cudaMemcpyHostToDevice);
-    uint8_t* mem = device<uint8_t>(basalt::dense::head_index_bytes(V, H));
+    uint8_t* mem = device<uint8_t>(k::head_index_bytes(V, H));
     k::HeadIndex ix;
     std::string why;
     const auto t0 = std::chrono::steady_clock::now();
-    if (!basalt::dense::build_head_index(hd, V, H, mem, ix, why)) { std::printf("BUILD FAILED: %s\n", why.c_str()); return 1; }
+    if (!k::build_head_index(hd, V, H, mem, ix, why)) { std::printf("BUILD FAILED: %s\n", why.c_str()); return 1; }
     const double build_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     const int slots = ix.blocks * k::kHeadSlots;
     std::vector<int32_t> ids((size_t) slots * k::kHeadTile);
@@ -143,7 +143,7 @@ int main(int argc, char** argv) {
     }
     for (int64_t r = 0; r < V; ++r) bad += seen[(size_t) r] != (r < ix.hot ? 0 : 1);
     std::printf("%lld x %d: %d tiles in %d blocks (%.1f rows a tile), the first %d rows always, %.1f MiB, built in %.2f s, %s\n", (long long) V, H, tiles, ix.blocks,
-                (double) (V - ix.hot) / tiles, ix.hot, (double) basalt::dense::head_index_bytes(V, H) / 1048576.0, build_s,
+                (double) (V - ix.hot) / tiles, ix.hot, (double) k::head_index_bytes(V, H) / 1048576.0, build_s,
                 bad ? "ROWS MISSING OR TWICE" : "every other row in one tile");
 
     cudaStream_t st = nullptr;
@@ -158,7 +158,8 @@ int main(int argc, char** argv) {
     std::vector<float> sc((size_t) slots), sh((size_t) V);
     int64_t hit = 0;
     const float edges[] = {0.3f, 0.5f, 0.7f, 0.8f, 0.9f, 0.95f, 0.98f, 0.995f};
-    int64_t bin_n[9] = {}, bin_hit[9] = {};
+    int64_t bin_n[9] = {}, bin_hit[9] = {}, chance_n[9] = {};
+    double chance_over[9] = {};
     std::map<int32_t, int> missed;
     double w_hit = 0, w_all = 0, scored = 0;
     int differ = 0;
@@ -204,6 +205,15 @@ int main(int argc, char** argv) {
         if (!same && ++differ <= 5)
             std::printf("row %lld: pick %d (%.5f, %.5f), host %d (%.5f, %.5f)\n", (long long) i, got, o[0], o[1], best, -std::log(sum),
                         (double) sh[(size_t) best] + std::log(sum));
+        if (i % 8 == 0) {   // the pick's chance among the rows scored against its chance among all of them
+            double all = 0;
+            for (int64_t r = 0; r < V; ++r) all += std::exp((double) sh[(size_t) r] - (double) sh[(size_t) got]);
+            const double pf = 1.0 / all, pi = std::exp((double) o[0]);
+            int bin = 0;
+            while (bin < 8 && pf >= edges[bin]) ++bin;
+            ++chance_n[bin];
+            chance_over[bin] += pi - pf;
+        }
         const bool right = std::max_element(sh.begin(), sh.end()) - sh.begin() == got;
         hit += right;
         if (!right) ++missed[(int32_t) (std::max_element(sh.begin(), sh.end()) - sh.begin())];
@@ -233,6 +243,9 @@ int main(int argc, char** argv) {
     std::printf("by the recorded chance (below .3, .5, .7, .8, .9, .95, .98, .995, above):");
     for (int b = 0; b < 9; ++b) std::printf(" %.1f", bin_n[b] ? 100.0 * (double) bin_hit[b] / (double) bin_n[b] : 0.0);
     std::printf(" %%\n");
+    std::printf("the pick's chance among the rows scored, over its chance among all (by the latter, the same bins):");
+    for (int b = 0; b < 9; ++b) std::printf(" %+.4f", chance_n[b] ? chance_over[b] / (double) chance_n[b] : 0.0);
+    std::printf("\n");
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0);
     cudaEventCreate(&e1);

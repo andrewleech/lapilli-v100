@@ -321,6 +321,10 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             psc.reset(new PdlScope(true, false));
         }
         if (!mixer_q8) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
+        if (T == 1 && index_.blocks > 0 && diag_ == nullptr) {   // the head's index: the pick of the whole vocabulary
+            basalt::kernels::q80_index_pick(index_, xq_, out_ids_, probs_, cs);
+            return true;
+        }
         const bool sub = dvocab_ != nullptr;
         // the argmax drafts over the base rows only on tier 0
         const int64_t nv = sub ? (tier_ == 0 ? n_tier1_ : n_dvocab_) : n_vocab_;

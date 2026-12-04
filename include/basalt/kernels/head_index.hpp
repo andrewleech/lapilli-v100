@@ -4,7 +4,7 @@
 // step on a V100 (the A3B's 248,320 rows as an NVFP4 copy of 286 MiB: 389 of about 600 us).  The pick is a proposal the
 // whole head verifies, so the output does not depend on it, and the rows that can hold it come from an inverted file index
 // (maximum inner product search over clusters):
-//   built once, at load, from the Q8_0 head (dense/head_index.hpp): spherical k-means, about a cluster per 64 rows; each
+//   built once, at load, from the Q8_0 head (head_index_build.hpp): spherical k-means, about a cluster per 64 rows; each
 //       cluster's rows cut into tiles of up to kHeadTile; a tile's centre the mean of its rows, kept as NVFP4 blocks; the
 //       tiles dealt to blocks of kHeadSlots in cluster order, so that a cluster's tiles go to different blocks;
 //   a pick, one launch: each block scores its tiles' centres, takes its best kHeadTop and scores their rows in the Q8_0

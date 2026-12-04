@@ -71,7 +71,7 @@ void run(const Product& p, void* stream);
 /// FP32 tail of row i's expert (row_expert[i], its tail at base + e * expert_bytes + tail_off): the SwiGLU of the MMQ path
 /// without the down matrix's scale, which `run` applies to the down product's output instead (an FP16 row must not carry
 /// a small tensor scale into FP16's subnormal range).  gu FP32 [rows][2 ff]; ff a multiple of 2.
-/// `caps`: the softcapped SwiGLU (Inkling 2) when either cap is > 0, h = gate_softcap tanh(g / gate_softcap) sigmoid(g)
+/// `caps`: the softcapped SwiGLU when either cap is > 0, h = gate_softcap tanh(g / gate_softcap) sigmoid(g)
 /// up_softcap tanh(u / up_softcap) of the tail-scaled g and u (a cap of 0 leaves its factor as it is): moe_mmq.hpp's
 /// SwigluForm, the native kernels' expression, again without s_down.  `live` (device): the rows from *live on are left
 /// alone (a sort that leaves out the pairs another card computes counts the rest in its last bound).

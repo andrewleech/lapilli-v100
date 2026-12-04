@@ -16,7 +16,8 @@ bool draft_proxy(int head_type) { return head_type == 13 || head_type == 14 || h
 
 uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int head_type, int64_t n_vocab) const {
     uint64_t bytes = head_logits_ ? 0 : (uint64_t) max_t_ * (uint64_t) n_vocab * sizeof(float);
-    if (dhead_ == nullptr && !rows_mapped_) {
+    if (dhead_ == nullptr && !rows_mapped_ && index_.blocks == 0) {
+        const uint64_t logits = bytes;
         if (!draft_vocab_.empty() && draft_vocab_.exists()) {
             const long size = (long) draft_vocab_.size();
             if (size >= 4 && size % 4 == 0) {
@@ -35,6 +36,9 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int head_type, int64_t 
                 }
             }
         }
+        // the head's index is made before the bind, out of the same room; the subset stays charged: it serves when the index
+        // could not be built
+        bytes = std::max(bytes, logits + NativeHead::index_bytes(head_type, g_->n_embd, n_vocab));
     }
     return bytes;
 }
@@ -89,8 +93,19 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         err = "mtp: the draft logits do not fit";
         return false;
     }
+    // the index of the head, when it has one: every token can be drafted, so the model file's subset is not read
+    if (index_scratch_ == nullptr && dhead_ == nullptr && !rows_mapped_ && head->index() != nullptr) {
+        const basalt::kernels::HeadIndex& ix = *head->index();
+        const size_t parts = (size_t) ix.blocks * 16;
+        if (cudaMalloc(&index_scratch_, parts + 256) != cudaSuccess) { err = "mtp: the draft head's index scratch does not fit"; return false; }
+        cudaMemset(index_scratch_, 0, parts + 256);
+        vram_ += parts + 256;
+        index_ = ix;
+        index_.part = (float*) index_scratch_;
+        index_.ticket = (uint32_t*) ((uint8_t*) index_scratch_ + parts);
+    }
     // the draft head's token subset, when the model file carries one
-    if (dhead_ == nullptr && !rows_mapped_) {
+    if (dhead_ == nullptr && !rows_mapped_ && index_.blocks == 0) {
         std::vector<uint8_t> raw;
         if (read_file(draft_vocab_, raw) && raw.size() >= 4 && raw.size() % 4 == 0) {
             const int64_t n_raw = (int64_t) (raw.size() / 4);

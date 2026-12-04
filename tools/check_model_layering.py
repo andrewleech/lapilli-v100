@@ -87,6 +87,10 @@ WIDTH_OK = {
     "include/basalt/prefill/moe_mmq.hpp": "the Q2_0 blob layout of that format's instance",
     "include/basalt/kernels/cpu/expert.hpp": "the capacity of the Q8_1 activation block, not a model width",
     "src/kernels/cpu/kq_avx2.cpp": "a loop bound in a comment",
+    "include/basalt/kernels/head_index.hpp": "the widths the index of a head is instantiated for; others have none",
+    "src/kernels/cuda/head_index.cu": "the widths the index of a head is instantiated for; others are refused",
+    "src/kernels/cuda/dense_mmvq.cu": "the widths the norm and quantizer kernel is instantiated for; others take the general one",
+    "src/dense/hgemm.hpp": "a slice of weight rows in a comment",
 }
 hits = []
 for f in tracked:

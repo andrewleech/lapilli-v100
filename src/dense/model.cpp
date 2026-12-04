@@ -1,6 +1,6 @@
 // src/dense/model.cpp - the dense stack's shared scratch and geometry checks.
 #include "basalt/core/device_copy.hpp"
-#include "head_index.hpp"
+#include "basalt/kernels/head_index_build.hpp"
 #include "internal.hpp"
 
 #include "basalt/kernels/gdn_prompt.hpp"
@@ -558,9 +558,9 @@ bool mtp_index_on() {
 }
 bool v100_mtp_index(Model& m) {
     const Linear& hd = m.w.head;
-    if (!mtp_index_on() || hd.type != kTypeQ8_0 || hd.w == nullptr || mtp_vocab(m) != hd.rows || !head_index_fits(hd.rows, hd.cols))
+    if (!mtp_index_on() || hd.type != kTypeQ8_0 || hd.w == nullptr || mtp_vocab(m) != hd.rows || !kernels::head_index_fits(hd.rows, hd.cols))
         return false;
-    const size_t bytes = head_index_bytes(hd.rows, hd.cols);
+    const size_t bytes = kernels::head_index_bytes(hd.rows, hd.cols);
     void* mem = nullptr;
     if (cudaMalloc(&mem, bytes) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -573,7 +573,7 @@ bool v100_mtp_index(Model& m) {
     m.drafter_steps.push_back([=](void*) {
         const auto t0 = std::chrono::steady_clock::now();
         std::string why;
-        if (!build_head_index(w, rows, cols, mem, mp->head_ix, why)) {
+        if (!kernels::build_head_index(w, rows, cols, mem, mp->head_ix, why)) {
             basalt::log::warn("basalt dense", "the MTP drafter's index of the head: %s: the drafter reads the whole head", why.c_str());
             return true;
         }

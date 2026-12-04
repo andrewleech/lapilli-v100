@@ -2759,7 +2759,7 @@ __global__ void __launch_bounds__(128) native_q8p_chain_gemv_kernel(Q8Planes w, 
 // warp read the same words, the chains neighbouring ones), and the next step's weights loaded ahead.  As many rows a block as
 // leave a launch of a few thousand rows about two blocks an SM (kQ8pWarps x 8).
 // gemv: 4 lanes a block of 8 bytes each, two shuffles to sum it and two more for the chain's second block, every column's
-// activations read by every row from the q8_1 blocks (36 bytes apart): 61 us for the 10 MB of an Inkling projection at 8
+// activations read by every row from the q8_1 blocks (36 bytes apart): 61 us for a projection of 10 MB at 8
 // columns, where the memory reads them in 11.
 constexpr int kQ8pWarps = 4, kQ8pAhead = 4;
 constexpr size_t q8p_smem(int nc, int n_in) { return (size_t) nc * (size_t) (n_in + n_in / 32 * 4); }

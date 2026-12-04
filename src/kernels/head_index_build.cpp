@@ -1,5 +1,5 @@
-// src/dense/head_index.cpp - see head_index.hpp.
-#include "head_index.hpp"
+// src/kernels/head_index_build.cpp - see include/basalt/kernels/head_index_build.hpp.
+#include "basalt/kernels/head_index_build.hpp"
 
 #include "basalt/kernels/decode_f16.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -11,11 +11,8 @@
 #include <algorithm>
 #include <vector>
 
-namespace basalt::dense {
+namespace basalt::kernels {
 namespace {
-
-using kernels::kHeadSlots;
-using kernels::kHeadTile;
 
 constexpr int kTypeQ8_0 = 8;
 constexpr int64_t kPerCluster = 64;   // rows a cluster has, about
@@ -58,7 +55,7 @@ void by_cluster(const std::vector<int32_t>& of, int64_t k, std::vector<int32_t>&
 }  // namespace
 
 bool head_index_fits(int64_t rows, int64_t cols) {
-    return rows >= 16384 && rows <= (int64_t) 1 << 20 && kernels::head_index_cols(cols) && most_blocks(rows) <= kernels::kHeadMaxBlocks;
+    return rows >= 16384 && rows <= (int64_t) 1 << 20 && head_index_cols(cols) && most_blocks(rows) <= kHeadMaxBlocks;
 }
 
 size_t head_index_bytes(int64_t rows, int64_t cols) {
@@ -66,7 +63,7 @@ size_t head_index_bytes(int64_t rows, int64_t cols) {
     return round_up(nvfp4_bytes(slots, cols)) + round_up((size_t) slots * kHeadTile * 4) + round_up((size_t) most_blocks(rows) * 16) + 256;
 }
 
-bool build_head_index(const void* head, int64_t rows, int64_t cols, void* mem, kernels::HeadIndex& ix, std::string& why) {
+bool build_head_index(const void* head, int64_t rows, int64_t cols, void* mem, HeadIndex& ix, std::string& why) {
     const int64_t k = clusters(rows);
     Device inv, cent, slice, y, of_d, order_d, off_d;
     Blas blas;
@@ -85,7 +82,7 @@ bool build_head_index(const void* head, int64_t rows, int64_t cols, void* mem, k
     const auto up = [&](void* d, const std::vector<int32_t>& v) {
         return cudaMemcpy(d, v.data(), v.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess;
     };
-    kernels::head_inv_norms(head, rows, cols, inv.as<float>(), nullptr);
+    head_inv_norms(head, rows, cols, inv.as<float>(), nullptr);
     // the first centres: rows evenly spread over the ids
     std::vector<int32_t> of((size_t) rows), order((size_t) k), off((size_t) k + 1);
     for (int64_t c = 0; c < k; ++c) {
@@ -94,18 +91,18 @@ bool build_head_index(const void* head, int64_t rows, int64_t cols, void* mem, k
     }
     off[(size_t) k] = (int32_t) k;
     bool ok = up(order_d.p, order) && up(off_d.p, off);
-    kernels::head_unit_means(head, cols, inv.as<float>(), order_d.as<int32_t>(), off_d.as<int32_t>(), (int) k, cent.as<uint16_t>(), nullptr);
+    head_unit_means(head, cols, inv.as<float>(), order_d.as<int32_t>(), off_d.as<int32_t>(), (int) k, cent.as<uint16_t>(), nullptr);
     const float one = 1.0f, zero = 0.0f;
     const size_t row_bytes = q8_bytes(1, cols);
     for (int round = 0; ok; ++round) {
         // every row to the centre its direction is nearest to (the row's own length does not change the choice)
         for (int64_t r0 = 0; ok && r0 < rows; r0 += kSlice) {
             const int64_t n = std::min(kSlice, rows - r0);
-            kernels::decode_f16(kTypeQ8_0, (const uint8_t*) head + (size_t) r0 * row_bytes, n * cols, slice.as<uint16_t>(), nullptr);
+            decode_f16(kTypeQ8_0, (const uint8_t*) head + (size_t) r0 * row_bytes, n * cols, slice.as<uint16_t>(), nullptr);
             ok = cublasGemmEx(blas.h, CUBLAS_OP_T, CUBLAS_OP_N, (int) k, (int) n, (int) cols, &one, cent.p, CUDA_R_16F, (int) cols,
                               slice.p, CUDA_R_16F, (int) cols, &zero, y.p, CUDA_R_32F, (int) k, CUBLAS_COMPUTE_32F,
                               CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
-            if (ok) kernels::head_argmax(y.as<float>(), (int) n, (int) k, of_d.as<int32_t>() + r0, nullptr);
+            if (ok) head_argmax(y.as<float>(), (int) n, (int) k, of_d.as<int32_t>() + r0, nullptr);
         }
         ok = ok && cudaMemcpy(of.data(), of_d.p, (size_t) rows * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
         if (!ok) break;
@@ -121,7 +118,7 @@ bool build_head_index(const void* head, int64_t rows, int64_t cols, void* mem, k
             f2[(size_t) c + 1] = (int32_t) o2.size();
         }
         ok = up(order_d.p, o2) && up(off_d.p, f2);
-        kernels::head_unit_means(head, cols, inv.as<float>(), order_d.as<int32_t>(), off_d.as<int32_t>(), (int) k, cent.as<uint16_t>(), nullptr);
+        head_unit_means(head, cols, inv.as<float>(), order_d.as<int32_t>(), off_d.as<int32_t>(), (int) k, cent.as<uint16_t>(), nullptr);
     }
     if (!ok || cudaDeviceSynchronize() != cudaSuccess) {
         (void) cudaGetLastError();
@@ -131,7 +128,7 @@ bool build_head_index(const void* head, int64_t rows, int64_t cols, void* mem, k
     // the tiles of the rows no block always scores (a cluster's rows by id, so the first ids come first in it), dealt to the
     // blocks in cluster order; fewer blocks always score fewer rows
     std::vector<std::pair<int32_t, int32_t>> tiles;   // the rows order[first .. first + second)
-    int64_t hot = most_blocks(rows) * kernels::kHeadHot, blocks = 0;
+    int64_t hot = most_blocks(rows) * kHeadHot, blocks = 0;
     for (;;) {
         tiles.clear();
         for (int64_t c = 0; c < k; ++c) {
@@ -140,11 +137,11 @@ bool build_head_index(const void* head, int64_t rows, int64_t cols, void* mem, k
             for (; a < off[(size_t) c + 1]; a += kHeadTile) tiles.emplace_back(a, std::min<int32_t>(kHeadTile, off[(size_t) c + 1] - a));
         }
         blocks = ((int64_t) tiles.size() + kHeadSlots - 1) / kHeadSlots;
-        if (blocks * kernels::kHeadHot >= hot) break;
-        hot = blocks * kernels::kHeadHot;
+        if (blocks * kHeadHot >= hot) break;
+        hot = blocks * kHeadHot;
     }
     const int64_t nt = (int64_t) tiles.size(), slots = blocks * kHeadSlots;
-    if (blocks > most_blocks(rows) || blocks > kernels::kHeadMaxBlocks) {
+    if (blocks > most_blocks(rows) || blocks > kHeadMaxBlocks) {
         why = std::to_string(nt) + " tiles, too many";
         return false;
     }
@@ -176,9 +173,9 @@ bool build_head_index(const void* head, int64_t rows, int64_t cols, void* mem, k
         return false;
     }
     ok = up(order_d.p, mo) && up(off_d.p, mf) && up(ids_d, ids) && cudaMemset(ticket, 0, 4) == cudaSuccess;
-    kernels::head_means_q8(head, cols, order_d.as<int32_t>(), off_d.as<int32_t>(), (int) slots, q8.p, nullptr);
-    kernels::nvfp4p::from_q8(q8.p, slots, cols, planes.p, scale.as<float>(), nullptr);
-    kernels::nvfp4p::to_blocks(planes.p, slots, cols, centres, nullptr);
+    head_means_q8(head, cols, order_d.as<int32_t>(), off_d.as<int32_t>(), (int) slots, q8.p, nullptr);
+    nvfp4p::from_q8(q8.p, slots, cols, planes.p, scale.as<float>(), nullptr);
+    nvfp4p::to_blocks(planes.p, slots, cols, centres, nullptr);
     if (!ok || cudaDeviceSynchronize() != cudaSuccess) {
         (void) cudaGetLastError();
         why = "laying out its tiles failed";
@@ -195,4 +192,4 @@ bool build_head_index(const void* head, int64_t rows, int64_t cols, void* mem, k
     return true;
 }
 
-}  // namespace basalt::dense
+}  // namespace basalt::kernels

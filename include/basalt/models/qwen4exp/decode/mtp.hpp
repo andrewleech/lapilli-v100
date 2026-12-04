@@ -22,6 +22,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
+#include "basalt/kernels/head_index.hpp"
 #include "basalt/kernels/sampler.hpp"
 
 #include <cuda_runtime.h>
@@ -353,6 +354,10 @@ private:
     void* proxy_scratch_ = nullptr;
     unsigned long long* gstamp_ = nullptr;   ///< --profile: the round's first and the draft's last GPU time
     FileRange draft_vocab_;   ///< the draft head's token subset, when the files have one
+    /// (Lapilli, V100) the index of the whole head the drafts come from, when the head has one (native_head.hpp): its search's
+    /// scratch is this drafter's own.  The subset, its tiers, its context rows and their copies are then not made.
+    basalt::kernels::HeadIndex index_;
+    void* index_scratch_ = nullptr;
     int64_t window_ = 0;        // attention over the last window_ cells (0 = every cell)
     int64_t prompt_len_ = 0;
     float* probs_ = nullptr;

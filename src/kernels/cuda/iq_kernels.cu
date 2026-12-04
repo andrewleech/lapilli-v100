@@ -2864,7 +2864,7 @@ __global__ void __launch_bounds__(kEv70Warps * 32, 3) native_experts_v70_kernel(
         }
     }
 }
-// Whether the kernel above takes a call's NVFP4 experts: a V100's, of 2304 values a gate row and 1152 a down row (Inkling 2 Mini's), from
+// Whether the kernel above takes a call's NVFP4 experts: a V100's, of 2304 values a gate row and 1152 a down row, from
 // kEv70Entries entries (three rows of eight experts; in a decode window, a layer's gate and up then down, us, before it / with it: 3 rows
 // 86 + 55 / 83 + 49, 4: 107 + 68 / 99 + 59, 6: 147 + 92 / 133 + 80; at 1 and 2 rows 39 + 25 / 43 + 25 and 62 + 37 / 64 + 37).
 // BASALT_EXPERTS_V70=0 (read once): never; native_grouped_set_experts_v70 (tests): 1 never, 2 always, 0 as the environment says
