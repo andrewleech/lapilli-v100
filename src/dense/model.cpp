@@ -991,6 +991,7 @@ bool moe_scratch_v100(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bo
     }
     return ms.units != nullptr && (!grouped || ms.gu != nullptr);
 }
+}  // namespace
 
 namespace {
 // A routed-expert layer's scratch for R rows at a time; `grouped`: also the grouped FP4 products' buffers (a prompt chunk's).
