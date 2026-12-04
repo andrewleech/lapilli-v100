@@ -82,8 +82,8 @@ bool on_card(const std::string& name, const dense::Options& o, int lo, int hi) {
         const int il = std::atoi(name.c_str() + 4);
         return il >= lo && il < hi;
     }
-    return lo == 0 && (name.starts_with("output") || (o.drafter == dense::Drafter::Block && name.starts_with("dflash.")) ||
-                       (o.drafter == dense::Drafter::Mtp && name.starts_with("mtp.")));
+    return lo == 0 && (name.starts_with("output") || (dense::has_block(o.drafter) && name.starts_with("dflash.")) ||
+                       (dense::has_mtp(o.drafter) && name.starts_with("mtp.")));
 }
 
 // The dense stack's options for a run of these flags (the drafter the pack carries, when drafting).
@@ -216,7 +216,8 @@ private:
         moe_ = is_moe(gg);
         dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
                                        req.diag_mtp_drafter);
-        const bool want_block = o.drafter == dense::Drafter::Block, want_mtp = o.drafter == dense::Drafter::Mtp;
+        if (both_fit(gg, g, o, req)) o.drafter = dense::Drafter::Both;
+        const bool want_block = dense::has_block(o.drafter), want_mtp = dense::has_mtp(o.drafter);
         if (moe_ && (req.gpus.cards.size() > 1 || want_block)) {
             err = "qwen35moe: one card and the pack's MTP drafter only";
             return false;
@@ -366,7 +367,7 @@ private:
             o.mmproj = srcs.vision;
         }
         const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.kv_format(), o.kv_resident) +
-                                (uint64_t) o.sessions * dense::session_bytes(g, o.max_context, o.drafter == dense::Drafter::Mtp, o.kv_format(),
+                                (uint64_t) o.sessions * dense::session_bytes(g, o.max_context, dense::has_mtp(o.drafter), o.kv_format(),
                                                                              o.kv_resident, 0, split_at_) +
                                 (req.gpus.cards.size() < 2 ? 0
                                  : split_at_ > 0           ? dense::stage_main_bytes(g, w.dflash)
@@ -396,6 +397,35 @@ private:
         reads.append(plan_);
         if (stage_.device >= 0) reads.append(stage_plan_);
         return true;
+    }
+
+    // (Lapilli, V100) Whether the pack's MTP layer is loaded beside its block drafter, so that a window's drafts come from the
+    // one that pays on the text at hand (spec/drafter_choice.hpp): a block of eight drafts for code and data, the MTP layer's
+    // chain for prose and the languages the block drafter knows less (the 27B on the shared bench: Chinese 55 to 70 tok/s,
+    // French 64 to 72, prose 70 to 73).  On one card, where both have room with everything else
+    // (weights, the sessions' caches, the reserve and what attaching takes).  BASALT_BOTH_DRAFTERS=0 (read once): the block drafter alone.
+    bool both_fit(const GgufFile& gg, const dense::Geometry& g, const dense::Options& o, const model::LoadRequest& req) const {
+        static const bool on = [] {
+            const char* e = std::getenv("BASALT_BOTH_DRAFTERS");
+            return !(e != nullptr && e[0] == '0' && e[1] == 0);
+        }();
+        if (!on || moe_ || o.drafter != dense::Drafter::Block || dense::fp4_hardware() || req.gpus.cards.size() > 1 || o.kv_resident > 0 ||
+            tensors_.find("mtp.fc.weight") == tensors_.end())
+            return false;
+        dense::Options b = o;
+        b.drafter = dense::Drafter::Both;
+        uint64_t need_b = 0;
+        for (const TensorInfo& t : gg.tensors())
+            if (on_card(t.name, b, 0, g.n_layers)) need_b += f8_to_q8(t) ? q8_region_bytes(t) : weight_bytes(t);
+        need_b += dense::shared_bytes(g, o.max_context, o.kv_format(), o.kv_resident) +
+                  (uint64_t) o.sessions * dense::session_bytes(g, o.max_context, true, o.kv_format(), o.kv_resident) +
+                  ((uint64_t) std::max(req.vram_reserve_mib, 0) << 20) + (2ull << 30);
+        size_t free_b = 0, total_b = 0;
+        basalt::core::gpu_mem_info(&free_b, &total_b);
+        if (need_b <= free_b) return true;
+        basalt::log::info("basalt qwen35", "the pack's MTP layer does not fit beside its block drafter (%.2f GiB needed, %.2f GiB free): "
+                          "the block drafter drafts alone", (double) need_b / 1073741824.0, (double) free_b / 1073741824.0);
+        return false;
     }
 
     // Where the layers go with more than one card: split mode cuts them by the shares (SplitHooks); peer mode keeps every

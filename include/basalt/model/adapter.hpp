@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <type_traits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -216,6 +217,10 @@ public:
     /// Whether the engine may fill a window with prompt-lookup drafts (CommonOptions::suffix_draft) in place of the
     /// drafter's: any window's rows are verified the same way, so only speed changes.
     virtual bool copy_drafts() const { return false; }
+    /// The drafters the model has, and which of them the next draft_begin uses (0 until asked; a session with one has nothing
+    /// to choose).
+    virtual int drafters() const { return 1; }
+    virtual void use_drafter(int i) { (void) i; }
     /// Starts `n` drafts (at most max_window() - 1) after `anchor`, the token at position `pos`. The rows of the last window
     /// before `pos` were accepted.
     virtual Result draft_begin(int32_t anchor, int64_t pos, int n) { (void) anchor; (void) pos; (void) n; return {Status::NotImplemented, "this model has no drafter"}; }
@@ -227,8 +232,17 @@ public:
         return {};
     }
     /// Whether draft `j` (from 0) of `n` can be in the next window, from the chances of drafts 0..j (the later ones not
-    /// known yet).
-    using DraftNeed = std::function<bool(const float* chance, int j, int n)>;
+    /// known yet); and, for a session that makes its drafts in turn and weighs each one's time itself, what the windows write
+    /// lately (tokens a ms) and what a row more costs one (ms); 0: not known.
+    struct DraftNeed {
+        std::function<bool(const float* chance, int j, int n)> holds;
+        double rate = 0.0, row_ms = 0.0;
+        DraftNeed() = default;
+        template <class F, class = std::enable_if_t<!std::is_same_v<std::decay_t<F>, DraftNeed>>>
+        DraftNeed(F f) : holds(std::move(f)) {}
+        explicit operator bool() const { return (bool) holds; }
+        bool operator()(const float* chance, int j, int n) const { return holds(chance, j, n); }
+    };
     /// The drafts draft_begin started: `n` tokens and each one's estimated chance of acceptance, at most `max_n`. A
     /// session that makes its drafts in turn may stop before the first draft `need` rules out (when set): no window
     /// would verify it, so only its time is at stake.

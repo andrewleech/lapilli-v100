@@ -64,6 +64,10 @@ public:
     /// A window whose time is not its own (a batch's): only what its drafts' chances turned out to be worth.
     void observe_chances(const float* chance, int t, int accepted);
 
+    /// What the drafter's windows have written lately (tokens a ms; 0: none yet), and what a row more costs a round (ms).
+    double rate() const { return rate_ms_ > 0.0 ? rate_tok_ / rate_ms_ : 0.0; }
+    double row_ms() const;
+
     double lookup_rate(int match) const;   // current q for a match length
     double chance_rate(float chance) const;   // current q for a draft stated at `chance`
     double cost_ms(int t) const;           // measured or scaled round time of a window of t tokens
@@ -86,6 +90,7 @@ private:
     bool timed_;
     const double* shape_;   // the prior shape by window size (kShape, or kShapeV70 on a V100 main card)
     double scale_ = 0.0;                                   // round ms = scale x base(size)
+    double rate_tok_ = 0.0, rate_ms_ = 0.0;                // the drafter's rounds lately: tokens, ms (decayed)
     std::array<double, kMaxT + 1> base_{}, base_n_{};      // by window size; rounds behind it
     std::array<long, kMaxT + 1> seen_{};                   // the round each size was last measured
     long round_ = 0;

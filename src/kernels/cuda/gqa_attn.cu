@@ -1032,6 +1032,10 @@ __global__ void __launch_bounds__(128 * NTB) decode_wmma3_kernel(const float* q_
     const float* q = q_all + (int64_t) row0 * n_head * HD;
     float* part = part_all + (int64_t) row0 * n_head * gx * (HD + 2);
     const int M = T * G;
+    // a split none of whose chunks a row of the block can see: the merge stops before it (decode_merge_kernel), so a short
+    // context in a large capacity runs the splits it fills alone
+    if ((int) blockIdx.x >= n_chunks ||
+        (int64_t) (r.base + (int) blockIdx.x) * CHUNK >= row_hi(r, (min((tile1 + NTB) * 16, M) - 1) / G)) return;
     constexpr int LPT = CHUNK * HD / 8 / NTH;   // 8-value pieces a thread
     const bool i8 = q8.k != nullptr;
     uint4 fk[LPT], fv[LPT];                     // the next chunk's K and V (int8: .x/.y the codes, .z the scale's bits)
@@ -1144,10 +1148,14 @@ __global__ void __launch_bounds__(128 * NTB) decode_wmma3_kernel(const float* q_
         rl[g][i] = 0.0f;
     }
     pdl_wait();
-    for (int idx = tid; idx < NTB * 16 * HD; idx += NTH) {
-        const int g = idx / (16 * HD), i = (idx / HD) & 15, d = idx % HD, m = (tile1 + g) * 16 + i;
-        const float v = tile1 + g < tiles && m < M ? q[((int64_t) (m / G) * n_head + kvh * G + m % G) * HD + d] * scale : 0.0f;
-        qs[g][i][d] = __float2half_rn(v);
+#pragma unroll
+    for (int u = 0; u < 16 * HD / 4 / 128; ++u) {   // the tiles' rows, four values a load
+        const int idx = tid + NTH * u, row = idx / (HD / 4), d = (idx - row * (HD / 4)) * 4, g = row >> 4, m = (tile1 + g) * 16 + (row & 15);
+        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (tile1 + g < tiles && m < M) v = *reinterpret_cast<const float4*>(q + ((int64_t) (m / G) * n_head + kvh * G + m % G) * HD + d);
+        __half2* h = reinterpret_cast<__half2*>(&qs[g][row & 15][d]);
+        h[0] = __floats2half2_rn(v.x * scale, v.y * scale);
+        h[1] = __floats2half2_rn(v.z * scale, v.w * scale);
     }
     __syncthreads();
     int64_t hi_max = 0;
@@ -1246,15 +1254,13 @@ __global__ void __launch_bounds__(128 * NTB) decode_wmma3_kernel(const float* q_
             for (int j = 0; j < NTW; ++j) wmma::store_matrix_sync(&os[0][(w4 * NTW + j) * 16], fo[j], OLD, wmma::mem_row_major);
         __syncthreads();
         if (tile1 + g < tiles)
-            for (int idx = tid; idx < 16 * HD; idx += NTH) {
-                const int i = idx / HD, d = idx - i * HD, m = (tile1 + g) * 16 + i;
+#pragma unroll
+            for (int u = 0; u < 16 * HD / 2 / NTH; ++u) {   // two values a store (a row's partials begin at 8 bytes)
+                const int idx = tid + NTH * u, i = idx / (HD / 2), d = (idx - i * (HD / 2)) * 2, m = (tile1 + g) * 16 + i;
                 if (m >= M) continue;
                 float* out = part + (((int64_t) (m / G) * n_head + (int64_t) kvh * G + m % G) * gx + blockIdx.x) * (HD + 2);
-                if (d == 0) {
-                    out[0] = rm[g][i];
-                    out[1] = rl[g][i];
-                }
-                out[2 + d] = os[i][d];
+                if (d == 0) *reinterpret_cast<float2*>(out) = make_float2(rm[g][i], rl[g][i]);
+                *reinterpret_cast<float2*>(out + 2 + d) = *reinterpret_cast<const float2*>(&os[i][d]);
             }
         __syncthreads();
     }

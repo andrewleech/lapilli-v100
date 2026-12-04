@@ -169,6 +169,74 @@ size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
 }  // namespace
 
 namespace {
+// (Lapilli, V100) A drafter's matrices as ggml NVFP4 blocks, rounded from their Q8_0 once the weights have landed: 36 bytes a
+// 64 values against 68, on dense_mmvq's NVFP4 route (the tensor cores from 5 rows), for the drafts' precision only: the model
+// verifies every draft, so the output does not change.  As upstream makes its drafters' big products NVFP4 planes on a card
+// with FP4 tensor cores.  BASALT_DRAFTER_NVFP4=0 (read once): they stay Q8_0.
+class DrafterFp4 {
+public:
+    explicit DrafterFp4(Model& m) : m_(m) {}
+    static bool on() {
+        static const bool v = [] {
+            const char* e = std::getenv("BASALT_DRAFTER_NVFP4");
+            return !(e != nullptr && e[0] == '0' && e[1] == 0);
+        }();
+        return v;
+    }
+    /// A matrix prompt chunks never read: in its own bytes.
+    bool in_place(Linear& l) {
+        if (!takes(l)) return true;
+        void* sc = scale();
+        if (sc == nullptr) return false;
+        const size_t q8 = q8_bytes(l), at = (q8 + 255) / 256 * 256;
+        m_.drafter_tmp = std::max(m_.drafter_tmp, at + kernels::nvfp4p::bytes(l.rows, l.cols));
+        void* w = const_cast<void*>(l.w);
+        const int64_t rows = l.rows, cols = l.cols;
+        m_.drafter_steps.push_back([=](void* tmp) {   // its Q8_0 and its planes in the scratch
+            if (basalt::core::device_copy(tmp, w, q8, cudaMemcpyDeviceToDevice) != cudaSuccess) return false;
+            void* planes = (uint8_t*) tmp + at;
+            kernels::nvfp4p::from_q8(tmp, rows, cols, planes, (float*) sc, nullptr);
+            kernels::nvfp4p::to_blocks(planes, rows, cols, w, nullptr);
+            return cudaDeviceSynchronize() == cudaSuccess;
+        });
+        l.type = kTypeNvfp4;
+        l.scale = (const float*) sc;
+        return true;
+    }
+    /// One they read as Q8_0: a copy.
+    bool copy(Linear& l) {
+        if (!takes(l)) return true;
+        void *sc = scale(), *blocks = nullptr;
+        if (sc == nullptr || cudaMalloc(&blocks, kernels::nvfp4p::bytes(l.rows, l.cols)) != cudaSuccess) return false;
+        m_.owned.push_back(blocks);
+        m_.drafter_tmp = std::max(m_.drafter_tmp, kernels::nvfp4p::bytes(l.rows, l.cols));
+        const void* w = l.w;
+        const int64_t rows = l.rows, cols = l.cols;
+        m_.drafter_steps.push_back([=](void* tmp) {
+            kernels::nvfp4p::from_q8(w, rows, cols, tmp, (float*) sc, nullptr);
+            kernels::nvfp4p::to_blocks(tmp, rows, cols, blocks, nullptr);
+            return cudaDeviceSynchronize() == cudaSuccess;
+        });
+        l.w = blocks;
+        l.type = kTypeNvfp4;
+        l.scale = (const float*) sc;
+        return true;
+    }
+
+private:
+    static bool takes(const Linear& l) {
+        return l.w != nullptr && l.type == kTypeQ8_0 && l.scale == nullptr && l.cols % 512 == 0 && kernels::nvfp4p::fits(l.rows, l.cols);
+    }
+    static size_t q8_bytes(const Linear& l) { return (size_t) l.rows * (size_t) l.cols / 32 * 34; }
+    void* scale() {
+        void* sc = nullptr;
+        if (cudaMalloc(&sc, 16) != cudaSuccess) return nullptr;
+        m_.owned.push_back(sc);
+        return sc;
+    }
+    Model& m_;
+};
+
 // The block drafter as decode windows run it, on the window gemm: q, o, gate, up and down rounded to NVFP4 planes in place
 // and the convolutions repacked to Q8 planes in place (prompt chunks never read them); k and v (NVFP4) and the feature
 // projection (Q8 planes), which prompt chunks read as blocks, get copies.  Then the window gemm's workspace grows to its
@@ -176,9 +244,23 @@ namespace {
 bool decode_drafter(Model& m, std::string& err) {
     m.bd_dec = m.w.dflash;
     BlockDrafter& bd = m.bd_dec;
-    if (!bd.present || m.o.drafter != Drafter::Block) return true;
-    // (Lapilli, V100) no FP4 / Q8-plane window gemm on this card: the drafter keeps its Q8_0 matrices, on MMQ
-    if (!fp4_hardware()) return true;
+    if (!bd.present || !has_block(m.o.drafter)) return true;
+    // (Lapilli, V100) no FP4 / Q8-plane window gemm on this card: the drafter's big matrices as NVFP4 blocks in place, with
+    // NVFP4 copies of k and v (which prompt chunks read) so that q, k and v stay one launch; the rest keeps its Q8_0
+    if (!fp4_hardware()) {
+        if (!DrafterFp4::on()) return true;
+        DrafterFp4 f(m);
+        for (BlockDrafter::Layer& D : bd.layers) {
+            bool ok = true;
+            for (Linear* l : {&D.gate, &D.up, &D.down, &D.q, &D.o}) ok = ok && f.in_place(*l);
+            for (Linear* l : {&D.k, &D.v}) ok = ok && f.copy(*l);
+            if (!ok) {
+                err = m.o.arch + ": out of device memory for the block drafter's NVFP4 matrices";
+                return false;
+            }
+        }
+        return true;
+    }
     // the memory and the new forms now (later sizing sees them); the kernels that make them once the weights have landed
     // (attach_drafter), in this order, through one scratch buffer of the largest matrix
     std::vector<std::function<bool(void*)>>& steps = m.drafter_steps;
@@ -379,7 +461,7 @@ uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd) {
 model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDrafter& bd, const std::vector<uint64_t>& layer_weights,
                             uint64_t main_weights, int n_cards) {
     model::SplitSpec s;
-    const bool mtp = o.drafter == Drafter::Mtp;
+    const bool mtp = has_mtp(o.drafter);
     const uint64_t slots = (uint64_t) std::max(o.sessions, 1);
     uint64_t layers = 0;
     for (int il = 0; il < g.n_layers; ++il) {
@@ -388,7 +470,7 @@ model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDraf
         layers += per_slot;
     }
     const uint64_t slot_rest = session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident) - layers +
-                               (o.drafter == Drafter::Block ? block_session_bytes(g, bd) : 0);
+                               (has_block(o.drafter) ? block_session_bytes(g, bd) : 0);
     const uint64_t scratch = shared_bytes(g, o.max_context, o.kv_format(), o.kv_resident);
     const uint64_t later = scratch + 2ull * kChunk * g.n_embd * 2;   // a later card: its scratch and the landing residuals
     s.fixed.assign((size_t) std::max(n_cards, 2), later);
@@ -504,7 +586,7 @@ bool v100_mtp_index(Model& m) {
 }
 
 void v100_mtp_head(Model& m) {
-    if (m.o.drafter != Drafter::Mtp) return;
+    if (!has_mtp(m.o.drafter)) return;
     if (v100_mtp_index(m) || !mtp_head_nvfp4_on()) return;
     const Linear& hd = m.w.head;
     const int64_t nv = mtp_vocab(m);
@@ -551,14 +633,26 @@ void v100_mtp_head(Model& m) {
 
 bool decode_planes(Model& m, std::string& err) {
     m.wd = m.w;
-    if (m.g.moe_experts <= 0) return true;
     // (Lapilli, V100) the window gemm's Q8 planes stop at once on a card without FP4 / FP8 tensor cores (window_gemm_parity
     // skips there): decode windows read the Q8_0 blocks themselves, on dense_mmvq's dp4a route as the 27B's do; the MTP
-    // drafter's head may read an NVFP4 copy (v100_mtp_head)
+    // drafter's picks may come from an index of the head, or from an NVFP4 copy of it (v100_mtp_head)
     if (!fp4_hardware()) {
         v100_mtp_head(m);
+        // a dense model's MTP layer: its big matrices as NVFP4 blocks in place, copies of those prompt chunks read
+        if (has_mtp(m.o.drafter) && m.g.moe_experts <= 0 && DrafterFp4::on()) {
+            DrafterFp4 f(m);
+            Layer& L = m.wd.mtp.layer;
+            bool ok = true;
+            for (Linear* l : {&L.gate, &L.up, &L.down, &L.q, &L.o}) ok = ok && f.in_place(*l);
+            for (Linear* l : {&m.wd.mtp.fc, &L.k, &L.v}) ok = ok && f.copy(*l);
+            if (!ok) {
+                err = m.o.arch + ": out of device memory for the MTP layer's NVFP4 matrices";
+                return false;
+            }
+        }
         return true;
     }
+    if (m.g.moe_experts <= 0) return true;
     namespace wg = kernels::wgemm;
     std::vector<std::function<bool(void*)>>& steps = m.drafter_steps;
     bool ok = true;
@@ -584,7 +678,7 @@ bool decode_planes(Model& m, std::string& err) {
         for (Linear* l : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}) conv(*l);
     };
     for (Layer& L : m.wd.layers) layer(L);
-    if (m.o.drafter == Drafter::Mtp) {
+    if (has_mtp(m.o.drafter)) {
         conv(m.wd.mtp.fc);
         layer(m.wd.mtp.layer);
         // the drafter's head rows from the F8 head as NVFP4 planes: the drafts' precision only (every draft is verified
@@ -638,7 +732,7 @@ bool decode_planes(Model& m, std::string& err) {
         need({&L.gate, &L.up});
     };
     for (const Layer& L : m.wd.layers) needs(L);
-    if (m.o.drafter == Drafter::Mtp) {
+    if (has_mtp(m.o.drafter)) {
         need({&m.wd.mtp.fc});
         needs(m.wd.mtp.layer);
     }
@@ -675,10 +769,10 @@ bool Model::ready_products(std::string& err) {
     mmq = std::make_unique<prefill::mmq::Context>();
     std::vector<const Layer*> all;
     for (const Layer& L : w.layers) all.push_back(&L);
-    if (o.drafter == Drafter::Mtp) all.push_back(&w.mtp.layer);
+    if (has_mtp(o.drafter)) all.push_back(&w.mtp.layer);
     std::vector<const Linear*> ls = {&w.head};
-    if (o.drafter == Drafter::Mtp) ls.push_back(&w.mtp.fc);
-    if (o.drafter == Drafter::Block) {
+    if (has_mtp(o.drafter)) ls.push_back(&w.mtp.fc);
+    if (has_block(o.drafter)) {
         for (const Linear& l : w.dflash.fc) ls.push_back(&l);
         for (const BlockDrafter::Layer& D : w.dflash.layers)
             for (const Linear* l : {&D.q, &D.k, &D.v, &D.o, &D.gate, &D.up, &D.down, &D.conv_a, &D.conv_f}) ls.push_back(l);
@@ -742,11 +836,11 @@ bool Model::ensure_chunk(std::string& err) {
     b.pos = pre_arena.take<int32_t>(3 * T);
     b.iota = pre_arena.take<int32_t>(T);
     b.bounds = pre_arena.take<int32_t>(2);
-    if (o.drafter == Drafter::Mtp) {
+    if (has_mtp(o.drafter)) {
         b.cat = pre_arena.take<float>(T * H);
         b.hn = pre_arena.take<float>((T + 1) * H);
     }
-    if (o.drafter == Drafter::Block) b.dacc = pre_arena.take<float>(T * H);
+    if (has_block(o.drafter)) b.dacc = pre_arena.take<float>(T * H);
     // the FP4 activations (fp4_dense) of the widest product input and their token scales
     b.a4 = pre_arena.take_bytes(prefill::fp4_dense::act_bytes((int64_t) T, (int64_t) widest));
     b.gs = pre_arena.take<float>(T);
@@ -898,7 +992,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
             cudaDeviceSynchronize();
         }
     }
-    if (!m->dec_arena.reserve(window_bytes(g, o.drafter == Drafter::Block ? w.dflash : BlockDrafter{}, o.max_context))) {
+    if (!m->dec_arena.reserve(window_bytes(g, has_block(o.drafter) ? w.dflash : BlockDrafter{}, o.max_context))) {
         err = o.arch + ": out of device memory for the decode scratch";
         return nullptr;
     }
@@ -930,7 +1024,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     b.pos = a.take<int32_t>(W * 3);
     b.cat = a.take<float>(W * 2 * H);
     b.lp_scratch = a.take<float>(kernels::row_logprobs_scratch_floats(kBatch, g.n_vocab));
-    if (o.drafter == Drafter::Block) {
+    if (has_block(o.drafter)) {
         const BlockDrafter& bd = w.dflash;
         const size_t AQd = (size_t) bd.n_head * bd.head_dim, KVd = (size_t) bd.n_kv * bd.head_dim;
         b.bq = a.take<float>(W * AQd);

@@ -153,6 +153,8 @@ int main(int argc, char** argv) {
     float* yc = device<float>((size_t) slots);
     float* yh = device<float>((size_t) V);
     float* out = device<float>(8);
+    float* host = nullptr;   // a mapped host row: the second pick's
+    if (cudaHostAlloc((void**) &host, 16, cudaHostAllocMapped) != cudaSuccess) return 1;
     std::vector<float> sc((size_t) slots), sh((size_t) V);
     int64_t hit = 0;
     const float edges[] = {0.3f, 0.5f, 0.7f, 0.8f, 0.9f, 0.95f, 0.98f, 0.995f};
@@ -165,8 +167,8 @@ int main(int argc, char** argv) {
         k::dense_quantize_q8(x, 1, H, xq, st);
         k::dense_mmvq(40, ix.centres, xq, yc, H, slots, 1, st);
         k::dense_mmvq(8, hd, xq, yh, H, (int) V, 1, st);
-        k::head_index_pick(ix, xq, out, st);
-        k::head_index_pick(ix, xq, out + 4, st);
+        k::head_index_pick(ix, xq, out, nullptr, st);
+        k::head_index_pick(ix, xq, out + 4, host, st);
         cudaStreamSynchronize(st);
         float o[8];
         cudaMemcpy(o, out, sizeof o, cudaMemcpyDeviceToHost);
@@ -197,7 +199,8 @@ int main(int argc, char** argv) {
         int32_t got = 0;
         std::memcpy(&got, o + 2, 4);
         const bool same = got == best && std::fabs(o[0] + std::log(sum)) < 2e-3 && o[3] == o[0] &&
-                          std::fabs(o[1] - ((double) sh[(size_t) best] + std::log(sum))) < 4e-3 && std::memcmp(o, o + 4, 16) == 0;
+                          std::fabs(o[1] - ((double) sh[(size_t) best] + std::log(sum))) < 4e-3 && std::memcmp(o, o + 4, 16) == 0 &&
+                          std::memcmp(o, host, 16) == 0;
         if (!same && ++differ <= 5)
             std::printf("row %lld: pick %d (%.5f, %.5f), host %d (%.5f, %.5f)\n", (long long) i, got, o[0], o[1], best, -std::log(sum),
                         (double) sh[(size_t) best] + std::log(sum));
@@ -235,7 +238,7 @@ int main(int argc, char** argv) {
     cudaEventCreate(&e1);
     float ms = 0;
     cudaEventRecord(e0, st);
-    for (int i = 0; i < 500; ++i) k::head_index_pick(ix, xq, out, st);
+    for (int i = 0; i < 500; ++i) k::head_index_pick(ix, xq, out, nullptr, st);
     cudaEventRecord(e1, st);
     cudaEventSynchronize(e1);
     cudaEventElapsedTime(&ms, e0, e1);

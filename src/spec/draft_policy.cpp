@@ -30,6 +30,7 @@ constexpr double kBasePrior = 3.0;
 // stand in for it until it is measured again, so a size measured dear once is not ruled out for good
 constexpr long kStale = 64;
 constexpr double kTokAlpha = 0.05;    // EMA weight of a new MTP window outcome
+constexpr double kRateDecay = 0.97;   // a drafter round's weight in rate() after each later one
 constexpr double kDecay = 0.97;       // lookup counts: older windows fade
 // Before a bucket has data: the longer the match, the likelier its continuation (llama.cpp's lookup decoding gates
 // on the same thing); worth 4 observations, so a few real windows override it
@@ -115,6 +116,12 @@ double DraftPolicy::base_from(int t, bool lately) const {
 double DraftPolicy::cost_ms(int t) const {
     t = std::clamp(t, 1, kMaxT);
     return (scale_ > 0 ? scale_ : 1.0) * base(t);       // before any round: the prior shape
+}
+
+// the mean cost of a row from a window of two to one of eight (or the widest)
+double DraftPolicy::row_ms() const {
+    const int hi = std::min(max_t_, 8);
+    return hi > 2 ? std::max(0.0, (cost_ms(hi) - cost_ms(2)) / (double) (hi - 2)) : 0.0;
 }
 
 double DraftPolicy::mtp_tokens(int t) const {
@@ -258,6 +265,10 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
         bad_[b] = kDecay * bad_[b] + (accepted < t - 1 ? 1.0 : 0.0);
     } else {
         const double got = accepted + 1.0;
+        if (timed_ && round_ms > 0) {
+            rate_tok_ = kRateDecay * rate_tok_ + got;
+            rate_ms_ = kRateDecay * rate_ms_ + round_ms;
+        }
         mtp_tok_[t] = mtp_n_[t] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t] + kTokAlpha * got : got;
         mtp_n_[t] += 1.0;
     }

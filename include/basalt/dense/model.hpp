@@ -118,8 +118,11 @@ struct Weights {
     BlockDrafter dflash;
 };
 
-/// Which drafter a model's sessions run.
-enum class Drafter { None, Mtp, Block };
+/// Which drafters a model's sessions run: the pack's MTP layer, its block drafter, or both (a window's drafts then come from
+/// the one asked for, ModelSession::use_drafter, and both keep their context).
+enum class Drafter { None, Mtp, Block, Both };
+constexpr bool has_mtp(Drafter d) { return d == Drafter::Mtp || d == Drafter::Both; }
+constexpr bool has_block(Drafter d) { return d == Drafter::Block || d == Drafter::Both; }
 
 struct Options {
     int64_t max_context = 0;            ///< cells each session holds

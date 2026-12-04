@@ -43,8 +43,9 @@ inline constexpr bool head_index_cols(int64_t cols) { return cols == 2048 || col
 
 /// The pick of one row: `xq` its activations (dense_quantize_q8 or dense_norm_quantize of ONE row).  Writes what
 /// row_logprobs writes for a row's likeliest token, the sums over the rows scored: out[0] its log probability, out[1] the
-/// logsumexp, out[2] its id (int bits), out[3] its log probability.  One launch on `stream`; capturable.
-void head_index_pick(const HeadIndex& ix, const void* xq, float* out, void* stream);
+/// logsumexp, out[2] its id (int bits), out[3] its log probability; the same four to `host` (mapped host memory; null: not).
+/// One launch on `stream`; capturable.
+void head_index_pick(const HeadIndex& ix, const void* xq, float* out, float* host, void* stream);
 
 // ---------------------------------------------------------------- the build (device pointers; rows as Q8_0 blocks)
 /// inv[r] = 1 / |row r|.

@@ -107,6 +107,7 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
         return false;
     }
     if (w.want > 0) {
+        s->use_drafter(0);
         const basalt::model::Result r = s->draft_begin(bs[(size_t) b].x, bs[(size_t) b].p, w.want);
         if (!r.ok() && r.status != basalt::model::Status::NotImplemented) {
             std::printf("ERR %s\n", r.message.c_str());

@@ -353,16 +353,17 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
                        std::string& err, cudaStream_t stream = nullptr);
 
 /// The drafter over n rows of (hidden, next token) pairs at cells c0..c0+n-1: `hid` device rows [n][n_embd] (main's
-/// normed hidden, or the drafter's own output), `tok` device ids of the tokens after them.  Writes its KV; with
-/// `out` (device [n][n_embd]) also its normed output rows and, for the last row, the head's pick and probability
+/// normed hidden, or the drafter's own output), `tok` device ids of the tokens after them.  Writes its KV (alone without
+/// `out`); with `out` (device [n][n_embd]) also its normed output rows and, for the last row, the head's pick and probability
 /// into lp_row (row_logprobs layout, device).  n <= kWindow.  `pos3` (optional, [n][3]): explicit M-RoPE positions.  Runs on
 /// `stream` (null: the session's).
 bool mtp_window(Model& m, SessionState& st, const float* hid, const int32_t* tok, int n, int64_t c0, float* out,
                 float* lp_row, std::string& err, const int32_t* pos3 = nullptr, cudaStream_t stream = nullptr);
 /// Step k of the drafter's chain (mtp_window of one row with `out`): its kernels run as a graph, captured on the step's first
-/// run, whose positions come from the device like a decode window's.
+/// run, whose positions come from the device like a decode window's.  `host` (mapped host memory, the same on every run of a
+/// step; null: none): lp_row's first four floats.
 bool mtp_step(Model& m, SessionState& st, int k, const float* hid, const int32_t* tok, int64_t c0, float* out, float* lp_row,
-              std::string& err, const int32_t* pos3 = nullptr, cudaStream_t stream = nullptr);
+              float* host, std::string& err, const int32_t* pos3 = nullptr, cudaStream_t stream = nullptr);
 /// The drafter's history over a prompt chunk's pairs (n <= kChunk), KV only: hidden rows `hid`, next tokens `tok`
 /// (device ids) or next rows `emb` (device [n][n_embd]).  `pos3` (optional, [n][3]): explicit M-RoPE positions.
 bool mtp_chunk(Model& m, SessionState& st, const float* hid, const int32_t* tok, const float* emb, int n, int64_t c0,

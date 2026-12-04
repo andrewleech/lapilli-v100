@@ -12,6 +12,7 @@
 // dependency wait (the window never writes the state).
 #include "basalt/kernels/volta_compat.cuh"
 #include "basalt/kernels/gdn_window.hpp"
+#include "basalt/kernels/dense_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 
@@ -539,6 +540,42 @@ __global__ void __launch_bounds__(128) rec_norm_kernel(const DecRecArgs a, int T
         norm_q8(a, t, head, nvl, r, lane, oc[r], ss, a.gamma[32 * r + lane], a.z[base + 32 * r]);
 }
 
+// (Lapilli, V100) rec_norm_kernel's rows as dense_mmvq's activations: the same values, each 32-value block quantized as
+// dense_quantize_q8_kernel does and stored in its chunked layout, in one launch instead of two
+__global__ void __launch_bounds__(128) rec_norm_dense_kernel(const DecRecArgs a, int T) {
+    if (a.early_trigger) pdl_launch_dependents();
+    pdl_wait();
+    const int w = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32, nvl = a.h_v;
+    if (w >= T * nvl) return;
+    const int t = w / nvl, head = w % nvl;
+    const size_t base = (size_t) t * S * nvl + head * S + lane;
+    constexpr int kChunkBytes = kDenseChunk + kDenseChunk / 32 * 2;
+    float oc[4], q[4], z[4], g[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) oc[r] = a.o[base + 32 * r];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) z[r] = a.z[base + 32 * r];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) g[r] = a.gamma[32 * r + lane];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) q[r] = sq32(oc[r]);
+    const float ss = q[0] + q[1] + q[2] + q[3];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const float scale = rsqrtf(ss / (float) S + a.eps);
+        const float act = a.gate_act == GdnGate::Silu ? z[r] / (1.0f + __expf(-z[r])) : 1.0f / (1.0f + __expf(-z[r]));
+        const float yv = oc[r] * scale * g[r] * act;   // norm_q8's
+        float amax = fabsf(yv);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float d = q8_1_finite(amax / 127.0f);
+        const int p = head * S + 32 * r, at = p % kDenseChunk;
+        uint8_t* c = a.dense_q8 + ((size_t) (p / kDenseChunk) * T + t) * kChunkBytes;
+        ((int8_t*) c)[at + lane] = q8_1_quant(yv, d, amax);
+        if (lane == 0) ((__half*) (c + kDenseChunk))[at >> 5] = __float2half(q8_1_finite(d));
+    }
+}
+
 }  // namespace
 
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
@@ -680,7 +717,12 @@ void dec_gdn_rec_split_gates(const DecRecArgs& a, int n_tok, const float* gates,
 
 void dec_gdn_rec_norm(const DecRecArgs& a, int n_tok, void* stream) {
     const unsigned blocks = (unsigned) ((n_tok * mapped_heads(a) + 3) / 4);
-    launch_pdl(rec_norm_kernel, dim3(blocks), dim3(128), 0, (cudaStream_t) stream, a, n_tok);
+    if (a.dense_q8 != nullptr && (a.nk != 0 || a.h_v * S % kDenseChunk != 0)) {
+        basalt::log::error("basalt", "dec_gdn_rec_norm: no dense activations of %d value heads", a.h_v);
+        std::exit(1);
+    }
+    if (a.dense_q8 != nullptr) launch_pdl(rec_norm_dense_kernel, dim3(blocks), dim3(128), 0, (cudaStream_t) stream, a, n_tok);
+    else launch_pdl(rec_norm_kernel, dim3(blocks), dim3(128), 0, (cudaStream_t) stream, a, n_tok);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_norm: %s", cudaGetErrorString(e)); std::exit(1); }
 }

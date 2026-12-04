@@ -246,7 +246,7 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
     max_context = main.o.max_context;
     const Geometry& g = main.g;
     const size_t T = kChunk, H = (size_t) g.n_embd;
-    const bool block = main.o.drafter == Drafter::Block;
+    const bool block = has_block(main.o.drafter);
     const BlockDrafter& bd = main.w.dflash;
     const int lend = layer_end > 0 ? layer_end : g.n_layers;
     // a card past the first stage keeps no drafter of its own; the layer ids and the ring window were copied onto it
@@ -447,7 +447,7 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
     if (n <= 2 * T || st.mtp_kc != nullptr || pos + n > L.max_context) return false;
     const int l0 = L.lo;
     if (!m.ensure_chunk(err)) return false;
-    const bool block = m.o.drafter == Drafter::Block;
+    const bool block = has_block(m.o.drafter);
     const BlockDrafter& bd = m.w.dflash;
     const BlockDrafter* mtaps = block ? &bd : nullptr;
     // the drafter's target layers on the card (their rows come back for the ring's chunks), and whether it reads the last
@@ -663,7 +663,7 @@ bool attach_split(Model& m, int dev, int cut, const Weights& w, std::string& err
     if (!L.open(m, dev, cut, w, true, err, layer_end)) return fail(err);
     SplitHand& h = L.split_hand;
     const BlockDrafter& bd = m.w.dflash;
-    if (m.o.drafter == Drafter::Block) {
+    if (has_block(m.o.drafter)) {
         for (size_t j = 0; j < bd.target_layers.size(); ++j)
             if (bd.target_layers[j] >= cut) {
                 if (h.taps.empty()) h.first_tap = j;
@@ -749,7 +749,7 @@ Stage* stage_owning(Model& root, Model* card) {
 // With `copy_back`, the last card's residual is left in the first stage's hand[1] (an MTP drafter reads it on the main card).
 bool chain_chunk(Model& root, SessionState& root_st, const int32_t* tokens, const float* rows, int T, int64_t pos,
                  const int32_t* pos3, const int32_t* bounds, bool save_taps, bool copy_back, std::string& err) {
-    const bool block = root.o.drafter == Drafter::Block;
+    const bool block = has_block(root.o.drafter);
     const BlockDrafter* bd = block ? &root.w.dflash : nullptr;
     const bool tap_last = bd && std::find(bd->target_layers.begin(), bd->target_layers.end(), root.g.n_layers - 1) != bd->target_layers.end();
     const bool mtp = root_st.mtp_kc != nullptr;   // only the main card's session holds the MTP drafter
@@ -810,7 +810,7 @@ bool chain_chunk(Model& root, SessionState& root_st, const int32_t* tokens, cons
 
 // The rows chain_chunk saved, projected on the main card in target-layer order, after the taps the main card already added.
 bool chain_apply_taps(Model& m, SessionState& st, int T) {
-    if (m.o.drafter != Drafter::Block) return true;
+    if (!has_block(m.o.drafter)) return true;
     const core::OnDevice on(card_dev(st));
     const size_t bytes = (size_t) T * m.g.n_embd * 2;
     Model* card = m.split_model;
@@ -840,7 +840,7 @@ bool chain_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
     const int T = kChunk, H = g.n_embd;
     constexpr int S = Stage::kSlots;
     if (!m.ensure_chunk(err)) return false;
-    const bool block = m.o.drafter == Drafter::Block;
+    const bool block = has_block(m.o.drafter);
     const BlockDrafter& bd = m.w.dflash;
     const bool tap_last = block && std::find(bd.target_layers.begin(), bd.target_layers.end(), g.n_layers - 1) != bd.target_layers.end();
     const int64_t cap = block ? st.dctx_cap : 0, b0 = pos + n;
@@ -1004,7 +1004,7 @@ bool split_chunk(Model& m, SessionState& st, const int32_t* tokens, const float*
         bnd[0] = 0;
         bnd[1] = T;
         std::memcpy(L.pos3 + 4, pos3, (size_t) T * 3 * sizeof(int32_t));
-        const bool block = m.o.drafter == Drafter::Block;
+        const bool block = has_block(m.o.drafter);
         if (!chain_chunk(m, st, tokens, rows, T, pos, L.pos3 + 4, bnd, block, true, err)) return false;
         if (block && !chain_apply_taps(m, st, T)) {
             err = m.o.arch + ": a layer-split card's drafter rows did not come back";
@@ -1017,7 +1017,7 @@ bool split_chunk(Model& m, SessionState& st, const int32_t* tokens, const float*
     Stage& L = *m.split;
     const Geometry& g = m.g;
     if (!m.ensure_chunk(err)) return false;
-    const bool block = m.o.drafter == Drafter::Block, mtp = st.mtp_kc != nullptr;
+    const bool block = has_block(m.o.drafter), mtp = st.mtp_kc != nullptr;
     const BlockDrafter& bd = m.w.dflash;
     const SplitHand& h = L.split_hand;
     const size_t bytes = (size_t) T * g.n_embd * 2;
@@ -1052,7 +1052,7 @@ bool split_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
     const int T = kChunk, H = g.n_embd;
     constexpr int S = Stage::kSlots;
     if (!m.ensure_chunk(err)) return false;
-    const bool block = m.o.drafter == Drafter::Block;
+    const bool block = has_block(m.o.drafter);
     const BlockDrafter& bd = m.w.dflash;
     const SplitHand& h = L.split_hand;
     const bool taps = block && !h.taps.empty();

@@ -12,7 +12,9 @@
 #include "basalt/vision/preprocess.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace basalt::dense {
@@ -45,7 +47,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         return false;
     }
     // the drafter's state, the logits and the picks on the card that holds layer 0
-    const bool head = m.lb == 0, mtp = head && m.o.drafter == Drafter::Mtp, block = head && m.o.drafter == Drafter::Block;
+    const bool head = m.lb == 0, mtp = head && has_mtp(m.o.drafter), block = head && has_block(m.o.drafter);
     size_t blockbytes = 0;
     if (block) {
         const BlockDrafter& bd = m.w.dflash;
@@ -203,16 +205,31 @@ public:
         if (done_) cudaEventDestroy(done_);
         if (d_hist_) cudaFree(d_hist_);
         if (h_picks_) cudaFreeHost(h_picks_);
+        if (h_lp_) cudaFreeHost(h_lp_);
+        for (cudaEvent_t e : step_ev_)
+            if (e) cudaEventDestroy(e);
     }
 
     bool init(std::string& err) {
-        drafter_ = m_.o.drafter == Drafter::Mtp;
-        block_ = m_.o.drafter == Drafter::Block;
+        drafter_ = has_mtp(m_.o.drafter);
+        block_ = use_block_ = has_block(m_.o.drafter);
         if (!init_state(m_, st_, err)) return false;
         if (m_.split && !split_session(m_, st_, err)) return false;
         if (cudaHostAlloc((void**) &h_picks_, kWindow * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess) {
             err = "out of page-locked memory";
             return false;
+        }
+        if (drafter_) {   // each draft step's pick (row_logprobs' first four floats) as the step ends, and its end
+            if (cudaHostAlloc((void**) &h_lp_, kWindow * 4 * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostGetDevicePointer((void**) &d_lp_, h_lp_, 0) != cudaSuccess) {
+                err = "out of page-locked memory";
+                return false;
+            }
+            for (cudaEvent_t& e : step_ev_)
+                if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+                    err = m_.o.arch + ": no event";
+                    return false;
+                }
         }
         lp_scratch_.resize(1);
         return true;
@@ -224,6 +241,12 @@ public:
 
     bool copy_drafts() const override { return max_window() > 1; }
 
+    // 0 the block drafter, 1 the MTP layer (a pack with both)
+    int drafters() const override { return block_ && drafter_ ? 2 : 1; }
+    void use_drafter(int i) override {
+        if (block_ && drafter_) use_block_ = i == 0;
+    }
+
     // The block drafter's width for n drafts: its own block, or wider (up to the window) right after a window that kept
     // most of a block, so a run of accepted drafts can grow past the block; the policy reads each draft's confidence.
     int block_width(int n) const { return wide_ ? std::clamp(n + 1, m_.w.dflash.block, kWindow) : m_.w.dflash.block; }
@@ -232,13 +255,14 @@ public:
     // the anchor, each later step its own output with the draft before it; all on the stream, read by draft_end.
     Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         n_draft_ = 0;
-        if (block_) {
-            // the GDN commit runs beside the drafter (which reads none of its rows); the stream waits for it after
-            // the drafter's work, so whatever comes next sees the committed state
-            struct Join {
-                Session& s;
-                ~Join() { s.join_commit(); }
-            } join{*this};
+        steps_made_ = -1;
+        // the GDN commit runs beside the drafter (which reads none of its rows); the stream waits for it after the drafter's
+        // work (the MTP chain's first steps), so whatever comes next sees the committed state
+        struct Join {
+            Session& s;
+            ~Join() { s.join_commit(); }
+        } join{*this};
+        if (block_ && use_block_) {
             if (Result s = settle(pos, true); !s.ok()) return s;
             if (max_window() < 2) return {};
             std::string err;
@@ -254,15 +278,96 @@ public:
             return {};
         }
         if (!drafter_) return {Status::NotImplemented, m_.o.arch + ": no drafter is loaded"};
-        if (Result s = settle(pos); !s.ok()) return s;
+        if (Result s = settle(pos, true); !s.ok()) return s;
+        // one session's chain on one card goes a step at a time, read by draft_end, which makes the steps after the first
+        // two while a window can hold them, up to a whole window whatever was asked
+        if (steps_on() && !m_.split) return steps_begin(anchor, pos);
         if (Result r = draft_chain(anchor, pos, n, st_.stream); !r.ok()) return r;
         // sessions drafting one at a time share the model's window scratch on their own streams: finish before the next begins
         if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
         return {};
     }
 
+    // (Lapilli) BASALT_MTP_STEPS=0 (read once): a lone session's MTP chain in one go, as many drafts as asked.
+    static bool steps_on() {
+        static const bool on = [] {
+            const char* e = std::getenv("BASALT_MTP_STEPS");
+            return !(e != nullptr && e[0] == '0' && e[1] == 0);
+        }();
+        return on;
+    }
+
+    // Step steps_made_ of the chain after the token at steps_pos_, queued on the session's stream, and the event of its end.
+    Result step_launch() {
+        const int k = steps_made_;
+        const float* hid = k == 0 ? st_.tail : st_.chain + (size_t) ((k - 1) & 1) * g_.n_embd;
+        const int32_t* tok = k == 0 ? st_.win_tok : reinterpret_cast<const int32_t*>(st_.lp + (size_t) (k - 1) * kernels::kLogprobStride + 2);
+        std::string err;
+        if (!mtp_step(m_, st_, k, hid, tok, steps_pos_ - 1 + k, st_.chain + (size_t) (k & 1) * g_.n_embd,
+                      st_.lp + (size_t) k * kernels::kLogprobStride, d_lp_ + 4 * k, err, k == 0 ? st_.tail_pos3 : nullptr, st_.stream))
+            return fail(err);
+        if (cudaEventRecord(step_ev_[k], st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+        st_.tail_cell = -1;   // cell pos - 1 holds the right pair now
+        ++steps_made_;
+        return {};
+    }
+
+    // The chain after `anchor` (the token at `pos`) begins: its first two steps.
+    Result steps_begin(int32_t anchor, int64_t pos) {
+        if (max_window() < 2 || pos < 1 || m_.o.max_context - pos <= 1) return {};
+        if (st_.tail_cell != pos - 1) return fail(m_.o.arch + ": the drafter has no row before position " + std::to_string((long long) pos));
+        steps_made_ = 0;
+        steps_pos_ = pos;
+        steps_cap_ = (int) std::min<int64_t>(max_window() - 1, m_.o.max_context - pos - 1);
+        cudaMemcpyAsync(st_.win_tok, &anchor, sizeof(int32_t), cudaMemcpyHostToDevice, st_.stream);
+        for (int k = 0; k < std::min(2, steps_cap_); ++k)
+            if (Result r = step_launch(); !r.ok()) return r;
+        return {};
+    }
+
+    // The chain's drafts as their steps end.  It goes on while the drafts so far are likely enough kept together: a draft more is
+    // worth its joint chance of a token and costs a step and a verified row (DraftNeed's rate and row, the step's own time;
+    // not known: kStepStop), and a window can hold the last one (`need`).  A step is launched ahead, while the one before it
+    // runs, only where its draft is nearly sure to be wanted: a step made for nothing holds the next window back a step, a step
+    // launched late leaves the card idle a fifth of one.  On the A3B's recorded chances (seven drafts a window, a step 0.25 ms, a
+    // verified row about 1 ms) a stop at 0.3 to 0.5 and a lead at 0.8 wrote 4 % more conversation, 3 % more prose and 1 % more
+    // JSON than a chain as long as the window before; the 27B's windows cost three times as much, and its stop is lower.
+    static constexpr float kStepStop = 0.4f, kStepLead = 0.8f;
+    Result steps_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) {
+        n = 0;
+        if (steps_made_ < 0) return {};
+        const int cap = std::min(steps_cap_, max_n);
+        const float stop = need.rate > 0.0 && need.row_ms > 0.0 && step_ms_ > 0.0
+                               ? (float) std::clamp(need.rate * (need.row_ms + step_ms_), 0.05, 0.6)
+                               : kStepStop;
+        float joint = 1.0f;
+        // the first two steps run back to back: the second one's time, when the first was still running as the host came
+        bool timed = cudaEventQuery(step_ev_[0]) == cudaErrorNotReady;
+        std::chrono::steady_clock::time_point first;
+        for (int k = 0; k < steps_made_ && k < cap; ++k) {
+            if (cudaEventSynchronize(step_ev_[k]) != cudaSuccess) return fail(m_.o.arch + ": the drafter failed");
+            if (k == 0) {
+                first = std::chrono::steady_clock::now();
+                timed = timed && steps_made_ > 1 && cudaEventQuery(step_ev_[1]) == cudaErrorNotReady;
+            } else if (k == 1 && timed) {
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - first).count();
+                step_ms_ = step_ms_ > 0.0 ? 0.9 * step_ms_ + 0.1 * std::min(ms, 4.0 * step_ms_) : ms;
+            }
+            const float* r = h_lp_ + 4 * k;
+            std::memcpy(ids + k, r + 2, sizeof(int32_t));
+            conf[k] = std::exp(r[3]);
+            n = k + 1;
+            joint *= conf[k];
+            if (joint < stop || (need && !need(conf, k, cap))) break;
+            while (steps_made_ < cap && (steps_made_ == k + 1 || (steps_made_ == k + 2 && joint * conf[k] >= kStepLead)))
+                if (Result s = step_launch(); !s.ok()) return s;
+        }
+        return {};
+    }
+
     // The MTP chain of n drafts after `anchor` (the token at `pos`), queued on `s`.
     Result draft_chain(int32_t anchor, int64_t pos, int n, cudaStream_t s) {
+        steps_made_ = -1;
         if (max_window() < 2 || pos < 1 || m_.o.max_context - pos <= 1) return {};
         if (st_.tail_cell != pos - 1) return fail(m_.o.arch + ": the drafter has no row before position " + std::to_string((long long) pos));
         n = (int) std::min<int64_t>(std::clamp(n, 1, max_window() - 1), m_.o.max_context - pos - 1);
@@ -273,7 +378,7 @@ public:
         for (int k = 0; k < n; ++k) {
             float* out = st_.chain + (size_t) (k & 1) * g_.n_embd;
             float* lp = st_.lp + (size_t) k * kernels::kLogprobStride;
-            if (!mtp_step(m_, st_, k, hid, tok, pos - 1 + k, out, lp, err, k == 0 ? st_.tail_pos3 : nullptr, s)) return fail(err);
+            if (!mtp_step(m_, st_, k, hid, tok, pos - 1 + k, out, lp, d_lp_ + 4 * k, err, k == 0 ? st_.tail_pos3 : nullptr, s)) return fail(err);
             hid = out;
             tok = reinterpret_cast<const int32_t*>(lp + 2);
         }
@@ -315,14 +420,18 @@ public:
     Result draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                        int count) override {
         if (count <= 0) return {};
-        if (count == 1) return peers[0]->draft_begin(anchors[0], pos[0], n[0]);
-        if (drafter_) return draft_batch_mtp(peers, anchors, pos, n, count);
+        if (count == 1) {
+            peers[0]->use_drafter(0);   // a slot's window alone: the block drafter, as with others
+            return peers[0]->draft_begin(anchors[0], pos[0], n[0]);
+        }
+        if (drafter_ && !block_) return draft_batch_mtp(peers, anchors, pos, n, count);
         if (!block_ || 2 * m_.w.dflash.block > kBatch) return ModelSession::draft_batch(peers, anchors, pos, n, count);
         std::vector<Session*> ss((size_t) count);
         for (int i = 0; i < count; ++i) {
             ss[(size_t) i] = dynamic_cast<Session*>(peers[i]);
             if (!ss[(size_t) i] || &ss[(size_t) i]->m_ != &m_) return fail(m_.o.arch + ": a draft batch of sessions of another model");
             ss[(size_t) i]->n_draft_ = 0;
+            ss[(size_t) i]->use_block_ = true;   // several sessions draft by blocks, in passes they share
         }
         struct JoinAll {   // every settled session's commit joins before leaving, even on error
             const std::vector<Session*>& ss;
@@ -380,8 +489,8 @@ public:
         return {};
     }
 
-    Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override {
-        if (block_) {
+    Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override {
+        if (block_ && use_block_) {
             n = std::min(n_draft_, max_n);
             if (n <= 0) {
                 n = 0;
@@ -394,6 +503,7 @@ public:
             return {};
         }
         if (!drafter_) return {Status::NotImplemented, m_.o.arch + ": no drafter is loaded"};
+        if (steps_made_ >= 0) return steps_end(ids, conf, max_n, n, need);
         float h[kWindow * kernels::kLogprobStride];
         n = std::min(n_draft_, max_n);
         if (n <= 0) {
@@ -882,7 +992,7 @@ public:
         const uint64_t host_vision = m_.encoder ? m_.encoder->weights_bytes() : 0;
         return kv + " gpu_weight_bytes=" + std::to_string(m_.o.gpu_weight_bytes) + " host_weight_bytes=0 host_embedding_bytes=" + std::to_string(m_.o.host_embedding_bytes) +
                " host_vision_bytes=" + std::to_string(host_vision) +
-               " " + program::spill_words({}) + (block_ ? " drafter=block" : drafter_ ? " drafter=mtp" : "");
+               " " + program::spill_words({}) + (block_ && drafter_ ? " drafter=block+mtp" : block_ ? " drafter=block" : drafter_ ? " drafter=mtp" : "");
     }
     int64_t disk_min_tokens() const override { return 4096; }
 
@@ -1090,7 +1200,15 @@ private:
     SessionState st_;
     int32_t* h_picks_ = nullptr;
     bool drafter_ = false, block_ = false;
+    bool use_block_ = false;   // of both: which one the next drafts come from
     int n_draft_ = 0;
+    // a lone session's MTP chain: the steps launched (-1: none of its own), the position its first draft takes, the most
+    // steps; each step's end and the first four floats of its pick, as the host and as the card see them
+    int steps_made_ = -1, steps_cap_ = 0;
+    double step_ms_ = 0.0;   // a step's time lately
+    int64_t steps_pos_ = 0;
+    cudaEvent_t step_ev_[kWindow] = {};
+    float *h_lp_ = nullptr, *d_lp_ = nullptr;
     cudaEvent_t done_ = nullptr;   // a batched drafter pass, for the other sessions' streams
     bool commit_pending_ = false;  // the GDN commit runs on st_.side, not yet joined to st_.stream
     bool wide_ = false;            // the last settled window kept most of a block (block - 2 rows or more)

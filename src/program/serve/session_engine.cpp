@@ -14,6 +14,7 @@
 #include "basalt/program/probe_rates.hpp"
 #include "basalt/protocol.hpp"
 #include "basalt/spec/draft_policy.hpp"
+#include "basalt/spec/drafter_choice.hpp"
 #include "basalt/vision/ffmpeg_api.hpp"
 #include "basalt/vision/video.hpp"
 
@@ -52,6 +53,10 @@ public:
         // one policy for the solo windows and one for the batch windows, whose rounds cost differently
         policy.emplace(session().max_window());
         bpolicy.emplace(session().max_window());
+        if (session().drafters() > 1) {   // a second drafter: its own costs and rates, and which of the two drafts
+            policy2.emplace(session().max_window());
+            choice.emplace();
+        }
         if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         if (o.batch > 0) {
             bs.resize((size_t) o.batch);
@@ -690,6 +695,10 @@ public:
     /// The solo windows' policy (basalt/spec/draft_policy.hpp; the batch windows' is bpolicy): learns this machine's round
     /// times and the drafter's acceptance across requests.
     std::optional<basalt::spec::DraftPolicy> policy;
+    /// (Lapilli, V100) with two drafters: the second one's policy, and which one drafts (the solo windows').
+    std::optional<basalt::spec::DraftPolicy> policy2;
+    std::optional<basalt::spec::DrafterChoice> choice;
+    basalt::spec::DraftPolicy& policy_of(int drafter) { return drafter == 1 && policy2 ? *policy2 : *policy; }
     /// Prompt lookup (--suffix-draft) for a model whose sessions take copied drafts: the solo request's history.
     bool lookup_on() const { return o.suffix_draft > 0 && sessions_[0]->copy_drafts(); }
     std::optional<basalt::spec::SuffixDrafter> sfx;
@@ -739,6 +748,8 @@ public:
         draws_ = 0;
         n_draft_ = 0;
         hybrid_drafts_ = false;
+        if (rt_.choice) rt_.choice->begin();
+        drafts_by_ = window_by_ = rt_.choice ? rt_.choice->pick() : 0;
         drafts_.assign((size_t) max_window(), 0);
         conf_.assign((size_t) max_window(), 0.0f);
         sbuf_.assign((size_t) max_window(), 0);
@@ -757,7 +768,7 @@ public:
     int max_window() const { return rt_.session().max_window(); }
     int max_verify_window() const { return std::max({1, rt_.session().max_window(), rt_.session().max_verify_window()}); }
     int draft_window() {
-        const int T = rt_.policy->window(conf_.data(), n_draft_);
+        const int T = rt_.policy_of(drafts_by_).window(conf_.data(), n_draft_);
         return (int) std::max<int64_t>(1, std::min<int64_t>(T, most_rows()));
     }
     // the context's end, or a position the session changes state at (window_limit)
@@ -776,7 +787,7 @@ public:
         sfx_match = rt_.sfx->last_match();
         const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (n_draft_ == 0 || conf_[0] < 0.85f);
         if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
-        const basalt::spec::DraftPolicy::Pick pk = rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
+        const basalt::spec::DraftPolicy::Pick pk = rt_.policy_of(drafts_by_).choose_window(conf_.data(), n_draft_, k, sfx_match);
         if (pk.lookup) {
             T = std::min(pk.t, most);
             from_sfx = true;
@@ -848,6 +859,7 @@ public:
         return true;
     }
     void note_draft_probs(bool from_sfx) {
+        window_by_ = drafts_by_;
         if (from_sfx) window_conf_.clear();
         else window_conf_.assign(conf_.begin(), conf_.begin() + n_draft_);
     }
@@ -876,12 +888,20 @@ public:
             int pre_match = 0;
             const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
             if (pre_match >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && pre_k >= basalt::spec::SuffixDrafter::LONG_ORDER &&
-                rt_.policy->lookup_rate(pre_match) >= 0.90) {
+                rt_.policy_of(drafts_by_).lookup_rate(pre_match) >= 0.90) {
                 after_launch();
                 return true;
             }
         }
         const int n = drafts_ahead(T, max_window());
+        if (rt_.choice) {
+            static const int forced = [] {   // BASALT_DRAFTER=0 or 1 (read once): that one, for a comparison
+                const char* e = std::getenv("BASALT_DRAFTER");
+                return e != nullptr && (*e == '0' || *e == '1') && e[1] == 0 ? *e - '0' : -1;
+            }();
+            drafts_by_ = forced >= 0 ? forced : rt_.choice->pick();
+            rt_.session().use_drafter(drafts_by_);
+        }
         if (basalt::model::Result r = rt_.session().draft_begin(outv[(size_t) a], p + a + 1, n); !r.ok()) {
             if (r.status == basalt::model::Status::NotImplemented) return true;
             runtime_.err = r.message;
@@ -890,7 +910,9 @@ public:
         after_launch();
         // room for every draft the session makes (a block drafter may make more than asked, the policy picks); a draft
         // no window can hold need not be made, but a lookup proposal is matched against the first
-        const auto need = [this](const float* c, int j, int m) { return (j == 0 && rt_.sfx) || rt_.policy->may_verify(c, j, m); };
+        basalt::model::ModelSession::DraftNeed need([this](const float* c, int j, int m) { return (j == 0 && rt_.sfx) || rt_.policy_of(drafts_by_).may_verify(c, j, m); });
+        need.rate = rt_.policy_of(drafts_by_).rate();
+        need.row_ms = rt_.policy_of(drafts_by_).row_ms();
         if (basalt::model::Result r = rt_.session().draft_end(drafts_.data(), conf_.data(), max_window() - 1, n_draft_, need); !r.ok()) {
             runtime_.err = r.message;
             return false;
@@ -905,7 +927,7 @@ public:
                 const int ext = rt_.sfx->propose_after(drafts_.data(), (size_t) n_draft_, max_window() - 1 - n_draft_,
                                                        drafts_.data() + n_draft_, &tail_match);
                 if (ext > 0 && tail_match >= 6) {
-                    const float q = (float) rt_.policy->lookup_rate(tail_match);
+                    const float q = (float) rt_.policy_of(drafts_by_).lookup_rate(tail_match);
                     for (int j = 0; j < ext; ++j) conf_[(size_t) (n_draft_ + j)] = q;
                     n_draft_ += ext;
                     hybrid_drafts_ = true;
@@ -918,15 +940,24 @@ public:
     void window_timing(int T, int a, bool from_sfx, Clock::time_point round0, Clock::time_point tw0, Clock::time_point tw1, Clock::time_point) {
         if (draft_log_ == nullptr) return;
         const auto msd = [](Clock::time_point x, Clock::time_point y) { return std::chrono::duration<double, std::milli>(y - x).count(); };
+        if (rt_.choice && window_by_ != logged_by_) std::fprintf(draft_log_, "D %d\n", logged_by_ = window_by_);   // the windows from here on: this drafter's
         std::fprintf(draft_log_, "W %d %d %d %.3f %.3f %.3f", T, a, from_sfx ? 1 : 0, msd(round0, tw0), msd(tw0, tw1), msd(tw1, Clock::now()));
         for (float c : window_conf_) std::fprintf(draft_log_, " %.4f", (double) c);
         std::fputc('\n', draft_log_);
     }
     void observe_policy(bool from_sfx, int T, int a, int sfx_match, Clock::time_point round0) {
         if (ppl != nullptr) return;   // a quality gate's windows are forced, not drafted
-        const double ms = rt_.session().window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
-        if (from_sfx) rt_.policy->observe(true, T, a, sfx_match, ms);
-        else rt_.policy->observe_window(window_conf_.data(), T, a, ms);
+        // a round whose next drafts the other drafter made is not the time of either's rounds
+        const double ms = rt_.session().window_cold() || drafts_by_ != window_by_
+                              ? 0.0
+                              : std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
+        basalt::spec::DraftPolicy& policy = rt_.policy_of(window_by_);
+        if (from_sfx) {
+            policy.observe(true, T, a, sfx_match, ms);
+            return;
+        }
+        if (rt_.choice && !window_conf_.empty()) rt_.choice->observe(window_by_, (double) (a + 1));
+        policy.observe_window(window_conf_.data(), T, a, ms);
     }
     void mark_after_window() {}
     void mark_loop_end() {}
@@ -1030,6 +1061,8 @@ private:
     std::vector<int32_t> drafts_, sbuf_;
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;
+    int drafts_by_ = 0, window_by_ = 0;   // which drafter made the drafts in hand, and those of the last window verified
+    int logged_by_ = -1;
     FILE* draft_log_ = nullptr;
     basalt::model::ModelSession::ExpertCounts counts0_;
     std::string error_;

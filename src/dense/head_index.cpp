@@ -18,7 +18,7 @@ using kernels::kHeadTile;
 
 constexpr int kTypeQ8_0 = 8;
 constexpr int64_t kPerCluster = 64;   // rows a cluster has, about
-constexpr int kRounds = 10;           // of k-means
+constexpr int kRounds = 6;            // of k-means
 constexpr int64_t kSlice = 4096;      // head rows an assignment product takes
 
 size_t q8_bytes(int64_t rows, int64_t cols) { return (size_t) rows * (size_t) (cols / 32) * 34; }

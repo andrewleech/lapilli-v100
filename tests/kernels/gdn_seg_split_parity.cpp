@@ -3,6 +3,7 @@
 // segment mixes up to the batch window's 16 rows, with and without SegDst, both widths and both output gates, and the
 // norm in place (a.o == a.y).  dec_gdn_rec_seg is itself bitwise to dec_gdn_rec per segment (dec_gdn_parity).
 // Exit 77 without a GPU.
+#include "basalt/kernels/dense_mmvq.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 
 #include <cuda_runtime.h>
@@ -153,7 +154,8 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
 }
 
 // (Lapilli) a solo window on a card without clusters: dec_gdn_rec (the split kernel, its gates, then the norm) against
-// dec_gdn_gates then dec_gdn_rec_split_gates: h, gates, betas, y and the q8_1 rows bitwise, and the microseconds of each
+// dec_gdn_gates then dec_gdn_rec_split_gates: h, gates, betas, y and the q8_1 rows bitwise, and the microseconds of each; then
+// the norm's dense_mmvq activations (dense_q8) against dense_quantize_q8 of its y rows, bitwise
 void run_solo(const Geo& g, int T, GdnGate gate) {
     const int SS = 128, C = 2 * g.h_k * SS + g.h_v * SS, VD = g.h_v * SS, E = g.n_embd;
     const size_t sf = (size_t) SS * g.h_v * SS + (size_t) C * 3;
@@ -197,6 +199,13 @@ void run_solo(const Geo& g, int T, GdnGate gate) {
     ok = same("o", o[0].o, o[1].o, (size_t) T * VD * 4) && ok;
     ok = same("y", o[0].y, o[1].y, (size_t) T * VD * 4) && ok;
     ok = same("yq", o[0].yq, o[1].yq, yq_bytes) && ok;
+    const size_t qb = dense_q8_bytes(VD, T);
+    void *qa = zeros(qb), *qd = zeros(qb);
+    dense_quantize_q8(o[0].y, T, VD, qa, S0);
+    DecRecArgs dn = b[0];
+    dn.dense_q8 = (uint8_t*) qd;
+    dec_gdn_rec_norm(dn, T, S0);
+    ok = same("dense activations", qa, qd, qb) && ok;
     auto us = [&](auto&& fn) {
         for (int i = 0; i < 5; ++i) fn();
         cudaEvent_t e0, e1;
@@ -212,8 +221,11 @@ void run_solo(const Geo& g, int T, GdnGate gate) {
     };
     const double whole = us([&] { dec_gdn_rec(b[0], T, S0); }), gt = us([&] { dec_gdn_gates(b[1], T, gates, S0); }),
                  split = us([&] { dec_gdn_rec_split_gates(b[1], T, gates, S0); }), nm = us([&] { dec_gdn_rec_norm(b[0], T, S0); });
-    std::printf("n_embd %d, %d heads, %2d rows%s: %s | gates in the recurrence %5.1f us, gates apart %5.1f + %5.1f us (the norm alone %4.1f)\n", E, g.h_v, T,
-                gate == GdnGate::Silu ? ", silu" : "", ok ? "bitwise" : "FAIL", whole, gt, split, nm);
+    const double dq = us([&] { dense_quantize_q8(o[0].y, T, VD, qa, S0); }), nd = us([&] { dec_gdn_rec_norm(dn, T, S0); });
+    std::printf("n_embd %d, %d heads, %2d rows%s: %s | gates in the recurrence %5.1f us, gates apart %5.1f + %5.1f us (the norm alone %4.1f, and its quantizer %4.1f; both in one %4.1f)\n", E, g.h_v, T,
+                gate == GdnGate::Silu ? ", silu" : "", ok ? "bitwise" : "FAIL", whole, gt, split, nm, dq, nd);
+    cudaFree(qa);
+    cudaFree(qd);
     if (!ok) ++fails;
     for (const void* p : {(const void*) a.state, (const void*) a.qkv, (const void*) a.conv_w, (const void*) a.x, (const void*) a.w_alpha, (const void*) a.w_beta,
                           (const void*) a.dt, (const void*) a.ssm_a, (const void*) a.z, (const void*) a.gamma, (const void*) gates})

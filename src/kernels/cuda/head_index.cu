@@ -64,7 +64,7 @@ constexpr int kThreads = 1024;
 template<int CH, int TOP, int HOT>
 __global__ void __launch_bounds__(kThreads) pick_kernel(const uint8_t* __restrict__ head, const uint8_t* __restrict__ centres,
                                                         const int32_t* __restrict__ ids, const uint8_t* __restrict__ x,
-                                                        int blocks, int hot, float* part, uint32_t* ticket, float* out) {
+                                                        int blocks, int hot, float* part, uint32_t* ticket, float* out, float* host) {
     constexpr int kRows = kHeadSlots / 32, V = CH * kChunkBytes / 16, R3 = TOP + HOT;
     constexpr int kCentreBytes = CH * kDenseChunk / 64 * kNvBlock, kRowBytes = CH * kDenseChunk / 32 * kQ8Block;
     static_assert(kHeadTile == 32 && V <= kThreads, "a tile's rows over the 32 warps, the activations over the threads");
@@ -223,10 +223,17 @@ __global__ void __launch_bounds__(kThreads) pick_kernel(const uint8_t* __restric
     be = warp_sum(be);
     if (lane == 0) {
         const float ls = logf(be);
-        out[0] = -ls;
-        out[1] = bv + ls;
-        reinterpret_cast<int*>(out)[2] = bi;
-        out[3] = -ls;
+        const float4 o = make_float4(-ls, bv + ls, __int_as_float(bi), -ls);
+        out[0] = o.x;
+        out[1] = o.y;
+        out[2] = o.z;
+        out[3] = o.w;
+        if (host) {
+            host[0] = o.x;
+            host[1] = o.y;
+            host[2] = o.z;
+            host[3] = o.w;
+        }
         __threadfence();
         atomicExch(ticket, 0u);
     }
@@ -275,33 +282,39 @@ __global__ void __launch_bounds__(128) argmax_kernel(const float* __restrict__ y
     }
 }
 
-// one block a cluster (or tile): thread t its columns t, t + 512, ..
-constexpr int kMaxCols = 5120;
-template<bool UNIT>
+// one block a cluster (or tile): thread t its columns t, t + 512, .. (NU of them, a row's loads side by side: the largest
+// cluster, thousands of rows, is the launch's time)
+template<bool UNIT, int NU>
 __global__ void __launch_bounds__(512) means_kernel(const uint8_t* __restrict__ head, const float* __restrict__ inv,
-                                                    const int32_t* __restrict__ order, const int32_t* __restrict__ off, int cols,
+                                                    const int32_t* __restrict__ order, const int32_t* __restrict__ off,
                                                     uint8_t* __restrict__ dst) {
-    constexpr int kU = kMaxCols / 512;
     __shared__ float red[16];
-    const int c = blockIdx.x, tid = threadIdx.x, lane = tid & 31, nu = cols / 512;
-    const size_t rb = (size_t) (cols / 32) * kQ8Block;
-    float acc[kU];
-    for (int u = 0; u < nu; ++u) acc[u] = 0.0f;
+    constexpr int kCols = NU * 512;
+    constexpr size_t kRowBytes = (size_t) (kCols / 32) * kQ8Block;
+    const int c = blockIdx.x, tid = threadIdx.x, lane = tid & 31;
+    float acc[NU];
+#pragma unroll
+    for (int u = 0; u < NU; ++u) acc[u] = 0.0f;
     const int m0 = off[c], m1 = off[c + 1];
     for (int m = m0; m < m1; ++m) {
         const int id = order[m];
-        const uint8_t* row = head + (size_t) id * rb;
+        const uint8_t* b = head + (size_t) id * kRowBytes + (size_t) (tid >> 5) * kQ8Block;
         const float f = UNIT ? inv[id] : 1.0f;
-        for (int u = 0; u < nu; ++u) {
-            const int col = tid + 512 * u;
-            const uint8_t* b = row + (size_t) (col >> 5) * kQ8Block;
-            acc[u] += f * __half2float(*(const __half*) b) * (float) (int) *(const int8_t*) (b + 2 + (col & 31));
+        unsigned short d[NU];
+        int8_t q[NU];
+#pragma unroll
+        for (int u = 0; u < NU; ++u) {
+            d[u] = __ldg((const unsigned short*) (b + (size_t) u * 16 * kQ8Block));
+            q[u] = (int8_t) __ldg((const uint8_t*) (b + (size_t) u * 16 * kQ8Block + 2 + lane));
         }
+#pragma unroll
+        for (int u = 0; u < NU; ++u) acc[u] += f * __half2float(__ushort_as_half(d[u])) * (float) (int) q[u];
     }
     float scale = m1 > m0 ? 1.0f / (float) (m1 - m0) : 0.0f;
     if (UNIT) {
         float ss = 0.0f;
-        for (int u = 0; u < nu; ++u) ss += acc[u] * acc[u];
+#pragma unroll
+        for (int u = 0; u < NU; ++u) ss += acc[u] * acc[u];
         ss = warp_sum(ss);
         if (lane == 0) red[tid >> 5] = ss;
         __syncthreads();
@@ -310,26 +323,42 @@ __global__ void __launch_bounds__(512) means_kernel(const uint8_t* __restrict__ 
         for (int n = 0; n < 16; ++n) ss += red[n];
         scale = ss > 0.0f ? 1.0f / sqrtf(ss) : 0.0f;
     }
-    for (int u = 0; u < nu; ++u) {
+#pragma unroll
+    for (int u = 0; u < NU; ++u) {
         const int col = tid + 512 * u;
         const float v = acc[u] * scale;
         if (UNIT) {
-            ((__half*) dst)[(size_t) c * cols + col] = __float2half_rn(v);
+            ((__half*) dst)[(size_t) c * kCols + col] = __float2half_rn(v);
         } else {   // the warp holds one Q8_0 block's 32 values: quantize_row_q8_0_ref's rounding
             float a = fabsf(v);
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
             const float d = a / 127.0f, inv_d = d != 0.0f ? 1.0f / d : 0.0f;
-            uint8_t* b = dst + (size_t) c * rb + (size_t) (col >> 5) * kQ8Block;
+            uint8_t* b = dst + (size_t) c * kRowBytes + (size_t) (col >> 5) * kQ8Block;
             ((int8_t*) b)[2 + lane] = (int8_t) max(-127.0f, min(127.0f, rintf(v * inv_d)));
             if (lane == 0) *(__half*) b = __float2half_rn(d);
         }
     }
 }
 
+template<bool UNIT>
+void means(const void* head, int64_t cols, const float* inv, const int32_t* order, const int32_t* off, int k, void* dst, void* stream) {
+    const cudaStream_t s = (cudaStream_t) stream;
+    const uint8_t* h = (const uint8_t*) head;
+    uint8_t* d = (uint8_t*) dst;
+    switch (cols) {
+        case 2048: means_kernel<UNIT, 4><<<(unsigned) k, 512, 0, s>>>(h, inv, order, off, d); break;
+        case 2560: means_kernel<UNIT, 5><<<(unsigned) k, 512, 0, s>>>(h, inv, order, off, d); break;
+        case 4096: means_kernel<UNIT, 8><<<(unsigned) k, 512, 0, s>>>(h, inv, order, off, d); break;
+        case 5120: means_kernel<UNIT, 10><<<(unsigned) k, 512, 0, s>>>(h, inv, order, off, d); break;
+        default: basalt::log::error("basalt", "head index: %lld columns", (long long) cols); std::exit(1);
+    }
+    check("head index means");
+}
+
 }  // namespace
 
-void head_index_pick(const HeadIndex& ix, const void* xq, float* out, void* stream) {
+void head_index_pick(const HeadIndex& ix, const void* xq, float* out, float* host, void* stream) {
     if (ix.blocks <= 0 || ix.blocks > kHeadMaxBlocks || !head_index_cols(ix.cols)) {
         basalt::log::error("basalt", "head_index_pick: %d blocks of %d columns", ix.blocks, ix.cols);
         std::exit(1);
@@ -340,10 +369,10 @@ void head_index_pick(const HeadIndex& ix, const void* xq, float* out, void* stre
     const cudaStream_t s = (cudaStream_t) stream;
     const unsigned n = (unsigned) ix.blocks;
     switch (ix.cols) {
-        case 2048: pick_kernel<4, kHeadTop, kHeadHot / 32><<<n, kThreads, 0, s>>>(h, c, ix.ids, x, ix.blocks, ix.hot, ix.part, ix.ticket, out); break;
-        case 2560: pick_kernel<5, kHeadTop, kHeadHot / 32><<<n, kThreads, 0, s>>>(h, c, ix.ids, x, ix.blocks, ix.hot, ix.part, ix.ticket, out); break;
-        case 4096: pick_kernel<8, kHeadTop, kHeadHot / 32><<<n, kThreads, 0, s>>>(h, c, ix.ids, x, ix.blocks, ix.hot, ix.part, ix.ticket, out); break;
-        default: pick_kernel<10, kHeadTop, kHeadHot / 32><<<n, kThreads, 0, s>>>(h, c, ix.ids, x, ix.blocks, ix.hot, ix.part, ix.ticket, out);
+        case 2048: pick_kernel<4, kHeadTop, kHeadHot / 32><<<n, kThreads, 0, s>>>(h, c, ix.ids, x, ix.blocks, ix.hot, ix.part, ix.ticket, out, host); break;
+        case 2560: pick_kernel<5, kHeadTop, kHeadHot / 32><<<n, kThreads, 0, s>>>(h, c, ix.ids, x, ix.blocks, ix.hot, ix.part, ix.ticket, out, host); break;
+        case 4096: pick_kernel<8, kHeadTop, kHeadHot / 32><<<n, kThreads, 0, s>>>(h, c, ix.ids, x, ix.blocks, ix.hot, ix.part, ix.ticket, out, host); break;
+        default: pick_kernel<10, kHeadTop, kHeadHot / 32><<<n, kThreads, 0, s>>>(h, c, ix.ids, x, ix.blocks, ix.hot, ix.part, ix.ticket, out, host);
     }
     check("head_index_pick");
 }
@@ -360,15 +389,11 @@ void head_argmax(const float* y, int n, int k, int32_t* best, void* stream) {
 
 void head_unit_means(const void* head, int64_t cols, const float* inv, const int32_t* order, const int32_t* off, int k,
                      uint16_t* dst, void* stream) {
-    if (cols % 512 != 0 || cols > kMaxCols) std::exit(1);
-    means_kernel<true><<<(unsigned) k, 512, 0, (cudaStream_t) stream>>>((const uint8_t*) head, inv, order, off, (int) cols, (uint8_t*) dst);
-    check("head_unit_means");
+    means<true>(head, cols, inv, order, off, k, dst, stream);
 }
 
 void head_means_q8(const void* head, int64_t cols, const int32_t* order, const int32_t* off, int k, void* dst, void* stream) {
-    if (cols % 512 != 0 || cols > kMaxCols) std::exit(1);
-    means_kernel<false><<<(unsigned) k, 512, 0, (cudaStream_t) stream>>>((const uint8_t*) head, nullptr, order, off, (int) cols, (uint8_t*) dst);
-    check("head_means_q8");
+    means<false>(head, cols, nullptr, order, off, k, dst, stream);
 }
 
 }  // namespace basalt::kernels

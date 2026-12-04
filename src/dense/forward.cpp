@@ -482,9 +482,24 @@ void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64
     win_attn_out(m, L, T, s, k5);
 }
 
-// (Lapilli, V100) BASALT_GDN_GATES (read once; default 1): a window's GDN gates once per (row, head), beside the projections
-// (dec_gdn_gates: the same bits); 0 = in the recurrence, four times each.
-constexpr int kGateRows = 1;
+// win_attn's cells alone: the K and V of the rows, without their attention (the MTP drafter's history, whose output nothing
+// reads).  The same K and V.
+void win_cells(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64_t pos, cudaStream_t s) {
+    const Geometry& g = m.g;
+    WindowScratch& b = m.ws;
+    const bool all_wg = on_wg(L.k.type) && L.v.type == L.k.type;
+    const void* xq = wnorm(m, b.x, L.attn_norm, all_wg ? nullptr : b.xn, L.k.type, g.n_embd, T, g.eps, s);
+    prod_group(m, all_wg ? nullptr : b.xn, xq, L.k.type, {{&L.k, b.k}, {&L.v, b.v}}, T, s);
+    kernels::attn_qk_prepare(nullptr, b.k, b.v, nullptr, L.k_norm, g.eps, g.rope, b.pos, T, 0, g.n_kv, nullptr, kc, vc, pos, s, 256,
+                             true, 0, b.pos0);
+}
+
+// (Lapilli, V100) BASALT_GDN_GATES (read once; default 1): a wide window's GDN gates once per (row, head), beside the projections
+// (dec_gdn_gates: the same bits); 0 = in the recurrence, four times each.  From 8 rows and on a wide model: measured in the engine
+// (two drafted-window A/Bs of the shared bench's prompts), the 27B's 16-row JSON windows gained 2.9 %, its windows of 2 to
+// 4 rows lost 1 to 2 % (the fork, the join and the kernel beside cost more than the 6 to 12 us they save), and the A3B
+// (2,048 columns) lost 1 to 2 % at every width.
+constexpr int kGateRows = 8, kGateEmbd = 4096;
 bool gates_apart_on() {
     static const bool on = [] {
         const char* e = std::getenv("BASALT_GDN_GATES");
@@ -502,7 +517,7 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
     kernels::DecRecArgs a = gdn_args(m, L);
     // (Lapilli, V100) without block clusters each of a head's four blocks would compute its gates: they run once, beside the
     // projections (they read b.xn only), as a batch window's do
-    const bool gates_apart = T >= kGateRows && !kernels::dec_gdn_clusters() && gates_apart_on();
+    const bool gates_apart = T >= kGateRows && H >= kGateEmbd && !kernels::dec_gdn_clusters() && gates_apart_on();
     if (gates_apart) {
         cudaEventRecord(m.gate_fork, s);
         cudaStreamWaitEvent(m.gate_side, m.gate_fork, 0);
@@ -524,9 +539,13 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
     // (Lapilli, V100) no block clusters: dec_gdn_rec's two launches write the raw output to a.o (the y rows, as the hybrid
     // model's record_gdn does), and the session keeps no second state buffer (session.cpp: the split kernel writes no state_out)
     if (!kernels::dec_gdn_clusters()) a.o = b.y;
+    // ... and the closing norm leaves the out product's activations themselves, on dense_mmvq's route
+    const bool dense_out = !kernels::dec_gdn_clusters() && g.value_width() % kernels::kDenseChunk == 0 &&
+                           route(L.out.type, g.value_width(), T) == Route::Dense;
+    if (dense_out) a.dense_q8 = (uint8_t*) b.x8;
     if (gates_apart) kernels::dec_gdn_rec_split_gates(a, T, b.gab, s);
     else kernels::dec_gdn_rec(a, T, s);
-    prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), T, s), b.x, T, s);
+    prod_add(m, L.out, on_wg(L.out.type) ? b.xq : dense_out ? b.x8 : wact(m, b.y, L.out.type, g.value_width(), T, s), b.x, T, s);
 }
 
 // (Lapilli, V100) BASALT_MOE_UNITS (read once; default 1): a window's routed experts read once for the rows that share them
@@ -706,8 +725,16 @@ void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         cudaStreamWaitEvent(m.ffn_side, m.ffn_fork, 0);
         {
             kernels::PdlScope p(kernels::pdl_state().on, true);   // its first kernel follows the wait
-            prod_swiglu(m, L.gate, L.up, b.xn, xq, b.h, T, m.ffn_side);
-            prod(m, L.down, wact(m, b.h, L.down.type, g.n_ff, T, m.ffn_side), b.tmp, T, m.ffn_side);
+            if (L.up.type == L.gate.type && L.down.type == L.gate.type && route(L.gate.type, H, T) == Route::Dense &&
+                route(L.down.type, g.n_ff, T) == Route::Dense) {   // (Lapilli, V100) SwiGLU and down's quantizer in one kernel
+                const kernels::DenseSeg sg[2] = {{L.gate.w, (int) L.gate.rows, nullptr, b.g}, {L.up.w, (int) L.up.rows, nullptr, b.u}};
+                kernels::dense_mmvq_segs(L.gate.type, sg, 2, xq, H, T, m.ffn_side);
+                kernels::dense_swiglu_quantize(b.g, b.u, L.gate.scale, L.up.scale, T, L.gate.rows, b.x8, m.ffn_side);
+                prod(m, L.down, b.x8, b.tmp, T, m.ffn_side);
+            } else {
+                prod_swiglu(m, L.gate, L.up, b.xn, xq, b.h, T, m.ffn_side);
+                prod(m, L.down, wact(m, b.h, L.down.type, g.n_ff, T, m.ffn_side), b.tmp, T, m.ffn_side);
+            }
         }
         cudaEventRecord(m.ffn_join, m.ffn_side);
         moe_apply(m, L, b.x, b.xn, b.tmp, T, s, m.ffn_join);
@@ -1072,7 +1099,7 @@ void window_layers(Model& m, int rows, float* dacc, LayerFn layer, cudaStream_t 
     const int64_t half = (int64_t) rows * g.n_embd / 2;   // the rows' BF16 values, as floats for the mapped copies
     const size_t slot = (size_t) kBatch * g.n_embd;
     const BlockDrafter& bd = m.bd_dec;
-    const bool block = m.o.drafter == Drafter::Block;
+    const bool block = has_block(m.o.drafter);
     if (m.lb > 0) {
         kernels::wait_flag_ge(h->flag, 1, s);
         kernels::copy_from_mapped((float*) b.x, (const float*) h->fwd, half, s);
@@ -1317,7 +1344,7 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
     for (int k = 0; k < S; row += segs[k++].T) {
         SessionState& st = *segs[k].st;
         const size_t T = (size_t) segs[k].T;
-        if (m.o.drafter == Drafter::Block)
+        if (has_block(m.o.drafter))
             cudaMemcpyAsync(st.dacc, b.dacc + (size_t) row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
         if (st.hid)   // the drafter's
             cudaMemcpyAsync(st.hid, b.xn + (size_t) row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
@@ -1482,7 +1509,7 @@ bool chunk_finish(Model& m, SessionState& st, int T, int64_t pos, std::string& e
     ChunkScratch& b = m.cs;
     const cudaStream_t s = st.stream;
     const int H = g.n_embd;
-    if (m.o.drafter == Drafter::Block) block_ctx_chunk(m, st, b.dacc, T, pos);   // the chunk's rows become its context
+    if (has_block(m.o.drafter)) block_ctx_chunk(m, st, b.dacc, T, pos);   // the chunk's rows become its context
     if (!cuda_ok("dense chunk", err)) return false;
     if (st.mtp_kc == nullptr) return true;
     // the drafter's pairs (main's normed row at cell c, the input row at c + 1): the waiting tail first
@@ -1524,7 +1551,7 @@ bool forward_chunk(Model& m, SessionState& st, const int32_t* tokens, const floa
     if (m.split) return split_chunk(m, st, tokens, rows, T, pos, pos3, err);
     if (!m.ensure_chunk(err)) return false;
     chunk_start(m, st, tokens, rows, T, pos3);
-    chunk_layers(m, st, T, pos, 0, m.g.n_layers, m.o.drafter == Drafter::Block ? &m.w.dflash : nullptr);
+    chunk_layers(m, st, T, pos, 0, m.g.n_layers, has_block(m.o.drafter) ? &m.w.dflash : nullptr);
     return chunk_finish(m, st, T, pos, err, pos3);
 }
 
@@ -1734,9 +1761,10 @@ void mtp_upload(Model& m, SessionState& st, int n, int64_t c0, const int32_t* po
     cudaMemcpyAsync(b.pos, pos3 ? pos3 : p3.data(), (size_t) n * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
 }
 
-// the drafter window's kernels, from device inputs only (the uploads above, `hid` and `tok`)
+// the drafter window's kernels, from device inputs only (the uploads above, `hid` and `tok`); `host`: the pick's first four
+// floats (lp_row's) also to mapped host memory
 void mtp_body(Model& m, SessionState& st, const float* hid, const int32_t* tok, int n, int64_t c0, float* out, float* lp_row,
-              cudaStream_t s) {
+              float* host, cudaStream_t s) {
     const Geometry& g = m.g;
     const Mtp& d = m.wd.mtp;
     WindowScratch& b = m.ws;
@@ -1746,12 +1774,16 @@ void mtp_body(Model& m, SessionState& st, const float* hid, const int32_t* tok, 
     mtp_input(m, b.tmp, hid, b.cat, n, s);
     prod(m, d.fc, wact(m, b.cat, d.fc.type, 2 * H, n, s), b.tmp, n, s);
     kernels::to_bf16(b.tmp, b.x, (int64_t) n * H, s);
+    if (!out) {
+        win_cells(m, d.layer, st.mtp_kc, st.mtp_vc, n, c0, s);
+        return;
+    }
     win_attn(m, d.layer, st.mtp_kc, st.mtp_vc, n, c0, s);
-    if (out) {
+    {
         win_ffn(m, d.layer, n, s);
         if (m.head_ix.blocks > 0 && n == 1 && route(m.w.head.type, H, 1) == Route::Dense) {   // (Lapilli, V100) the pick from the head's index
             const void* hq = wnorm(m, b.x, d.norm, b.xn, m.w.head.type, H, 1, g.eps, s);
-            kernels::head_index_pick(m.head_ix, hq, lp_row, s);
+            kernels::head_index_pick(m.head_ix, hq, lp_row, host, s);
             cudaMemcpyAsync(out, b.xn, (size_t) H * sizeof(float), cudaMemcpyDeviceToDevice, s);
             return;
         }
@@ -1772,6 +1804,7 @@ void mtp_body(Model& m, SessionState& st, const float* hid, const int32_t* tok, 
         }
         cudaMemcpyAsync(out, b.xn, (size_t) n * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
         kernels::row_logprobs(b.hl + (size_t) (n - 1) * nv, 1, (int) nv, tok + n - 1, 1, lp_row, b.lp_scratch, s);
+        if (host) cudaMemcpyAsync(host, lp_row, 4 * sizeof(float), cudaMemcpyDeviceToHost, s);
     }
 }
 }  // namespace
@@ -1785,13 +1818,13 @@ bool mtp_window(Model& m, SessionState& st, const float* hid, const int32_t* tok
     const cudaStream_t s = stream ? stream : st.stream;
     if (m.ws_done) cudaStreamWaitEvent(s, m.ws_done, 0);
     mtp_upload(m, st, n, c0, pos3, s);
-    mtp_body(m, st, hid, tok, n, c0, out, lp_row, s);
+    mtp_body(m, st, hid, tok, n, c0, out, lp_row, nullptr, s);
     if (m.ws_done) cudaEventRecord(m.ws_done, s);
     return cuda_ok("drafter", err);
 }
 
 bool mtp_step(Model& m, SessionState& st, int k, const float* hid, const int32_t* tok, int64_t c0, float* out, float* lp_row,
-              std::string& err, const int32_t* pos3, cudaStream_t stream) {
+              float* host, std::string& err, const int32_t* pos3, cudaStream_t stream) {
     const cudaStream_t s = stream ? stream : st.stream;
     if (m.ws_done) cudaStreamWaitEvent(s, m.ws_done, 0);
     mtp_upload(m, st, 1, c0, pos3, s);
@@ -1802,11 +1835,11 @@ bool mtp_step(Model& m, SessionState& st, int k, const float* hid, const int32_t
         return cuda_ok("drafter", err);
     }
     // the first run goes as launched (kernels load lazily), then the step is captured for the next ones
-    mtp_body(m, st, hid, tok, 1, c0, out, lp_row, s);
+    mtp_body(m, st, hid, tok, 1, c0, out, lp_row, host, s);
     if (!cuda_ok("drafter", err)) return false;
     cudaGraph_t graph = nullptr;
     if (cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) != cudaSuccess) return cuda_ok("drafter capture", err);
-    mtp_body(m, st, hid, tok, 1, c0, out, lp_row, s);
+    mtp_body(m, st, hid, tok, 1, c0, out, lp_row, host, s);
     if (cudaStreamEndCapture(s, &graph) != cudaSuccess || cudaGraphInstantiate(&ge, graph, 0) != cudaSuccess) {
         if (graph) cudaGraphDestroy(graph);
         ge = nullptr;

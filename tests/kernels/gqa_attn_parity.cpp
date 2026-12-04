@@ -177,11 +177,12 @@ int main(int argc, char** argv) {
         std::printf("no GPU\n");
         return 77;
     }
-    if (argc > 3 && std::strcmp(argv[1], "--decode-only") == 0) {   // one decode case alone, for a profiler:
-        // the int8 cache (the 27B's) in a 65536-cell capacity, T rows ending at CELLS, 50 calls [of decode variant V]
-        const int64_t cap = 65536, cells = std::atoll(argv[2]);
-        const int T = std::atoi(argv[3]);
-        if (cells < T || cells > cap || T < 1 || T > 16) {
+    if (argc > 3 && std::strcmp(argv[1], "--decode-only") == 0) {   // one decode case alone, for a profiler, or a grid of them:
+        // the int8 cache (the 27B's) in a 65536-cell (the grid: 196608-cell) capacity, T rows ending at CELLS, 200 calls as a
+        // captured window makes them (the first cell from the device) [of decode variant V]; CELLS 0: the grid
+        const int64_t one = std::atoll(argv[2]), cap = one > 0 ? 65536 : 196608;
+        const int one_T = std::atoi(argv[3]);
+        if (one > 0 && (one < one_T || one > cap || one_T < 1 || one_T > 16)) {
             std::printf("--decode-only CELLS T: 1 <= T <= 16, T <= CELLS <= %lld\n", (long long) cap);
             return 2;
         }
@@ -195,16 +196,39 @@ int main(int argc, char** argv) {
         cudaMemset(d8.ks, 0x20, (size_t) cap * NKV * HD / 64 * 2);
         cudaMemset(d8.vs, 0x20, (size_t) cap * NKV * HD / 64 * 2);
         float *dq = nullptr, *dout = nullptr, *dscr = nullptr;
+        int32_t* at = nullptr;
         cudaMalloc(&dq, (size_t) 16 * NH * HD * 4);
         cudaMalloc(&dout, (size_t) 16 * NH * HD * 4);
         cudaMalloc(&dscr, basalt::kernels::gqa_decode_scratch_floats(cap, 16, NH) * 4);
+        cudaMalloc(&at, 8);
         cudaMemset(dq, 0x3C, (size_t) 16 * NH * HD * 4);
         if (argc > 4) basalt::kernels::gqa_set_decode_variant(std::atoi(argv[4]));   // the variant (default: as the variable says)
-        for (int i = 0; i < 50; ++i)
-            basalt::kernels::gqa_decode_attn(dq, nullptr, nullptr, NH, NKV, cells - T, T, dscr, cap, dout, nullptr, nullptr, d8);
+        cudaError_t e = cudaSuccess;
+        const auto run = [&](int64_t cells, int T) {
+            const int32_t first[2] = {(int32_t) (cells - T), 0};
+            cudaMemcpy(at, first, sizeof first, cudaMemcpyHostToDevice);
+            for (int i = 0; i < 5; ++i)
+                basalt::kernels::gqa_decode_attn(dq, nullptr, nullptr, NH, NKV, cells - T, T, dscr, cap, dout, nullptr, at, d8);
+            cudaDeviceSynchronize();
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 100; ++i)
+                basalt::kernels::gqa_decode_attn(dq, nullptr, nullptr, NH, NKV, cells - T, T, dscr, cap, dout, nullptr, at, d8);
+            const cudaError_t now = cudaDeviceSynchronize();
+            if (now != cudaSuccess) e = now;
+            return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 100;
+        };
+        if (one > 0) {
+            std::printf("decode-only: %lld cells in %lld, %d rows: %.1f us a call (attention and merge): %s\n", (long long) one,
+                        (long long) cap, one_T, run(one, one_T), cudaGetErrorString(e));
+        } else {
+            std::printf("decode, int8 cache of %lld cells, us a call (attention and merge):\n", (long long) cap);
+            for (const int64_t cells : {300, 800, 1600, 4000, 16000, 43000, 172000}) {
+                std::printf("%7lld cells:", (long long) cells);
+                for (const int T : {1, 2, 4, 5, 8, 12, 16}) std::printf("  T=%d %.1f", T, run(cells, T));
+                std::printf("\n");
+            }
+        }
         basalt::kernels::gqa_set_decode_variant(0);
-        const cudaError_t e = cudaDeviceSynchronize();
-        std::printf("decode-only: %lld cells, %d rows, 50 calls: %s\n", (long long) cells, T, cudaGetErrorString(e));
         return e == cudaSuccess ? 0 : 1;
     }
     {   // the one-pass decode rescales rows by Volta's WMMA accumulator layout: is it this card's?
