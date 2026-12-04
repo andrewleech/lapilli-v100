@@ -55,4 +55,9 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
 void gemm(const int8_t* w, const uint16_t* w_scales_t, int64_t w_rows, int64_t w_cols, const void* act, int64_t rows,
           float* dst, int64_t ld_dst, Epilogue epi, void* stream);
 
+/// (Lapilli, V100) the kernel of the products on a V100 (no int8 tensor cores): 2 = the FP16 tensor cores with the dp4a
+/// kernel's bits (each K=32 block's integer dot is exact on them: int8 codes are exact FP16 values and a block's sums stay
+/// below 2^24), 1 = the dp4a kernel, 0 = as BASALT_Q8_HMMA says (unset: the tensor cores; 0: dp4a). For the parity test.
+void set_v70_kernel(int mode);
+
 }  // namespace basalt::prefill::q8

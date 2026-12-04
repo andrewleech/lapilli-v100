@@ -82,8 +82,11 @@ __global__ void __launch_bounds__(kThreads, 2) product_kernel(const Product p) {
     const int ar = tid >> 3, ac = (tid & 7) * 8;
     const int br = tid >> 1, bh = tid & 1;
     const bool ok0 = ar < rows, ok1 = ar + 32 < rows;
-    const __half* a0 = reinterpret_cast<const __half*>(p.a16) + (size_t) (r0 + ar) * p.lda + ac;
-    const __half* a1 = a0 + 32 * (size_t) p.lda;
+    // the two activation rows a thread loads: grouped rows r0 + ar and r0 + ar + 32, or the rows a_rows names for them
+    const int64_t ia0 = !ok0 ? 0 : p.a_rows != nullptr ? __ldg(p.a_rows + r0 + ar) : r0 + ar;
+    const int64_t ia1 = !ok1 ? 0 : p.a_rows != nullptr ? __ldg(p.a_rows + r0 + ar + 32) : r0 + ar + 32;
+    const __half* a0 = reinterpret_cast<const __half*>(p.a16) + (size_t) ia0 * p.lda + ac;
+    const __half* a1 = reinterpret_cast<const __half*>(p.a16) + (size_t) ia1 * p.lda + ac;
     const uint8_t* wrow = expert + p.w_off + (size_t) (c0 + br) * row_bytes;
     uint4 ra0 = make_uint4(0, 0, 0, 0), ra1 = make_uint4(0, 0, 0, 0);
     uint32_t rs = 0, rc[4];
@@ -183,7 +186,7 @@ __global__ void __launch_bounds__(1024) plan_kernel(const int32_t* __restrict__ 
 __global__ void gather_kernel(const float* __restrict__ x, int64_t ldx, const int32_t* __restrict__ tok, int64_t cols,
                               uint16_t* __restrict__ a16) {
     const int64_t i = blockIdx.x;
-    const float* src = x + (size_t) __ldg(tok + i) * ldx;
+    const float* src = x + (size_t) (tok != nullptr ? __ldg(tok + i) : i) * ldx;
     uint16_t* dst = a16 + (size_t) i * cols;
     for (int64_t c = 8 * (int64_t) threadIdx.x; c < cols; c += 8 * (int64_t) blockDim.x) {
         const float4 v0 = *reinterpret_cast<const float4*>(src + c), v1 = *reinterpret_cast<const float4*>(src + c + 4);
@@ -191,19 +194,33 @@ __global__ void gather_kernel(const float* __restrict__ x, int64_t ldx, const in
     }
 }
 
+// the softcapped SwiGLU of one value: moe_mmq.cu's swiglu_kernel<true> (the native kernels' expression), without s_down
+__device__ __forceinline__ float swiglu_capped(float g, float u, float cg, float cu) {
+    const float gc = cg > 0.0f ? cg * tanhf(g / cg) : g;
+    const float uc = cu > 0.0f ? cu * tanhf(u / cu) : u;
+    return __fmul_rn(__fmul_rn(gc, 1.0f / (1.0f + expf(-g))), uc);
+}
+
+template <bool CAP>
 __global__ void swiglu_kernel(const float* __restrict__ gu, int64_t rows, int ff, const int32_t* __restrict__ row_expert,
-                              const uint8_t* __restrict__ base, size_t expert_bytes, size_t tail_off, uint32_t* __restrict__ h) {
+                              const uint8_t* __restrict__ base, size_t expert_bytes, size_t tail_off, uint32_t* __restrict__ h,
+                              float cg, float cu, const int32_t* __restrict__ live) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // a pair of values
     const int64_t pairs = ff / 2;
     if (i >= rows * pairs) return;
     const int64_t r = i / pairs, k = 2 * (i % pairs);
+    if (live != nullptr && r >= __ldg(live)) return;   // a pair the sort left out (another card's): nothing to read
     const float* row = gu + (size_t) r * 2 * ff;
     const float2 g = *reinterpret_cast<const float2*>(row + k), u = *reinterpret_cast<const float2*>(row + ff + k);
     const float* tail = reinterpret_cast<const float*>(base + (size_t) __ldg(row_expert + r) * expert_bytes + tail_off);
     const float sg = __ldg(tail), su = __ldg(tail + 1);
     const float g0 = g.x * sg, g1 = g.y * sg;   // as moe_mmq.cu's swiglu_kernel, without its s_down
-    const float h0 = g0 / (1.0f + __expf(-g0)) * (u.x * su), h1 = g1 / (1.0f + __expf(-g1)) * (u.y * su);
-    h[i] = h16x2(h0, h1);
+    if constexpr (CAP) {
+        h[i] = h16x2(swiglu_capped(g0, u.x * su, cg, cu), swiglu_capped(g1, u.y * su, cg, cu));
+    } else {
+        const float h0 = g0 / (1.0f + __expf(-g0)) * (u.x * su), h1 = g1 / (1.0f + __expf(-g1)) * (u.y * su);
+        h[i] = h16x2(h0, h1);
+    }
 }
 
 void check(const char* what) {
@@ -255,12 +272,18 @@ void run(const Product& p, void* stream) {
 }
 
 void swiglu_f16(const float* gu, int64_t rows, int ff, const int32_t* row_expert, const uint8_t* base, size_t expert_bytes,
-                size_t tail_off, uint16_t* h16, void* stream) {
+                size_t tail_off, uint16_t* h16, void* stream, const SwigluCaps& caps, const int32_t* live) {
     if (rows <= 0) return;
     if (ff % 2 != 0 || (uintptr_t) gu % 8 != 0 || (uintptr_t) h16 % 4 != 0 || tail_off % 4 != 0) refuse("swiglu_f16: shapes");
     const int64_t n = rows * (ff / 2);
-    swiglu_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(gu, rows, ff, row_expert, base, expert_bytes,
-                                                                                   tail_off, reinterpret_cast<uint32_t*>(h16));
+    const unsigned grid = (unsigned) ((n + 255) / 256);
+    uint32_t* h = reinterpret_cast<uint32_t*>(h16);
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (caps.gate_softcap > 0.0f || caps.up_softcap > 0.0f)
+        swiglu_kernel<true><<<grid, 256, 0, s>>>(gu, rows, ff, row_expert, base, expert_bytes, tail_off, h, caps.gate_softcap,
+                                                 caps.up_softcap, live);
+    else
+        swiglu_kernel<false><<<grid, 256, 0, s>>>(gu, rows, ff, row_expert, base, expert_bytes, tail_off, h, 0.0f, 0.0f, live);
     check("swiglu_f16");
 }
 

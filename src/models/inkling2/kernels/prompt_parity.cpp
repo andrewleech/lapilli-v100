@@ -1524,6 +1524,27 @@ void test_dense() {
                 std::printf("  ctrl_up_blend_prompt at %d rows: V100 kernel %.1f us, upstream's %.1f us\n", Rc, t_70, t_up);
                 cudaFree(d_o_up);
             }
+            {   // (Lapilli) the FP32 controllers (a V100's default) against the TF32 ones: how far apart, and each one's time
+                float *d_h_t = zeros<float>((size_t) Rc * rank), *d_o_t = zeros<float>((size_t) Rc * E);
+                float *d_h_f = zeros<float>((size_t) Rc * rank), *d_o_f = zeros<float>((size_t) Rc * E);
+                ctrl_prompt_f32_mode(1);
+                ctrl_down_prompt(d_dest, d_msg, ddn, Rc, rank, d_h_t, S);
+                ctrl_up_blend_prompt(d_dest, d_msg, d_h_t, dup, Rc, rank, d_o_t, S);
+                const double t_dn_t = time_us([&] { ctrl_down_prompt(d_dest, d_msg, ddn, Rc, rank, d_h_t, S); });
+                const double t_up_t = time_us([&] { ctrl_up_blend_prompt(d_dest, d_msg, d_h_t, dup, Rc, rank, d_o_t, S); });
+                ctrl_prompt_f32_mode(2);
+                ctrl_down_prompt(d_dest, d_msg, ddn, Rc, rank, d_h_f, S);
+                ctrl_up_blend_prompt(d_dest, d_msg, d_h_f, dup, Rc, rank, d_o_f, S);
+                const double t_dn_f = time_us([&] { ctrl_down_prompt(d_dest, d_msg, ddn, Rc, rank, d_h_f, S); });
+                const double t_up_f = time_us([&] { ctrl_up_blend_prompt(d_dest, d_msg, d_h_f, dup, Rc, rank, d_o_f, S); });
+                ctrl_prompt_f32_mode(0);
+                cudaDeviceSynchronize();
+                report("ctrl_down_prompt: FP32 vs TF32 kernels", host(d_h_f, (size_t) Rc * rank), host(d_h_t, (size_t) Rc * rank), 5e-5);
+                report("ctrl_up_blend_prompt: FP32 vs TF32 kernels", host(d_o_f, (size_t) Rc * E), host(d_o_t, (size_t) Rc * E), 5e-5);
+                std::printf("  controllers at %d rows: down FP32 %.1f us vs TF32 %.1f us (%.2fx), up+blend FP32 %.1f us vs TF32 %.1f us (%.2fx)\n",
+                            Rc, t_dn_f, t_dn_t, t_dn_t / t_dn_f, t_up_f, t_up_t, t_up_t / t_up_f);
+                cudaFree(d_h_t); cudaFree(d_o_t); cudaFree(d_h_f); cudaFree(d_o_f);
+            }
             cudaFree(d_dest); cudaFree(d_msg); cudaFree(d_pair);
             cudaFree(d_h_ref); cudaFree(d_h_new); cudaFree(d_o_ref); cudaFree(d_o_new);
             cudaFree(d_h_sub); cudaFree(d_o_sub);

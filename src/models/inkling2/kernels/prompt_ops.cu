@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>   // (Lapilli) ctrl_up_blend_prompt_mode
+#include <cstdlib>  // (Lapilli) BASALT_INK_CTRL_F32
 #include <stdexcept>
 #include <string>
 
@@ -387,15 +388,177 @@ __global__ void __launch_bounds__(32 * kCuW70) ctrl_up_blend_prompt_v70_kernel(c
     }
 }
 
+// ---------------------------------------------------------------- (Lapilli, V100) the controllers in plain FP32
+// The V100 has no TF32 tensor cores: the kernels above run the m16n8k8 TF32 mma through volta_compat.cuh's emulation (warp
+// shuffles and FMAs), twice a product (the activation's TF32 head and tail), about 17 % of Inkling's 16K read (nvprof). These
+// two compute the same products in plain FP32 on the CUDA cores: a BF16 weight is exact in FP32, so each product is exact
+// and the sums are FP32 fmaf chains (rather than two ~11-bit TF32 terms an activation): another rounding, no less accurate.
+// Each output sums its products alone, in K order, whatever rows share its block: a row's bits do not depend on its chunk
+// (choice "C"). BASALT_INK_CTRL_F32=0 keeps the TF32 kernels; ctrl_prompt_f32_mode picks for the parity test.
+
+// down: 32 rows x 64 outputs a block; the first 128 threads sum the dest half, the other 128 the msg half, each thread 4 rows
+// x 4 outputs, through [k][row] and [k][output] tiles of 32 k (a thread's four values one 16-byte load); the rows' sums of
+// squares by 4 threads a row, (k 8 q .. 8 q + 7 of each tile), joined (0 + 1) + (2 + 3); then
+// hid = acc_dest inv_dest + acc_msg inv_msg, inv = rsqrt(sum of squares / width + 1e-6) as ctrl_down_prompt_kernel.
+constexpr int kCfRows = 32, kCfK = 32, kCfN = 64;
+static_assert(kWidth % kCfK == 0, "kWidth must be a multiple of kCfK");
+
+__global__ void __launch_bounds__(256) ctrl_down_prompt_f32_kernel(const float* __restrict__ dest, const float* __restrict__ msg,
+                                                                   const uint16_t* __restrict__ w_down, float* __restrict__ hid,
+                                                                   int rows, int rank) {
+    __shared__ __align__(16) float xs[2][kCfK][kCfRows];   // [half][k][row]
+    __shared__ __align__(16) float ws[2][kCfK][kCfN];      // [half][k][output]
+    __shared__ __align__(16) float part[2][kCfRows][kCfN + 4];
+    __shared__ float ssq[2][kCfRows];
+    const int tid = (int) threadIdx.x, half = tid >> 7, t = tid & 127;
+    const int r0 = (int) blockIdx.x * kCfRows, n0 = (int) blockIdx.y * kCfN;
+    const float* x = half ? msg : dest;
+    const int64_t w_ld = (int64_t) 2 * kWidth, w_col = half ? kWidth : 0;
+    const int ty = t >> 4, tx = t & 15;          // rows 4 ty .., outputs 4 tx ..
+    const int lr = t >> 2, lk = (t & 3) * 8;     // the x tile: row lr, k lk .. lk + 7
+    const int wn = t >> 1, wk = (t & 1) * 16;    // the w tile: output wn, k wk .. wk + 15
+    const float* xrow = x + (size_t) min(r0 + lr, rows - 1) * kWidth + lk;
+    const bool w_ok = n0 + wn < rank;
+    const uint16_t* wrow = w_down + (size_t) (w_ok ? n0 + wn : 0) * w_ld + w_col + wk;
+    float acc[4][4] = {};
+    float ss = 0.f;
+    for (int k0 = 0; k0 < kWidth; k0 += kCfK) {
+        const float4 v0 = *reinterpret_cast<const float4*>(xrow + k0), v1 = *reinterpret_cast<const float4*>(xrow + k0 + 4);
+        ss = fmaf(v0.x, v0.x, ss); ss = fmaf(v0.y, v0.y, ss); ss = fmaf(v0.z, v0.z, ss); ss = fmaf(v0.w, v0.w, ss);
+        ss = fmaf(v1.x, v1.x, ss); ss = fmaf(v1.y, v1.y, ss); ss = fmaf(v1.z, v1.z, ss); ss = fmaf(v1.w, v1.w, ss);
+        xs[half][lk + 0][lr] = v0.x; xs[half][lk + 1][lr] = v0.y; xs[half][lk + 2][lr] = v0.z; xs[half][lk + 3][lr] = v0.w;
+        xs[half][lk + 4][lr] = v1.x; xs[half][lk + 5][lr] = v1.y; xs[half][lk + 6][lr] = v1.z; xs[half][lk + 7][lr] = v1.w;
+        uint4 q0 = make_uint4(0, 0, 0, 0), q1 = q0;
+        if (w_ok) {
+            q0 = *reinterpret_cast<const uint4*>(wrow + k0);
+            q1 = *reinterpret_cast<const uint4*>(wrow + k0 + 8);
+        }
+        const uint32_t qw[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            ws[half][wk + 2 * i][wn] = __uint_as_float(qw[i] << 16);
+            ws[half][wk + 2 * i + 1][wn] = __uint_as_float(qw[i] & 0xFFFF0000u);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < kCfK; ++k) {
+            const float4 a = *reinterpret_cast<const float4*>(&xs[half][k][4 * ty]);
+            const float4 b = *reinterpret_cast<const float4*>(&ws[half][k][4 * tx]);
+            const float av[4] = {a.x, a.y, a.z, a.w}, bv[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(av[i], bv[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+    ss += __shfl_xor_sync(0xffffffffu, ss, 1);
+    ss += __shfl_xor_sync(0xffffffffu, ss, 2);
+    if ((t & 3) == 0) ssq[half][lr] = ss;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        *reinterpret_cast<float4*>(&part[half][4 * ty + i][4 * tx]) = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+    __syncthreads();
+    for (int q = tid; q < kCfRows * kCfN; q += 256) {
+        const int r = q / kCfN, n = q % kCfN;
+        if (r0 + r >= rows || n0 + n >= rank) continue;
+        const float inv_d = rsqrtf(ssq[0][r] / (float) kWidth + 1e-6f), inv_m = rsqrtf(ssq[1][r] / (float) kWidth + 1e-6f);
+        hid[(size_t) (r0 + r) * rank + n0 + n] = part[0][r][n] * inv_d + part[1][r][n] * inv_m;
+    }
+}
+
+// up + blend: 64 rows x 64 channels a block, each thread 4 rows x 4 channels, both gates (gain row c, forget row width + c),
+// through [k][row] and [k][channel] tiles of 32 k; then out = fmaf(1 - tanh f, dest, tanh g * msg), as the kernels above.
+constexpr int kCgRows = 64, kCgC = 64, kCgK = 32;
+
+__global__ void __launch_bounds__(256) ctrl_up_blend_prompt_f32_kernel(const float* __restrict__ dest, const float* __restrict__ msg,
+                                                                       const float* __restrict__ hid, const uint16_t* __restrict__ w_gf,
+                                                                       float* __restrict__ out, int rows, int rank) {
+    __shared__ __align__(16) float hs[kCgK][kCgRows];   // [k][row]
+    __shared__ __align__(16) float wg[kCgK][kCgC];      // [k][channel], the gain rows
+    __shared__ __align__(16) float wf[kCgK][kCgC];      // the forget rows
+    const int tid = (int) threadIdx.x, ty = tid >> 4, tx = tid & 15;   // rows 4 ty .., channels 4 tx ..
+    const int r0 = (int) blockIdx.x * kCgRows, c0 = (int) blockIdx.y * kCgC;
+    float g[4][4] = {}, f[4][4] = {};
+    for (int k0 = 0; k0 < rank; k0 += kCgK) {
+        // hid tile: 64 rows x 32 k, a thread 8 values (row tid >> 2, k (tid & 3) * 8 ..), 0 past the rank
+        {
+            const int lr = tid >> 2, lk = (tid & 3) * 8;
+            const float* src = hid + (size_t) min(r0 + lr, rows - 1) * rank + k0 + lk;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) hs[lk + i][lr] = k0 + lk + i < rank ? src[i] : 0.0f;
+        }
+        // weight tiles: 64 channels x 32 k of each gate, a thread 8 values of each (channel tid >> 2, k (tid & 3) * 8 ..)
+        {
+            const int lc = tid >> 2, lk = (tid & 3) * 8;
+            const uint16_t* sg = w_gf + (size_t) (c0 + lc) * rank + k0 + lk;
+            const uint16_t* sf = w_gf + (size_t) (kWidth + c0 + lc) * rank + k0 + lk;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const bool in = k0 + lk + i < rank;
+                wg[lk + i][lc] = in ? __uint_as_float((uint32_t) sg[i] << 16) : 0.0f;
+                wf[lk + i][lc] = in ? __uint_as_float((uint32_t) sf[i] << 16) : 0.0f;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < kCgK; ++k) {
+            const float4 a = *reinterpret_cast<const float4*>(&hs[k][4 * ty]);
+            const float4 bg = *reinterpret_cast<const float4*>(&wg[k][4 * tx]);
+            const float4 bf = *reinterpret_cast<const float4*>(&wf[k][4 * tx]);
+            const float av[4] = {a.x, a.y, a.z, a.w}, gv[4] = {bg.x, bg.y, bg.z, bg.w}, fv[4] = {bf.x, bf.y, bf.z, bf.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    g[i][j] = fmaf(av[i], gv[j], g[i][j]);
+                    f[i][j] = fmaf(av[i], fv[j], f[i][j]);
+                }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int r = r0 + 4 * ty + i;
+        if (r >= rows) continue;
+        const size_t off = (size_t) r * kWidth + c0 + 4 * tx;
+        const float4 d = *reinterpret_cast<const float4*>(dest + off), m = *reinterpret_cast<const float4*>(msg + off);
+        *reinterpret_cast<float4*>(out + off) =
+            make_float4(fmaf(1.f - tanhf(f[i][0]), d.x, __fmul_rn(tanhf(g[i][0]), m.x)),
+                        fmaf(1.f - tanhf(f[i][1]), d.y, __fmul_rn(tanhf(g[i][1]), m.y)),
+                        fmaf(1.f - tanhf(f[i][2]), d.z, __fmul_rn(tanhf(g[i][2]), m.z)),
+                        fmaf(1.f - tanhf(f[i][3]), d.w, __fmul_rn(tanhf(g[i][3]), m.w)));
+    }
+}
+
+std::atomic<int> g_ctrl_f32_mode{0};   // ctrl_prompt_f32_mode
+// the FP32 controllers: a V100, unless ctrl_prompt_f32_mode or BASALT_INK_CTRL_F32=0 says otherwise
+bool ctrl_f32_on() {
+    const int m = g_ctrl_f32_mode.load(std::memory_order_relaxed);
+    if (m != 0) return m == 2;
+    static const bool env_on = [] {
+        const char* e = std::getenv("BASALT_INK_CTRL_F32");
+        return !(e != nullptr && e[0] == '0' && e[1] == 0);
+    }();
+    return env_on && volta_device();
+}
+
 std::atomic<int> g_ctrl_up_mode{0};   // ctrl_up_blend_prompt_mode
 
 }  // namespace
 
 void ctrl_up_blend_prompt_mode(int mode) { g_ctrl_up_mode.store(mode, std::memory_order_relaxed); }
+void ctrl_prompt_f32_mode(int mode) { g_ctrl_f32_mode.store(mode, std::memory_order_relaxed); }
 
 void ctrl_down_prompt(const float* dest, const float* msg, const uint16_t* w_down, int rows, int rank, float* hid, void* stream) {
     if (rows <= 0) return;
     if (rank <= 0 || rank % 16 != 0) throw std::runtime_error("inkling2 ctrl_down_prompt: rank");
+    if (ctrl_f32_on()) {   // (Lapilli) a V100: plain FP32 (ctrl_down_prompt_f32_kernel)
+        const dim3 grid((unsigned) ((rows + kCfRows - 1) / kCfRows), (unsigned) ((rank + kCfN - 1) / kCfN));
+        ctrl_down_prompt_f32_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(dest, msg, w_down, hid, rows, rank);
+        check("ctrl_down_prompt");
+        return;
+    }
     const dim3 grid((unsigned) ((rows + kCdT - 1) / kCdT), (unsigned) ((rank + kCdN - 1) / kCdN));
     ctrl_down_prompt_kernel<<<grid, 32 * kCdW, 0, (cudaStream_t) stream>>>(dest, msg, w_down, hid, rows, rank);
     check("ctrl_down_prompt");
@@ -406,7 +569,10 @@ void ctrl_up_blend_prompt(const float* dest, const float* msg, const float* hid,
     if (rows <= 0) return;
     if (rank <= 0 || rank % 8 != 0) throw std::runtime_error("inkling2 ctrl_up_blend_prompt: rank");
     const int mode = g_ctrl_up_mode.load(std::memory_order_relaxed);
-    if (mode == 2 || (mode == 0 && volta_device())) {   // (Lapilli) a V100: v0.7's tiling, the same bits
+    if (mode == 0 && ctrl_f32_on()) {   // (Lapilli) a V100: plain FP32 (ctrl_up_blend_prompt_f32_kernel)
+        const dim3 grid((unsigned) ((rows + kCgRows - 1) / kCgRows), (unsigned) (kWidth / kCgC));
+        ctrl_up_blend_prompt_f32_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(dest, msg, hid, w_gf, out, rows, rank);
+    } else if (mode == 2 || (mode == 0 && volta_device())) {   // (Lapilli) a V100: v0.7's tiling, the same bits
         const dim3 grid((unsigned) ((rows + kCuT - 1) / kCuT), (unsigned) (kWidth / kCuC70));
         ctrl_up_blend_prompt_v70_kernel<<<grid, 32 * kCuW70, 0, (cudaStream_t) stream>>>(dest, msg, hid, w_gf, out, rows, rank);
     } else {

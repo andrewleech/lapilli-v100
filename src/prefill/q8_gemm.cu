@@ -9,6 +9,7 @@
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <mma.h>
 
 #include <atomic>
 #include <cstdlib>
@@ -545,6 +546,174 @@ __global__ void __launch_bounds__(V70_THREADS) gemm_v70_kernel(const int8_t* __r
     }
 }
 
+// ---------------------------------------------------------------- (Lapilli) the V100's tensor cores, the dp4a kernel's bits
+// gemm_v70_kernel's arithmetic on the HMMA units. A K=32 block's codes are integers of at most 8 bits, exact in FP16; their
+// products (|q q'| <= 2^14) and a block's sum of 32 (below 2^19) are exact in FP32 whatever the order of the additions, so
+// the two 16-deep mma steps of a block give its integer dot exactly, as the __dp4a chain does. Each output then takes
+// fmaf(dot, a_scale * w_scale, acc) in K order, as gemm_v70_kernel, through Volta's measured accumulator layout
+// (gqa_attn.cu's, for the 27B): the dp4a kernel's bits (q8_gemm_v70_parity checks them), so a row's bits still do not
+// depend on the chunk it is read in. A block: 64 tokens x 128 weight rows, eight warps of 32 x 32 (2 x 2 fragments); a
+// stage: 64 values (two K blocks) of the tile's codes, turned to FP16 in shared memory, the next stage's bytes loaded into
+// registers while the tensor cores work.
+constexpr int H70_TOK = 64, H70_ROWS = 128, H70_K = 64, H70_THREADS = 256, H70_LD = H70_K + 8;
+
+struct H70Tiles {
+    __half a[H70_TOK][H70_LD];    // the stage's activation codes: token t, values k .. k + 63
+    __half b[H70_ROWS][H70_LD];   // the stage's weight codes: weight row n, values k .. k + 63 (the B operand, column-major)
+    float asc[2][H70_TOK];        // the stage's two K blocks' activation scales
+    float wsc[2][H70_ROWS];       // and weight scales (FP16 widened)
+};
+
+// lane's element e of a 16 x 16 FP32 accumulator on Volta: row r0 + (e & 2) with r0 = (lane & 1) + 8 ((lane >> 2) & 1) +
+// 4 ((lane >> 4) & 1), column 8 ((lane >> 3) & 1) + (lane & 2) + (e & 1) + 4 (e >> 2) (measured: gqa_attn.cu, hy4flash mla.cu)
+__device__ __forceinline__ int h70_row0(int lane) { return (lane & 1) + 8 * ((lane >> 2) & 1) + 4 * ((lane >> 4) & 1); }
+__device__ __forceinline__ int h70_col0(int lane) { return 8 * ((lane >> 3) & 1) + (lane & 2); }
+
+// four int8 codes as four FP16 values, exactly: each byte biased to q + 128 under the exponent byte 0x64 reads
+// 1024 + 128 + q, less 1152
+__device__ __forceinline__ uint2 h70_codes(uint32_t w) {
+    const uint32_t u = w ^ 0x80808080u;
+    uint32_t lo = __byte_perm(u, 0x64646464u, 0x4140), hi = __byte_perm(u, 0x64646464u, 0x4342);
+    const __half2 bias = __halves2half2(__ushort_as_half((unsigned short) 0x6480), __ushort_as_half((unsigned short) 0x6480));
+    const __half2 l = __hsub2(*reinterpret_cast<const __half2*>(&lo), bias);
+    const __half2 h = __hsub2(*reinterpret_cast<const __half2*>(&hi), bias);
+    lo = *reinterpret_cast<const uint32_t*>(&l);
+    hi = *reinterpret_cast<const uint32_t*>(&h);
+    return make_uint2(lo, hi);
+}
+// sixteen codes (a 16-byte word) as sixteen FP16 values at dst (16-byte aligned)
+__device__ __forceinline__ void h70_put16(__half* dst, uint4 v) {
+    const uint2 a = h70_codes(v.x), b = h70_codes(v.y), c = h70_codes(v.z), d = h70_codes(v.w);
+    *reinterpret_cast<uint4*>(dst) = make_uint4(a.x, a.y, b.x, b.y);
+    *reinterpret_cast<uint4*>(dst + 8) = make_uint4(c.x, c.y, d.x, d.y);
+}
+
+__global__ void __launch_bounds__(H70_THREADS, 2) gemm_v70_hmma_kernel(const int8_t* __restrict__ w, const __half* __restrict__ w_sc,
+                                                                     int w_sc_ld, int w_rows, const int8_t* __restrict__ a,
+                                                                     const float* __restrict__ a_sc, int a_sc_ld, int ntok,
+                                                                     int k_cols, float* __restrict__ dst, int64_t ld, int epi) {
+    using namespace nvcuda;
+    __shared__ __align__(128) unsigned char raw[sizeof(H70Tiles)];   // WMMA's pointers: 32-byte aligned (rows of 144 bytes)
+    H70Tiles& sm = *reinterpret_cast<H70Tiles*>(raw);
+    const int row0 = (int) blockIdx.x * H70_ROWS, tok0 = (int) blockIdx.y * H70_TOK;   // the weight rows' tiles run fastest
+    const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = warp >> 2, wn = warp & 3;   // the warp's 32 x 32: tokens 32 wm, weight rows 32 wn
+
+    // a stage's loads: A one 16-byte word (token lt = tid >> 2, values 16 (tid & 3) ..), B two (weight rows lt and lt + 64);
+    // threads 0..127 one activation scale (block tid >> 6, token tid & 63), every thread one weight scale (block tid >> 7,
+    // row tid & 127). Past the last token or row: codes and scales 0, never written out.
+    const int lt = tid >> 2, lc = (tid & 3) * 16;
+    const bool a_ok = tok0 + lt < ntok, b_ok0 = row0 + lt < w_rows, b_ok1 = row0 + lt + 64 < w_rows;
+    const int8_t* a_src = a + (size_t) (a_ok ? tok0 + lt : 0) * k_cols + lc;
+    const int8_t* b_src0 = w + (size_t) (b_ok0 ? row0 + lt : 0) * k_cols + lc;
+    const int8_t* b_src1 = w + (size_t) (b_ok1 ? row0 + lt + 64 : 0) * k_cols + lc;
+    const int st = tid & 63, sn = tid & 127;
+    const bool sa_ok = tid < 2 * H70_TOK && tok0 + st < ntok, sw_ok = row0 + sn < w_rows;
+    uint4 ra = make_uint4(0, 0, 0, 0), rb0 = ra, rb1 = ra;
+    float rsa = 0.0f, rsw = 0.0f;
+
+    auto load = [&](int kb) {   // the stage of K blocks kb and kb + 1
+        const int k = kb * 32;
+        if (a_ok) ra = __ldg(reinterpret_cast<const uint4*>(a_src + k));
+        if (b_ok0) rb0 = __ldg(reinterpret_cast<const uint4*>(b_src0 + k));
+        if (b_ok1) rb1 = __ldg(reinterpret_cast<const uint4*>(b_src1 + k));
+        if (sa_ok) rsa = __ldg(a_sc + (size_t) (kb + (tid >> 6)) * a_sc_ld + tok0 + st);
+        if (sw_ok) rsw = __half2float(w_sc[(size_t) (kb + (tid >> 7)) * w_sc_ld + row0 + sn]);
+    };
+    auto store = [&]() {
+        h70_put16(&sm.a[lt][lc], ra);
+        h70_put16(&sm.b[lt][lc], rb0);
+        h70_put16(&sm.b[lt + 64][lc], rb1);
+        if (tid < 2 * H70_TOK) sm.asc[tid >> 6][st] = rsa;
+        sm.wsc[tid >> 7][sn] = rsw;
+    };
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) wmma::fill_fragment(acc[i][j], 0.0f);
+    const int r0 = h70_row0(lane), c0 = h70_col0(lane);
+
+    const int stages = k_cols / H70_K;
+    load(0);
+    for (int s = 0; s < stages; ++s) {
+        __syncthreads();   // the last stage's tiles are read
+        store();
+        __syncthreads();
+        if (s + 1 < stages) load(2 * (s + 1));
+#pragma unroll
+        for (int blk = 0; blk < 2; ++blk) {
+            // the block's integer dots, exact
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> dot[2][2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int j = 0; j < 2; ++j) wmma::fill_fragment(dot[i][j], 0.0f);
+#pragma unroll
+            for (int kk = 0; kk < 32; kk += 16) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa[2];
+#pragma unroll
+                for (int i = 0; i < 2; ++i) wmma::load_matrix_sync(fa[i], &sm.a[32 * wm + 16 * i][32 * blk + kk], H70_LD);
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {   // one B fragment at a time: the registers of the two blocks' sums
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+                    wmma::load_matrix_sync(fb, &sm.b[32 * wn + 16 * j][32 * blk + kk], H70_LD);
+#pragma unroll
+                    for (int i = 0; i < 2; ++i) wmma::mma_sync(dot[i][j], fa[i], fb, dot[i][j]);
+                }
+            }
+            // acc = fmaf(dot, a_scale * w_scale, acc), as gemm_v70_kernel: the lane's tokens r0, r0 + 2 of each 16, its
+            // weight rows c0, c0 + 1, c0 + 4, c0 + 5 of each 16
+            float sa[2][2], sw[2][4];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                sa[i][0] = sm.asc[blk][32 * wm + 16 * i + r0];
+                sa[i][1] = sm.asc[blk][32 * wm + 16 * i + r0 + 2];
+            }
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const float* p = &sm.wsc[blk][32 * wn + 16 * j + c0];
+                sw[j][0] = p[0];
+                sw[j][1] = p[1];
+                sw[j][2] = p[4];
+                sw[j][3] = p[5];
+            }
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int j = 0; j < 2; ++j)
+#pragma unroll
+                    for (int e = 0; e < 8; ++e)
+                        acc[i][j].x[e] = fmaf(dot[i][j].x[e], sa[i][(e >> 1) & 1] * sw[j][(e & 1) + 2 * (e >> 2)], acc[i][j].x[e]);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int tk = tok0 + 32 * wm + 16 * i + r0 + (e & 2);
+                const int row = row0 + 32 * wn + 16 * j + c0 + (e & 1) + 4 * (e >> 2);
+                if (tk >= ntok || row >= w_rows) continue;
+                float* d = dst + (int64_t) tk * ld + row;
+                *d = epi == (int) Epilogue::Add ? *d + acc[i][j].x[e] : acc[i][j].x[e];
+            }
+}
+
+// (Lapilli) the V100's kernel: set_v70_kernel's choice, else BASALT_Q8_HMMA (unset or not "0": the tensor cores)
+std::atomic<int> g_v70_kernel{0};
+bool v70_hmma_on() {
+    const int m = g_v70_kernel.load(std::memory_order_relaxed);
+    if (m != 0) return m == 2;
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_Q8_HMMA");
+        return !(e != nullptr && e[0] == '0' && e[1] == 0);
+    }();
+    return on;
+}
+
 // (Lapilli) compute capability below 8.0 (the V100): no TMA, no int8 tensor cores; read once per device
 bool volta_card() {
     static std::atomic<int> major_of[64];
@@ -618,8 +787,10 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         basalt::log::error("basalt", "prefill q8: %d segments of %lld columns", nseg, (long long) w_cols);
         std::exit(1);
     }
-    if (volta_card()) {   // (Lapilli) a V100: gemm_v70_kernel, one launch a segment (each the bits of its gemm alone)
+    if (volta_card()) {   // (Lapilli) a V100: gemm_v70_hmma_kernel (the tensor cores, the dp4a kernel's bits) or gemm_v70_kernel,
+                          // one launch a segment (each the bits of its gemm alone)
         const float* a_sc = reinterpret_cast<const float*>(static_cast<const uint8_t*>(act) + scale_off(rows, w_cols));
+        const bool hmma = v70_hmma_on() && ((uintptr_t) act & 15) == 0;   // w_cols a multiple of 64: whole stages
         for (int i = 0; i < nseg; ++i) {
             const Segment& s = seg[i];
             if (s.rows <= 0 || !s.w_scales_t || ((uintptr_t) s.w & 3) != 0 || s.ld_dst < s.rows) {
@@ -627,11 +798,19 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
                                    (long long) s.rows, (long long) w_cols, (long long) s.ld_dst);
                 std::exit(1);
             }
-            const dim3 grid((unsigned) ((s.rows + V70_ROWS - 1) / V70_ROWS), (unsigned) ((rows + V70_TOK - 1) / V70_TOK));
-            gemm_v70_kernel<<<grid, V70_THREADS, 0, (cudaStream_t) stream>>>(
-                s.w, reinterpret_cast<const __half*>(s.w_scales_t), (int) scale_plane_ld(s.rows), (int) s.rows,
-                static_cast<const int8_t*>(act), a_sc, (int) act_scale_ld(rows), (int) rows, (int) w_cols, s.dst, s.ld_dst,
-                (int) epi);
+            if (hmma && ((uintptr_t) s.w & 15) == 0) {
+                const dim3 grid((unsigned) ((s.rows + H70_ROWS - 1) / H70_ROWS), (unsigned) ((rows + H70_TOK - 1) / H70_TOK));
+                gemm_v70_hmma_kernel<<<grid, H70_THREADS, 0, (cudaStream_t) stream>>>(
+                    s.w, reinterpret_cast<const __half*>(s.w_scales_t), (int) scale_plane_ld(s.rows), (int) s.rows,
+                    static_cast<const int8_t*>(act), a_sc, (int) act_scale_ld(rows), (int) rows, (int) w_cols, s.dst, s.ld_dst,
+                    (int) epi);
+            } else {
+                const dim3 grid((unsigned) ((s.rows + V70_ROWS - 1) / V70_ROWS), (unsigned) ((rows + V70_TOK - 1) / V70_TOK));
+                gemm_v70_kernel<<<grid, V70_THREADS, 0, (cudaStream_t) stream>>>(
+                    s.w, reinterpret_cast<const __half*>(s.w_scales_t), (int) scale_plane_ld(s.rows), (int) s.rows,
+                    static_cast<const int8_t*>(act), a_sc, (int) act_scale_ld(rows), (int) rows, (int) w_cols, s.dst, s.ld_dst,
+                    (int) epi);
+            }
         }
         ck("gemm (V100)");
         return;
@@ -688,6 +867,8 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     }
     ck("gemm");
 }
+
+void set_v70_kernel(int mode) { g_v70_kernel.store(mode, std::memory_order_relaxed); }
 
 void gemm(const int8_t* w, const uint16_t* w_scales_t, int64_t w_rows, int64_t w_cols, const void* act, int64_t rows,
           float* dst, int64_t ld_dst, Epilogue epi, void* stream) {

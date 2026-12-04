@@ -61,6 +61,10 @@ void ctrl_up_blend_prompt(const float* dest, const float* msg, const float* hid,
 /// (Lapilli, for the parity test) the kernel ctrl_up_blend_prompt runs: 1 = upstream's, 2 = the V100 one (v0.7's tiling, the
 /// same bits), 0 = by the card (the V100 one on a V100).
 void ctrl_up_blend_prompt_mode(int mode);
+/// (Lapilli, V100) both controller kernels in plain FP32 on the CUDA cores (each product exact, FP32 sums in K order) in
+/// place of the emulated TF32 mma: 2 = on, 1 = off, 0 = on a V100 unless BASALT_INK_CTRL_F32=0. ctrl_up_blend_prompt_mode 1
+/// or 2 still picks its kernel. For the parity test.
+void ctrl_prompt_f32_mode(int mode);
 
 /// Fused RMSNorm + Q8 planes quantization of [rows][kWidth] directly into prefill::q8's codes + coalesced scales.
 void rms_norm_q8_planes_prompt(const float* x, const float* w, int rows, float eps, void* act, void* stream);

@@ -33,7 +33,8 @@ inline int max_tiles(int64_t rows, int n_expert) { return (int) (rows / kTileRow
 void plan(const int32_t* bounds, int n_expert, int32_t* tile_off, void* stream);
 
 /// a16[i][c] = x[tok[i]][c] as FP16 (round to nearest, saturated to +-65504), for i < rows and c < cols; `x` rows `ldx`
-/// floats apart, a16 rows `cols` values apart.  cols a multiple of 8.
+/// floats apart, a16 rows `cols` values apart.  cols a multiple of 8.  tok null: x[i][c] (the chunk's token rows as they
+/// are, once each, for products that read them through Product::a_rows).
 void gather_f16(const float* x, int64_t ldx, const int32_t* tok, int64_t rows, int64_t cols, uint16_t* a16, void* stream);
 
 /// One launch over the experts of a chunk: for the grouped rows i of expert e (bounds[e] <= i < bounds[e + 1]),
@@ -42,9 +43,11 @@ void gather_f16(const float* x, int64_t ldx, const int32_t* tok, int64_t rows, i
 /// then 32 code bytes, group s keeping value j in the low nibble of byte 8 s + j and value j + 8 in the high one), and
 /// scale_e is 1 or, with tail_m >= 0, the expert's FP32 tail value tail_m (the tail at base + e * expert_bytes + tail_off).
 /// ids null: y row i.  w_rows a multiple of kTileCols, w_cols of kStep; a16 rows `lda` values apart, y rows `ldy` floats.
+/// a_rows [rows] (device): grouped row i reads a16 row a_rows[i] in place of row i (the pairs of a token share its row).
 struct Product {
     const uint16_t* a16 = nullptr;
     int64_t lda = 0;
+    const int32_t* a_rows = nullptr;
     const uint8_t* base = nullptr;
     size_t expert_bytes = 0;
     size_t w_off = 0;
@@ -65,8 +68,15 @@ void run(const Product& p, void* stream);
 /// FP32 tail of row i's expert (row_expert[i], its tail at base + e * expert_bytes + tail_off): the SwiGLU of the MMQ path
 /// without the down matrix's scale, which `run` applies to the down product's output instead (an FP16 row must not carry
 /// a small tensor scale into FP16's subnormal range).  gu FP32 [rows][2 ff]; ff a multiple of 2.
+/// `caps`: the softcapped SwiGLU (Inkling 2) when either cap is > 0, h = gate_softcap tanh(g / gate_softcap) sigmoid(g)
+/// up_softcap tanh(u / up_softcap) of the tail-scaled g and u (a cap of 0 leaves its factor as it is): moe_mmq.hpp's
+/// SwigluForm, the native kernels' expression, again without s_down.  `live` (device): the rows from *live on are left
+/// alone (a sort that leaves out the pairs another card computes counts the rest in its last bound).
+struct SwigluCaps {
+    float gate_softcap = 0.0f, up_softcap = 0.0f;
+};
 void swiglu_f16(const float* gu, int64_t rows, int ff, const int32_t* row_expert, const uint8_t* base, size_t expert_bytes,
-                size_t tail_off, uint16_t* h16, void* stream);
+                size_t tail_off, uint16_t* h16, void* stream, const SwigluCaps& caps = {}, const int32_t* live = nullptr);
 
 /// BASALT_MOE_HGEMM=0 turns the FP16 expert products off (the grouped MMQ products run, as before); read once.
 bool enabled();

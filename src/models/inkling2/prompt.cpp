@@ -14,6 +14,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/moe_hgemm.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/log.hpp"
@@ -39,6 +40,7 @@ namespace basalt::models::inkling2 {
 namespace {
 
 namespace bk = basalt::kernels;
+namespace mh = basalt::kernels::moe_hgemm;
 namespace mmq = basalt::prefill::mmq;
 namespace fp4 = basalt::prefill::fp4;
 namespace mxfp8 = basalt::prefill::mxfp8;
@@ -878,6 +880,9 @@ private:
         if (w.gu_type == kTypeNvfp4 && w.d_type == kTypeNvfp4 && fp4_shape()) {
             return experts_fp4(w, n, rows);
         }
+        if (w.gu_type == kTypeNvfp4 && w.d_type == kTypeNvfp4 && f16_shape(rows)) {
+            return experts_f16(w, n, rows);
+        }
         if (w.gu_type == kTypeMxfp8 && w.d_type == kTypeMxfp8 && mxfp8_shape()) {
             return experts_mxfp8(w, n, rows);
         }
@@ -984,6 +989,65 @@ private:
         return cc.load(std::memory_order_acquire) >= 10;
     }
     bool fp4_shape() const { return fp4_hardware() && g_.n_embd == 2304 && g_.n_ff_exp == 1152 && g_.n_expert <= 1024; }
+    // (Lapilli, V100) a chunk of `rows` rows runs its NVFP4 experts on the FP16 tensor cores (experts_f16) when moe_hgemm's
+    // tiles take the shapes and the rows fit the buffers the MMQ path uses: the token rows in FP16 in xq's place, the pairs'
+    // down rows in gu. BASALT_MOE_HGEMM=0 keeps MMQ; BASALT_MOE_HGEMM_ROWS sets the fewest rows (64).
+    bool f16_shape(int rows) const {
+        const int64_t E = g_.n_embd, F = g_.n_ff_exp;
+        return !fp4_hardware() && mh::enabled() && rows >= mh::min_rows() && g_.n_expert <= 1024 &&
+               (2 * F) % mh::kTileCols == 0 && E % mh::kTileCols == 0 && E % mh::kStep == 0 && F % mh::kStep == 0 && E <= 2 * F &&
+               (size_t) rows * (size_t) E * sizeof(uint16_t) <= mmq::q8_bytes((int64_t) rows * g_.n_used, E);
+    }
+    // (Lapilli, V100) the NVFP4 experts of a chunk on the FP16 tensor cores (kernels/moe_hgemm.hpp): the chunk's normed rows
+    // rounded to FP16 once, in xq's place, each pair's gate/up row read from its token's row; the weights decoded exactly into
+    // shared memory, FP32 sums along the whole row; the softcapped SwiGLU into FP16 rows in h, s_down on the down product's
+    // output, into the pairs' rows of gu, combined as the MMQ path does. The pairs another card computes are not in the sort:
+    // the SwiGLU stops at its last bound. A row's bits do not depend on its chunk (choice "C"; moe_hgemm_parity).
+    bool experts_f16(const LayerWeights& w, int n, int rows) {
+        const int E = g_.n_embd, F = g_.n_ff_exp, pairs = rows * g_.n_used;
+        const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, F);
+        auto* a16 = static_cast<uint16_t*>(b().xq);
+        auto* h16 = reinterpret_cast<uint16_t*>(b().h);
+        mh::plan(b().bounds, n, b().tile_off, strm());
+        mh::gather_f16(b().nrm, E, nullptr, rows, E, a16, strm());
+        mh::Product gu;
+        gu.a16 = a16;
+        gu.lda = E;
+        gu.a_rows = b().tok;
+        gu.base = w.experts;
+        gu.expert_bytes = w.expert_stride;
+        gu.w_off = 0;
+        gu.w_rows = 2 * F;
+        gu.w_cols = E;
+        gu.n_expert = n;
+        gu.bounds = b().bounds;
+        gu.tile_off = b().tile_off;
+        gu.max_tiles = mh::max_tiles(pairs, n);
+        gu.y = b().gu;
+        gu.ldy = 2 * F;
+        if (!staged_ready(w)) return false;
+        mh::run(gu, strm());
+        mh::SwigluCaps caps;
+        caps.gate_softcap = g_.gate_softcap;
+        caps.up_softcap = g_.up_softcap;
+        mh::swiglu_f16(b().gu, pairs, F, b().exp, w.experts, w.expert_stride, L.bytes - 16, h16, strm(), caps, b().bounds + n);
+        mh::Product d = gu;
+        d.a16 = h16;
+        d.lda = F;
+        d.a_rows = nullptr;
+        d.w_off = L.down_off;
+        d.w_rows = E;
+        d.w_cols = F;
+        d.ids = b().dst;
+        d.y = b().gu;
+        d.ldy = E;
+        d.tail_off = L.bytes - 16;
+        d.tail_m = 2;
+        mh::run(d, strm());
+        if (w.slot_map && !staging_read()) return false;
+        moe_combine(b().gu, b().rw, rows, g_.n_used, b().moe, strm(), b().ids);
+        return true;
+    }
     bool mxfp8_shape() const { return fp4_hardware() && g_.n_embd % 128 == 0 && g_.n_ff_exp % 128 == 0 && g_.n_expert <= 1024; }
     bool experts_mxfp8(const LayerWeights& w, int n, int rows) {
         const int E = g_.n_embd, F = g_.n_ff_exp, pairs = rows * g_.n_used;
