@@ -14,6 +14,7 @@ The data file:
      "series": {"<key>": {"label": "...", "color": "lapilli|llamacpp|ninfer|previous", "reported": false}, ...},
      "charts": [{"name": "...", "title": "...", "subtitle": "...", "footer": "...",
                  "panels": [{"title": "...", "note": "...", "axis": "tokens per second, higher is better",
+                             "ratio": false (true: the values are ratios, "x1.95"),
                              "series": ["<key>", ...],
                              "rows": [{"label": "...", "values": {"<key>": 123.4 | null},
                                        "details": {"<key>": "short note beside the value"}}]}]}]}
@@ -98,10 +99,12 @@ def esc(s):
     return html.escape(str(s), quote=True)
 
 
-def fmt(v):
+def fmt(v, ratio=False):
     if v is None:
         return ""
-    if v >= 1000:
+    if ratio:
+        return f"x{v:.2f}"
+    if v >= 100:
         return f"{v:,.0f}"
     return f"{v:.1f}"
 
@@ -126,6 +129,10 @@ class Svg:
         a = "" if anchor == "start" else f' text-anchor="{anchor}"'
         w = "" if weight == 400 else f' font-weight="{weight}"'
         self.add(f'<text x="{x:.1f}" y="{y:.1f}" class="{cls}" font-size="{size}"{w}{a}>{esc(s)}</text>')
+
+    def label(self, x, y, s, cls, size, weight=400):
+        """A value beside its bar, over the gridlines: its outline in the surface's colour keeps it readable."""
+        self.text(x, y, s, f"{cls} over", size, weight)
 
 
 def bar_path(x0, y, x1, h, r=RADIUS):
@@ -173,11 +180,11 @@ def draw_panel(svg, panel, series, y, theme_name, label_w):
         svg.text(lx + 20, y + 12.5, label, "t2", 13)
         lx += w
     y += 30
-    rows = panel["rows"]
+    rows, ratio = panel["rows"], bool(panel.get("ratio"))
     values = [v for r in rows for v in r["values"].values() if v is not None]
     vmax = max(values) if values else 1.0
     # room on the right for the longest value label after the longest bar
-    longest_label = max((text_width(fmt(v) + "  " + r.get("details", {}).get(k, ""), 12.5)
+    longest_label = max((text_width(fmt(v, ratio) + "  " + r.get("details", {}).get(k, ""), 12.5)
                          for r in rows for k, v in r["values"].items() if v is not None), default=40)
     plot_x0 = x_left + label_w
     plot_x1 = x_left + inner - min(longest_label + 10, 170)
@@ -204,16 +211,16 @@ def draw_panel(svg, panel, series, y, theme_name, label_w):
             v = r["values"].get(k)
             detail = r.get("details", {}).get(k, "")
             if v is None:
-                svg.text(plot_x0 + 6, by + BAR - 4, detail or "not run", "t3", 11.5)
+                svg.label(plot_x0 + 6, by + BAR - 4, detail or "not run", "t3", 11.5)
                 continue
             bx1 = plot_x0 + max(v * scale, 2)
-            tip = f'{s["label"]}, {r["label"]}: {fmt(v)}' + (f" ({detail})" if detail else "")
+            tip = f'{s["label"]}, {r["label"]}: {fmt(v, ratio)}' + (f" ({detail})" if detail else "")
             svg.add(f'<path d="{bar_path(plot_x0, by, bx1, BAR)}" {paint(s, theme_name)}><title>{esc(tip)}</title></path>')
             strong = not s.get("reported") and s["color"] == "lapilli"
             vx = bx1 + 6
-            svg.text(vx, by + BAR - 3.5, fmt(v), "t1" if strong else "t2", 12.5, 650 if strong else 400)
+            svg.label(vx, by + BAR - 3.5, fmt(v, ratio), "t1" if strong else "t2", 12.5, 650 if strong else 400)
             if detail:
-                svg.text(vx + text_width(fmt(v), 12.5, strong) + 6, by + BAR - 3.5, detail, "t3", 11.5)
+                svg.label(vx + text_width(fmt(v, ratio), 12.5, strong) + 6, by + BAR - 3.5, detail, "t3", 11.5)
     y = plot_top + plot_h + 26
     svg.text(plot_x1, y + 10, panel.get("axis", "tokens per second, higher is better"), "t3", 12, anchor="end")
     return y + 22
@@ -256,6 +263,7 @@ def draw_chart(chart, series, meta, theme_name):
             f'text {{ font-family: {FONT}; }}\n'
             f'.t1 {{ fill: {th["t1"]}; }} .t2 {{ fill: {th["t2"]}; }} .t3 {{ fill: {th["t3"]}; }}\n'
             f'.grid {{ stroke: {th["grid"]}; }} .base {{ stroke: {th["base"]}; }}\n'
+            f'.over {{ paint-order: stroke; stroke: {th["surface"]}; stroke-width: 4px; stroke-linejoin: round; }}\n'
             f'.c-lapilli {{ fill: {th["lapilli"]}; }} .c-llamacpp {{ fill: {th["llamacpp"]}; }} .c-ninfer {{ fill: {th["ninfer"]}; }} '
             f'.c-previous {{ fill: {th["previous"]}; }}\n'
             f'</style>\n<defs>{"".join(patterns)}</defs>\n'
@@ -278,7 +286,7 @@ def table(chart, series):
             for k in keys:
                 v = r["values"].get(k)
                 d = r.get("details", {}).get(k, "")
-                c = fmt(v) if v is not None else (d or "not run")
+                c = fmt(v, panel.get("ratio")) if v is not None else (d or "not run")
                 if v is not None and d:
                     c += f" ({d})"
                 if v is not None and series[k]["color"] == "lapilli" and not series[k].get("reported"):
