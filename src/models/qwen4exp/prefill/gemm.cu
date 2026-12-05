@@ -140,27 +140,6 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
     int got = 0;
     bool found = false;
     if (ok) ok = cublasLtMatmulAlgoGetHeuristic(g_pin_lt, p.op, p.a, b, c, c, pref, 16, rs, &got) == CUBLAS_STATUS_SUCCESS;
-    // The same algorithm has to be valid at every width, within the workspace there too.
-    auto every_width = [&](const cublasLtMatmulAlgo_t& algo) {
-        for (int64_t t : PIN_PROBE) {
-            cublasLtMatrixLayout_t bt = nullptr, ct = nullptr;
-            cublasLtMatmulHeuristicResult_t chk{};
-            const bool good =
-                cublasLtMatrixLayoutCreate(&bt, dt, (uint64_t) K, (uint64_t) t, K) == CUBLAS_STATUS_SUCCESS &&
-                cublasLtMatrixLayoutCreate(&ct, CUDA_R_32F, (uint64_t) N, (uint64_t) t, ldy) == CUBLAS_STATUS_SUCCESS &&
-                cublasLtMatmulAlgoCheck(g_pin_lt, p.op, p.a, bt, ct, ct, &algo, &chk) == CUBLAS_STATUS_SUCCESS &&
-                chk.workspaceSize <= ws;
-            if (bt != nullptr) cublasLtMatrixLayoutDestroy(bt);
-            if (ct != nullptr) cublasLtMatrixLayoutDestroy(ct);
-            if (!good) return false;
-        }
-        return true;
-    };
-    // (Lapilli) The split-K 1 candidates in the heuristic's order, the first one valid at every width.  On sm_70 the
-    // first of them is refused at some width for several of Qwen4's shapes (4 x 8192, 256 x 2048, ...): taking the next
-    // keeps those shapes pinned instead of handing every width to cublasGemmEx.  Where the first is valid everywhere,
-    // it is the one taken, as before.
-    int first = -1;
     for (int i = 0; ok && i < got && !found; i++) {    // the best that keeps the K reduction in one pass
         int sp = 0;
         size_t ret = 0;
@@ -168,21 +147,28 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
             cublasLtMatmulAlgoConfigGetAttribute(&rs[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sp, sizeof sp, &ret) ==
                 CUBLAS_STATUS_SUCCESS &&
             sp == 1) {
-            if (first < 0) first = i;
-            if (!every_width(rs[i].algo)) continue;
             p.algo = rs[i].algo;
             p.need_ws = rs[i].workspaceSize;
             found = true;
-            if (i != first)
-                basalt::log::info("basalt", "prefill gemm: a %lld x %lld product pins candidate %d of the heuristic's %d "
-                                            "(the first with split-K 1, candidate %d, is refused at a window width)",
-                                  (long long) N, (long long) K, i + 1, got, first + 1);
         }
     }
     if (pref != nullptr) cublasLtMatmulPreferenceDestroy(pref);
     if (b != nullptr) cublasLtMatrixLayoutDestroy(b);
     if (c != nullptr) cublasLtMatrixLayoutDestroy(c);
-    ok = ok && found;                       // no split-K 1 candidate valid at every width: every width takes cublasGemmEx
+    ok = ok && found;                       // no split-K 1 candidate: every width takes cublasGemmEx
+    for (int64_t t : PIN_PROBE) {           // the same algorithm has to be valid at every width
+        if (!ok) break;
+        cublasLtMatrixLayout_t bt = nullptr, ct = nullptr;
+        if (cublasLtMatrixLayoutCreate(&bt, dt, (uint64_t) K, (uint64_t) t, K) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatrixLayoutCreate(&ct, CUDA_R_32F, (uint64_t) N, (uint64_t) t, ldy) != CUBLAS_STATUS_SUCCESS) {
+            ok = false;
+        } else {
+            cublasLtMatmulHeuristicResult_t chk{};
+            ok = cublasLtMatmulAlgoCheck(g_pin_lt, p.op, p.a, bt, ct, ct, &p.algo, &chk) == CUBLAS_STATUS_SUCCESS;
+        }
+        if (bt != nullptr) cublasLtMatrixLayoutDestroy(bt);
+        if (ct != nullptr) cublasLtMatrixLayoutDestroy(ct);
+    }
     p.ok = ok;
     if (!ok)
         basalt::log::warn("basalt", "prefill gemm: no one algorithm for a %lld x %lld product at every window width: "
@@ -366,8 +352,7 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
             cublasLtMatmulHeuristicResult_t chk{};
             if (bc.first != nullptr &&
                 cublasLtMatmulAlgoCheck((cublasLtHandle_t) lt_, p.op, p.a, bc.first, bc.second, bc.second, &p.algo, &chk) ==
-                    CUBLAS_STATUS_SUCCESS &&
-                chk.workspaceSize <= ws_bytes_) {   // (Lapilli) a width that needs more workspace takes cublasGemmEx
+                    CUBLAS_STATUS_SUCCESS) {
                 ck(cublasLtMatmul((cublasLtHandle_t) lt_, p.op, &alpha, W, p.a, X, bc.first, &beta, Y, bc.second, Y, bc.second,
                                   &p.algo, workspace_, ws_bytes_, (cudaStream_t) stream_),
                    "cublasLtMatmul");
