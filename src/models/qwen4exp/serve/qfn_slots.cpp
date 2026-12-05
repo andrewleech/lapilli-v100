@@ -18,10 +18,13 @@ void qsa_state_diag(const QsaState& st, const ModelGeometry& g, void* stream, ba
 
 namespace basalt::models::qwen4exp::serve {
 
-namespace {
-// TEMPORARY (study branch, prefill/diag_fuite.hpp): a slot's state as hashes, once the whole device is idle
-template <class Geo>
-void diag_state(const char* tag, const basalt::core::SessionState& v, const Geo& g, int b, int64_t pos, int64_t n) {
+// TEMPORARY (study branch, prefill/diag_fuite.hpp): set by every read; the next solo window hashes the state around it
+int g_diag_window = 0;
+
+// TEMPORARY (study branch, prefill/diag_fuite.hpp): a slot's state as hashes, once the whole device is idle; with `xc`,
+// also a sample of the expert cache's slots (the first ones, the middle ones and the last ones, where a read's loan lies)
+void diag_state(const char* tag, const basalt::core::SessionState& v, const basalt::core::ModelGeometry& g, int b, int64_t pos,
+                int64_t n, basalt::core::ExpertCache* xc) {
     basalt::diag_fuite::Line l;
     l.addi("slot", b);
     l.addi("pos", (long long) pos);
@@ -42,9 +45,33 @@ void diag_state(const char* tag, const basalt::core::SessionState& v, const Geo&
     }
     for (int64_t i = 0; v.qsa_states != nullptr && i < v.qsa_alloc; ++i)
         basalt::core::qsa_state_diag(v.qsa_states[i], g, nullptr, l, (int) (v.qsa_ord0 + i));
+    if (xc != nullptr && xc->valid()) {
+        const int64_t ns = xc->full_slots();
+        l.addi("xslots", (long long) ns);
+        const auto range = [&](const char* name, int64_t a, int64_t z) {
+            uint64_t h = 1469598103934665603ull;
+            std::vector<uint8_t> buf;
+            for (int64_t k = std::max<int64_t>(0, a); k < std::min(z, ns); ++k) {
+                const int64_t bytes = xc->bytes_of(k + 1) - xc->bytes_of(k);
+                const uint8_t* p = xc->device_slot((int32_t) k);
+                if (p == nullptr || bytes <= 0) continue;
+                buf.resize((size_t) bytes);
+                if (cudaMemcpy(buf.data(), p, (size_t) bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    h ^= 1;
+                    continue;
+                }
+                h = basalt::diag_fuite::fnv(buf.data(), buf.size(), h);
+            }
+            l.add(name, basalt::diag_fuite::fold(h));
+        };
+        cudaDeviceSynchronize();
+        range("xfirst", 0, 32);
+        range("xmid", ns / 2 - 16, ns / 2 + 16);
+        range("xlast", ns - 96, ns);
+    }
     l.print(tag);
 }
-}  // namespace
 
 using basalt::model::Result;
 using basalt::model::Status;
@@ -381,10 +408,10 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         return back.finish(e) && read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e);
     };
     const auto read_prompt = [&] {
-        if (basalt::diag_fuite::on()) diag_state("DIAGS0", view, g, b, r.pos, r.n_tokens);   // TEMPORARY (study branch)
+        if (basalt::diag_fuite::on()) diag_state("DIAGS0", view, g, b, r.pos, r.n_tokens, nullptr);   // TEMPORARY (study branch)
         QfnRead rd(*this, &view, ids, last);
         const bool ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
-        if (basalt::diag_fuite::on()) diag_state("DIAGS1", view, g, b, r.pos, r.n_tokens);   // TEMPORARY (study branch)
+        if (basalt::diag_fuite::on()) diag_state("DIAGS1", view, g, b, r.pos, r.n_tokens, nullptr);   // TEMPORARY (study branch)
         // the read advanced the PLE hash's token window on the view: it is the slot's
         slot.ple_prev[0] = view.ple_prev[0];
         slot.ple_prev[1] = view.ple_prev[1];
@@ -396,6 +423,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     }, read_window, read_prompt);
     sp.should_stop = nullptr;
     read_no_split_ = false;
+    if (basalt::diag_fuite::on()) g_diag_window = 1;   // TEMPORARY (study branch): the next solo window is hashed around
     return ok ? 0 : 1;
 }
 

@@ -5,8 +5,14 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
+#include "../prefill/diag_fuite.hpp"   // TEMPORARY (study branch)
 
 namespace basalt::models::qwen4exp::serve {
+
+// TEMPORARY (study branch): qfn_slots.cpp
+extern int g_diag_window;
+void diag_state(const char* tag, const basalt::core::SessionState& v, const basalt::core::ModelGeometry& g, int b, int64_t pos,
+                int64_t n, basalt::core::ExpertCache* xc);
 
 using basalt::model::Result;
 using basalt::model::Status;
@@ -113,10 +119,17 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     drive.d.layers = 0;
     drive.d.experts = 0;
     drive.d.failed = false;
+    // TEMPORARY (study branch): the state just before the first window after a read, and just after it
+    const bool diag_w = basalt::diag_fuite::on() && g_diag_window != 0;
+    if (diag_w) {
+        g_diag_window = 0;
+        diag_state("DIAGW0", solo_bound_ != nullptr ? *solo_bound_ : slot_state(b), g, b, r.pos, r.n_tokens, &xcache);
+    }
     if (!ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e) || drive.d.failed) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
         return {Status::Error, e};
     }
+    if (diag_w) diag_state("DIAGW1", solo_bound_ != nullptr ? *solo_bound_ : slot_state(b), g, b, r.pos, r.n_tokens, nullptr);
     solo_T_ = r.n_tokens;
     solo_pos_ = r.pos;
     solo_own_ = r.drawn_drafts;
