@@ -364,6 +364,18 @@ public:
         return {};
     }
 
+    // (Lapilli, rule C) BASALT_UBTREE_BRANCHES=1 (read once; default 0): the UBTree drafter's branching trees verified as
+    // upstream verifies them, with ancestor-masked attention and recurrence: other sums than the causal window, so a greedy
+    // answer can differ from the answer without the drafter (docs/precision/qwen38-27b.md). By default each proposal keeps
+    // its longest path, verified as an ordinary causal window: the drafter never changes the answer.
+    static bool ubtree_branches() {
+        static const bool on = [] {
+            const char* e = std::getenv("BASALT_UBTREE_BRANCHES");
+            return e != nullptr && e[0] == '1' && e[1] == 0;
+        }();
+        return on;
+    }
+
     // (Lapilli) BASALT_MTP_STEPS=0 (read once): a lone session's MTP chain in one go, as many drafts as asked.
     static bool steps_on() {
         static const bool on = [] {
@@ -650,15 +662,27 @@ public:
                 }
                 const int length = std::clamp(h_dtree_.depth[leaf] + 1, 1, kWindow);
                 // Sparse alternatives do not pay for a tree pass when almost the whole proposal is one causal path.
-                if (length < h_dtree_.n_nodes && length * 8 >= h_dtree_.n_nodes * 7) {
+                // (Lapilli, rule C) without BASALT_UBTREE_BRANCHES=1 every proposal keeps that path (ubtree_branches)
+                if (length < h_dtree_.n_nodes && (!ubtree_branches() || length * 8 >= h_dtree_.n_nodes * 7)) {
                     int32_t path[kWindow];
-                    for (int t = length - 1, u = leaf; t >= 0; --t, u = h_dtree_.parent[u]) path[t] = h_dtree_.tokens[u];
+                    float edge[kWindow];
+                    for (int t = length - 1, u = leaf; t >= 0; --t, u = h_dtree_.parent[u]) {
+                        path[t] = h_dtree_.tokens[u];
+                        edge[t] = h_dtree_.edge_p[u];
+                    }
                     h_dtree_.n_nodes = length;
                     for (int t = 0; t < length; ++t) {
                         h_dtree_.tokens[t] = path[t];
                         h_dtree_.parent[t] = t - 1;
                         h_dtree_.depth[t] = t;
+                        h_dtree_.mask[t] = t == 31 ? ~0u : (1u << (t + 1)) - 1;   // (Lapilli) the chain's, with its edges
+                        h_dtree_.edge_p[t] = edge[t];
                     }
+                    // (Lapilli) the device's tree becomes the same chain: the sampler's draw offsets (depth, sampling_.row_offsets)
+                    // and tree_verify_sample read it there, and they must read the rows the window verifies
+                    if (cudaMemcpyAsync(st_.dtree, &h_dtree_, sizeof(kernels::DraftTree), cudaMemcpyHostToDevice, st_.stream) != cudaSuccess ||
+                        cudaStreamSynchronize(st_.stream) != cudaSuccess)
+                        return fail(m_.o.arch + ": the UBTree drafter's path failed");
                 }
                 n = std::min(h_dtree_.n_nodes - 1, max_n);
                 for (int i = 0; i < n; ++i) {
@@ -909,6 +933,11 @@ protected:
         }
         batch_use_tree_ = has_tree_ && r.tree_accepted != nullptr && r.n_tokens >= 2 &&
                           r.n_tokens <= h_dtree_.n_nodes && r.tokens[0] == h_dtree_.tokens[0];
+        // (Lapilli, rule C) a tree that is one chain verifies as the ordinary causal window, as decode_window verifies it:
+        // only a branching tree takes the ancestor-masked kernels (seg_of, and batch_stage's graph key)
+        batch_branch_tree_ = false;
+        if (batch_use_tree_)
+            for (int t = 1; t < r.n_tokens; ++t) batch_branch_tree_ = batch_branch_tree_ || h_dtree_.parent[t] != t - 1;
         has_tree_ = false;
         model::DecodeRequest r_draw = r;
         if (batch_use_tree_) r_draw.drawn_drafts = false;
@@ -920,7 +949,7 @@ protected:
     static BatchSeg seg_of(const model::BatchView& v, int i) {
         Session& se = *static_cast<Session*>(v.ss[i]);
         return {&se.st_, v.w.segs[(size_t) i].rows, v.w.segs[(size_t) i].pos0,
-                se.batch_use_tree_ ? se.st_.dtree : nullptr};
+                se.batch_use_tree_ && se.batch_branch_tree_ ? se.st_.dtree : nullptr};
     }
 
     // every row's token and rope position (its session's offset), the drafter's window tokens; the composition is the key
@@ -942,7 +971,7 @@ protected:
         uint64_t tmask = 0;
         for (int i = 0; i < v.n; ++i) {
             Session& se = *static_cast<Session*>(v.ss[i]);
-            if (se.batch_use_tree_) tmask |= (1ULL << i);
+            if (se.batch_use_tree_ && se.batch_branch_tree_) tmask |= (1ULL << i);
             if (se.drafter_)
                 cudaMemcpyAsync(se.st_.win_tok, v.reqs[i].tokens, (size_t) v.reqs[i].n_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, v.stream);
         }
@@ -1715,6 +1744,7 @@ private:
     kernels::DraftTree h_dtree_{};
     bool has_tree_ = false;
     bool batch_use_tree_ = false;
+    bool batch_branch_tree_ = false;   // (Lapilli) batch_use_tree_ with a node off the chain: the tree kernels' verify
     long long shape_windows_ = 0, shape_nodes_ = 0, shape_branches_ = 0;
     int output_row_[kWindow]{};
     cudaEvent_t done_ = nullptr;   // a batched drafter pass, for the other sessions' streams
