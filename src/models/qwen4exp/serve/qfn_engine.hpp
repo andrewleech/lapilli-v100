@@ -516,6 +516,8 @@ private:
     basalt::core::DraftCumAdapt solo_cum_{};
     // ---- what a slot's session asks of the engine (qfn_slots.cpp)
     basalt::core::SessionState& slot_state(int b);
+    /// (Lapilli) slot b's state on stage k: 0 the main card's (slot_state), then a layer split's later stages, each on its card
+    basalt::core::SessionState& stage_state(size_t k, int b);
     bool zero_slot(int b, std::string& e);
     basalt::model::Result slot_kv_back(int b, int64_t positions);
     void slot_kv_trim(int b, int64_t positions);
