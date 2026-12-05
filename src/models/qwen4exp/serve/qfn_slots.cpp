@@ -440,6 +440,21 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     // windows, S tokens at a time: the batched path has a high fixed cost per run however few tokens it has, and lends slots it must
     // refill after. A part with picture rows needs the batched path, and so does one read while other slots decode in batch windows.
     const bool window = self != nullptr && r.n_tokens <= o.short_read && read_windows_ok(r.pos, r.pos + r.n_tokens);
+    // (Lapilli) So do the last few tokens of a longer part just past a whole number of chunks, when the read lends its buffers
+    // from the expert cache (each chunk then streams again the experts the cards lack: 0.7 s on two V100s for
+    // Qwen3.8-Flash-Next): the fewest last tokens, at most --short-read, whose reading through the windows saves a chunk go
+    // there once the chunks are read.  8,193 tokens read in 2 chunks and 3 windowed tokens instead of 3 chunks.  Lapilli v0.11
+    // cut a prompt's read before the reply's header and read the header through the windows; the session models read to the
+    // prompt's last token (Basalt ee7ed1fa), which put a prompt a few tokens past a multiple of the chunk one chunk over.
+    int64_t tail = 0;
+    if (!window && self != nullptr && !own_table && !split_ready && !pf_parts.empty() && o.short_read > 0) {
+        const int64_t n = r.n_tokens, chunks = QfnRead::chunks_alone(*this, n);
+        for (int64_t t = 1; chunks > 1 && t <= o.short_read && t < n; ++t)
+            if (QfnRead::chunks_alone(*this, n - t) < chunks) {
+                if (read_windows_ok(r.pos + n - t, r.pos + n)) tail = t;
+                break;
+            }
+    }
     const auto read_window = [&] {
         // the windows read with the whole expert cache: an earlier part's loan (it stays out between the batched parts)
         // goes back first, as at the prompt's end - the solo windows' room is drained from a cache with no loan out
@@ -447,13 +462,23 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         return back.finish(e) && read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e);
     };
     const auto read_prompt = [&] {
-        QfnRead rd(*this, &view, ids, last);
-        const bool ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
-        // the read advanced the PLE hash's token window on the view: it is the slot's
-        slot.ple_prev[0] = view.ple_prev[0];
-        slot.ple_prev[1] = view.ple_prev[1];
-        slot.ple_token = view.ple_token;
-        return ok;
+        const int64_t head = r.n_tokens - tail;
+        bool ok = false;
+        {
+            QfnRead rd(*this, &view, ids, last);
+            ok = rd.read(r.pos, r.pos + head, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
+            // the read advanced the PLE hash's token window on the view: it is the slot's
+            slot.ple_prev[0] = view.ple_prev[0];
+            slot.ple_prev[1] = view.ple_prev[1];
+            slot.ple_token = view.ple_token;
+        }
+        if (!ok || tail == 0) return ok;
+        // (Lapilli) the part's last tokens through the windows, as read_window reads a short part: the chunks' loan goes
+        // back first; the progress counts from the part's start
+        basalt::model::PrefillRequest rest = r;
+        if (r.progress) rest.progress = [&r, head](int done) { r.progress((int) (head + done)); };
+        QfnRead back(*this, nullptr, nullptr, 0);
+        return back.finish(e) && read_windows(*self, ids, r.pos + head, r.pos + r.n_tokens, rest, e);
     };
     const bool ok = slot_read_with_mrope(window, own_table, [&](bool select) {
         if (select) vis_select(b); else vis_unselect();

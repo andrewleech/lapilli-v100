@@ -18,6 +18,9 @@ public:
     bool read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& progress, std::string& e);
     /// The prompt is read: every lent slot gets its expert back and the memory of its own goes.
     bool finish(std::string& e);
+    /// (Lapilli) How many chunks a read of `tokens` takes when it owns the card and lends its buffers from the expert cache
+    /// (lend()'s plan, the part read on the main card).
+    static int64_t chunks_alone(QfnEngine& rt, int64_t tokens);
 
     struct SplitPlan { int64_t chunk = 0, head = 0; int stages = 0; std::vector<int> cuts; };
 
@@ -29,6 +32,7 @@ private:
     bool refill(std::string& e);
     bool read_part(int64_t a0, int64_t b0, std::string& e);
     bool lend(int64_t tokens, std::string& e, int64_t chunk = 0, int64_t head = 0);
+    static int64_t cap_alone(QfnEngine& rt, int64_t tokens);
     SplitPlan split_plan(int64_t a0, int64_t b0, const char* no_split);
     bool read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ran, std::string& e);
 

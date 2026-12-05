@@ -86,6 +86,28 @@ bool QfnRead::refill(std::string& e) {
     return true;
 }
 
+// The chunk limit of a read of `tokens` that owns the card: the configured chunk, and (Lapilli) just above the longest chunk
+// the peer card computes the rows of, the peer's rows: a prompt reads faster in equal routed chunks it shares than in one
+// streamed chunk where it only sends its experts over its link (2x V100, x4 link: ~870 tokens/s routed against ~8.9 s per
+// streamed chunk + 0.19 ms a token); BASALT_ROUTED_UNTIL=0 turns it off.
+int64_t QfnRead::cap_alone(QfnEngine& rt, int64_t tokens) {
+    static const int64_t routed_until = [] {
+        const char* v = std::getenv("BASALT_ROUTED_UNTIL");
+        // 15,500 by default: the crossover measured through the server
+        return v != nullptr ? (int64_t) std::atoll(v) : (int64_t) 15500;
+    }();
+    int64_t cap = rt.read_cap();
+    const int64_t peer_rows = rt.sp.peer_routed_rows_max();
+    if (peer_rows > 0 && tokens > peer_rows && tokens < routed_until) cap = std::min(cap, peer_rows);
+    return cap;
+}
+
+int64_t QfnRead::chunks_alone(QfnEngine& rt, int64_t tokens) {
+    if (tokens <= 0) return 0;
+    const auto [want, head] = serve_loans::one_card_chunks(tokens, cap_alone(rt, tokens), rt.stages.empty(), rt.o.prefill_auto_fit);
+    return (int64_t) serve_loans::chunk_list(tokens, want, head).size();
+}
+
 // lend the slots `tokens` batched prompt tokens need: the prompt path's buffers for min(chunk, tokens
 // rounded up to 256), laid out in the last of the slots it may borrow - per participant, out of that
 // participant's own cache, and marking only that participant's own layers
@@ -107,19 +129,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
     // with the chunk, so the rule is the fewest equal parts of at most this size, never a small tail.
     // `auto:N` and a fixed N keep the operator's number.  (Chunking changes the GEMM tiles and so the rounding of
     // a prompt's K/V; the answers can differ from another chunking by greedy near-ties.)
-    int64_t cap = rt_.read_cap();
-    // (Lapilli) Just above the longest chunk the peer card computes the rows of, a prompt reads faster in equal
-    // routed chunks it shares than in one streamed chunk where it only sends its experts over its link (2x V100, x4
-    // link: ~870 tokens/s routed against ~8.9 s per streamed chunk + 0.19 ms a token); BASALT_ROUTED_UNTIL=0 turns it off
-    {
-        static const int64_t routed_until = [] {
-            const char* v = std::getenv("BASALT_ROUTED_UNTIL");
-            // 15,500 by default: the crossover measured through the server
-            return v != nullptr ? (int64_t) std::atoll(v) : (int64_t) 15500;
-        }();
-        const int64_t peer_rows = rt_.sp.peer_routed_rows_max();
-        if (!beside_ && peer_rows > 0 && tokens > peer_rows && tokens < routed_until) cap = std::min(cap, peer_rows);
-    }
+    int64_t cap = beside_ ? rt_.read_cap() : cap_alone(rt_, tokens);
     // Loan limits beside decoding slots: the loan stays within kLendCapDecoding slots (they keep their experts in
     // the cache) and takes only slots whose expert has a RAM copy (a lent slot is refilled from RAM, never read
     // from the file, while the slots decode).  A read that runs alone, on an idle engine or while the slots wait
