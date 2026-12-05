@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <tuple>
+#include <vector>
 #include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
@@ -98,21 +99,27 @@ cublasHandle_t g_prepared[16] = {};
 constexpr int64_t PIN_T = 512;
 const int64_t PIN_PROBE[] = {1, 7, 37, 64, 128, 300, 511, PIN_T, 700, 1024, 2048, 4096};
 
-// (Lapilli, V100 study, 05/12/2026) experiment gates, read once (--exp; removed when they resolve): prefill_pin=0 runs every
-// dense prompt product through cublasGemmEx at every width, as before #132 (a token's bits then depend on its chunk's width);
-// prefill_pin_t=N chooses each shape's one algorithm at N rows instead of PIN_T.  A V100 reads a long prompt in chunks of up
-// to 32768 rows, not in 512-row windows.
+// (Lapilli) The pinned algorithm fixes a token's bits; it need not be the only kernel that gives them.  Chosen for 512 rows,
+// its tile is slow at other widths, and a V100 reads a prompt in chunks of 1 to 32768 rows: at 64 rows the output projection
+// (2048 x 4096) takes 97 us pinned against 63 us for a smaller tile, at 16384 rows 4.1 ms against 3.2 ms for a larger one.
+// So each width class (the next power of two) may run another algorithm: the first split-K 1 algorithm cuBLAS ranks for the
+// class's widest launch, when it gives the pinned one's bits and is faster at the class's narrowest launch.  Both are checked
+// once, at the class's first launch, on that launch's own rows: the bits word for word on the card (its first rows, at most
+// 256, into the workspace), the time by running both over the narrowest width into the launch's own output, which the launch
+// then writes again.  On a Volta card every split-K 1 tensor-core kernel sums K in the same order: the tile changes, the bits
+// do not.  An algorithm whose bits differ, that is not faster, or that a width rejects, leaves the pinned one there.  Gates,
+// read once (--exp): prefill_width_algo=0 runs the pinned algorithm at every width, as upstream; prefill_pin=0 runs
+// cublasGemmEx at every width, as before #132 (a token's bits then depend on its chunk's width).
 bool pin_on() {
     static const bool on = basalt::core::exp_flag("prefill_pin", 1) != 0;
     return on;
 }
-int64_t pin_width() {
-    static const int64_t t = [] {
-        const double v = basalt::core::exp_flag("prefill_pin_t", (double) PIN_T);
-        return v >= 1 && v <= 65536 ? (int64_t) v : PIN_T;
-    }();
-    return t;
+bool width_algo_on() {
+    static const bool on = basalt::core::exp_flag("prefill_width_algo", 1) != 0;
+    return on;
 }
+constexpr int64_t kCompareRows = 256;   // the rows both algorithms run to compare their bits
+constexpr float kFasterBy = 0.97f;       // a class's algorithm runs only at 3 % or more under the pinned one's time
 
 struct Pinned {
     bool tried = false;
@@ -123,6 +130,15 @@ struct Pinned {
     cublasLtMatmulAlgo_t algo{};
     bool warned = false;              // a width rejected the pinned algorithm and took cublasGemmEx: said once
     std::map<int64_t, std::pair<cublasLtMatrixLayout_t, cublasLtMatrixLayout_t>> bc;   // T -> (X, Y)
+    // (Lapilli) the algorithms cuBLAS ranked first for a width class, compared once with the pinned one; and for each class
+    // the one it runs (an index into `alts`, -1: the pinned algorithm)
+    struct Alt {
+        cublasLtMatmulAlgo_t algo{};
+        size_t need_ws = 0;
+        bool same = false;            // the pinned algorithm's bits, word for word
+    };
+    std::vector<Alt> alts;
+    std::map<int64_t, int> by_class;
 };
 
 std::mutex g_pin_mu;
@@ -147,8 +163,8 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
               cublasLtMatrixLayoutCreate(&p.a, dt, (uint64_t) K, (uint64_t) N, K) == CUBLAS_STATUS_SUCCESS;
     cublasLtMatrixLayout_t b = nullptr, c = nullptr;
     cublasLtMatmulPreference_t pref = nullptr;
-    ok = ok && cublasLtMatrixLayoutCreate(&b, dt, (uint64_t) K, (uint64_t) pin_width(), K) == CUBLAS_STATUS_SUCCESS &&
-         cublasLtMatrixLayoutCreate(&c, CUDA_R_32F, (uint64_t) N, (uint64_t) pin_width(), ldy) == CUBLAS_STATUS_SUCCESS &&
+    ok = ok && cublasLtMatrixLayoutCreate(&b, dt, (uint64_t) K, (uint64_t) PIN_T, K) == CUBLAS_STATUS_SUCCESS &&
+         cublasLtMatrixLayoutCreate(&c, CUDA_R_32F, (uint64_t) N, (uint64_t) PIN_T, ldy) == CUBLAS_STATUS_SUCCESS &&
          cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS &&
          cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof ws) ==
              CUBLAS_STATUS_SUCCESS;
@@ -219,6 +235,227 @@ void warn_width_fallback(Pinned& p, int64_t T, int64_t N, int64_t K) {
     basalt::log::warn("basalt", "prefill gemm: the pinned algorithm is not valid at a %lld-row chunk of a %lld x %lld "
                                 "product: that width takes cublasGemmEx, so its bits may differ from a pinned width's",
                      (long long) T, (long long) N, (long long) K);
+}
+
+// (Lapilli) A launch's width class: the next power of two, up to 65536 rows (a class c holds the launches of c/2 + 1 to c rows).
+int64_t width_class(int64_t T) {
+    int64_t c = 1;
+    while (c < T && c < 65536) c <<= 1;
+    return c;
+}
+
+__global__ void words_differ_kernel(const uint32_t* __restrict__ a, const uint32_t* __restrict__ b, int64_t n, int* flag) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        if (a[i] != b[i]) {
+            atomicOr(flag, 1);
+            return;
+        }
+}
+
+// (Lapilli) Does `alt` give the pinned algorithm's bits?  Both run this launch's first rows (its W and X) into the workspace,
+// past what either algorithm asks of it, and the two outputs are compared word for word on the card; the answer comes back
+// in one wait on the stream.  Any doubt (a stream being captured, outputs the workspace cannot hold, a status, a CUDA error)
+// answers no.
+bool same_bits(cublasLtHandle_t lt, cudaStream_t st, uint8_t* ws, size_t ws_bytes, const Pinned& p, const Pinned::Alt& alt,
+               int type, const void* X, const void* W, int64_t T, int64_t N, int64_t K) {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const int64_t R = std::min<int64_t>(T, kCompareRows);
+    const size_t need = std::max(p.need_ws, alt.need_ws);
+    const size_t off = (need + 255) & ~(size_t) 255;
+    const size_t y_bytes = (size_t) R * (size_t) N * sizeof(float);
+    if (ws == nullptr || off + 2 * y_bytes + sizeof(int) > ws_bytes) return false;
+    float* y0 = (float*) (ws + off);
+    float* y1 = y0 + (size_t) R * (size_t) N;
+    int* flag = (int*) (y1 + (size_t) R * (size_t) N);
+    cublasLtMatrixLayout_t b = nullptr, c = nullptr;
+    const float alpha = 1.0f, beta = 0.0f;
+    cublasLtMatmulHeuristicResult_t chk{};
+    bool ok = cublasLtMatrixLayoutCreate(&b, (cudaDataType_t) type, (uint64_t) K, (uint64_t) R, K) == CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatrixLayoutCreate(&c, CUDA_R_32F, (uint64_t) N, (uint64_t) R, N) == CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatmulAlgoCheck(lt, p.op, p.a, b, c, c, &p.algo, &chk) == CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatmulAlgoCheck(lt, p.op, p.a, b, c, c, &alt.algo, &chk) == CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatmul(lt, p.op, &alpha, W, p.a, X, b, &beta, y0, c, y0, c, &p.algo, ws, need, st) ==
+                  CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatmul(lt, p.op, &alpha, W, p.a, X, b, &beta, y1, c, y1, c, &alt.algo, ws, need, st) ==
+                  CUBLAS_STATUS_SUCCESS &&
+              cudaMemsetAsync(flag, 0, sizeof(int), st) == cudaSuccess;
+    int differ = 1;
+    if (ok) {
+        const int64_t n = R * N;
+        const int64_t blocks = std::min<int64_t>((n + 255) / 256, 1024);
+        words_differ_kernel<<<(unsigned) blocks, 256, 0, st>>>((const uint32_t*) y0, (const uint32_t*) y1, n, flag);
+        ok = cudaGetLastError() == cudaSuccess &&
+             cudaMemcpyAsync(&differ, flag, sizeof(int), cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+             cudaStreamSynchronize(st) == cudaSuccess;
+    }
+    if (b != nullptr) cublasLtMatrixLayoutDestroy(b);
+    if (c != nullptr) cublasLtMatrixLayoutDestroy(c);
+    if (!ok) (void) cudaGetLastError();
+    return ok && differ == 0;
+}
+
+// (Lapilli) Keeps the stream busy for `cycles` while the host queues a timed launch, so its first event marks the launch's
+// start, not the host's time to queue it.
+__global__ void hold_kernel(long long cycles) {
+    const long long t0 = clock64();
+    while (clock64() - t0 < cycles) {
+    }
+}
+constexpr long long kHoldCycles = 200000;   // about 130 us at a V100's clock: longer than the host takes to queue the launch
+
+// (Lapilli) The time of each algorithm over R rows of X into Y (Y's rows ldy apart): one launch each to warm them, then three
+// each in turn, each behind hold_kernel, the least kept (ms[0] the pinned one's, ms[1] alt's).  `need` bytes of the workspace
+// are the algorithms'.  False on any doubt (a status, a CUDA error).
+bool time_both(cublasLtHandle_t lt, cudaStream_t st, uint8_t* ws, size_t need, const Pinned& p, const Pinned::Alt& alt, int type,
+               const void* X, const void* W, float* Y, int64_t R, int64_t N, int64_t K, int64_t ldy, float ms[2]) {
+    cublasLtMatrixLayout_t b = nullptr, c = nullptr;
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    const float alpha = 1.0f, beta = 0.0f;
+    cublasLtMatmulHeuristicResult_t chk{};
+    const cublasLtMatmulAlgo_t* algo[2] = {&p.algo, &alt.algo};
+    bool ok = cublasLtMatrixLayoutCreate(&b, (cudaDataType_t) type, (uint64_t) K, (uint64_t) R, K) == CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatrixLayoutCreate(&c, CUDA_R_32F, (uint64_t) N, (uint64_t) R, ldy) == CUBLAS_STATUS_SUCCESS &&
+              cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess;
+    for (int i = 0; ok && i < 2; ++i)
+        ok = cublasLtMatmulAlgoCheck(lt, p.op, p.a, b, c, c, algo[i], &chk) == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= need;
+    for (int r = 0; ok && r < 4; ++r)   // round 0 warms both
+        for (int i = 0; ok && i < 2; ++i) {
+            float t = 0.0f;
+            hold_kernel<<<1, 1, 0, st>>>(kHoldCycles);
+            ok = cudaGetLastError() == cudaSuccess && cudaEventRecord(e0, st) == cudaSuccess &&
+                 cublasLtMatmul(lt, p.op, &alpha, W, p.a, X, b, &beta, Y, c, Y, c, algo[i], ws, need, st) ==
+                     CUBLAS_STATUS_SUCCESS &&
+                 cudaEventRecord(e1, st) == cudaSuccess && cudaEventSynchronize(e1) == cudaSuccess &&
+                 cudaEventElapsedTime(&t, e0, e1) == cudaSuccess;
+            if (ok && r > 0) ms[i] = r == 1 ? t : std::min(ms[i], t);
+        }
+    if (e0 != nullptr) cudaEventDestroy(e0);
+    if (e1 != nullptr) cudaEventDestroy(e1);
+    if (b != nullptr) cublasLtMatrixLayoutDestroy(b);
+    if (c != nullptr) cublasLtMatrixLayoutDestroy(c);
+    if (!ok) (void) cudaGetLastError();
+    return ok;
+}
+
+// (Lapilli) Is `alt` faster than the pinned algorithm at both ends of the class `cls`, this launch's T rows among them?  Its
+// narrowest launch (cls/2 + 1 rows) runs on this launch's own rows (its X, into its own output Y, which the launch writes
+// again right after: the caller keeps beta at 0); its widest (cls rows) on them too when the launch has them all, else on
+// rows carved from the workspace past what the algorithms ask of it (their values do not change a tensor-core launch's time)
+// when they fit there, else at the launch's own width.  At each end `alt` must take at most kFasterBy of the pinned one's
+// time.  ms: the pinned and alt times at the narrowest end, then at the widest.  Any doubt (a stream being captured, a
+// status, a CUDA error) answers no.
+bool faster_there(cublasLtHandle_t lt, cudaStream_t st, uint8_t* ws, size_t ws_bytes, const Pinned& p, const Pinned::Alt& alt,
+                  int type, const void* X, const void* W, float* Y, int64_t cls, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                  float ms[4], int64_t ends[2]) {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const size_t need = std::max(p.need_ws, alt.need_ws);
+    ends[0] = std::min<int64_t>(cls / 2 + 1, T);
+    ends[1] = T;
+    const void* xw = X;
+    float* yw = Y;
+    int64_t ldw = ldy;
+    if (T < cls) {   // the widest end in the workspace, when it fits there
+        const size_t off = (need + 255) & ~(size_t) 255;
+        const size_t xb = ((size_t) cls * (size_t) K * 2 + 255) & ~(size_t) 255;
+        const size_t yb = (size_t) cls * (size_t) N * sizeof(float);
+        if (ws != nullptr && off + xb + yb <= ws_bytes) {
+            xw = ws + off;
+            yw = (float*) (ws + off + xb);
+            ldw = N;
+            ends[1] = cls;
+        }
+    }
+    if (!time_both(lt, st, ws, need, p, alt, type, X, W, Y, ends[0], N, K, ldy, ms) ||
+        !time_both(lt, st, ws, need, p, alt, type, xw, W, yw, ends[1], N, K, ldw, ms + 2))
+        return false;
+    return ms[1] <= ms[0] * kFasterBy && ms[3] <= ms[2] * kFasterBy;
+}
+
+// (Lapilli) The algorithm a launch of T rows runs instead of the pinned one, decided at its width class's first launch:
+// cuBLAS's ranking for the class's widest launch on the card that defines the bits, its first split-K 1 algorithm; taken when
+// it is not the pinned one, gives the pinned one's bits (said once if not) and is faster at both ends of the class.
+// true: `out` runs the launch.  A stream being captured decides nothing (the pinned algorithm runs, the class stays open).
+bool width_choice(Pinned& p, cublasLtHandle_t lt, cudaStream_t st, uint8_t* ws, size_t ws_bytes, int type, const void* X,
+                  const void* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, cublasLtMatmulAlgo_t& out) {
+    const int64_t cls = width_class(T);
+    std::lock_guard<std::mutex> lk(g_pin_mu);
+    auto it = p.by_class.find(cls);
+    if (it == p.by_class.end()) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        int pick = -1;
+        int cur = 0;
+        cudaGetDevice(&cur);
+        cudaSetDevice(0);
+        cublasLtMatrixLayout_t b = nullptr, c = nullptr;
+        cublasLtMatmulPreference_t pref = nullptr;
+        cublasLtMatmulHeuristicResult_t rs[16]{};
+        int got = 0;
+        const bool ok =
+            g_pin_lt != nullptr &&
+            cublasLtMatrixLayoutCreate(&b, (cudaDataType_t) type, (uint64_t) K, (uint64_t) cls, K) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatrixLayoutCreate(&c, CUDA_R_32F, (uint64_t) N, (uint64_t) cls, ldy) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof ws_bytes) ==
+                CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulAlgoGetHeuristic(g_pin_lt, p.op, p.a, b, c, c, pref, 16, rs, &got) == CUBLAS_STATUS_SUCCESS;
+        if (pref != nullptr) cublasLtMatmulPreferenceDestroy(pref);
+        if (b != nullptr) cublasLtMatrixLayoutDestroy(b);
+        if (c != nullptr) cublasLtMatrixLayoutDestroy(c);
+        cudaSetDevice(cur);
+        int first = -1;   // the first split-K 1 algorithm cuBLAS ranks there
+        for (int i = 0; ok && i < got && first < 0; i++) {
+            int sp = 0;
+            size_t ret = 0;
+            if (rs[i].state == CUBLAS_STATUS_SUCCESS && rs[i].workspaceSize <= ws_bytes &&
+                cublasLtMatmulAlgoConfigGetAttribute(&rs[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sp, sizeof sp, &ret) ==
+                    CUBLAS_STATUS_SUCCESS &&
+                sp == 1)
+                first = i;
+        }
+        if (first >= 0 && std::memcmp(&rs[first].algo, &p.algo, sizeof p.algo) != 0) {   // the pinned one leads: nothing to do
+            size_t j = 0;
+            while (j < p.alts.size() && std::memcmp(&p.alts[j].algo, &rs[first].algo, sizeof rs[first].algo) != 0) j++;
+            if (j == p.alts.size()) {
+                Pinned::Alt a;
+                a.algo = rs[first].algo;
+                a.need_ws = rs[first].workspaceSize;
+                a.same = same_bits(lt, st, ws, ws_bytes, p, a, type, X, W, T, N, K);
+                if (!a.same)
+                    basalt::log::warn("basalt", "prefill gemm: cuBLAS's algorithm for launches of %lld rows of a %lld x %lld "
+                                                "product does not give the pinned algorithm's bits: the pinned one runs there",
+                                      (long long) cls, (long long) N, (long long) K);
+                p.alts.push_back(a);
+            }
+            float ms[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            int64_t ends[2] = {0, 0};
+            if (p.alts[j].same && faster_there(lt, st, ws, ws_bytes, p, p.alts[j], type, X, W, Y, cls, T, N, K, ldy, ms, ends))
+                pick = (int) j;
+            if (p.alts[j].same)
+                basalt::log::info("basalt", "prefill gemm: %lld x %lld product, launches of %lld to %lld rows: %s (over %lld "
+                                            "rows %.1f us against %.1f us pinned, over %lld rows %.1f us against %.1f us)",
+                                  (long long) N, (long long) K, (long long) (cls / 2 + 1), (long long) cls,
+                                  pick >= 0 ? "cuBLAS's algorithm for them" : "the pinned algorithm", (long long) ends[0],
+                                  (double) ms[1] * 1000.0, (double) ms[0] * 1000.0, (long long) ends[1],
+                                  (double) ms[3] * 1000.0, (double) ms[2] * 1000.0);
+        }
+        (void) cudaGetLastError();
+        it = p.by_class.emplace(cls, pick).first;
+    }
+    if (it->second < 0) return false;
+    out = p.alts[(size_t) it->second].algo;
+    return true;
 }
 
 }  // namespace
@@ -366,6 +603,18 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
         if (p.ok && p.need_ws <= ws_bytes_) {
             const auto bc = pinned_layouts(p, type, N, K, T, ldy);
             cublasLtMatmulHeuristicResult_t chk{};
+            // (Lapilli) the width class's algorithm when it has the pinned one's bits and is faster there; a width that
+            // rejects it, or a status, leaves the launch to the pinned algorithm
+            cublasLtMatmulAlgo_t alt{};
+            if (bc.first != nullptr && beta == 0.0f && width_algo_on() &&
+                width_choice(p, (cublasLtHandle_t) lt_, (cudaStream_t) stream_, (uint8_t*) workspace_, ws_bytes_, type, X, W,
+                             Y, T, N, K, ldy, alt) &&
+                cublasLtMatmulAlgoCheck((cublasLtHandle_t) lt_, p.op, p.a, bc.first, bc.second, bc.second, &alt, &chk) ==
+                    CUBLAS_STATUS_SUCCESS &&
+                chk.workspaceSize <= ws_bytes_ &&
+                cublasLtMatmul((cublasLtHandle_t) lt_, p.op, &alpha, W, p.a, X, bc.first, &beta, Y, bc.second, Y, bc.second,
+                               &alt, workspace_, ws_bytes_, (cudaStream_t) stream_) == CUBLAS_STATUS_SUCCESS)
+                return;
             if (bc.first != nullptr &&
                 cublasLtMatmulAlgoCheck((cublasLtHandle_t) lt_, p.op, p.a, bc.first, bc.second, bc.second, &p.algo, &chk) ==
                     CUBLAS_STATUS_SUCCESS) {
