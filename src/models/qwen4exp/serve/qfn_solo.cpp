@@ -54,9 +54,14 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
     return true;
 }
 
-// the batch windows run again: the verifier on the stage's own session, the PLE window the solo commits advanced back in the slot
+// the batch windows run again: the verifier on the stage's own session, the PLE window the solo commits advanced back in the slot.
+// A start without slots has no binding to leave, but its windows commit into the main session all the same: what reads or
+// replaces the slot's state next (a read, a restore) waits for that commit, which a later flush would land on top of it
 void QfnEngine::solo_leave(std::string& e) {
-    if (solo_bound_ == nullptr) return;
+    if (solo_bound_ == nullptr) {
+        if (solo()) (void) ver.wait_commit(e);
+        return;
+    }
     (void) ver.wait_commit(e);
     if (solo_bound_ != &ss) {
         basalt::core::SessionState& t = slot_state(solo_b_);

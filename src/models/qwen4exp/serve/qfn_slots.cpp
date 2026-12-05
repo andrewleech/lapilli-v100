@@ -101,7 +101,9 @@ void QfnEngine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
 
 // a request that starts at position 0 finds the slot's state as a new sequence's: zeroed, on every stage
 bool QfnEngine::zero_slot(int b, std::string& e) {
-    if (solo_b_ == b && !ver.wait_commit(e)) return false;
+    // the last window's commit lands first, on the state it belongs to: a slot bound to the solo windows, or the main session
+    // that a start without slots runs every window on, unbound (a flush after the zeroing would land it on the new sequence)
+    if ((solo_b_ == b || solo()) && !ver.wait_commit(e)) return false;
     if (!mrope_host.empty() && !vis_set(b, {}, false, e)) return false;
     const size_t n_stage = bslot_ss.empty() ? stages.size() + 1 : bslot_ss.size();
     for (size_t k = 0; k < n_stage; ++k) {
