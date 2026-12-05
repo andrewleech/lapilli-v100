@@ -124,7 +124,9 @@ static bool launch_attention_decode(const AttnArgs& a, int rows, int64_t max_key
     const bool use_mma = !a.int8 && !volta;
     const int mma_z = a.window > 0 ? kWindowMmaSplits : z;
     if (volta) {
-        if (rows >= 2 && a.window == 0 && a.seg.at.n == 0 && a.seg.at_d == nullptr && !a.int8 && rows_on()) {   // a window's rows share each tile's loads (fp16, E4M3)
+        if (attention_decode_partials_v70(a, rows, z, part_ml, part_acc, stream)) {
+            // the slices' partials are written; the combine below merges them
+        } else if (rows >= 2 && a.window == 0 && a.seg.at.n == 0 && a.seg.at_d == nullptr && !a.int8 && rows_on()) {   // a window's rows share each tile's loads (fp16, E4M3)
             static bool attr_rows[kOptInDevices] = {};
             if (bool& set = attr_rows[opt_in_device()]; !set) {   // a block an SM, its shared memory past the default 48 KB
                 cudaFuncSetAttribute(attn_rows_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(SmemRows));

@@ -52,6 +52,7 @@ constexpr int kGroup = kHeads / kKvHeads;    // 3 query heads a key/value head
 // the most slices a row takes (scratch, tables); a card's own count (slices.hpp, MmaDevice::slices) is at most this
 constexpr int kMaxSplits = 64;
 constexpr int kRegisterResident = 3;   // the register-staged window plans' blocks a multiprocessor (their launch bound)
+static_assert(kWarps * kTile == kDecodeSpanUnit && kMaxSplits == kDecodeMaxSplits, "the slices attn_prompt.cu's decode kernels cut");
 constexpr int kWindowMmaSplits = 32;
 constexpr int kMmaMinKeys = kMmaDeepMinKeys;
 constexpr bool kMmaSingleton = true;  // a deep row uses the same arithmetic alone and in a verify window
