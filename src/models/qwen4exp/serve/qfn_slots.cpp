@@ -7,8 +7,44 @@
 #include "qfn_read.hpp"
 #include "qfn_session.hpp"
 #include "slot_read.hpp"
+#include "../prefill/diag_fuite.hpp"   // TEMPORARY (study branch)
+#include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/models/qwen4exp/kernels/ple.hpp"
+
+namespace basalt::core {
+// TEMPORARY (study branch): decode/layer.cpp
+void qsa_state_diag(const QsaState& st, const ModelGeometry& g, void* stream, basalt::diag_fuite::Line& out, int ord);
+}  // namespace basalt::core
 
 namespace basalt::models::qwen4exp::serve {
+
+namespace {
+// TEMPORARY (study branch, prefill/diag_fuite.hpp): a slot's state as hashes, once the whole device is idle
+template <class Geo>
+void diag_state(const char* tag, const basalt::core::SessionState& v, const Geo& g, int b, int64_t pos, int64_t n) {
+    basalt::diag_fuite::Line l;
+    l.addi("slot", b);
+    l.addi("pos", (long long) pos);
+    l.addi("n", (long long) n);
+    l.addi("prev0", v.ple_prev[0]);
+    l.addi("prev1", v.ple_prev[1]);
+    l.addi("tok", v.ple_token);
+    l.add("hist", basalt::diag_fuite::dev(v.ple_hist,
+                                          (size_t) basalt::kernels::NG_HIST * (size_t) basalt::kernels::ple_hc_dim() * 4, nullptr));
+    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    l.addi("gdn_alloc", (long long) v.gdn_alloc);
+    l.addi("qsa_alloc", (long long) v.qsa_alloc);
+    for (int64_t i = 0; v.gdn_state != nullptr && i < v.gdn_alloc; ++i) {
+        char k[24];
+        std::snprintf(k, sizeof k, "g%lld", (long long) (v.gdn_ord0 + i));
+        l.add(k, basalt::diag_fuite::dev(v.gdn_state + (size_t) i * gdn_floats, (size_t) gdn_floats * 4, nullptr));
+    }
+    for (int64_t i = 0; v.qsa_states != nullptr && i < v.qsa_alloc; ++i)
+        basalt::core::qsa_state_diag(v.qsa_states[i], g, nullptr, l, (int) (v.qsa_ord0 + i));
+    l.print(tag);
+}
+}  // namespace
 
 using basalt::model::Result;
 using basalt::model::Status;
@@ -345,8 +381,10 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         return back.finish(e) && read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e);
     };
     const auto read_prompt = [&] {
+        if (basalt::diag_fuite::on()) diag_state("DIAGS0", view, g, b, r.pos, r.n_tokens);   // TEMPORARY (study branch)
         QfnRead rd(*this, &view, ids, last);
         const bool ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
+        if (basalt::diag_fuite::on()) diag_state("DIAGS1", view, g, b, r.pos, r.n_tokens);   // TEMPORARY (study branch)
         // the read advanced the PLE hash's token window on the view: it is the slot's
         slot.ple_prev[0] = view.ple_prev[0];
         slot.ple_prev[1] = view.ple_prev[1];

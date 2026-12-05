@@ -5,6 +5,9 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/ple.hpp"
+#include "diag_fuite.hpp"   // TEMPORARY (study branch)
+#include <cstdio>
 #include <algorithm>
 #include <string>
 
@@ -17,9 +20,19 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     core::progress_at("reading the prompt (batched): layer", l, p0);   // a stall names layer and chunk
     const core::LayerView v(*m.wt, l);
     if (l == std::max<int64_t>(LB, 1) && !ple_land()) return false;   // the PLE rows, read from layer 1 on
+    if (diag_fuite::on()) {   // TEMPORARY (study branch)
+        if (l == LB) diag_fuite::prompt_line().add("in", diag_fuite::dev(m.R, (size_t) T * D * 4, m.cs));
+        if (l == std::max<int64_t>(LB, 1) && ple_on)
+            diag_fuite::prompt_line().add("ple_emb", diag_fuite::dev(m.ple_emb, (size_t) T * N * 4, m.cs));
+    }
     if (l == 1 && LB == 0 && ple_on) copy_ahead(1);
     // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
     if (!ple_layer(l)) return false;
+    if (diag_fuite::on() && l == 1 && ple_on) {   // TEMPORARY (study branch)
+        diag_fuite::prompt_line().add("ple_R", diag_fuite::dev(m.R, (size_t) T * D * 4, m.cs));
+        diag_fuite::prompt_line().add("ple_hist", diag_fuite::dev(ss.ple.hist,
+            (size_t) basalt::kernels::NG_HIST * (size_t) basalt::kernels::ple_hc_dim() * 4, m.cs));
+    }
     for (int half = 0; half < 2; ++half) {
         // ---- the hyper-connection read of this half
         const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
@@ -85,6 +98,11 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         }
         if (half == 1 && basalt::kernels::cvec().covers(l))   // --control-vector-scaled
             basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
+        if (diag_fuite::on()) {   // TEMPORARY (study branch): the rows after each half
+            char k[24];
+            std::snprintf(k, sizeof k, "L%lld%c", (long long) l, half == 0 ? 'a' : 'b');
+            diag_fuite::prompt_line().add(k, diag_fuite::dev(m.R, (size_t) T * D * 4, m.cs));
+        }
     }
     return true;
 }

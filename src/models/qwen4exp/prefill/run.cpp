@@ -1,4 +1,5 @@
 #include "run.hpp"
+#include "diag_fuite.hpp"   // TEMPORARY (study branch)
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
@@ -69,9 +70,16 @@ bool Prefill::Run::Chunk::execute() {
     if (!inputs()) return false;
     if (!start_stream()) return false;
     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;
+    if (diag_fuite::on()) {   // TEMPORARY (study branch)
+        diag_fuite::prompt_line().addi("p0", p0);
+        diag_fuite::prompt_line().addi("T", T);
+        diag_fuite::prompt_line().addi("LB", LB);
+        diag_fuite::prompt_line().addi("batch", ple_batch ? 1 : 0);
+    }
     for (int64_t l = LB; l < LE; ++l) {
         if (!layer(l)) return false;
     }
+    if (diag_fuite::on()) diag_fuite::prompt_line().print("DIAGPF");   // TEMPORARY (study branch)
     return true;
 }
 
