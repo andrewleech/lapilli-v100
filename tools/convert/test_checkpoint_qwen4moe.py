@@ -223,11 +223,11 @@ class Bf16ExpertsTest(unittest.TestCase):
     """A BF16 checkpoint's experts are quantized to NVFP4 by the converter: the same blobs from per-expert matrices and
     from transformers' fused tensors, and each matrix is nvfp4_quantize's own result."""
 
-    def blobs(self, experts):
+    def blobs(self, experts, rule="modelopt"):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             spec, vals = build(d, experts=experts)
-            ex = C.CheckpointExperts(C.Checkpoint(d))
+            ex = C.CheckpointExperts(C.Checkpoint(d), rule)
             self.assertTrue(ex.quantized)
             with multiprocessing.Pool(2) as pool:
                 return spec, vals, ex, b"".join(ex.chunks(pool, group=spec.experts))
@@ -256,6 +256,57 @@ class Bf16ExpertsTest(unittest.TestCase):
         got = v * np.repeat(C.E4M3[sc], 16, axis=1) * s2
         self.assertLess(np.sqrt(((got - w) ** 2).mean() / (w ** 2).mean()), 0.12)
         self.assertEqual(float(s2), np.float32(np.abs(w).max() / (6 * 448)))
+
+    def test_least_squares_rule_is_the_other_converters_fp4q(self):
+        """(Lapilli) "least-squares" is checkpoint_qwen35's fp4q_global and fp4q_rows, bit for bit, and lands closer to the
+        values than Model Optimizer's rule; an unknown rule is refused."""
+        import checkpoint_qwen35 as Q35
+        rng = np.random.default_rng(5)
+        w = (rng.normal(size=(64, 256)) * 0.02).astype(np.float32)
+        w[3, 17] = 0.4                                     # an outlier that sets the matrix scale
+        w[9, 32:48] = 0.0                                  # a block of zeros
+        codes, sc, s2 = C.nvfp4_quantize(w, "least-squares")
+        gs = Q35.fp4q_global(float(np.abs(w).max()))
+        want_codes, want_sc = Q35.fp4q_rows(w, gs)
+        self.assertTrue(np.array_equal(codes, want_codes))
+        self.assertTrue(np.array_equal(sc, want_sc))
+        self.assertEqual(s2, gs)
+
+        def err(c, s, g):
+            v = np.empty(w.shape, np.float32)
+            v[:, 0::2], v[:, 1::2] = C.E2M1[c & 15], C.E2M1[c >> 4]
+            got = v * np.repeat(C.E4M3[s], 16, axis=1) * np.float32(g)
+            return float(np.sqrt(((got - w) ** 2).sum() / (w ** 2).sum()))
+        self.assertEqual(err(codes, sc, s2) < 0.95 * err(*C.nvfp4_quantize(w)), True)
+        self.assertEqual(err(codes[9:10], sc[9:10], s2) >= 0, True)
+        with self.assertRaises(S.ConvertError):
+            C.nvfp4_quantize(w, "nearest")
+
+    def test_least_squares_rule_reaches_the_blobs(self):
+        spec, vals, ex, got = self.blobs("bf16", "least-squares")
+        _, _, _, default = self.blobs("bf16")
+        self.assertEqual(len(got), ex.total)
+        self.assertNotEqual(got, default)
+        self.assertIn("least squared error", ex.repack_text())
+        p = PREFIX + "layers.0.mlp.experts.1."
+        codes, sc, s2 = C.nvfp4_quantize(vals[p + "up_proj.weight"], "least-squares")
+        want = C.nvfp4_rows(codes, sc).tobytes()
+        off = ex.blob * 1 + spec.moe_ff * S.nvfp4_row_bytes(spec.hidden)      # expert 1 of layer 0, after its gate rows
+        self.assertEqual(got[off:off + len(want)], want)
+        tail = np.frombuffer(got[ex.blob * 2 - S.NVFP4_TAIL:ex.blob * 2], "<f4")
+        self.assertEqual(tail[1], s2)
+        _, _, fp8_ex, fp8 = self.blobs("fp8", "least-squares")               # block FP8 experts take the rule too
+        self.assertEqual(len(fp8), fp8_ex.total)
+
+    def test_least_squares_rule_keeps_nvfp4_experts_as_they_are(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            build(d)                                       # NVFP4 experts: their codes and scales are kept, never re-rounded
+            with self.assertRaises(S.ConvertError):
+                C.CheckpointExperts(C.Checkpoint(d), "least-squares")
+            with self.assertRaises(S.ConvertError):
+                C.CheckpointExperts(C.Checkpoint(d), "nearest")
+            self.assertIn("unchanged", C.CheckpointExperts(C.Checkpoint(d)).repack_text())
 
     def test_e4m3_encode_is_round_to_nearest_even(self):
         x = np.array([0, 2.0 ** -10, 1.0625, 1.1875, 460.0], np.float64)    # 1.0625 and 1.1875 are ties
@@ -326,6 +377,43 @@ class StandalonePackTest(unittest.TestCase):
             ple = meta["tensors"]["per_layer_token_embd.weight"]
             self.assertEqual(ple["shape"], [spec.ple_head_dim, spec.ple_rows(0)])
             self.assertEqual(meta["tensors"]["blk.3.attn_q.weight"]["shape"], [spec.hidden, spec.q_rows])
+
+
+    def test_least_squares_pack_differs_only_in_its_experts(self):
+        """(Lapilli) `--nvfp4-scales least-squares` on BF16 experts: the experts section changes, every other section is
+        the default's byte for byte, and the meta says the rule; NVFP4 experts or another architecture refuse it."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "ck"
+            d.mkdir()
+            spec, _ = build(d, experts="bf16")
+            tokenizer_files(d, spec.vocab)
+            packs = {}
+            for rule in ("modelopt", "least-squares"):
+                out = Path(tmp) / f"{rule}.basalt"
+                run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), "--checkpoint",
+                                      str(d), "--out", str(out), "--workers", "2", "--nvfp4-scales", rule],
+                                     capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+                packs[rule] = ModelFile(str(out))
+            a, b = packs["modelopt"], packs["least-squares"]
+            self.assertEqual(set(a.names()), set(b.names()))
+            differ = sorted(n for n in a.names() if a.read(n) != b.read(n))
+            self.assertEqual(differ, ["experts", "meta"])
+            ma, mb = json.loads(a.read("meta")), json.loads(b.read("meta"))
+            self.assertIn("least squared error", mb["checkpoint"]["experts"]["repack"])
+            self.assertEqual(ma["checkpoint"]["experts"]["repack"],
+                             "dequantized and quantized to NVFP4: matrix scale amax / (6 * 448), UE4M3 per 16, nearest E2M1")
+            mb["checkpoint"]["experts"]["repack"] = ma["checkpoint"]["experts"]["repack"]
+            self.assertEqual(ma, mb)
+            nv = Path(tmp) / "nv"
+            nv.mkdir()
+            spec, _ = build(nv)
+            tokenizer_files(nv, spec.vocab)
+            run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), "--checkpoint", str(nv),
+                                  "--out", str(Path(tmp) / "nv.basalt"), "--workers", "2", "--nvfp4-scales", "least-squares"],
+                                 capture_output=True, text=True)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("keep their codes and scales", run.stderr + run.stdout)
 
 
 class Qwen4TokenizerTest(unittest.TestCase):

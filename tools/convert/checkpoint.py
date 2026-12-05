@@ -144,14 +144,29 @@ def e4m3_encode(x: np.ndarray) -> np.ndarray:
     return np.where(tie & (code % 2 == 1), code + 1, code).astype(np.uint8)
 
 
-def nvfp4_quantize(w: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.float32]:
-    """A float matrix [rows, cols] (cols a multiple of 16) -> Model Optimizer's NVFP4 tensors: (codes U8 [rows, cols/2],
-    UE4M3 scales U8 [rows, cols/16], the FP32 matrix scale).  The matrix scale is amax / (6 * 448) and each block of 16
-    values has its UE4M3 scale rounded from amax(block) / 6 / matrix scale; a value takes the nearest E2M1 magnitude."""
+# How the UE4M3 scale of each 16-value block is chosen when experts are rounded to NVFP4 here (Lapilli): "modelopt", Model
+# Optimizer's rule (the default, the official packs'), or "least-squares", the rule of Basalt's other NVFP4 converters
+NVFP4_RULES = ("modelopt", "least-squares")
+
+
+def nvfp4_quantize(w: np.ndarray, rule: str = "modelopt") -> tuple[np.ndarray, np.ndarray, np.float32]:
+    """A float matrix [rows, cols] (cols a multiple of 16) -> NVFP4 tensors: (codes U8 [rows, cols/2], UE4M3 scales U8
+    [rows, cols/16], the FP32 matrix scale).  "modelopt", Model Optimizer's rule: the matrix scale is amax / (6 * 448) and
+    each block of 16 values has its UE4M3 scale rounded from amax(block) / 6 / matrix scale; a value takes the nearest E2M1
+    magnitude.  "least-squares" (Lapilli): checkpoint_qwen35's fp4q_global and fp4q_rows, as gemma4, qwen35moe, hy4flash
+    and inkling2 round their NVFP4 matrices: the same matrix scale, and each block's UE4M3 scale the one of least squared
+    error among half to four times amax(block) / 6, the values to the nearest E2M1 (ties to even). Same bytes, same format."""
     w = np.asarray(w, dtype=np.float32)
     rows, cols = w.shape
     if cols % 16:
         raise S.ConvertError(f"an NVFP4 matrix has a multiple of 16 columns, not {cols}")
+    if rule == "least-squares":
+        import checkpoint_qwen35 as Q35     # here: it imports this module
+        gs = Q35.fp4q_global(float(np.abs(w).max()))
+        codes, sc = Q35.fp4q_rows(w, gs)
+        return codes, sc, gs
+    if rule != "modelopt":
+        raise S.ConvertError(f"an NVFP4 rounding rule is one of {', '.join(NVFP4_RULES)}, not {rule}")
     amax = float(np.abs(w).max())
     s2 = np.float32(amax / (6 * 448)) if amax > 0 else np.float32(1)
     b = w.reshape(rows, cols // 16, 16).astype(np.float64)
@@ -208,8 +223,10 @@ def _scales(ent) -> np.ndarray:
 
 
 def _expert_job(args):
-    """Blobs of experts [s, s + n) of one layer: [gate | up | down] blocks, and for NVFP4 the FP32 scale tail."""
+    """Blobs of experts [s, s + n) of one layer: [gate | up | down] blocks, and for NVFP4 the FP32 scale tail. args:
+    (entries, n) or (entries, n, rule), the NVFP4_RULES rule of the matrices rounded here (BF16 or block-FP8 sources)."""
     entries, n = args[0], args[1]
+    rule = args[2] if len(args) > 2 else "modelopt"
     out = []
     for e in range(n):
         parts, tail = [], []
@@ -229,7 +246,7 @@ def _expert_job(args):
                     x = fp8_block_dequant(codes, sc, np.arange(rows), cols)
                 if not np.isfinite(x).all():
                     return f"an expert matrix with a non-finite value at {wp.name}+{wo}"
-                w, sc, s2 = nvfp4_quantize(x)
+                w, sc, s2 = nvfp4_quantize(x, rule)
                 tail.append(s2)
                 parts.append(nvfp4_rows(w, sc))
                 continue
@@ -257,11 +274,14 @@ bounded_imap = S.bounded_imap
 class CheckpointExperts:
     """The `experts` section from the checkpoint's per-expert NVFP4 tensors (`input_scale` is not used), kept as
     NVFP4_PLANES blocks: codes and scales unchanged, the nibbles moved into 64-value blocks, and the FP32 scale tail
-    {s_gate, s_up, s_down, 0} per expert."""
+    {s_gate, s_up, s_down, 0} per expert. BF16 or block-FP8 experts are rounded here by `nvfp4_rule` (NVFP4_RULES)."""
 
     ROLES = ("gate_proj", "up_proj", "down_proj")
 
-    def __init__(self, ck: Checkpoint):
+    def __init__(self, ck: Checkpoint, nvfp4_rule: str = "modelopt"):
+        if nvfp4_rule not in NVFP4_RULES:
+            raise S.ConvertError(f"an NVFP4 rounding rule is one of {', '.join(NVFP4_RULES)}, not {nvfp4_rule}")
+        self.nvfp4_rule = nvfp4_rule
         tc = ck.text
         self.ck = ck
         self.n_layers, self.n_expert = int(tc["num_hidden_layers"]), int(tc["num_experts"])
@@ -281,6 +301,9 @@ class CheckpointExperts:
         self.quantized = self._bf16_source(shapes)
         self.source_form = None if not self.quantized else \
             "fp8" if any(ex[r][0] == "fp8b" for ex in self.quantized[0] for r in self.ROLES) else "bf16"
+        if nvfp4_rule != "modelopt" and not self.quantized:
+            raise S.ConvertError(f"the rounding rule {nvfp4_rule} is for BF16 or block-FP8 experts; this checkpoint's are "
+                                 "NVFP4 and keep their codes and scales")
         for l in range(self.n_layers):
             layer = []
             for e in range(self.n_expert):
@@ -379,14 +402,23 @@ class CheckpointExperts:
     def layout_text(self) -> bytes:
         return S.nvfp4_layout_text(self.n_expert, self.total, self.layout)
 
+    def repack_text(self) -> str:
+        """What the pack's meta says of how the experts were written (the default's words unchanged)."""
+        if not self.quantized:
+            return "codes and scales unchanged, nibbles moved into 64-value blocks"
+        if self.nvfp4_rule == "modelopt":
+            return "dequantized and quantized to NVFP4: matrix scale amax / (6 * 448), UE4M3 per 16, nearest E2M1"
+        return ("dequantized and quantized to NVFP4: matrix scale amax / (6 * 448), per 16 values the UE4M3 scale of least "
+                "squared error among half to four times amax / 6, nearest E2M1 with ties to even (checkpoint_qwen35.fp4q_rows)")
+
     def jobs(self, group: int):
         for l in range(self.n_layers):
             for s in range(0, self.n_expert, group):
                 n = min(group, self.n_expert - s)
-                yield self.entries[l][s:s + n], n
+                yield self.entries[l][s:s + n], n, self.nvfp4_rule
 
     def chunks(self, pool, group: int | None = None, depth: int = 32):
-        for b in bounded_imap(pool, _expert_job, ((e, n) for e, n in self.jobs(group or 32)), depth):
+        for b in bounded_imap(pool, _expert_job, self.jobs(group or 32), depth):
             if isinstance(b, str):
                 raise S.ConvertError(b)
             yield b

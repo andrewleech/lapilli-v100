@@ -720,6 +720,10 @@ def from_checkpoint(a) -> None:
     import checkpoint as C
     out = Path(a.out)
     src = Path(a.sections_from) if a.sections_from else None
+    rule = getattr(a, "nvfp4_scales", "modelopt")    # (callers may pass a namespace without it: the default)
+    if rule != "modelopt" and src is not None and src.is_file() and \
+            json.loads(ModelFile(str(src)).read("meta")).get("arch") in ("deepseek41", "glm5next"):
+        die("--nvfp4-scales goes with a Qwen4 checkpoint")
     if src is not None and src.is_file() and json.loads(ModelFile(str(src)).read("meta")).get("arch") == "deepseek41":
         if a.dense_q8_0 or a.mtp_dense:
             die("a deepseek41 BASE takes no --dense-q8-0 or --mtp-dense")
@@ -744,7 +748,9 @@ def from_checkpoint(a) -> None:
         is_dense = ck.text.get("model_type") in Q4.DENSE_TYPES      # the dense architecture: a gated MLP, no routed experts
         if is_dense and base is not None:
             die("a dense qwen4 checkpoint takes no BASE: it has no drafter or vision sections to copy")
-        experts = None if is_dense else C.CheckpointExperts(ck)
+        if is_dense and rule != "modelopt":
+            die("a dense qwen4 checkpoint has no routed experts to round: --nvfp4-scales does not apply")
+        experts = None if is_dense else C.CheckpointExperts(ck, rule)
         dense_src = C.CheckpointDense(ck, q6k)
         # a pack made with a BASE has Flash-Next's n-gram row width; one made from the checkpoint alone has the config's
         # a Qwen4-MoE config may have no per-layer embeddings, or several layers with one n-gram table each
@@ -885,8 +891,7 @@ def from_checkpoint(a) -> None:
                                        "bf16": "weight (BF16)",
                                        "fp8": "weight (E4M3 codes), weight_scale_inv (one scale per 128 x 128 block, "
                                               "the factor the codes are multiplied by)"}[experts.source_form],
-                            "repack": "codes and scales unchanged, nibbles moved into 64-value blocks"
-                            if not experts.quantized else "dequantized and quantized to NVFP4: matrix scale amax / (6 * 448), UE4M3 per 16, nearest E2M1",
+                            "repack": experts.repack_text(),
                             "tail": "fp32 {s_gate, s_up, s_down, 0} per expert"},
                 "dense": {"projections": "Q6_K where rows are whole 256-value blocks, else Q8_0" if q6k else "Q8_0",
                           **DENSE_METHODS, "from": {f: srcs.count(f) for f in sorted(set(srcs))},
@@ -1247,12 +1252,19 @@ def main():
                          "(default) or to NVFP4")
     ap.add_argument("--mlp-nvfp4", action="store_true",
                     help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")
+    ap.add_argument("--nvfp4-scales", choices=("modelopt", "least-squares"), default="modelopt",
+                    help="with a Qwen4 --checkpoint whose routed experts are BF16 or block FP8 (Lapilli): how the UE4M3 scale "
+                         "of each 16-value block is chosen when they are rounded to NVFP4: modelopt, Model Optimizer's rule "
+                         "(the default, the official packs'), or least-squares, the scale of least squared error, as Basalt's "
+                         "other NVFP4 converters choose it (checkpoint_qwen35.fp4q_rows); same format, same speed")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf: print every section's offset and size and write nothing")
     a = ap.parse_args()
     if a.ngram_from_base and not a.exl3:
         ap.error("--ngram-from-base needs --exl3")
+    if a.nvfp4_scales != "modelopt" and (not a.checkpoint or a.exl3):
+        ap.error("--nvfp4-scales goes with a Qwen4 --checkpoint")
     if a.exl3 and (a.verify or a.dspark or a.dfly or a.into or a.undo_dir or a.roll_back or a.requant_dense_q6k
                    or a.experts_mxfp8 or a.mlp_nvfp4 or a.dense_q6k):
         ap.error("--exl3 takes --sections-from, --out, --dense-q8-0, --chat-template, --ngram-from-base, --name, "
@@ -1320,7 +1332,7 @@ def main():
     if a.sections_from and a.checkpoint:
         if a.gguf or a.mmproj or a.mtp_source or a.draft_vocab or a.dry_run or a.dflash2:
             ap.error("--checkpoint with --sections-from takes only --out, --name, --mtp-dense, --dense-q8-0, "
-                     "--stream-shards, --workers and --force")
+                     "--stream-shards, --nvfp4-scales, --workers and --force")
         if not Path(a.checkpoint).is_dir():
             ap.error(f"missing input: {a.checkpoint}")
         if a.mtp_dense and not Path(a.mtp_dense).is_file():
@@ -1331,7 +1343,7 @@ def main():
         if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dense_q8_0 or a.stream_shards \
                 or a.dry_run:
             ap.error("--checkpoint without --sections-from takes only --out, --name, --drafter, --dflash2, --head, "
-                     "--experts-mxfp8, --mlp-nvfp4, --workers and --force")
+                     "--experts-mxfp8, --mlp-nvfp4, --nvfp4-scales, --workers and --force")
         if a.drafter and not Path(a.drafter).is_dir():
             ap.error(f"missing input: {a.drafter}")
         if a.dflash2 and not Path(a.dflash2).is_dir():
@@ -1342,6 +1354,8 @@ def main():
             ap.error("--experts-mxfp8 goes with a gemma4 checkpoint")
         if a.mlp_nvfp4 and checkpoint_model_type(Path(a.checkpoint)) not in ("gemma4", "gemma4_unified"):
             ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
+        if a.nvfp4_scales != "modelopt" and checkpoint_model_type(Path(a.checkpoint)) not in Q4.TEXT_TYPES:
+            ap.error("--nvfp4-scales goes with a Qwen4 checkpoint; the other converters already choose each scale by least squares")
         if checkpoint_model_type(Path(a.checkpoint)) in ("gemma4", "gemma4_unified"):
             if a.head:
                 ap.error("--head goes with a qwen35 checkpoint")
