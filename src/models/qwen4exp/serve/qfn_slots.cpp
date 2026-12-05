@@ -450,8 +450,12 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     if (!window && self != nullptr && !own_table && !split_ready && !pf_parts.empty() && o.short_read > 0) {
         const int64_t n = r.n_tokens, chunks = QfnRead::chunks_alone(*this, n);
         for (int64_t t = 1; chunks > 1 && t <= o.short_read && t < n; ++t)
-            if (QfnRead::chunks_alone(*this, n - t) < chunks) {
-                if (read_windows_ok(r.pos + n - t, r.pos + n)) tail = t;
+            if (const int64_t fewer = QfnRead::chunks_alone(*this, n - t); fewer < chunks) {
+                if (read_windows_ok(r.pos + n - t, r.pos + n)) {
+                    tail = t;
+                    basalt::log::info("basalt serve", "prompt part: the last %lld of %lld tokens through the windows, %lld chunks "
+                                      "instead of %lld", (long long) t, (long long) n, (long long) fewer, (long long) chunks);
+                }
                 break;
             }
     }
