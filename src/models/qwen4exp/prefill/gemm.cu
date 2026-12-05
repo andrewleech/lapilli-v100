@@ -98,6 +98,22 @@ cublasHandle_t g_prepared[16] = {};
 constexpr int64_t PIN_T = 512;
 const int64_t PIN_PROBE[] = {1, 7, 37, 64, 128, 300, 511, PIN_T, 700, 1024, 2048, 4096};
 
+// (Lapilli, V100 study, 05/12/2026) experiment gates, read once (--exp; removed when they resolve): prefill_pin=0 runs every
+// dense prompt product through cublasGemmEx at every width, as before #132 (a token's bits then depend on its chunk's width);
+// prefill_pin_t=N chooses each shape's one algorithm at N rows instead of PIN_T.  A V100 reads a long prompt in chunks of up
+// to 32768 rows, not in 512-row windows.
+bool pin_on() {
+    static const bool on = basalt::core::exp_flag("prefill_pin", 1) != 0;
+    return on;
+}
+int64_t pin_width() {
+    static const int64_t t = [] {
+        const double v = basalt::core::exp_flag("prefill_pin_t", (double) PIN_T);
+        return v >= 1 && v <= 65536 ? (int64_t) v : PIN_T;
+    }();
+    return t;
+}
+
 struct Pinned {
     bool tried = false;
     bool ok = false;                  // an algorithm valid at every probed width, split-K 1
@@ -131,8 +147,8 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
               cublasLtMatrixLayoutCreate(&p.a, dt, (uint64_t) K, (uint64_t) N, K) == CUBLAS_STATUS_SUCCESS;
     cublasLtMatrixLayout_t b = nullptr, c = nullptr;
     cublasLtMatmulPreference_t pref = nullptr;
-    ok = ok && cublasLtMatrixLayoutCreate(&b, dt, (uint64_t) K, (uint64_t) PIN_T, K) == CUBLAS_STATUS_SUCCESS &&
-         cublasLtMatrixLayoutCreate(&c, CUDA_R_32F, (uint64_t) N, (uint64_t) PIN_T, ldy) == CUBLAS_STATUS_SUCCESS &&
+    ok = ok && cublasLtMatrixLayoutCreate(&b, dt, (uint64_t) K, (uint64_t) pin_width(), K) == CUBLAS_STATUS_SUCCESS &&
+         cublasLtMatrixLayoutCreate(&c, CUDA_R_32F, (uint64_t) N, (uint64_t) pin_width(), ldy) == CUBLAS_STATUS_SUCCESS &&
          cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS &&
          cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof ws) ==
              CUBLAS_STATUS_SUCCESS;
@@ -343,7 +359,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                    float beta, const char* what) {
     const float alpha = 1.0f;
-    if (lt_ != nullptr && (device_ == 0 || basalt::core::diagnostics().main_card_bits)) {
+    if (lt_ != nullptr && pin_on() && (device_ == 0 || basalt::core::diagnostics().main_card_bits)) {
         // The shape's one algorithm, whatever this launch's width (#132).  A peer stage keeps its own cuBLAS choice
         // unless the diagnostic asks it to read with the main card's bits, as before.
         Pinned& p = pinned(type, N, K, ldy, ws_bytes_);
