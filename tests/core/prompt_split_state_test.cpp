@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/core/staged_copy.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
@@ -260,6 +261,13 @@ int main() {
         std::printf("prompt_split_state_test: no GPU, skipped\n");
         return 77;
     }
+    // (Lapilli) the elastic KV needs the driver's virtual memory management on CUDA0, where the whole session lives:
+    // without it the engine never turns the elastic KV on (load/sessions.cpp, kv_floor) and backs the K/V whole
+    cudaSetDevice(0);
+    const bool elastic_kv = vmm::supported();
+    if (!elastic_kv)
+        std::printf("prompt_split_state_test: the elastic grouped KV cases skipped: no virtual memory management on CUDA0, "
+                    "where the engine backs the K/V whole\n");
     for (int dev : {0, n > 1 ? 1 : 0}) {
         run_format("fp16", false, false, false, dev);
         run_format("int8", true, false, false, dev);
@@ -269,12 +277,14 @@ int main() {
         run_format("int8", true, false, false, dev, true);
         run_format("q4", false, true, false, dev, true);
         // Elastic grouped KV (QsaKvGroup, page_mul > 1): both StagedCopy::copy_2d and per-page DeviceCopy fallback.
-        run_format("fp16", false, false, false, dev, false, true);
-        run_format("int8", true, false, false, dev, false, true);
-        run_format("q4", false, true, false, dev, false, true);
-        run_format("hybrid K8V4", false, false, true, dev, false, true);
-        run_format("K8V5", false, false, false, dev, false, true, true);
-        run_format("int8", true, false, false, dev, false, true, false, false);
+        if (elastic_kv) {
+            run_format("fp16", false, false, false, dev, false, true);
+            run_format("int8", true, false, false, dev, false, true);
+            run_format("q4", false, true, false, dev, false, true);
+            run_format("hybrid K8V4", false, false, true, dev, false, true);
+            run_format("K8V5", false, false, false, dev, false, true, true);
+            run_format("int8", true, false, false, dev, false, true, false, false);
+        }
         if (n < 2) break;
     }
     if (g_fail) { std::printf("prompt_split_state_test: %d failures\n", g_fail); return 1; }
