@@ -152,12 +152,26 @@ bool fused_layout(size_t T, bool src) {
 // The MoE buffers MMQ and the fused path share: GU and H in floats, Xq and Hq in bytes.  Without `fused` (the
 // default): MMQ's, for T tokens.
 struct MoeBufs { size_t gu, h, xq, hq; };
+// (Lapilli, V100) the FP4 block-scaled products (moe_fp4.cu: the mxf4nvf4 MMA and the E2M1 conversions) need Blackwell's
+// tensor cores, compute capability 10 or more: elsewhere BASALT_SM100_ASM compiles them to a trap.  A card without them
+// runs an NVFP4 pack's prompt experts through MMQ at every chunk size, as below FP4_MIN_TOKENS (the rule of Inkling's and
+// the dense models' prompts, from Csavoldi's Volta port, MIT).  Read once, on the card the prompt path sets up on.
+static bool fp4_cores() {
+    int dev = 0, major = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return major >= 10;
+}
 // An NVFP4 pack's prompt experts run on the FP4 tensor cores: the activation planes, token scales and tile tables sit
-// in Xq (the layer's token planes) and Hq (H planes).
+// in Xq (the layer's token planes) and Hq (H planes).  (Lapilli, V100) Not on a card without them (fp4_cores): every
+// FP4 plane, layout and path of the prompt reads that through fp4_pack().
 bool fp4_pack() {
     static const bool any = [] {
         const auto& lay = basalt::kernels::cpu::expert_layout();
-        if (!lay.native) return false;
+        if (!lay.native || !fp4_cores()) return false;
         for (const auto& f : lay.fmt)
             if (f.gu_type == GGML_TYPE_NVFP4 && f.d_type == GGML_TYPE_NVFP4 && f.tail != 0) return true;
         return false;
@@ -176,7 +190,8 @@ bool fp4_every_layer() {
     static const bool all = [] {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         const MmqPlan& mp = mmq_plan();
-        if (!lay.native || lay.fmt.empty() || !mp.any || mp.layer.size() < lay.fmt.size()) return false;
+        // (Lapilli, V100) no FP4 path without the FP4 tensor cores (fp4_pack)
+        if (!fp4_pack() || !lay.native || lay.fmt.empty() || !mp.any || mp.layer.size() < lay.fmt.size()) return false;
         for (size_t l = 0; l < lay.fmt.size(); ++l)
             if (!mp.layer[l] || lay.fmt[l].gu_type != GGML_TYPE_NVFP4 || lay.fmt[l].d_type != GGML_TYPE_NVFP4 ||
                 lay.fmt[l].tail == 0)
