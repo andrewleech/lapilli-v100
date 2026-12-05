@@ -214,6 +214,9 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
             const int64_t ahead = 4 * (int64_t) max_t_ + 64 + 2 * ps0;
             for (size_t id = 0; id < store_arena_.size(); ++id) {
                 KvArena* a = new KvArena();
+                // a store backed whole at load (below) takes plain device memory where the driver has no virtual memory
+                // management (a V100 under Windows): the slots there hold their whole context too
+                if (!lazy_stores_) a->allow_whole();
                 if (!a->open({store_ps_}, store_ring_[id], ps0, err)) { delete a; return false; }
                 a->set_ring(ahead);
                 store_arena_[id] = a;
