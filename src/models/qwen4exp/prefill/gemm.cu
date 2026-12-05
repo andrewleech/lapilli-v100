@@ -299,47 +299,59 @@ bool same_bits(cublasLtHandle_t lt, cudaStream_t st, uint8_t* ws, size_t ws_byte
     return ok && differ == 0;
 }
 
-// (Lapilli) Keeps the stream busy for `cycles` while the host queues a timed launch, so its first event marks the launch's
-// start, not the host's time to queue it.
+// (Lapilli) Keeps the stream busy for `cycles` while the host queues timed launches, so the first event marks the first
+// launch's start, not the host's time to queue it.
 __global__ void hold_kernel(long long cycles) {
     const long long t0 = clock64();
     while (clock64() - t0 < cycles) {
     }
 }
-constexpr long long kHoldCycles = 200000;   // about 130 us at a V100's clock: longer than the host takes to queue the launch
+constexpr long long kHoldCyclesPerLaunch = 40000;   // about 26 us at a V100's clock: more than the host takes to queue a
+                                                    // launch and its event
+constexpr float kOneRoundMs = 0.5f;   // a launch this long is timed once: from one engine to the next, the least of three
+                                      // such launches varies by 1 to 2 %, under kFasterBy's 3 % (shorter ones vary more)
 
-// (Lapilli) The time of each algorithm of `algos` over R rows of X into Y (Y's rows ldy apart): three launches each, in turn,
-// each behind hold_kernel, the least kept in ms[i] (each has run before, in same_bits: a launch slowed by its kernel's
-// loading is not the least).  `need` bytes of the workspace are the algorithms'.  False on any doubt (a status, a CUDA
-// error).
+// (Lapilli) The time of each algorithm of `algos` over R rows of X into Y (Y's rows ldy apart), in ms[i].  A round launches
+// each once, in turn, all queued behind one hold_kernel and each between two events, and waits once, at its end: the card
+// stays busy while the round is queued, and the host does not wait for each launch.  A second and a third round follow
+// when a launch of the first took under kOneRoundMs (a short launch varies more), the least of an algorithm's times kept.
+// Each algorithm has run before, in same_bits: no launch here is slowed by its kernel's loading.  `need` bytes of the
+// workspace are the algorithms'.  False on any doubt (a status, a CUDA error).
 bool time_set(cublasLtHandle_t lt, cudaStream_t st, uint8_t* ws, size_t need, const Pinned& p,
               const std::vector<const cublasLtMatmulAlgo_t*>& algos, int type, const void* X, const void* W, float* Y,
               int64_t R, int64_t N, int64_t K, int64_t ldy, std::vector<float>& ms) {
     cublasLtMatrixLayout_t b = nullptr, c = nullptr;
-    cudaEvent_t e0 = nullptr, e1 = nullptr;
     const float alpha = 1.0f, beta = 0.0f;
     cublasLtMatmulHeuristicResult_t chk{};
     const size_t n = algos.size();
+    std::vector<cudaEvent_t> ev(n + 1, nullptr);   // ev[i] and ev[i + 1] frame algos[i]'s launch
     ms.assign(n, 0.0f);
     bool ok = cublasLtMatrixLayoutCreate(&b, (cudaDataType_t) type, (uint64_t) K, (uint64_t) R, K) == CUBLAS_STATUS_SUCCESS &&
-              cublasLtMatrixLayoutCreate(&c, CUDA_R_32F, (uint64_t) N, (uint64_t) R, ldy) == CUBLAS_STATUS_SUCCESS &&
-              cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess;
+              cublasLtMatrixLayoutCreate(&c, CUDA_R_32F, (uint64_t) N, (uint64_t) R, ldy) == CUBLAS_STATUS_SUCCESS;
+    for (size_t i = 0; ok && i <= n; ++i) ok = cudaEventCreate(&ev[i]) == cudaSuccess;
     for (size_t i = 0; ok && i < n; ++i)
         ok = cublasLtMatmulAlgoCheck(lt, p.op, p.a, b, c, c, algos[i], &chk) == CUBLAS_STATUS_SUCCESS &&
              chk.workspaceSize <= need;
-    for (int r = 0; ok && r < 3; ++r)
+    bool again = true;   // a launch of the last round was short
+    for (int r = 0; ok && again && r < 3; ++r) {
+        hold_kernel<<<1, 1, 0, st>>>(kHoldCyclesPerLaunch * (long long) n);
+        ok = cudaGetLastError() == cudaSuccess && cudaEventRecord(ev[0], st) == cudaSuccess;
+        for (size_t i = 0; ok && i < n; ++i)
+            ok = cublasLtMatmul(lt, p.op, &alpha, W, p.a, X, b, &beta, Y, c, Y, c, algos[i], ws, need, st) ==
+                     CUBLAS_STATUS_SUCCESS &&
+                 cudaEventRecord(ev[i + 1], st) == cudaSuccess;
+        ok = ok && cudaEventSynchronize(ev[n]) == cudaSuccess;
+        again = false;
         for (size_t i = 0; ok && i < n; ++i) {
             float t = 0.0f;
-            hold_kernel<<<1, 1, 0, st>>>(kHoldCycles);
-            ok = cudaGetLastError() == cudaSuccess && cudaEventRecord(e0, st) == cudaSuccess &&
-                 cublasLtMatmul(lt, p.op, &alpha, W, p.a, X, b, &beta, Y, c, Y, c, algos[i], ws, need, st) ==
-                     CUBLAS_STATUS_SUCCESS &&
-                 cudaEventRecord(e1, st) == cudaSuccess && cudaEventSynchronize(e1) == cudaSuccess &&
-                 cudaEventElapsedTime(&t, e0, e1) == cudaSuccess;
-            if (ok) ms[i] = r == 0 ? t : std::min(ms[i], t);
+            ok = cudaEventElapsedTime(&t, ev[i], ev[i + 1]) == cudaSuccess;
+            if (!ok) break;
+            ms[i] = r == 0 ? t : std::min(ms[i], t);
+            if (t < kOneRoundMs) again = true;
         }
-    if (e0 != nullptr) cudaEventDestroy(e0);
-    if (e1 != nullptr) cudaEventDestroy(e1);
+    }
+    for (cudaEvent_t e : ev)
+        if (e != nullptr) cudaEventDestroy(e);
     if (b != nullptr) cublasLtMatrixLayoutDestroy(b);
     if (c != nullptr) cublasLtMatrixLayoutDestroy(c);
     if (!ok) (void) cudaGetLastError();
