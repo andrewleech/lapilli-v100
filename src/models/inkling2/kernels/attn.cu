@@ -70,6 +70,7 @@ constexpr int kGroup = kHeads / kKvHeads;    // 3 query heads a key/value head
 // the most slices a row takes (scratch, tables); a card's own count (slices.hpp, MmaDevice::slices) is at most this
 constexpr int kMaxSplits = 64;
 constexpr int kRegisterResident = 3;   // the register-staged window plans' blocks a multiprocessor (their launch bound)
+static_assert(kWarps * kTile == kDecodeSpanUnit && kMaxSplits == kDecodeMaxSplits, "the slices attn_prompt.cu's decode kernels cut");
 constexpr int kWindowMmaSplits = 32;
 constexpr int kMmaMinKeys = kMmaDeepMinKeys;
 constexpr bool kMmaSingleton = true;  // a deep row uses the same arithmetic alone and in a verify window
@@ -2479,7 +2480,9 @@ static bool launch_attention_decode(const AttnArgs& a, int rows, int64_t max_key
     const bool use_mma = !a.int8 && !volta;
     const int mma_z = a.window > 0 ? kWindowMmaSplits : z;
     if (volta) {
-        if (rows >= 2 && a.window == 0 && a.seg.at.n == 0 && a.seg.at_d == nullptr && !a.int8 && rows_on()) {   // a window's rows share each tile's loads (fp16, E4M3)
+        if (attention_decode_partials_v70(a, rows, z, part_ml, part_acc, stream)) {
+            // the slices' partials are written; the combine below merges them
+        } else if (rows >= 2 && a.window == 0 && a.seg.at.n == 0 && a.seg.at_d == nullptr && !a.int8 && rows_on()) {   // a window's rows share each tile's loads (fp16, E4M3)
             static bool attr_rows[kOptInDevices] = {};
             if (bool& set = attr_rows[opt_in_device()]; !set) {   // a block an SM, its shared memory past the default 48 KB
                 cudaFuncSetAttribute(attn_rows_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(SmemRows));
