@@ -38,8 +38,10 @@ void QfnEngine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
 
 // a request that starts at position 0 finds the slot's state as a new sequence's: zeroed, on every stage
 bool QfnEngine::zero_slot(int b, std::string& e) {
-    // the last window's commit lands first, on the state it belongs to: a slot bound to the solo windows, or the main session
-    // that a start without slots runs every window on, unbound (a flush after the zeroing would land it on the new sequence)
+    // the last window's commit lands first, on the state it belongs to: a batch window's left open beside the drafts (the slot
+    // may have run in it), a slot bound to the solo windows, or the main session that a start without slots runs every window
+    // on, unbound (a commit that lands after the zeroing lands on the new sequence)
+    if (!commit_settle(e)) return false;
     if ((solo_b_ == b || solo()) && !ver.wait_commit(e)) return false;
     if (!mrope_host.empty() && !vis_set(b, {}, false, e)) return false;
     const size_t n_stage = bslot_ss.empty() ? stages.size() + 1 : bslot_ss.size();
@@ -158,6 +160,7 @@ size_t QfnEngine::running_bytes(int b) {
 // the head holds the PLE hash's last two tokens; the regions: the GDN rows, the PLE's history, each layer's indexer tail
 bool QfnEngine::slot_running_state(int b, int64_t pos, bool save, basalt::core::RunningState& s, std::string& e) {
     solo_leave(e);
+    if (!commit_settle(e)) return false;   // a batch window's commit lands before the state is read or replaced
     basalt::core::SessionState& u = slot_state(b);
     basalt::core::ConversationStateSizes z;
     if (!basalt::core::conversation_session_sizes(g, u, z, e)) return false;
@@ -193,6 +196,7 @@ bool QfnEngine::slot_running_state(int b, int64_t pos, bool save, basalt::core::
 
 bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, std::string& e) {
     solo_leave(e);
+    if (!commit_settle(e)) return false;   // a batch window's commit lands before the restored state takes the slot
     basalt::core::SessionState& u = slot_state(b);
     std::memcpy(u.ple_prev, head, 2 * sizeof(int32_t));
     if (!mrope_host.empty()) {   // the slot's pictures as the checkpoint held them
@@ -233,6 +237,7 @@ size_t QfnEngine::slot_cells_bytes(int b, int64_t positions) {
 
 bool QfnEngine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e) {
     solo_leave(e);
+    if (!commit_settle(e)) return false;   // a batch window's commit lands before the cells are read
     basalt::core::SessionState& u = slot_state(b);
     if (!ver.wait_commit(e) || cudaDeviceSynchronize() != cudaSuccess) {
         if (e.empty()) e = std::string("saving cells: ") + cudaGetErrorString(cudaGetLastError());
@@ -254,6 +259,7 @@ bool QfnEngine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>
 
 bool QfnEngine::slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e) {
     solo_leave(e);
+    if (!commit_settle(e)) return false;   // a batch window's commit lands before the cells are replaced
     basalt::core::SessionState& u = slot_state(b);
     if ((int64_t) kv.size() != u.qsa_alloc + (draft_cells() ? 1 : 0)) { e = "cells of another layout"; return false; }
     if (const Result r = slot_kv_back(b, positions); !r.ok()) {   // the cells come in where the slot backs them
@@ -279,7 +285,7 @@ bool QfnEngine::slot_restore_cells(int b, const std::vector<basalt::core::Conver
 }
 
 void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
-    { std::string e; solo_leave(e); }
+    { std::string e; solo_leave(e); (void) commit_settle(e); }   // a commit that lands later would advance the history again
     basalt::core::SessionState& u = slot_state(b);
     u.ple_prev[0] = n >= 2 ? tokens[n - 2] : -1;
     u.ple_prev[1] = n >= 1 ? tokens[n - 1] : -1;
@@ -291,6 +297,7 @@ void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
 // engine reads parts of one vector).  0: read; else an error in `e` (or a stop the caller found).
 int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self) {
     solo_leave(e);
+    if (!commit_settle(e)) return 1;   // a batch window's commit lands before the read takes up the slot's state
     if (const cudaError_t pending = cudaGetLastError(); pending != cudaSuccess)
         basalt::log::warn("basalt serve", "a CUDA error was pending before slot %d's read: %s", b, cudaGetErrorString(pending));
     basalt::core::SessionState& slot = slot_state(b);
