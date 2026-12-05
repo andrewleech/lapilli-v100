@@ -1604,7 +1604,10 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
     for (int k = 0; k < segs.n; ++k)
         tiles_max = std::max(tiles_max, ((segs.row0[k + 1] - segs.row0[k]) * (n_head / n_kv) + 15) / 16);
     const bool i8 = segs.q8[0].k != nullptr, f4 = i8 && segs.q8[0].fp4;
-    if (volta_decode() && !f4 && !segs.q8[0].k8v5) {   // (Lapilli) the V100's own kernels, one tile a block; they read the int8 cache themselves (not K8V5)
+    // (Lapilli) a tree verify window's ancestor masks (tree_mask): only upstream's kernels read them (row_vis)
+    bool tree = false;
+    for (int k = 0; k < segs.n; ++k) tree = tree || segs.r[k].tree_mask != nullptr;
+    if (volta_decode() && !f4 && !segs.q8[0].k8v5 && !tree) {   // (Lapilli) the V100's own kernels, one tile a block; they read the int8 cache themselves (not K8V5)
         for (int k = 0; k < segs.n; ++k)
             segs.tile0[k + 1] = segs.tile0[k] + ((segs.row0[k + 1] - segs.row0[k]) * (n_head / n_kv) + 15) / 16;
         // decode_wmma2_kernel where it pays (gqa_attn_parity, 12K cells: 5 rows 333 against 356 us, 16 rows 762
@@ -1641,7 +1644,7 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
             launch_pdl(decode_wmma_kernel<HD>, dim3((unsigned) gx, (unsigned) n_kv, (unsigned) segs.tile0[segs.n]), dim3(128), 0, s,
                        q, n_head, n_kv, segs, n_chunks, scale, scratch);
         }
-    } else {   // upstream's kernels (an NVFP4 cache on a V100 too, through volta_compat.cuh's emulated mma)
+    } else {   // upstream's kernels (on a V100 too an NVFP4 or K8V5 cache and a tree's masks, through volta_compat.cuh's emulated mma)
         const int ntl = HD == 128 && tiles_max > 1 && (wide || n_chunks >= 4 * gx) ? 2 : 1;
         for (int k = 0; k < segs.n; ++k) {
             const int tiles = ((segs.row0[k + 1] - segs.row0[k]) * (n_head / n_kv) + 15) / 16;
