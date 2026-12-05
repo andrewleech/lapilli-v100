@@ -30,7 +30,6 @@
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
-#include "../prefill/diag_fuite.hpp"   // TEMPORARY (study branch)
 #include "basalt/models/qwen4exp/kernels/fused_gdn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include <algorithm>
@@ -872,55 +871,6 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const int64_t pooled_rows =
         st.kv_arena != nullptr ? std::min(st.idx_pooled_rows, st.kv_arena->cells() / s.idx_block + 2) : st.idx_pooled_rows;
     cudaMemsetAsync(st.idx_pooled, 0, (size_t) pooled_rows * s.idx_dim * 4, cs);
-}
-
-// TEMPORARY (study branch, prefill/diag_fuite.hpp): a QSA layer's state as hashes - the K/V cells it backs, the indexer's
-// tail, spare key and pooled rows - over exactly what qsa_state_zero clears
-void qsa_state_diag(const QsaState& st, const ModelGeometry& g, void* stream, basalt::diag_fuite::Line& out, int ord) {
-    const QsaShapes s = qsa_shapes(g);
-    cudaStream_t cs = (cudaStream_t) stream;
-    const int64_t pages = st.kv_group != nullptr ? st.kv_group->cells() / s.page_size
-                        : st.kv_arena != nullptr ? st.kv_arena->cells() / s.page_size : st.n_slots;
-    const size_t rows = (size_t) pages * s.n_head_kv * s.page_size;
-    const auto h = [&](const void* at, size_t row) -> uint32_t {
-        if (at == nullptr) return 0;
-        if (st.page_mul > 1 && st.kv_group != nullptr)
-            return basalt::diag_fuite::dev2d(at, (size_t) st.page_mul * s.n_head_kv * s.page_size * row,
-                                             (size_t) s.n_head_kv * s.page_size * row, (size_t) pages, cs);
-        return basalt::diag_fuite::dev(at, rows * row, cs);
-    };
-    char k[32];
-    const auto put = [&](const char* name, uint32_t v) {
-        std::snprintf(k, sizeof k, "q%d%s", ord, name);
-        out.add(k, v);
-    };
-    const size_t q8s = s.head_dim / basalt::kernels::KV_Q8_GROUP * 2;
-    const size_t q4 = basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
-    if (st.kv_hybrid) {
-        put("k", h(st.k_q, s.head_dim));
-        put("ks", h(st.k_scale, q8s));
-        put("v", h(st.v_q4, q4));
-    } else if (st.kv_k8v5) {
-        put("k", h(st.k_q80, basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim)));
-        put("v", h(st.v_q51, basalt::kernels::kv_k8v5_value_bytes_per_head((int) s.head_dim)));
-    } else if (st.kv_q4) {
-        put("k", h(st.k_q4, q4));
-        put("v", h(st.v_q4, q4));
-    } else if (st.kv_int8) {
-        put("k", h(st.k_q, s.head_dim));
-        put("v", h(st.v_q, s.head_dim));
-        put("ks", h(st.k_scale, q8s));
-        put("vs", h(st.v_scale, q8s));
-    } else {
-        put("k", h(st.k_pool, s.head_dim * 2));
-        put("v", h(st.v_pool, s.head_dim * 2));
-    }
-    put("t", basalt::diag_fuite::dev(st.idx_tail, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs));
-    put("d", basalt::diag_fuite::dev(st.idx_dead, (size_t) s.idx_dim * 4, cs));
-    const int64_t pooled_rows =
-        st.kv_arena != nullptr ? std::min(st.idx_pooled_rows, st.kv_arena->cells() / s.idx_block + 2) : st.idx_pooled_rows;
-    put("p", basalt::diag_fuite::dev(st.idx_pooled, (size_t) pooled_rows * s.idx_dim * 4, cs));
-    out.addi((std::string("q") + std::to_string(ord) + "cells").c_str(), (long long) rows / std::max<int64_t>(1, s.n_head_kv));
 }
 
 namespace {
