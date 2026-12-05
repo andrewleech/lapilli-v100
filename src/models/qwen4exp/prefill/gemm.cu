@@ -130,7 +130,18 @@ struct Pinned {
     cublasLtMatrixLayout_t a = nullptr;   // W: K x N
     cublasLtMatmulAlgo_t algo{};
     bool warned = false;              // a width rejected the pinned algorithm and took cublasGemmEx: said once
-    std::map<int64_t, std::pair<cublasLtMatrixLayout_t, cublasLtMatrixLayout_t>> bc;   // T -> (X, Y)
+    // (Lapilli) what cublasLtMatmulAlgoCheck says of an algorithm at one width: asked at the width's first launch and kept,
+    // as the width's layouts are (the answer depends only on them and on the algorithm)
+    struct Check {
+        bool asked = false;
+        bool ok = false;
+        size_t ws = 0;                // the workspace the algorithm asks for at this width
+    };
+    struct Width {
+        cublasLtMatrixLayout_t b = nullptr, c = nullptr;   // X, Y
+        Check pin, alt;               // the pinned algorithm, the width class's algorithm
+    };
+    std::map<int64_t, Width> bc;      // T -> its width
     // (Lapilli) the algorithms cuBLAS ranked first around a width class (note_first), compared once with the pinned one; and
     // for each class the one it runs (an index into `alts`, -1: the pinned algorithm)
     struct Alt {
@@ -216,7 +227,7 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
 std::pair<cublasLtMatrixLayout_t, cublasLtMatrixLayout_t> pinned_layouts(Pinned& p, int type, int64_t N, int64_t K, int64_t T,
                                                                         int64_t ldy) {
     std::lock_guard<std::mutex> lk(g_pin_mu);
-    if (const auto it = p.bc.find(T); it != p.bc.end()) return it->second;
+    if (const auto it = p.bc.find(T); it != p.bc.end()) return {it->second.b, it->second.c};
     cublasLtMatrixLayout_t b = nullptr, c = nullptr;
     if (cublasLtMatrixLayoutCreate(&b, (cudaDataType_t) type, (uint64_t) K, (uint64_t) T, K) != CUBLAS_STATUS_SUCCESS ||
         cublasLtMatrixLayoutCreate(&c, CUDA_R_32F, (uint64_t) N, (uint64_t) T, ldy) != CUBLAS_STATUS_SUCCESS) {
@@ -224,7 +235,28 @@ std::pair<cublasLtMatrixLayout_t, cublasLtMatrixLayout_t> pinned_layouts(Pinned&
         if (c != nullptr) cublasLtMatrixLayoutDestroy(c);
         return {nullptr, nullptr};
     }
-    return p.bc.emplace(T, std::make_pair(b, c)).first->second;
+    Pinned::Width w;
+    w.b = b;
+    w.c = c;
+    p.bc.emplace(T, w);
+    return {b, c};
+}
+
+// (Lapilli) cublasLtMatmulAlgoCheck of `algo` at T rows (the pinned algorithm, or the width class's: `alt`), asked at the
+// width's first launch of that algorithm and kept; a width with no layouts yet answers "not ok".
+Pinned::Check width_check(Pinned& p, cublasLtHandle_t lt, int64_t T, const cublasLtMatmulAlgo_t& algo, bool alt) {
+    std::lock_guard<std::mutex> lk(g_pin_mu);
+    const auto it = p.bc.find(T);
+    if (it == p.bc.end()) return {};
+    Pinned::Check& k = alt ? it->second.alt : it->second.pin;
+    if (!k.asked) {
+        cublasLtMatmulHeuristicResult_t chk{};
+        k.ok = cublasLtMatmulAlgoCheck(lt, p.op, p.a, it->second.b, it->second.c, it->second.c, &algo, &chk) ==
+               CUBLAS_STATUS_SUCCESS;
+        k.ws = chk.workspaceSize;
+        k.asked = true;
+    }
+    return k;
 }
 
 // The pinned algorithm was valid at every probed width but not at this one: cublasGemmEx runs the chunk, so its bits can
@@ -700,22 +732,19 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
         Pinned& p = pinned(type, N, K, ldy, ws_bytes_);
         if (p.ok && p.need_ws <= ws_bytes_) {
             const auto bc = pinned_layouts(p, type, N, K, T, ldy);
-            cublasLtMatmulHeuristicResult_t chk{};
             // (Lapilli) the width class's algorithm when it has the pinned one's bits and is faster there; a width that
             // rejects it, or a status, leaves the launch to the pinned algorithm
             cublasLtMatmulAlgo_t alt{};
             if (bc.first != nullptr && beta == 0.0f && width_algo_on() &&
                 width_choice(p, (cublasLtHandle_t) lt_, (cudaStream_t) stream_, (uint8_t*) workspace_, ws_bytes_, type, X, W,
-                             Y, T, N, K, ldy, alt) &&
-                cublasLtMatmulAlgoCheck((cublasLtHandle_t) lt_, p.op, p.a, bc.first, bc.second, bc.second, &alt, &chk) ==
-                    CUBLAS_STATUS_SUCCESS &&
-                chk.workspaceSize <= ws_bytes_ &&
-                cublasLtMatmul((cublasLtHandle_t) lt_, p.op, &alpha, W, p.a, X, bc.first, &beta, Y, bc.second, Y, bc.second,
-                               &alt, workspace_, ws_bytes_, (cudaStream_t) stream_) == CUBLAS_STATUS_SUCCESS)
-                return;
-            if (bc.first != nullptr &&
-                cublasLtMatmulAlgoCheck((cublasLtHandle_t) lt_, p.op, p.a, bc.first, bc.second, bc.second, &p.algo, &chk) ==
-                    CUBLAS_STATUS_SUCCESS) {
+                             Y, T, N, K, ldy, alt)) {
+                const Pinned::Check k = width_check(p, (cublasLtHandle_t) lt_, T, alt, true);
+                if (k.ok && k.ws <= ws_bytes_ &&
+                    cublasLtMatmul((cublasLtHandle_t) lt_, p.op, &alpha, W, p.a, X, bc.first, &beta, Y, bc.second, Y,
+                                   bc.second, &alt, workspace_, ws_bytes_, (cudaStream_t) stream_) == CUBLAS_STATUS_SUCCESS)
+                    return;
+            }
+            if (bc.first != nullptr && width_check(p, (cublasLtHandle_t) lt_, T, p.algo, false).ok) {
                 ck(cublasLtMatmul((cublasLtHandle_t) lt_, p.op, &alpha, W, p.a, X, bc.first, &beta, Y, bc.second, Y, bc.second,
                                   &p.algo, workspace_, ws_bytes_, (cudaStream_t) stream_),
                    "cublasLtMatmul");
