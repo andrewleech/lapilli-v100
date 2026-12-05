@@ -248,6 +248,12 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_dflash2_checks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_dflash2_checks_test PRIVATE model_file artifact warnings)
   basalt_cpu_test(NAME qwen4exp_dflash2_checks_test COMMAND qwen4exp_dflash2_checks_test)
+  # the DFlash 2 head's draft vocabulary: the planned and bound head mode, the lists bind refuses, the context rows'
+  # uploads (host only)
+  add_executable(qwen4exp_dflash2_vocab_test tests/models/qwen4exp/dflash2_vocab_test.cpp)
+  target_include_directories(qwen4exp_dflash2_vocab_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_dflash2_vocab_test PRIVATE model_file warnings)
+  basalt_cpu_test(NAME qwen4exp_dflash2_vocab_test COMMAND qwen4exp_dflash2_vocab_test)
 endif()
 endif()
 
@@ -984,6 +990,10 @@ endif()
 endif()
 if(BUILD_TESTING)
   if(BASALT_MODEL_QWEN4EXP)
+  # the DFlash 2 drafter's device plan against the buffers its load and bind allocate (host only)
+  add_executable(qwen4exp_dflash2_plan_test tests/models/qwen4exp/dflash2_plan_test.cpp)
+  target_link_libraries(qwen4exp_dflash2_plan_test PRIVATE model_qwen4exp_engine)
+  basalt_cpu_test(NAME qwen4exp_dflash2_plan_test COMMAND qwen4exp_dflash2_plan_test)
   # the shape check over a synthetic weight table: the canonical shapes pass, one wrong dimension or form fails
   add_executable(layout_check_test tests/core/layout_check_test.cpp)
   target_link_libraries(layout_check_test PRIVATE model_qwen4exp_engine core)
@@ -2264,6 +2274,13 @@ basalt_embed_manifest(ple_reader_ram_test)
 basalt_cpu_test(NAME ple_reader_ram_test COMMAND ple_reader_ram_test)
 set_tests_properties(ple_reader_ram_test PROPERTIES TIMEOUT 60)
 
+add_executable(ple_reader_concurrency_test tests/ngram/ple_reader_concurrency_test.cpp src/ngram/ple_reader.cpp)
+target_link_libraries(ple_reader_concurrency_test PRIVATE platform warnings Threads::Threads)
+target_include_directories(ple_reader_concurrency_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+basalt_embed_manifest(ple_reader_concurrency_test)
+basalt_cpu_test(NAME ple_reader_concurrency_test COMMAND ple_reader_concurrency_test)
+set_tests_properties(ple_reader_concurrency_test PROPERTIES TIMEOUT 120)
+
 if(BASALT_MODEL_QWEN4EXP)
 # the n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
 add_executable(ple_reader_test tests/ngram/ple_reader_test.cpp)
@@ -2371,7 +2388,7 @@ target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels
                                          src/kernels/cpu/mxfp4_avx2.cpp src/kernels/cpu/mxfp4_avx2_vnni.cpp
                                          src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/iq_avx2_vnni.cpp
                                          src/kernels/cpu/iq_avx1.cpp
-                                         src/kernels/cpu/iq1_avx2.cpp
+                                         src/kernels/cpu/iq1_avx2.cpp src/kernels/cpu/iq1_avx2_vnni.cpp
                                          src/kernels/cpu/kq_avx2.cpp
                                          src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp
                                          src/kernels/cpu/ggml/ggml_cpu_dots_avx1.cpp
@@ -2391,6 +2408,7 @@ set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIO
 set_source_files_properties(src/kernels/cpu/iq1_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 # the same rows with the AVX-VNNI instructions and BMI2 (pdep for the grid indices), called only behind cpu_avxvnni_ok()
 set_source_files_properties(src/kernels/cpu/iq_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
+set_source_files_properties(src/kernels/cpu/iq1_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
 set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 # the same rows with AVX-VNNI-INT8 (`vpdpbssd`), called only behind cpu_avxvnni_int8_ok()
 set_source_files_properties(src/kernels/cpu/nvfp4_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnniint8_flags}")

@@ -284,8 +284,10 @@ public:
     /// drafts `chance[0..n)` (one plus the drafts it keeps); the draft policy then only weighs a lookup proposal against
     /// them. 0: the policy picks the length from the drafts' stated chances.
     virtual int own_window(const float* chance, int n) const { (void) chance; (void) n; return 0; }
-    /// Whether the engine may fill a window with prompt-lookup drafts (CommonOptions::suffix_draft) in place of the
-    /// drafter's: any window's rows are verified the same way, so only speed changes.
+    /// Whether the engine may fill a window with host-supplied drafts (prompt-lookup via CommonOptions::suffix_draft,
+    /// or grammar-forced continuations via Guard::refine_drafts) in place of or after the drafter's: any window's rows
+    /// are verified the same way, so only speed changes. Sessions returning false receive grammar draft pruning only
+    /// by design, never forced appends.
     virtual bool copy_drafts() const { return false; }
     /// The drafters the model has, and which of them the next draft_begin uses (0 until asked; a session with one has nothing
     /// to choose).

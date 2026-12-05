@@ -67,6 +67,8 @@ public:
     void observe_window(const float* chance, int t, int accepted, double round_ms);
     /// A window whose time is not its own (a batch's): only what its drafts' chances turned out to be worth.
     void observe_chances(const float* chance, int t, int accepted);
+    /// Only the round's time for window size `t` (e.g. a grammar-modified window whose drafts were not all the drafter's).
+    void observe_cost(int t, double round_ms);
 
     /// What the drafter's windows have written lately (tokens a ms; 0: none yet), and what a row more costs a round (ms).
     double rate() const { return rate_ms_ > 0.0 ? rate_tok_ / rate_ms_ : 0.0; }

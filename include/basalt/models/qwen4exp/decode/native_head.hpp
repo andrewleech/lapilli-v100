@@ -33,8 +33,8 @@ public:
     /// would have one here, else 0.
     const basalt::kernels::HeadIndex* index() const { return index_.blocks > 0 ? &index_ : nullptr; }
     static uint64_t index_bytes(int type, int64_t n_in, int64_t n_out);
-    /// The bytes `load` uploads for `output.weight`, from the GGUF headers only.
-    static bool plan_bytes(const std::vector<std::string>& shards, uint64_t& out, std::string& err);
+    /// The bytes `load` uploads for `output.weight`, its GGUF type and its rows (the vocabulary), from the GGUF headers only.
+    static bool plan_bytes(const std::vector<std::string>& shards, uint64_t& out, int& type, int64_t& rows, std::string& err);
     bool run(const float* mixed, float* logits, void* stream, std::string& err) const;
     uint64_t weight_bytes() const { return bytes_; }
     bool loaded() const { return weights_ != nullptr; }
