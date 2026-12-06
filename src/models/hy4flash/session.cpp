@@ -85,50 +85,6 @@ constexpr int kSoloK = kMaxWindow * kMaxUsed;  // entries of a session's own dec
 constexpr int kLookupK = kBatchRows * kMaxUsed;   // entries of a batch window
 constexpr int kTypeNvfp4 = 40;                 // ggml's NVFP4: blobs end in the FP32 scales {s_gate, s_up, s_down, 0}
 
-// (Lapilli, STUDY GATES, 06/12/2026: removed before any release) the parts of upstream #1144's prompt path, each turned off by its
-// variable set to 0, to find which of them reads prompts slower on the V100 (v0.12 against v0.11). Off, a part runs the code from
-// before #1144:
-//   BASALT_HY4_PROMPT_BUFS  the pinned launch buffers, the router ids copied behind the router, the q8_1 activations kept for the
-//                           products of a step and the latent rows quantized once a layer;
-//   BASALT_HY4_PROMPT_FUSE  hc_post and its norm fused into the attention and the FFN tails (routed_up into moe_out_), the fused
-//                           SwiGLU-quantize of the dense, shared and routed down products;
-//   BASALT_HY4_ZERO_COPY    the card's own experts read in place (pointer arrays) instead of copied into the ring or the staging;
-//                           it needs the two others (pinned pointer arrays, the fused SwiGLU's tails through them): off with them.
-bool study_gate(const char* name) {
-    const char* e = std::getenv(name);
-    const bool on = !(e != nullptr && e[0] == '0' && e[1] == 0);
-    basalt::log::info("basalt hy4flash", "study gate %s: %s", name, on ? "on" : "OFF");
-    return on;
-}
-bool study_prompt_bufs() {
-    static const bool on = study_gate("BASALT_HY4_PROMPT_BUFS");
-    return on;
-}
-bool study_prompt_fuse() {
-    static const bool on = study_gate("BASALT_HY4_PROMPT_FUSE");
-    return on;
-}
-bool study_zero_copy() {
-    static const bool on = study_gate("BASALT_HY4_ZERO_COPY") && study_prompt_bufs() && study_prompt_fuse();
-    return on;
-}
-// (06/12, the parts of PROMPT_BUFS) BASALT_HY4_LAUNCH_KERNEL: the prompt launches' small inputs (rows, bounds, pointer arrays, the
-// pairs' map) in mapped memory read by a kernel, as put_i32's staging was before #1144 (on: the candidate fix), or copied by
-// cudaMemcpyAsync as #1144 does ("0"); BASALT_HY4_ROUTER_IDS: the router's ids to the host on ids_st_ (#1144) or after a stream
-// sync ("0"); BASALT_HY4_PROMPT_XQ: the latent rows quantized once a layer and a step's cached q8_1 activations (#1144) or not ("0").
-bool study_launch_kernel() {
-    static const bool on = study_gate("BASALT_HY4_LAUNCH_KERNEL");
-    return on;
-}
-bool study_router_ids() {
-    static const bool on = study_gate("BASALT_HY4_ROUTER_IDS");
-    return on;
-}
-bool study_prompt_xq() {
-    static const bool on = study_gate("BASALT_HY4_PROMPT_XQ");
-    return on;
-}
-
 // One group's GPU plan for the grouped expert kernel, uploaded with a single copy: `G` experts at most over `N` entries.
 template <int G, int N>
 struct PlanOf {
@@ -170,8 +126,7 @@ struct Bufs {
     int32_t *hid_pin = nullptr;
     int32_t *h_tok[2] = {nullptr, nullptr}, *h_bnd[2] = {nullptr, nullptr}, *h_map[2] = {nullptr, nullptr};
     const void **h_w_gu[2] = {nullptr, nullptr}, **h_w_dn[2] = {nullptr, nullptr};
-    // (Lapilli) the device addresses of those launch buffers when they are mapped: a kernel reads them, so they never queue on a
-    // copy engine behind the expert ring's copies (put_i32's reason)
+    // (Lapilli) their device addresses: they are mapped, and a kernel reads them (see moe_prompt)
     int32_t *d_tok[2] = {nullptr, nullptr}, *d_bnd[2] = {nullptr, nullptr}, *d_map[2] = {nullptr, nullptr};
     const void **d_w_gu[2] = {nullptr, nullptr}, **d_w_dn[2] = {nullptr, nullptr};
     void release() {
@@ -521,6 +476,30 @@ public:
         h_ids_ = sc.h_ids; d_ids_ = sc.d_ids; h_words_ = sc.h_words; d_words_ = sc.d_words; stage_h_ = sc.stage_h; stage_d_ = sc.stage_d;
     }
 
+    // (Lapilli) #1144 copies a prompt layer's router ids to the host once the router is done, on the high-priority ids_st_, so
+    // the host sorts the pairs while routed_down, the latent rows' quantize and the shared expert still run. On 2x V100 the small
+    // copy waits behind the card's other copies: from ~4 200 to ~8 000 tokens the host waits 0.54 s longer a prompt for the ids
+    // than for the stream to drain. Hy4-flash's prompt read, tokens/s with / without the early copy (two rounds alternated):
+    // ~3 000 tokens 496.3 / 499.2, ~4 200 585.5 / 628.2, ~6 000 675.2 / 716.8, ~8 000 732.5 / 766.0, ~16 000 813.2 / 822.7
+    // (Lapilli v0.11: 500.5 / 626.6 / 713.0 / 762.1 / 817.3). Unset, off on a Volta card (sm_70 to sm_74): ffn reads the ids
+    // once the stream has drained, as before #1144 (the same ids, the same bits); on elsewhere. BASALT_HY4_EARLY_IDS=0|1 decides
+    static bool early_ids_on() {
+        static const bool on = [] {
+            const char* e = std::getenv("BASALT_HY4_EARLY_IDS");
+            if (e != nullptr && (e[0] == '0' || e[0] == '1') && e[1] == 0) return e[0] == '1';
+            int dev = 0, major = 0, minor = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess ||
+                cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+                cudaGetLastError();
+                return true;
+            }
+            const int c = 10 * major + minor;
+            return c < 70 || c >= 75;
+        }();
+        return on;
+    }
+
     // The buffers for `R` rows; false (with nothing left allocated) when the card has no room. With `count` it allocates nothing and
     // adds up the device bytes they would take (each rounded up to the driver's 2 MiB pages, an upper bound).
     bool make_bufs(Bufs& b, int R, std::string& err, uint64_t* count = nullptr) {
@@ -618,37 +597,30 @@ public:
         }
         b.h_e = map_pin((int64_t) R * E, b.d_e);
         b.h_evalid = map_pin(R, b.d_evalid);
-        const bool prompt_mmq = R > kMaxWindow && basalt::prefill::mmq::built() && study_prompt_bufs();   // (study gate)
+        const bool prompt_mmq = R > kMaxWindow && basalt::prefill::mmq::built();
         if (prompt_mmq) {
             const int64_t n_pairs = (int64_t) R * g_.n_used;
             const int64_t bnd_cap = (int64_t) 2 * g_.n_expert + 64;
+            if (early_ids_on()) b.hid_pin = (int32_t*) pin(n_pairs);   // (Lapilli) without it, ffn reads the ids after a stream sync
+            // (Lapilli) a launch's small inputs, mapped: a kernel reads them (moe_prompt)
             const int64_t ptr_cap = (int64_t) g_.n_expert * (int64_t) (sizeof(void*) / 4);
-            if (study_router_ids()) b.hid_pin = (int32_t*) pin(n_pairs);   // (study gate)
             for (int i = 0; i < 2; ++i) {
-                if (study_launch_kernel()) {   // (study gate) mapped, read by a kernel
-                    float *dt = nullptr, *dm = nullptr, *db = nullptr, *dg = nullptr, *dd = nullptr;
-                    b.h_tok[i] = (int32_t*) map_pin(n_pairs, dt);
-                    b.h_map[i] = (int32_t*) map_pin(n_pairs, dm);
-                    b.h_bnd[i] = (int32_t*) map_pin(bnd_cap, db);
-                    b.h_w_gu[i] = (const void**) map_pin(ptr_cap, dg);
-                    b.h_w_dn[i] = (const void**) map_pin(ptr_cap, dd);
-                    b.d_tok[i] = (int32_t*) dt;
-                    b.d_map[i] = (int32_t*) dm;
-                    b.d_bnd[i] = (int32_t*) db;
-                    b.d_w_gu[i] = (const void**) dg;
-                    b.d_w_dn[i] = (const void**) dd;
-                } else {
-                    b.h_tok[i] = (int32_t*) pin(n_pairs);
-                    b.h_map[i] = (int32_t*) pin(n_pairs);
-                    b.h_bnd[i] = (int32_t*) pin(bnd_cap);
-                    b.h_w_gu[i] = (const void**) pin(ptr_cap);
-                    b.h_w_dn[i] = (const void**) pin(ptr_cap);
-                }
+                float *dt = nullptr, *dm = nullptr, *db = nullptr, *dg = nullptr, *dd = nullptr;
+                b.h_tok[i] = (int32_t*) map_pin(n_pairs, dt);
+                b.h_map[i] = (int32_t*) map_pin(n_pairs, dm);
+                b.h_bnd[i] = (int32_t*) map_pin(bnd_cap, db);
+                b.h_w_gu[i] = (const void**) map_pin(ptr_cap, dg);
+                b.h_w_dn[i] = (const void**) map_pin(ptr_cap, dd);
+                b.d_tok[i] = (int32_t*) dt;
+                b.d_map[i] = (int32_t*) dm;
+                b.d_bnd[i] = (int32_t*) db;
+                b.d_w_gu[i] = (const void**) dg;
+                b.d_w_dn[i] = (const void**) dd;
             }
         }
         if (count) {
             f((int64_t) (std::max(basalt::prefill::mmq::q8_bytes(A, 16384), basalt::prefill::mmq::q8_bytes((int64_t) A * max_heads_, std::max(g_.kv_lora, g_.qk_dim))) + 3) / 4);
-            if (prompt_mmq && study_prompt_xq()) {   // (study gate)
+            if (prompt_mmq) {
                 f((int64_t) (basalt::prefill::mmq::q8_bytes(R, g_.n_latent) + 3) / 4);
                 f((int64_t) (basalt::prefill::mmq::q8_bytes(A, E) + 3) / 4);
             }
@@ -663,7 +635,7 @@ public:
                 b.mmq_xq = q;
             }
         }
-        if (ok && prompt_mmq && study_prompt_xq()) {   // (study gate)
+        if (ok && prompt_mmq) {
             void *ql = nullptr, *qx = nullptr;
             if (cudaMalloc(&ql, basalt::prefill::mmq::q8_bytes(R, g_.n_latent)) != cudaSuccess ||
                 cudaMalloc(&qx, basalt::prefill::mmq::q8_bytes(A, E)) != cudaSuccess) {
@@ -2470,7 +2442,7 @@ private:
     // multiple of 256 values is read on to the next multiple (zeros there, as a stray scale could be a NaN)
     bool layer_zero_copy(const ExpertLayer& el) const {
         namespace mmq = basalt::prefill::mmq;
-        return study_zero_copy() && mmq::built() && mmq::supported(el.gu_type) && mmq::supported(el.d_type) &&
+        return mmq::built() && mmq::supported(el.gu_type) && mmq::supported(el.d_type) &&
                mmq::read_past_bytes(el.gu_type, g_.n_latent) == 0 && mmq::read_past_bytes(el.d_type, g_.n_ff_exp) == 0;
     }
     bool all_layers_zero_copy() const {
@@ -3273,8 +3245,7 @@ private:
                 gemm_n(T(l, "ffn_up.weight"), up, g_.n_ff, n);
                 const DevTensor* wdn = T(l, "ffn_down.weight");
                 namespace mmq = basalt::prefill::mmq;
-                if (study_prompt_fuse() && n > kMaxWindow && mmq::built() && mmq::fits(wdn->type, E) && g_.n_ff % 4 == 0 &&
-                    g_.n_ff <= 16384) {   // (study gate)
+                if (n > kMaxWindow && mmq::built() && mmq::fits(wdn->type, E) && g_.n_ff % 4 == 0 && g_.n_ff <= 16384) {
                     if (loaded_.insert({(int) wdn->type + 100 * card_, E}).second) mmq::load(wdn->type, E);
                     mmq::swiglu_clamped_quantize(gate, up, mmq_xq_, wdn->type, n, g_.n_ff, 0.0f, stream_, nullptr,
                                                  /*exact_exp=*/true);
@@ -3434,7 +3405,7 @@ private:
             mmq::quantize(xlat_, nullptr, xq_lat_, el.gu_type, L, L, R, stream_);
         }
         const DevTensor* wsdn = T(l, "ffn_down_shexp.weight");
-        if (prompt && study_prompt_fuse() && mmq::fits(wsdn->type, E) && g_.n_ff_exp % 4 == 0 && g_.n_ff_exp <= 16384) {   // (study gate)
+        if (prompt && mmq::fits(wsdn->type, E) && g_.n_ff_exp % 4 == 0 && g_.n_ff_exp <= 16384) {
             if (loaded_.insert({(int) wsdn->type + 100 * card_, E}).second) mmq::load(wsdn->type, E);
             for (int r0 = 0; r0 < R; r0 += arows_) {
                 const int nb = std::min(arows_, R - r0);
@@ -3745,12 +3716,12 @@ private:
         if (ringed && tl + 1 < tier_n_c_ && ring_layer_[(tl + 1) & 1] == tl + 1) stage_away(tl + 1);
         auto launch = [&](Stage& B, const uint8_t* blobs, const void* const* w_gu, const void* const* w_dn, int nb, int64_t rows,
                           int64_t max_rows, const int32_t* tok_h, const int32_t* bnd_h) {
-            if (pinned_host && d_tok_[buf]) {   // mapped: a kernel reads them, never behind the ring's copies on a copy engine
+            if (pinned_host) {
+                // (Lapilli) a kernel reads the mapped rows and bounds: a host-to-device copy would queue on the copy engine
+                // behind the expert ring's copies issued before it (the next layer's), and hold the stream until they land
+                // (as put_i32's mapped staging did before #1144; on V100 the copies cost the prompt read up to 31 %)
                 bk::copy_i32x3_from_mapped(B.tok, d_tok_[buf] + (tok_h - h_tok_[buf]), (int64_t) rows, B.bounds,
                                            d_bnd_[buf] + (bnd_h - h_bnd_[buf]), (int64_t) (nb + 1), nullptr, nullptr, 0, st);
-            } else if (pinned_host) {   // (study gate) #1144's copies
-                cudaMemcpyAsync(B.tok, tok_h, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-                cudaMemcpyAsync(B.bounds, bnd_h, (size_t) (nb + 1) * 4, cudaMemcpyHostToDevice, st);
             } else {
                 put_i32(B.tok, tok_h, (size_t) rows);
                 put_i32(B.bounds, bnd_h, (size_t) (nb + 1));
@@ -3774,24 +3745,17 @@ private:
             p.ld_dst = p.w_rows;
             mmq_->run(p, st);
             // an NVFP4 blob's per-expert scales (its last 16 bytes), which the MMQ products leave out
-            if (study_prompt_fuse()) {   // (study gate)
-                mmq::ClampedTails tails;
-                if (el.gu_type == kTypeNvfp4) {
-                    tails.ptrs = (const uint8_t* const*) w_gu;
-                    tails.blobs = w_gu ? nullptr : blobs;
-                    tails.stride = stride_;
-                    tails.tail_off = (size_t) el.blob_bytes - 16;
-                    tails.bounds = B.bounds;
-                    tails.n = nb;
-                }
-                mmq::swiglu_clamped_quantize(gu_, nullptr, xq2_, el.d_type, rows, F, g_.clamp_exp[(size_t) l], st,
-                                             el.gu_type == kTypeNvfp4 ? &tails : nullptr, /*exact_exp=*/true);
-            } else {   // (study gate) before #1144: the SwiGLU into h_, then its quantisation; staged blobs only (zero-copy is off)
-                ExpertTails tails;
-                if (el.gu_type == kTypeNvfp4) tails = ExpertTails{blobs, stride_, (size_t) el.blob_bytes - 16, B.bounds, nb};
-                swiglu_split_clamped(gu_, h_, rows, F, g_.clamp_exp[(size_t) l], st, el.gu_type == kTypeNvfp4 ? &tails : nullptr);
-                mmq::quantize(h_, nullptr, xq2_, el.d_type, F, F, rows, st);
+            mmq::ClampedTails tails;
+            if (el.gu_type == kTypeNvfp4) {
+                tails.ptrs = (const uint8_t* const*) w_gu;
+                tails.blobs = w_gu ? nullptr : blobs;
+                tails.stride = stride_;
+                tails.tail_off = (size_t) el.blob_bytes - 16;
+                tails.bounds = B.bounds;
+                tails.n = nb;
             }
+            mmq::swiglu_clamped_quantize(gu_, nullptr, xq2_, el.d_type, rows, F, g_.clamp_exp[(size_t) l], st,
+                                         el.gu_type == kTypeNvfp4 ? &tails : nullptr, /*exact_exp=*/true);
             mmq::Product d;
             d.w = w_dn ? nullptr : (blobs + lay.down_off);
             d.w_ptrs = w_dn;
@@ -3910,14 +3874,9 @@ private:
                     }
                     bnd_h[q + 1] = tok_n;
                 }
-                if (d_w_gu_[buf]) {   // mapped: a kernel reads them
-                    const int64_t words = (int64_t) nb * (int64_t) (sizeof(void*) / 4);
-                    bk::copy_i32x3_from_mapped((int32_t*) B.w_gu, (const int32_t*) (d_w_gu_[buf] + ptr_off), words, (int32_t*) B.w_dn,
-                                               (const int32_t*) (d_w_dn_[buf] + ptr_off), words, nullptr, nullptr, 0, st);
-                } else {   // (study gate) #1144's copies
-                    cudaMemcpyAsync(B.w_gu, wg_h, (size_t) nb * sizeof(void*), cudaMemcpyHostToDevice, st);
-                    cudaMemcpyAsync(B.w_dn, wd_h, (size_t) nb * sizeof(void*), cudaMemcpyHostToDevice, st);
-                }
+                const int64_t words = (int64_t) nb * (int64_t) (sizeof(void*) / 4);   // (Lapilli) mapped, read by a kernel
+                bk::copy_i32x3_from_mapped((int32_t*) B.w_gu, (const int32_t*) (d_w_gu_[buf] + ptr_off), words, (int32_t*) B.w_dn,
+                                           (const int32_t*) (d_w_dn_[buf] + ptr_off), words, nullptr, nullptr, 0, st);
                 launch(B, nullptr, B.w_gu, B.w_dn, nb, rows, max_rows, tok_h, bnd_h);
                 ptr_off += (size_t) nb;
                 bnd_off += (size_t) (nb + 1);
@@ -4006,9 +3965,8 @@ private:
             put_f32(pair_rows_ + (size_t) cpu.at * L, cpu_rows_, d_cpu_rows_, (int64_t) cpu.pair.size() * L);
         }
         if (pinned_host) {
-            if (d_map_[buf]) bk::copy_i32x3_from_mapped(pair_map_, d_map_[buf], (int64_t) n_pairs, nullptr, nullptr, 0, nullptr, nullptr, 0, st);
-            else cudaMemcpyAsync(pair_map_, map_h, n_pairs * 4, cudaMemcpyHostToDevice, st);   // (study gate) #1144's copy
-            cudaEventRecord(h_done_[buf], st);   // after the kernel (or the copy) that read buf's launch buffers
+            bk::copy_i32x3_from_mapped(pair_map_, d_map_[buf], (int64_t) n_pairs, nullptr, nullptr, 0, nullptr, nullptr, 0, st);   // (Lapilli) mapped
+            cudaEventRecord(h_done_[buf], st);   // after the kernels that read buf's launch buffers
         } else {
             // put_i32 copies map_h synchronously into mapped stage_h_ (and auto-drains only if stage_h_ wraps),
             // so no stream sync is needed here — moe_tail and layer l+1 can queue immediately onto st.
@@ -4429,7 +4387,7 @@ private:
             bk::hc_mixes_plain(X_, F(l, "hc_attn_fn.weight"), F(l, "hc_attn_scale.weight"), F(l, "hc_attn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
             bk::hc_pre_rms_norm(X_, coef_, bk::kHcCoef, F(l, "attn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
             if (diag(l)) dump("attn_norm-" + std::to_string(l), xn_, (int64_t) R * E);
-            const bool fuse_hc = m_.diag_dump().empty() && E == 3072 && study_prompt_fuse();   // (study gate)
+            const bool fuse_hc = m_.diag_dump().empty() && E == 3072;
             const double ta = now_ms();
             if (!attention(l, pos0, R, err, fuse_hc)) return false;
             t_att_ms_ += now_ms() - ta;
@@ -4504,7 +4462,7 @@ private:
             }
             bk::hc_mixes_plain(X_, F(l, "hc_attn_fn.weight"), F(l, "hc_attn_scale.weight"), F(l, "hc_attn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
             bk::hc_pre_rms_norm(X_, coef_, bk::kHcCoef, F(l, "attn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
-            const bool fuse_hc = E == 3072 && study_prompt_fuse();   // (study gate)
+            const bool fuse_hc = E == 3072;
             const double ta = now_ms();
             if (!attention(l, pos0, R, err, fuse_hc)) return false;
             t_att_ms_ += now_ms() - ta;
@@ -4988,7 +4946,7 @@ private:
     int32_t *hid_pin_ = nullptr;
     int32_t *h_tok_[2] = {nullptr, nullptr}, *h_bnd_[2] = {nullptr, nullptr}, *h_map_[2] = {nullptr, nullptr};
     const void **h_w_gu_[2] = {nullptr, nullptr}, **h_w_dn_[2] = {nullptr, nullptr};
-    int32_t *d_tok_[2] = {nullptr, nullptr}, *d_bnd_[2] = {nullptr, nullptr}, *d_map_[2] = {nullptr, nullptr};   // mapped: their device addresses
+    int32_t *d_tok_[2] = {nullptr, nullptr}, *d_bnd_[2] = {nullptr, nullptr}, *d_map_[2] = {nullptr, nullptr};   // their device addresses
     const void **d_w_gu_[2] = {nullptr, nullptr}, **d_w_dn_[2] = {nullptr, nullptr};
     int32_t *mmq_ident_ = nullptr, *heads_ids_ = nullptr, *heads_bounds_ = nullptr;
     void* xq_n_ = nullptr;   // quant_n
