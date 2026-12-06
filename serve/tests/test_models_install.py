@@ -10,6 +10,7 @@ import http.server
 import importlib.util
 import json
 import os
+import re
 import shutil
 import socketserver
 import sys
@@ -168,7 +169,7 @@ class CatalogTest(unittest.TestCase):
     """The real catalog: what the page offers and the server serves must be whole and consistent."""
 
     def test_models_are_whole(self):
-        self.assertEqual(len(C.MODELS), 10)
+        self.assertEqual(len(C.MODELS), 12)
         ap = build_parser()
         for k, m in C.MODELS.items():
             with self.subTest(model=k):
@@ -191,6 +192,16 @@ class CatalogTest(unittest.TestCase):
                 cfg = config_from_raw({"version": 2, "models": [{"model": "/x/" + (m["pack"] or {"name": "p.basalt"})["name"],
                                                                  "alias": k, **m["settings"]}]}, Path("/x"), ap)
                 self.assertEqual(len(cfg.models), 1)
+
+    def test_the_french_page_translates_every_description(self):
+        """(Lapilli) The French page (serve/web/lapilli-langue.js) has the French text of each description of the catalog: two
+        were missing in v0.11 (the Qwen3.6-35B-A3B and Inkling 2 Mini with DFlash 2 read in English there)."""
+        js = (ROOT / "serve" / "web" / "lapilli-langue.js").read_text(encoding="utf-8")
+        texts = [re.compile(r) for r in re.findall(r"^  \[/(\^.+?\$)/,$", js, flags=re.M)]
+        self.assertGreater(len(texts), 10)
+        for k, m in C.MODELS.items():
+            with self.subTest(model=k):
+                self.assertTrue(any(r.match(m["description"]) for r in texts), m["description"])
 
     def test_build_arguments_name_their_sources(self):
         for k, m in C.MODELS.items():
@@ -228,6 +239,19 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(d2["uses"], ["inkling-2-mini"])
         self.assertEqual(d2["steps"][0]["args"][:6], ["--sections-from", "{pack:inkling-2-mini}", "--dflash2", "{src:dflash2}", "--out", "{pack}"])
         self.assertEqual(C.MODELS["inkling-2-mini-dflash2"]["settings"], C.MODELS["inkling-2-mini"]["settings"])
+        # (v0.12) the Qwen4 with GPTQ experts: the published pack with three parts of the newer one (its header, experts, meta)
+        gp = C.MODELS["qwen4-35b-a3b-gptq"]["build"]
+        self.assertEqual(gp["uses"], ["qwen4-35b-a3b"])
+        self.assertEqual(gp["steps"], [{"what": "pack", "args": ["--sections-from", "{pack:qwen4-35b-a3b}", "--experts-from", "{src:gptq}",
+                                                                 "--out", "{pack}"]}])
+        parts = {e["name"]: e for e in gp["sources"]}
+        self.assertEqual(sorted(parts), ["experts.section", "header.bin", "meta.section"])
+        self.assertEqual({e["dir"] for e in gp["sources"]}, {"gptq"})
+        self.assertEqual(len({(e["repo"], e["rev"], e["path"]) for e in gp["sources"]}), 1)      # one file, three parts of it
+        self.assertEqual((parts["header.bin"]["offset"], parts["header.bin"]["size"]), (0, 64 << 10))
+        self.assertLess(parts["experts.section"]["offset"] + parts["experts.section"]["size"], parts["meta.section"]["offset"])
+        self.assertNotEqual(gp["sources"][0]["rev"], C.MODELS["qwen4-35b-a3b"]["source"]["rev"])   # the newer pack
+        self.assertEqual(C.MODELS["qwen4-35b-a3b-gptq"]["settings"], C.MODELS["qwen4-35b-a3b"]["settings"])
 
     def test_built_packs_were_proven_with_this_converter(self):
         """A built pack's SHA-256 holds for the converter that made it: upstream's b5984918 (#740) writes the same meta in

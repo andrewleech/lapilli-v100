@@ -8,7 +8,11 @@ of this list, never an address.
   must be the one this converter makes, byte for byte (its SHA-256), else it is removed. For DaisyRose and Tinfield it is
   the pack measured. The DeepSeek Coder's measured pack was made before upstream's b5984918 (#740), which writes the same
   meta in another key order (the engine reads it by name): its SHA-256 here is the pack this converter makes, the measured
-  one with that meta.
+  one with that meta. The Qwen4 with GPTQ experts was measured made from our own conversion of the model, whose sections
+  are the Qwen4-35B-A3B pack's but for the experts it replaces, the vision tower's model name and the meta: its SHA-256
+  here is the pack made from the published one.
+* A source with an "offset" is its "size" bytes from there in the published file (a section of a newer pack, as its
+  header places it; "header.bin" is that header), downloaded and checked as a file of its own.
 * CONVERTER: the converter those SHA-256 were proven with (the files the release ships as tools/convert). A test fails
   when it changes: the built packs are then proven again with the new one.
 * In "args": {src:DIR} is the folder of the sources of that "dir" (a checkpoint's folder name goes into the pack's meta:
@@ -63,6 +67,101 @@ MODELS = {
             "path": "Qwen3.6-35B-A3B-NVFP4.basalt",
             "size": 22642604981,
             "sha256": "57fca1e920fce077e917c5a9d3b9e9f7052a2d94c627d67a8c26ef6472bbd536"
+        },
+        "needs": {
+            "gpus": 1,
+            "ram_gib": 0
+        },
+        "settings": {
+            "gpu": "0"
+        },
+        "licenses": [
+            "apache-2.0"
+        ]
+    },
+    "qwen4-35b-a3b": {
+        "label": "Qwen4-35B-A3B",
+        "description": "Qwen's mixture of experts: 35 billion parameters, 3 billion active, with thinking and tools, image input; its drafter writes several tokens at a time. The pack as Basalt publishes it.",
+        "pack": {
+            "name": "Qwen4-35B-A3B-NVFP4.basalt",
+            "size": 45373384493,
+            "sha256": "1352133c16477d26e690421ec57fecb3e5a9423b1348fe4e3b1a36448e41d625"
+        },
+        "source": {
+            "repo": "jesdga/Qwen4-35B-A3B-Basalt",
+            "rev": "48ac27498ea36dbcc56db55fe96eba6b4b05626a",
+            "path": "Qwen4-35B-A3B-NVFP4.basalt",
+            "size": 45373384493,
+            "sha256": "1352133c16477d26e690421ec57fecb3e5a9423b1348fe4e3b1a36448e41d625"
+        },
+        "needs": {
+            "gpus": 1,
+            "ram_gib": 0
+        },
+        "settings": {
+            "gpu": "0"
+        },
+        "licenses": [
+            "apache-2.0"
+        ]
+    },
+    "qwen4-35b-a3b-gptq": {
+        "label": "Qwen4-35B-A3B, GPTQ",
+        "description": "The same model with its experts calibrated by GPTQ: answers closer to the full-precision model's (21% less divergence, measured here), at the same speed. Built here from the Qwen4-35B-A3B pack and about 18 GB of Basalt's newer pack.",
+        "pack": {
+            "name": "Qwen4-35B-A3B-NVFP4-GPTQ.basalt",
+            "size": 45373384990,
+            "sha256": "d3709314569209c85d5669ab25610d458bc24dbefc298766f91070587c50bc6a"
+        },
+        "build": {
+            "sources": [
+                {
+                    "repo": "jesdga/Qwen4-35B-A3B-Basalt",
+                    "rev": "1b3070221a6b6d8fd40a591049c0db298378ed5f",
+                    "path": "Qwen4-35B-A3B-NVFP4.basalt",
+                    "offset": 0,
+                    "size": 65536,
+                    "sha256": "4ffad913b47912b3024d30b567c68ef08c6d8516d1058ffcca1966517d2ea211",
+                    "dir": "gptq",
+                    "name": "header.bin"
+                },
+                {
+                    "repo": "jesdga/Qwen4-35B-A3B-Basalt",
+                    "rev": "1b3070221a6b6d8fd40a591049c0db298378ed5f",
+                    "path": "Qwen4-35B-A3B-NVFP4.basalt",
+                    "offset": 155189248,
+                    "size": 18119557120,
+                    "sha256": "eaab0e0a62f349fff69c8d7d283d9cd6f5ce75240a0b07ada3fc34b3bb9e3130",
+                    "dir": "gptq",
+                    "name": "experts.section"
+                },
+                {
+                    "repo": "jesdga/Qwen4-35B-A3B-Basalt",
+                    "rev": "1b3070221a6b6d8fd40a591049c0db298378ed5f",
+                    "path": "Qwen4-35B-A3B-NVFP4.basalt",
+                    "offset": 34372321280,
+                    "size": 11945199,
+                    "sha256": "d166f6874408747ae07e3894e50acef3ae0863987f7fbd31ea328365c98fa92c",
+                    "dir": "gptq",
+                    "name": "meta.section"
+                }
+            ],
+            "uses": [
+                "qwen4-35b-a3b"
+            ],
+            "steps": [
+                {
+                    "what": "pack",
+                    "args": [
+                        "--sections-from",
+                        "{pack:qwen4-35b-a3b}",
+                        "--experts-from",
+                        "{src:gptq}",
+                        "--out",
+                        "{pack}"
+                    ]
+                }
+            ]
         },
         "needs": {
             "gpus": 1,
