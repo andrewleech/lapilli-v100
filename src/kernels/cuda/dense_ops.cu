@@ -766,8 +766,10 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
     }
 }
 
+// (Lapilli, V100) the segments as a grid constant: seg_first indexes their rows at run time, which made the compiler copy the whole
+// argument into every thread's local memory (dyn_conv2_kernel 3.3 -> 8.6 us a call since 93c387bd, on the 27B and DaisyRose)
 __global__ void dyn_conv2_kernel(const float* x, const float* dyn, int64_t ld_dyn, const float* __restrict__ base, float* out,
-                                 int64_t T, int64_t H, int group, WindowSegs segs) {
+                                 int64_t T, int64_t H, int group, const __grid_constant__ WindowSegs segs) {
     pdl_launch_dependents();
     pdl_wait();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
