@@ -295,11 +295,16 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
     return a.used;
 }
 
-uint64_t borrow_shift(const void* borrow) {
+uint64_t borrow_shift(const void* borrow, uint64_t borrow_bytes) {
     static const double k = basalt::core::exp_flag("prompt_base_kib", -1);
     if (k < 0 || borrow == nullptr) return 0;
-    const uint64_t shift = (uint64_t) std::min(k, 2047.0) << 10;
+    const uint64_t shift = (uint64_t) std::min(k, 65535.0) << 10;
     const uint64_t page = 2ull << 20;
+    if (shift >= borrow_bytes) {
+        basalt::log::warn("basalt prefill", "study: a shift of %llu B does not fit a lent region of %llu B: no shift",
+                          (unsigned long long) shift, (unsigned long long) borrow_bytes);
+        return 0;
+    }
     basalt::log::info("basalt prefill", "study: the prompt layout starts %llu B past the lent region, at %llu B of a "
                       "2 MiB page (the region starts at %llu B of one)", (unsigned long long) shift,
                       (unsigned long long) (((uintptr_t) borrow + shift) % page),
@@ -418,7 +423,7 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     }
     bool ok = true;
     Alloc o;
-    const uint64_t shift = borrow_shift(borrow);   // 0 unless the study gate is given
+    const uint64_t shift = borrow_shift(borrow, borrow_bytes);   // 0 unless the study gate is given
     o.base = (uint8_t*) borrow + shift;
     o.cap = borrow_bytes - shift;
     o.owned = &m.owned;

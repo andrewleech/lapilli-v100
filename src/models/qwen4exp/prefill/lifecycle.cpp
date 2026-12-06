@@ -189,7 +189,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     }
     if (!ok) { err = "prefill: host buffers or events for a chunk of " + std::to_string(chunk) + " tokens"; return false; }
     Alloc o;
-    const uint64_t shift = borrow_shift(borrow);   // 0 unless the study gate is given
+    const uint64_t shift = borrow_shift(borrow, borrow_bytes);   // 0 unless the study gate is given
     o.base = (uint8_t*) borrow + shift;
     o.cap = borrow_bytes - shift;
     o.owned = &m.owned;

@@ -12,7 +12,10 @@ constexpr int kFullRing = 1 << 20;
 }  // namespace
 
 int64_t QfnEngine::part_slots(const PfPart& p, int64_t c) {
-    return serve_loans::cache_slots_for(*p.cache, basalt::prefill::Prefill::bytes_needed(g, *p.ses, c));
+    // `--exp prompt_extra_slots=N` (a study gate, off unless given): every loan takes N slots more than its buffers
+    // need, so a read lends what a bigger layout would; `--exp prompt_base_kib` can then start the layout inside them
+    static const int64_t extra = std::max<int64_t>(0, (int64_t) basalt::core::exp_flag("prompt_extra_slots", 0));
+    return serve_loans::cache_slots_for(*p.cache, basalt::prefill::Prefill::bytes_needed(g, *p.ses, c)) + extra;
 }
 
 uint64_t QfnEngine::part_bytes(const PfPart& p, int32_t first) {
