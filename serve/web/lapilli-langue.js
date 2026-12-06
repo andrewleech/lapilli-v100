@@ -101,6 +101,8 @@ const SERVEUR_FR = [
   [/^(.+): the download failed \((.*)\); ([\d.]+) GB kept: Download goes on from there\.$/,
    (n, e, g) => `${n}\u00a0: le téléchargement a échoué (${e})\u00a0; ${g.replace(".", ",")}\u00a0Go gardés\u00a0: une reprise continue à partir de là.`],
   [/^(.+): the server refused it \(HTTP (\d+)\)\.$/, (n, c) => `${n}\u00a0: le serveur l'a refusé (HTTP ${c}).`],
+  [/^(.+): the server sent the whole file, not the part asked for\.$/,
+   (n) => `${n}\u00a0: le serveur a envoyé tout le fichier, pas le morceau demandé.`],
   [/^a model of this server is already named (.+)$/, (n) => `un modèle de ce serveur s'appelle déjà ${n}`],
   [/^its settings were refused(?:: (.*))?$/, (e) => (e ? `ses réglages ont été refusés\u00a0: ${e}` : "ses réglages ont été refusés")],
   // (v0.9) About > Models' Remove: why not (the page reads them as sentences, Catalogue.raison)

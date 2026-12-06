@@ -67,8 +67,9 @@ def blob(n: int, seed: int) -> bytes:
 
 
 class Files(http.server.BaseHTTPRequestHandler):
-    """Serves /<repo>/<rev>/<path> from .data (keyed by that whole path); honors Range; .slow between chunks."""
-    data, slow, seen = {}, 0.0, []
+    """Serves /<repo>/<rev>/<path> from .data (keyed by that whole path); honors Range (its end too) but for the keys of
+    .whole, sent whole as some servers do; .slow between chunks."""
+    data, slow, seen, whole = {}, 0.0, [], set()
 
     def log_message(self, *a):
         pass
@@ -81,13 +82,15 @@ class Files(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
         body, start = Files.data[key], 0
+        end = len(body)
         rng = self.headers.get("Range")
-        if rng:
-            start = int(rng.split("=")[1].split("-")[0])
+        if rng and key not in Files.whole:
+            first, _, last = rng.split("=")[1].partition("-")
+            start, end = int(first), (int(last) + 1 if last else len(body))
             self.send_response(206)
         else:
             self.send_response(200)
-        part = body[start:]
+        part = body[start:end]
         self.send_header("Content-Length", str(len(part)))
         self.end_headers()
         for i in range(0, len(part), 4096):
@@ -122,7 +125,7 @@ if "--into" in a:
         f.write(b"drafter:" + digest([val("--dspark")]))
     sys.exit(0)
 srcs = []
-for flag in ("--checkpoint", "--drafter"):
+for flag in ("--checkpoint", "--drafter", "--experts-from"):
     if val(flag):
         srcs += sorted(str(p) for p in Path(val(flag)).iterdir())
 for flag in ("--gguf", "--mmproj", "--sections-from"):
@@ -365,7 +368,7 @@ class InstallTest(unittest.TestCase):
         cls.http.shutdown()
 
     def setUp(self):
-        Files.data, Files.slow, Files.seen = {}, 0.0, []
+        Files.data, Files.slow, Files.seen, Files.whole = {}, 0.0, [], set()
         self.tmp = Path(tempfile.mkdtemp(prefix="lapilli-models-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.folder = self.tmp / "models"
@@ -492,6 +495,71 @@ class InstallTest(unittest.TestCase):
                          self.catalog["two"]["pack"]["sha256"])
         self.assertTrue((self.folder / "Base.basalt").is_file())
         self.assertFalse((self.folder / ".install").exists())
+
+    def plus(self) -> bytes:
+        """(Lapilli) A model built from three parts of one newer remote pack (its header, experts and meta, as B+ takes
+        them) and the pack of another model it uses; returns the newer pack's bytes."""
+        newer = blob(400_000, 11)
+        Files.data[f"j/newer/{'1' * 40}/Newer.basalt"] = newer
+        parts = [("header.bin", 0, 65536), ("experts.section", 100_000, 250_000), ("meta.section", 360_000, 40_000)]
+        pack = converter_pack([(n, newer[o:o + k]) for n, o, k in sorted(parts)] + [("Base.basalt", blob(500_000, 2))], "")
+        self.catalog["plus"] = {
+            "label": "Plus", "description": "", "pack": {"name": "Plus.basalt", "size": len(pack),
+                                                        "sha256": hashlib.sha256(pack).hexdigest()},
+            "build": {"sources": [{"repo": "j/newer", "rev": "1" * 40, "path": "Newer.basalt", "offset": o, "size": k,
+                                   "sha256": hashlib.sha256(newer[o:o + k]).hexdigest(), "dir": "gptq", "name": n}
+                                  for n, o, k in parts],
+                      "uses": ["base"],
+                      "steps": [{"what": "pack", "args": ["--sections-from", "{pack:base}", "--experts-from", "{src:gptq}",
+                                                          "--out", "{pack}"]}]},
+            "needs": {"gpus": 1, "ram_gib": 0}, "settings": {"gpu": "0"}, "licenses": ["apache-2.0"]}
+        return newer
+
+    def test_parts_of_a_newer_pack_and_a_pack_it_uses(self):
+        self.plus()
+        plan = self.folder_obj.installer.plan("plus")
+        self.assertEqual((plan["files"], plan["download"]), (4, 500_000 + 65536 + 250_000 + 40_000))   # the parts, not the file
+        self.folder_obj.install("plus", True)
+        j = self.wait()
+        self.assertEqual((j["state"], j["error"]), ("done", None), j)
+        self.assertEqual(self.added, ["base", "plus"])
+        self.assertEqual(hashlib.sha256((self.folder / "Plus.basalt").read_bytes()).hexdigest(),
+                         self.catalog["plus"]["pack"]["sha256"])
+        asked = [r for k, r in Files.seen if k.startswith("j/newer/")]
+        self.assertEqual(asked, ["bytes=0-65535", "bytes=100000-349999", "bytes=360000-399999"])
+        self.assertFalse((self.folder / ".install").exists())
+
+    def test_a_part_resumes_where_it_stopped(self):
+        self.plus()
+        (self.folder / ".install").mkdir(parents=True)
+        (self.folder / "Base.basalt").write_bytes(blob(500_000, 2))   # the pack it uses, already here
+        Files.slow = 0.002
+        self.folder_obj.install("plus", True)
+        part = self.folder / ".install" / "plus" / "gptq" / "experts.section.part"
+        t = time.time() + 10
+        while time.time() < t and (part.stat().st_size if part.exists() else 0) < 60_000:
+            time.sleep(0.01)
+        self.folder_obj.cancel()
+        self.assertEqual(self.wait()["state"], "cancelled")
+        kept = part.stat().st_size
+        self.assertGreater(kept, 0)
+        Files.slow, Files.seen = 0.0, []
+        self.folder_obj.install("plus", True)
+        j = self.wait()
+        self.assertEqual((j["state"], j["error"]), ("done", None), j)
+        asked = [r for k, r in Files.seen if k.startswith("j/newer/")]
+        self.assertIn(f"bytes={100_000 + kept}-349999", asked)        # from where it stopped, to the part's end
+        self.assertEqual(hashlib.sha256((self.folder / "Plus.basalt").read_bytes()).hexdigest(),
+                         self.catalog["plus"]["pack"]["sha256"])
+
+    def test_a_server_that_sends_the_whole_file_is_refused(self):
+        self.plus()
+        Files.whole.add(f"j/newer/{'1' * 40}/Newer.basalt")
+        self.folder_obj.install("plus", True)
+        j = self.wait()
+        self.assertEqual(j["state"], "failed")
+        self.assertIn("header.bin: the server sent the whole file, not the part asked for.", j["error"])
+        self.assertFalse((self.folder / "Plus.basalt").exists())
 
     def test_converter_failure(self):
         self.catalog["built"]["build"]["sources"][0] = {**self.catalog["built"]["build"]["sources"][0], "name": "FAIL.json"}
