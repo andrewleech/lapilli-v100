@@ -392,16 +392,6 @@ bool Prefill::carve(size_t T, void* alloc) {
     static const bool study_ring = basalt::core::exp_flag("prompt_ring", 0) > 0;
     if (mmq_plan().fallback || study_ring)
         for (int i = 0; i < DQ; ++i) { m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok); m.dq_d[i] = o.take<uint16_t>(N * FF, ok); }
-    // `--exp prompt_gap_at=P,prompt_gap_kib=K` (a study gate, off unless given): a hole of K KiB at point P of the carve
-    // (1 after the FP16 ring's place, 2 before the experts' staging ring, 3 before `ple_emb`, 4 before the stage), which
-    // `bytes_needed` does not price (`--exp prompt_extra_slots` lends its room): what follows the hole sits K KiB further
-    // from what precedes it, to find which buffers' distance moves a read's speed.  Off, nothing moves.
-    static const int study_gap_at = (int) basalt::core::exp_flag("prompt_gap_at", 0);
-    static const uint64_t study_gap = (uint64_t) std::max(0.0, basalt::core::exp_flag("prompt_gap_kib", 0)) << 10;
-    const auto study_hole = [&](int at) {
-        if (at == study_gap_at && study_gap > 0) (void) o.take<uint8_t>((size_t) study_gap, ok);
-    };
-    study_hole(1);
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
         m.ids_identity = o.take<int32_t>(T * K, ok);
@@ -412,17 +402,14 @@ bool Prefill::carve(size_t T, void* alloc) {
         // lends them - a write now would corrupt a resident expert)
         if (!m.mmq_ctx) m.mmq_ctx = std::make_unique<mmq::Context>();
     }
-    study_hole(2);
     m.ring = ring_slots(T);
     for (int i = 0; i < m.ring; ++i) {
         m.stage_dev[i] = o.take<uint8_t>((size_t) MAXBLOB(), ok);
         m.stage_live[i] = false;                        // a new buffer: nothing of an earlier layout to wait for
         m.used_of[i] = i;
     }
-    study_hole(3);
     m.ple_emb = o.take<float>(T * N, ok);
     m.ple_norm = o.take<float>((size_t) basalt::kernels::ple_hc_dim(), ok);
-    study_hole(4);
     take_stage(o, ss, s, m.stage, ok);
     m.T = (int64_t) T;
     return ok;
