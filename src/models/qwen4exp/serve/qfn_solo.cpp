@@ -137,6 +137,11 @@ Result QfnEngine::solo_kept(int keep) {
     std::string e;
     solo_kept_ = keep;
     if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
+    // (Lapilli) concur9_logit_hash on the solo windows too, as Lapilli v0.11 wrote it for a request served alone (slot -1):
+    // the shared engine kept only the batch rounds' line (decode_kept), so tools/gpu_identity.py --logits read no row
+    if (logit_hash)
+        for (int t = 0; t < keep; ++t)
+            basalt::log::raw("LH -1 %lld %016llx\n", (long long) (solo_pos_ + t), (unsigned long long) row_hash(t));
     // the block drafter's context takes every window's kept rows, drafted after or not
     if (df_on && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};
