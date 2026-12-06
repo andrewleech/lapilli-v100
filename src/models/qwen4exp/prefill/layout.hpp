@@ -15,13 +15,18 @@ namespace basalt::prefill::detail {
 
 // Either cudaMalloc (owned, freed with the object) or a bump allocation from a borrowed region; with no base and
 // no region it only counts, which is how `bytes_needed` sizes the region.
+// (Lapilli) Every buffer takes a multiple of 512 bytes and a borrowed region's layout starts on 512 bytes
+// (`borrowed_base`), so every buffer of a borrowed region starts on 512 bytes, whatever the loan.  A region starts at
+// a cache slot, which is a multiple of 256 bytes only (a slot of the Qwen4's NVFP4 pack is 256 x 6 913 bytes): with
+// 256 bytes per step, the slot a loan starts at (odd or even) chose which buffers started on 512 bytes, and on a V100 a
+// layout started on an odd multiple of 256 bytes read a prompt 0.15 to 0.3 % slower (Qwen4, 33 323 tokens).
 struct Alloc {
     uint8_t* base = nullptr;
     uint64_t cap = 0, used = 0;
     bool count_only = false;
     std::vector<void*>* owned = nullptr;
     template <typename T> T* take(size_t n, bool& ok) {
-        const uint64_t bytes = ((uint64_t) n * sizeof(T) + 256 + 255) & ~255ull;
+        const uint64_t bytes = ((uint64_t) n * sizeof(T) + 256 + 511) & ~511ull;
         if (count_only) { used += bytes; return nullptr; }
         if (base != nullptr) {
             if (used + bytes > cap) { ok = false; return nullptr; }
@@ -36,6 +41,12 @@ struct Alloc {
         return (T*) p;
     }
 };
+
+// (Lapilli) The first byte of a borrowed region's layout: `p` rounded up to 512 bytes (see Alloc; the sizing slack of
+// `bytes_needed` pays the at most 511 bytes it skips).
+inline uint8_t* borrowed_base(void* p) {
+    return (uint8_t*) (((uintptr_t) p + 511) & ~(uintptr_t) 511);
+}
 
 // `--exp prompt_base_kib=K` (a study gate, off unless given): a borrowed region's layout starts K KiB (at most 65535)
 // past the region's first byte: up to 2047 inside the sizing slack `bytes_needed` adds, further inside the slots
