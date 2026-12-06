@@ -30,6 +30,7 @@ constexpr int kWindow = 32;       // rows one session's decode window holds
 constexpr int kNarrow = 8;        // the narrower MMQ tile for windows of up to 8 rows
 constexpr int kDraftQ = 20;       // candidates a block drafter's position keeps at most (its selector's top_k)
 constexpr int64_t kDraftVocab = 262144;   // vocabulary rows the block drafter's head scores (a multiple of 128)
+constexpr int64_t kDraftVocabV70 = 131072;   // (Lapilli, V100) and on the V100's Q8_0 head (forward.cpp draft_vocab)
 constexpr int64_t kMtpVocab = 65536;      // and the MTP drafter's: its picks are proposals the full head verifies
 constexpr int kChunk = 4096;      // tokens a prompt chunk reads at once (at most: see Model::chunk)
 constexpr int kMinChunk = 512;    // the fewest a chunk is cut down to on a card short of memory
