@@ -314,6 +314,14 @@ uint64_t borrow_shift(const void* borrow, uint64_t borrow_bytes) {
 
 }
 
+// `--exp prompt_ring_priced=1` (a study gate, off unless given): the FP16 path's ring priced by `bytes_needed` and
+// carved by `carve` as before the fix, so this build reads a prompt exactly as the build before it did (the same
+// loan, the same addresses), to time two builds of one reading.
+static bool study_ring_priced() {
+    static const bool on = basalt::core::exp_flag("prompt_ring_priced", 0) > 0;
+    return on;
+}
+
 bool Prefill::carve(size_t T, void* alloc) {
     Impl& m = *impl_;
     Alloc& o = *static_cast<Alloc*>(alloc);
@@ -390,7 +398,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     // pricing it: with `--exp prompt_extra_slots` lending its room, every buffer sits where it did before the fix (the
     // ring still unread), so a read can be timed on the old addresses with this build.
     static const bool study_ring = basalt::core::exp_flag("prompt_ring", 0) > 0;
-    if (mmq_plan().fallback || study_ring)
+    if (mmq_plan().fallback || study_ring || study_ring_priced())
         for (int i = 0; i < DQ; ++i) { m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok); m.dq_d[i] = o.take<uint16_t>(N * FF, ok); }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
@@ -477,7 +485,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
                                        hc_set_bytes(T)}), ok);
-    if (mmq_plan().fallback)   // the FP16 path's ring, as `carve` takes it
+    if (mmq_plan().fallback || study_ring_priced())   // the FP16 path's ring, as `carve` takes it
         for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
