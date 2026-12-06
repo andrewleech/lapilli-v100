@@ -112,6 +112,22 @@ bool study_zero_copy() {
     static const bool on = study_gate("BASALT_HY4_ZERO_COPY") && study_prompt_bufs() && study_prompt_fuse();
     return on;
 }
+// (06/12, the parts of PROMPT_BUFS) BASALT_HY4_LAUNCH_KERNEL: the prompt launches' small inputs (rows, bounds, pointer arrays, the
+// pairs' map) in mapped memory read by a kernel, as put_i32's staging was before #1144 (on: the candidate fix), or copied by
+// cudaMemcpyAsync as #1144 does ("0"); BASALT_HY4_ROUTER_IDS: the router's ids to the host on ids_st_ (#1144) or after a stream
+// sync ("0"); BASALT_HY4_PROMPT_XQ: the latent rows quantized once a layer and a step's cached q8_1 activations (#1144) or not ("0").
+bool study_launch_kernel() {
+    static const bool on = study_gate("BASALT_HY4_LAUNCH_KERNEL");
+    return on;
+}
+bool study_router_ids() {
+    static const bool on = study_gate("BASALT_HY4_ROUTER_IDS");
+    return on;
+}
+bool study_prompt_xq() {
+    static const bool on = study_gate("BASALT_HY4_PROMPT_XQ");
+    return on;
+}
 
 // One group's GPU plan for the grouped expert kernel, uploaded with a single copy: `G` experts at most over `N` entries.
 template <int G, int N>
@@ -154,6 +170,10 @@ struct Bufs {
     int32_t *hid_pin = nullptr;
     int32_t *h_tok[2] = {nullptr, nullptr}, *h_bnd[2] = {nullptr, nullptr}, *h_map[2] = {nullptr, nullptr};
     const void **h_w_gu[2] = {nullptr, nullptr}, **h_w_dn[2] = {nullptr, nullptr};
+    // (Lapilli) the device addresses of those launch buffers when they are mapped: a kernel reads them, so they never queue on a
+    // copy engine behind the expert ring's copies (put_i32's reason)
+    int32_t *d_tok[2] = {nullptr, nullptr}, *d_bnd[2] = {nullptr, nullptr}, *d_map[2] = {nullptr, nullptr};
+    const void **d_w_gu[2] = {nullptr, nullptr}, **d_w_dn[2] = {nullptr, nullptr};
     void release() {
         for (void* p : dev) cudaFree(p);
         for (void* p : host) cudaFreeHost(p);
@@ -602,18 +622,33 @@ public:
         if (prompt_mmq) {
             const int64_t n_pairs = (int64_t) R * g_.n_used;
             const int64_t bnd_cap = (int64_t) 2 * g_.n_expert + 64;
-            b.hid_pin = (int32_t*) pin(n_pairs);
+            const int64_t ptr_cap = (int64_t) g_.n_expert * (int64_t) (sizeof(void*) / 4);
+            if (study_router_ids()) b.hid_pin = (int32_t*) pin(n_pairs);   // (study gate)
             for (int i = 0; i < 2; ++i) {
-                b.h_tok[i] = (int32_t*) pin(n_pairs);
-                b.h_map[i] = (int32_t*) pin(n_pairs);
-                b.h_bnd[i] = (int32_t*) pin(bnd_cap);
-                b.h_w_gu[i] = (const void**) pin((int64_t) g_.n_expert * (int64_t) (sizeof(void*) / 4));
-                b.h_w_dn[i] = (const void**) pin((int64_t) g_.n_expert * (int64_t) (sizeof(void*) / 4));
+                if (study_launch_kernel()) {   // (study gate) mapped, read by a kernel
+                    float *dt = nullptr, *dm = nullptr, *db = nullptr, *dg = nullptr, *dd = nullptr;
+                    b.h_tok[i] = (int32_t*) map_pin(n_pairs, dt);
+                    b.h_map[i] = (int32_t*) map_pin(n_pairs, dm);
+                    b.h_bnd[i] = (int32_t*) map_pin(bnd_cap, db);
+                    b.h_w_gu[i] = (const void**) map_pin(ptr_cap, dg);
+                    b.h_w_dn[i] = (const void**) map_pin(ptr_cap, dd);
+                    b.d_tok[i] = (int32_t*) dt;
+                    b.d_map[i] = (int32_t*) dm;
+                    b.d_bnd[i] = (int32_t*) db;
+                    b.d_w_gu[i] = (const void**) dg;
+                    b.d_w_dn[i] = (const void**) dd;
+                } else {
+                    b.h_tok[i] = (int32_t*) pin(n_pairs);
+                    b.h_map[i] = (int32_t*) pin(n_pairs);
+                    b.h_bnd[i] = (int32_t*) pin(bnd_cap);
+                    b.h_w_gu[i] = (const void**) pin(ptr_cap);
+                    b.h_w_dn[i] = (const void**) pin(ptr_cap);
+                }
             }
         }
         if (count) {
             f((int64_t) (std::max(basalt::prefill::mmq::q8_bytes(A, 16384), basalt::prefill::mmq::q8_bytes((int64_t) A * max_heads_, std::max(g_.kv_lora, g_.qk_dim))) + 3) / 4);
-            if (prompt_mmq) {
+            if (prompt_mmq && study_prompt_xq()) {   // (study gate)
                 f((int64_t) (basalt::prefill::mmq::q8_bytes(R, g_.n_latent) + 3) / 4);
                 f((int64_t) (basalt::prefill::mmq::q8_bytes(A, E) + 3) / 4);
             }
@@ -628,7 +663,7 @@ public:
                 b.mmq_xq = q;
             }
         }
-        if (ok && prompt_mmq) {
+        if (ok && prompt_mmq && study_prompt_xq()) {   // (study gate)
             void *ql = nullptr, *qx = nullptr;
             if (cudaMalloc(&ql, basalt::prefill::mmq::q8_bytes(R, g_.n_latent)) != cudaSuccess ||
                 cudaMalloc(&qx, basalt::prefill::mmq::q8_bytes(A, E)) != cudaSuccess) {
@@ -673,6 +708,8 @@ public:
         for (int i = 0; i < 2; ++i) {
             h_tok_[i] = b.h_tok[i]; h_bnd_[i] = b.h_bnd[i]; h_map_[i] = b.h_map[i];
             h_w_gu_[i] = b.h_w_gu[i]; h_w_dn_[i] = b.h_w_dn[i];
+            d_tok_[i] = b.d_tok[i]; d_bnd_[i] = b.d_bnd[i]; d_map_[i] = b.d_map[i];
+            d_w_gu_[i] = b.d_w_gu[i]; d_w_dn_[i] = b.d_w_dn[i];
         }
         xq_n_type_ = -1;
         h_eraw_ = b.h_eraw; h_e_ = b.h_e; h_evalid_ = b.h_evalid;
@@ -3708,7 +3745,10 @@ private:
         if (ringed && tl + 1 < tier_n_c_ && ring_layer_[(tl + 1) & 1] == tl + 1) stage_away(tl + 1);
         auto launch = [&](Stage& B, const uint8_t* blobs, const void* const* w_gu, const void* const* w_dn, int nb, int64_t rows,
                           int64_t max_rows, const int32_t* tok_h, const int32_t* bnd_h) {
-            if (pinned_host) {
+            if (pinned_host && d_tok_[buf]) {   // mapped: a kernel reads them, never behind the ring's copies on a copy engine
+                bk::copy_i32x3_from_mapped(B.tok, d_tok_[buf] + (tok_h - h_tok_[buf]), (int64_t) rows, B.bounds,
+                                           d_bnd_[buf] + (bnd_h - h_bnd_[buf]), (int64_t) (nb + 1), nullptr, nullptr, 0, st);
+            } else if (pinned_host) {   // (study gate) #1144's copies
                 cudaMemcpyAsync(B.tok, tok_h, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
                 cudaMemcpyAsync(B.bounds, bnd_h, (size_t) (nb + 1) * 4, cudaMemcpyHostToDevice, st);
             } else {
@@ -3870,8 +3910,14 @@ private:
                     }
                     bnd_h[q + 1] = tok_n;
                 }
-                cudaMemcpyAsync(B.w_gu, wg_h, (size_t) nb * sizeof(void*), cudaMemcpyHostToDevice, st);
-                cudaMemcpyAsync(B.w_dn, wd_h, (size_t) nb * sizeof(void*), cudaMemcpyHostToDevice, st);
+                if (d_w_gu_[buf]) {   // mapped: a kernel reads them
+                    const int64_t words = (int64_t) nb * (int64_t) (sizeof(void*) / 4);
+                    bk::copy_i32x3_from_mapped((int32_t*) B.w_gu, (const int32_t*) (d_w_gu_[buf] + ptr_off), words, (int32_t*) B.w_dn,
+                                               (const int32_t*) (d_w_dn_[buf] + ptr_off), words, nullptr, nullptr, 0, st);
+                } else {   // (study gate) #1144's copies
+                    cudaMemcpyAsync(B.w_gu, wg_h, (size_t) nb * sizeof(void*), cudaMemcpyHostToDevice, st);
+                    cudaMemcpyAsync(B.w_dn, wd_h, (size_t) nb * sizeof(void*), cudaMemcpyHostToDevice, st);
+                }
                 launch(B, nullptr, B.w_gu, B.w_dn, nb, rows, max_rows, tok_h, bnd_h);
                 ptr_off += (size_t) nb;
                 bnd_off += (size_t) (nb + 1);
@@ -3960,8 +4006,9 @@ private:
             put_f32(pair_rows_ + (size_t) cpu.at * L, cpu_rows_, d_cpu_rows_, (int64_t) cpu.pair.size() * L);
         }
         if (pinned_host) {
-            cudaMemcpyAsync(pair_map_, map_h, n_pairs * 4, cudaMemcpyHostToDevice, st);
-            cudaEventRecord(h_done_[buf], st);
+            if (d_map_[buf]) bk::copy_i32x3_from_mapped(pair_map_, d_map_[buf], (int64_t) n_pairs, nullptr, nullptr, 0, nullptr, nullptr, 0, st);
+            else cudaMemcpyAsync(pair_map_, map_h, n_pairs * 4, cudaMemcpyHostToDevice, st);   // (study gate) #1144's copy
+            cudaEventRecord(h_done_[buf], st);   // after the kernel (or the copy) that read buf's launch buffers
         } else {
             // put_i32 copies map_h synchronously into mapped stage_h_ (and auto-drains only if stage_h_ wraps),
             // so no stream sync is needed here — moe_tail and layer l+1 can queue immediately onto st.
@@ -4941,6 +4988,8 @@ private:
     int32_t *hid_pin_ = nullptr;
     int32_t *h_tok_[2] = {nullptr, nullptr}, *h_bnd_[2] = {nullptr, nullptr}, *h_map_[2] = {nullptr, nullptr};
     const void **h_w_gu_[2] = {nullptr, nullptr}, **h_w_dn_[2] = {nullptr, nullptr};
+    int32_t *d_tok_[2] = {nullptr, nullptr}, *d_bnd_[2] = {nullptr, nullptr}, *d_map_[2] = {nullptr, nullptr};   // mapped: their device addresses
+    const void **d_w_gu_[2] = {nullptr, nullptr}, **d_w_dn_[2] = {nullptr, nullptr};
     int32_t *mmq_ident_ = nullptr, *heads_ids_ = nullptr, *heads_bounds_ = nullptr;
     void* xq_n_ = nullptr;   // quant_n
     void *q8_ = nullptr, *ex_xq_ = nullptr, *ex_scr_ = nullptr, *ex_plan_ = nullptr, *ex_plan2_ = nullptr;
