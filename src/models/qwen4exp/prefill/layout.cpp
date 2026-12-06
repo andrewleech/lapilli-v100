@@ -386,7 +386,11 @@ bool Prefill::carve(size_t T, void* alloc) {
     // Xs and Hh): compute_fp16 alone reads it.  With every layer on MMQ it held nothing, and its eight buffers (the EXL3
     // dequantizer's depth, 9489a484) were 75 MiB of the prompt path's buffers, so as many cache slots more borrowed, their
     // experts streamed at every chunk instead of read in place.
-    if (mmq_plan().fallback)
+    // `--exp prompt_ring=1` (a study gate, off unless given) carves the ring anyway, where it was, without `bytes_needed`
+    // pricing it: with `--exp prompt_extra_slots` lending its room, every buffer sits where it did before the fix (the
+    // ring still unread), so a read can be timed on the old addresses with this build.
+    static const bool study_ring = basalt::core::exp_flag("prompt_ring", 0) > 0;
+    if (mmq_plan().fallback || study_ring)
         for (int i = 0; i < DQ; ++i) { m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok); m.dq_d[i] = o.take<uint16_t>(N * FF, ok); }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
