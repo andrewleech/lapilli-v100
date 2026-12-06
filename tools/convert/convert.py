@@ -17,6 +17,7 @@
     python3 tools/convert/convert.py --checkpoint QWEN35_DIR --out MODEL.basalt [--drafter DFLASH2_DIR] [--head nvfp4] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint INKLING2_DIR --out MODEL.basalt [--dflash2 DFLASH2_DIR] [--trunk bf16] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --sections-from INKLING2.basalt --dflash2 DFLASH2_DIR --out MODEL.basalt [--workers N] [--force]
+    python3 tools/convert/convert.py --sections-from BASE.basalt --experts-from NEWER --out MODEL.basalt [--force]
     python3 tools/convert/convert.py --checkpoint ERNIE55_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --sections-from BASE.basalt --exl3 DIR --out MODEL.basalt [--dense-q8-0] [--ngram-from-base] \\
         [--name NAME] [--workers N] [--force]
@@ -129,6 +130,13 @@ Adding the drafter to a deepseek41 pack that exists
                      section moves or changes. DIR (new) keeps the old header and meta;
   --roll-back --into PACK.basalt --undo-dir DIR
                      puts them back and cuts the file to its old size.
+
+The experts of a newer pack of the same model (Lapilli; tools/convert/experts_graft.py)
+  --experts-from NEWER
+                     with --sections-from BASE: BASE as a new file with NEWER's `experts` section, which must be the size
+                     of BASE's and laid out as BASE's (`experts.layout`); every other section is BASE's, and `meta` notes
+                     where the experts come from. NEWER is that pack, or a directory of three of its pieces: header.bin
+                     (its first 64 KiB), experts.section and meta.section (About > Models downloads these)
 
 Options
   --name NAME        the model's name, reported by the server
@@ -1257,10 +1265,20 @@ def main():
                          "of each 16-value block is chosen when they are rounded to NVFP4: modelopt, Model Optimizer's rule "
                          "(the default, the official packs'), or least-squares, the scale of least squared error, as Basalt's "
                          "other NVFP4 converters choose it (checkpoint_qwen35.fp4q_rows); same format, same speed")
+    ap.add_argument("--experts-from", metavar="NEWER",
+                    help="with --sections-from BASE (Lapilli, tools/convert/experts_graft.py): BASE with the experts of NEWER, "
+                         "a newer pack of the same model or the directory of its pieces (header.bin, experts.section, meta.section)")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf: print every section's offset and size and write nothing")
     a = ap.parse_args()
+    if a.experts_from:   # (Lapilli) nothing else goes with it: every option left at its default
+        others = [k for k, v in vars(a).items() if k not in ("experts_from", "sections_from", "out", "force") and v != ap.get_default(k)]
+        if not a.sections_from or not a.out or others:
+            ap.error("--experts-from takes --sections-from, --out and --force, and nothing else")
+        from experts_graft import copy_with as copy_experts
+        copy_experts(Path(a.experts_from), Path(a.sections_from), Path(a.out), a.force)
+        return
     if a.ngram_from_base and not a.exl3:
         ap.error("--ngram-from-base needs --exl3")
     if a.nvfp4_scales != "modelopt" and (not a.checkpoint or a.exl3):
