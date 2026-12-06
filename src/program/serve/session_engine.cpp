@@ -1196,6 +1196,13 @@ private:
         rt_.session().end_prompt();
         return Flow::proceed;
     }
+    // the reply is out: the model's tiers land what they have in flight (Lapilli: Flash-Next's own request did it before
+    // PR #1216; without it, its adaptive round in flight landed at the start of the next prompt's read, inside its time)
+    bool tiers_settle() override {
+        const basalt::model::Result r = rt_.session().tiers_settle();
+        if (!r.ok()) basalt::log::error("basalt serve", "%s", r.message.c_str());
+        return r.ok();
+    }
     bool turn_checkpoint_at_last_token() const override { return true; }
     int64_t prompt_grid() const override { return rt_.session().prompt_grid(); }
     bool exact_resume() const override { return runtime_.o.exact_resume; }

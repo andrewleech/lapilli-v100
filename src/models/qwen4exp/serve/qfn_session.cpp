@@ -338,6 +338,15 @@ void QfnSession::end_prompt() {
     }
 }
 
+// The request's reply is out: the adaptive round in flight lands now, not at the start of the next prompt's read (slot_read
+// drains it there, inside the read's time), and the next request's rounds start at the base cap (Lapilli: as Lapilli
+// v0.11's QfnRequest::tiers_settle, which PR #1216 left behind).  Without adaptive swaps nothing is in flight.
+Result QfnSession::tiers_settle() {
+    if (!e_.xq_drain()) return {Status::Error, "an adaptive refill failed"};
+    e_.xq_saturated = false;
+    return {};
+}
+
 Result QfnSession::round_begin(int running) {
     std::string err;
     if (!e_.round_begin(running, err)) return {Status::Error, err};

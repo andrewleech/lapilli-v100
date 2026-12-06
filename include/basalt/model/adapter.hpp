@@ -258,6 +258,9 @@ public:
     virtual Result prepare() { return {}; }
     /// The prompt is read: workspaces a part kept with `more` go back.
     virtual void end_prompt() {}
+    /// The request's reply is out: what the session's tiers still have in flight lands now, so the next request's prompt
+    /// does not wait for it (the shared request's tiers_settle, as each model's own request did before the shared engine).
+    virtual Result tiers_settle() { return {}; }
     /// A logit bias (device copy, n_vocab floats) for the next draws; null clears it.
     virtual Result set_logit_bias(const float* bias) { (void) bias; return {Status::NotImplemented, "this model takes no logit bias"}; }
     /// Whether a slot's request may carry a logit bias beside other slots' windows (each slot's own bias applies to its windows).
