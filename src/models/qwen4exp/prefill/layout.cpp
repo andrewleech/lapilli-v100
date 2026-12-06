@@ -22,10 +22,8 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
-#include "basalt/core/diag.hpp"
 #include <algorithm>
 #include <cmath>
-#include <cstdint>
 #include <cstdlib>
 #include <string>
 #include <memory>
@@ -295,31 +293,6 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
     return a.used;
 }
 
-uint64_t borrow_shift(const void* borrow, uint64_t borrow_bytes) {
-    static const double k = basalt::core::exp_flag("prompt_base_kib", -1);
-    if (k < 0 || borrow == nullptr) return 0;
-    const uint64_t shift = (uint64_t) std::min(k, 65535.0) << 10;
-    const uint64_t page = 2ull << 20;
-    if (shift >= borrow_bytes) {
-        basalt::log::warn("basalt prefill", "study: a shift of %llu B does not fit a lent region of %llu B: no shift",
-                          (unsigned long long) shift, (unsigned long long) borrow_bytes);
-        return 0;
-    }
-    basalt::log::info("basalt prefill", "study: the prompt layout starts %llu B past the lent region, at %llu B of a "
-                      "2 MiB page (the region starts at %llu B of one)", (unsigned long long) shift,
-                      (unsigned long long) (((uintptr_t) borrow + shift) % page),
-                      (unsigned long long) ((uintptr_t) borrow % page));
-    return shift;
-}
-
-}
-
-// `--exp prompt_ring_priced=1` (a study gate, off unless given): the FP16 path's ring priced by `bytes_needed` and
-// carved by `carve` as before the fix, so this build reads a prompt exactly as the build before it did (the same
-// loan, the same addresses), to time two builds of one reading.
-static bool study_ring_priced() {
-    static const bool on = basalt::core::exp_flag("prompt_ring_priced", 0) > 0;
-    return on;
 }
 
 bool Prefill::carve(size_t T, void* alloc) {
@@ -394,11 +367,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     // Xs and Hh): compute_fp16 alone reads it.  With every layer on MMQ it held nothing, and its eight buffers (the EXL3
     // dequantizer's depth, 9489a484) were 75 MiB of the prompt path's buffers, so as many cache slots more borrowed, their
     // experts streamed at every chunk instead of read in place.
-    // `--exp prompt_ring=1` (a study gate, off unless given) carves the ring anyway, where it was, without `bytes_needed`
-    // pricing it: with `--exp prompt_extra_slots` lending its room, every buffer sits where it did before the fix (the
-    // ring still unread), so a read can be timed on the old addresses with this build.
-    static const bool study_ring = basalt::core::exp_flag("prompt_ring", 0) > 0;
-    if (mmq_plan().fallback || study_ring || study_ring_priced())
+    if (mmq_plan().fallback)
         for (int i = 0; i < DQ; ++i) { m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok); m.dq_d[i] = o.take<uint16_t>(N * FF, ok); }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
@@ -435,8 +404,7 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     }
     bool ok = true;
     Alloc o;
-    const uint64_t shift = borrow_shift(borrow, borrow_bytes);   // 0 unless the study gate is given
-    o.base = borrowed_base((uint8_t*) borrow + shift);
+    o.base = borrowed_base(borrow);
     const uint64_t skipped = (uint64_t) (o.base - (uint8_t*) borrow);
     o.cap = borrow_bytes > skipped ? borrow_bytes - skipped : 0;
     o.owned = &m.owned;
@@ -486,7 +454,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
                                        hc_set_bytes(T)}), ok);
-    if (mmq_plan().fallback || study_ring_priced())   // the FP16 path's ring, as `carve` takes it
+    if (mmq_plan().fallback)   // the FP16 path's ring, as `carve` takes it
         for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
