@@ -2,6 +2,7 @@
 #include "basalt/spec/draft_policy.hpp"
 
 #include <algorithm>
+#include <iterator>
 
 namespace basalt::spec {
 namespace {
@@ -9,16 +10,25 @@ namespace {
 // The shape of a round's cost by window size, relative to one token, used only below the smallest measured size or
 // while a single size is measured (two measured sizes give the cost of a row; measured round times replace both).
 // `kShape` sits on the CPU-spilled MoE curve; `kResidentRow` is the flatter Tensor Core slope when all weights stay on card.
-constexpr double kShape[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6,
-                                                    3.95, 4.3, 4.65, 5.0, 5.35, 5.7, 6.05, 6.4};
+// (Lapilli) Both shapes run to kMaxT: it went from 16 to 32 with upstream while they stopped at 16, so a window of 17 to 32
+// tokens cost nothing under them (only with a --spec above 16 and a shape in use: no model's default reaches it). Past 16
+// each keeps its last step (0.35 and 0.16 a token); the static_asserts keep the next kMaxT from leaving sizes at zero.
+constexpr double kShape[] = {0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6,
+                             3.95, 4.3, 4.65, 5.0, 5.35, 5.7, 6.05, 6.4,
+                             6.75, 7.1, 7.45, 7.8, 8.15, 8.5, 8.85, 9.2,
+                             9.55, 9.9, 10.25, 10.6, 10.95, 11.3, 11.65, 12.0};
+static_assert(std::size(kShape) == DraftPolicy::kMaxT + 1, "a cost for every window size");
 constexpr double kResidentRow = 0.14;
 // (Lapilli) the shape with a V100 as the main card, measured on one (a 512-expert UD-Q4_K_XL pack over two V100s,
 // basalt-bench's conv and prose fixtures, verify ms by window size): a window of t tokens costs about 1 + 0.16 (t - 1)
 // windows of one (t = 2: 1.13 to 1.17, 4: 1.41 to 1.47, 8: 1.93 to 2.15), the fixed latency of a V100 window weighing
 // more than on Blackwell. With Basalt's shape the policies that do not read round times (that pack's) took windows too
 // narrow there: 3.52 tokens a window on its long replies against 3.68 for the timed policy, about 1.6 % slower a token.
-constexpr double kShapeV70[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.16, 1.32, 1.48, 1.64, 1.8, 1.96, 2.12,
-                                                      2.28, 2.44, 2.6, 2.76, 2.92, 3.08, 3.24, 3.4};
+constexpr double kShapeV70[] = {0.0, 1.0, 1.16, 1.32, 1.48, 1.64, 1.8, 1.96, 2.12,
+                                2.28, 2.44, 2.6, 2.76, 2.92, 3.08, 3.24, 3.4,
+                                3.56, 3.72, 3.88, 4.04, 4.2, 4.36, 4.52, 4.68,
+                                4.84, 5.0, 5.16, 5.32, 5.48, 5.64, 5.8, 5.96};
+static_assert(std::size(kShapeV70) == DraftPolicy::kMaxT + 1, "a cost for every window size");
 // A round's cost is scale x base(size): the scale follows every round fast (the context grows, the tiers move, a
 // request's first windows run cold), each size's base follows its own rounds slowly, so the costs of sizes not taken
 // lately move with the ones taken
