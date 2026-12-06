@@ -58,12 +58,14 @@ public:
             basalt::log::error("basalt serve", "the model has %zu sessions for %d slots", sessions_.size(), std::max(o.batch, 1));
             return 1;
         }
-        // one policy for the solo windows and one for the batch windows, whose rounds cost differently
+        // one policy for the solo windows and one for the batch windows, whose rounds cost differently; (Lapilli) priced the
+        // model's way (ModelSession::draft_prior)
         const double off_card = session().off_card_expert_share();
-        policy.emplace(session().max_window(), 0.03, true, off_card);
-        bpolicy.emplace(session().max_window(), 0.03, true, off_card);
+        const auto prior = session().draft_prior();
+        policy.emplace(session().max_window(), 0.03, prior.timed, off_card, prior.v100_shape);
+        bpolicy.emplace(session().max_window(), 0.03, prior.timed, off_card, prior.v100_shape);
         if (session().drafters() > 1) {   // a second drafter: its own costs and rates, and which of the two drafts
-            policy2.emplace(session().max_window(), 0.03, true, off_card);
+            policy2.emplace(session().max_window(), 0.03, prior.timed, off_card, prior.v100_shape);
             choice.emplace();
         }
         if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);

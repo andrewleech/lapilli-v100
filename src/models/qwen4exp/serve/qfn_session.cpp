@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/qfn_session.cpp - a slot as a session of the shared engine: its windows on the verifier, its kept
 // rows committed at once, its drafts from the drafter's store of the slot, its cells, state and prompt reads.
+#include "basalt/models/qwen4exp/draft_shape.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
 
@@ -38,6 +39,14 @@ int QfnSession::round_rows(int slots) const {
 
 int QfnSession::batch_rows() const { return e_.solo() || e_.turns ? 0 : std::min(basalt::kernels::kVerifyMaxT, e_.ver.max_t()); }
 int QfnSession::max_window() const { return e_.solo() ? (e_.mtp_on || e_.df_on ? e_.S : 1) : e_.batch_spec ? e_.S : 1; }
+
+// (Lapilli) On a V100 main card the rule qwen4exp's own server kept up to Lapilli v0.11 (verify.cpp, batch.cpp): the shape
+// measured on a V100, round times not read; since upstream's common server took these windows (Lapilli v0.12) they were
+// priced Basalt's way, longer and more often rejected: the Flash-Next wrote 2 to 4 % slower. Elsewhere upstream's rule.
+QfnSession::DraftPrior QfnSession::draft_prior() const {
+    const bool v100 = draft_v100_shape();
+    return {!v100, v100};
+}
 int64_t QfnSession::batch_context() const { return e_.slot_cap[(size_t) b_]; }
 basalt::model::BatchShared& QfnSession::batch_shared() { return e_.slot_shared; }
 cudaStream_t QfnSession::batch_stream() const { return e_.ver.stream(); }
