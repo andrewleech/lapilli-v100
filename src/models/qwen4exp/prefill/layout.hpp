@@ -37,6 +37,12 @@ struct Alloc {
     }
 };
 
+// `--exp prompt_base_kib=K` (a study gate, off unless given): a borrowed region's layout starts K KiB (at most 2047)
+// past the region's first byte, inside the sizing slack `bytes_needed` adds, so every chunk still fits.  It measures
+// how the buffers' place in the card's 2 MiB pages moves a read's speed; each layout on a borrowed region then logs
+// where it starts.  Off, it returns 0 and nothing moves.
+uint64_t borrow_shift(const void* borrow);
+
 constexpr int64_t GEMM_SCRATCH = 32ll << 20;        // FP16 elements for the largest dequantized dense weight
 constexpr size_t GEMM_WS = 32u << 20;               // cuBLAS workspace
 

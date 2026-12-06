@@ -22,8 +22,10 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
+#include "basalt/core/diag.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <string>
 #include <memory>
@@ -293,6 +295,18 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
     return a.used;
 }
 
+uint64_t borrow_shift(const void* borrow) {
+    static const double k = basalt::core::exp_flag("prompt_base_kib", -1);
+    if (k < 0 || borrow == nullptr) return 0;
+    const uint64_t shift = (uint64_t) std::min(k, 2047.0) << 10;
+    const uint64_t page = 2ull << 20;
+    basalt::log::info("basalt prefill", "study: the prompt layout starts %llu B past the lent region, at %llu B of a "
+                      "2 MiB page (the region starts at %llu B of one)", (unsigned long long) shift,
+                      (unsigned long long) (((uintptr_t) borrow + shift) % page),
+                      (unsigned long long) ((uintptr_t) borrow % page));
+    return shift;
+}
+
 }
 
 bool Prefill::carve(size_t T, void* alloc) {
@@ -404,8 +418,9 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     }
     bool ok = true;
     Alloc o;
-    o.base = (uint8_t*) borrow;
-    o.cap = borrow_bytes;
+    const uint64_t shift = borrow_shift(borrow);   // 0 unless the study gate is given
+    o.base = (uint8_t*) borrow + shift;
+    o.cap = borrow_bytes - shift;
     o.owned = &m.owned;
     uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     void* ws = o.take<uint8_t>(GEMM_WS, ok);
