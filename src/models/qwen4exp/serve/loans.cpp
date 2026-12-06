@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <limits>
 
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -30,7 +31,10 @@ int64_t cache_slots_for(const basalt::core::ExpertCache& xc, uint64_t need) {
 
 int64_t lend_slots(const basalt::core::ExpertCache& xc, const basalt::core::ModelGeometry& g,
                    const basalt::core::SessionState& ss, int64_t cells) {
-    return cache_slots_for(xc, basalt::prefill::Prefill::bytes_needed(g, ss, cells));
+    // `--exp prompt_extra_slots=N` (a study gate, off unless given), as `QfnEngine::part_slots` takes it: the load plan
+    // lends the same slots, so their experts are kept page-locked in RAM like every lent one
+    static const int64_t extra = std::max<int64_t>(0, (int64_t) basalt::core::exp_flag("prompt_extra_slots", 0));
+    return cache_slots_for(xc, basalt::prefill::Prefill::bytes_needed(g, ss, cells)) + extra;
 }
 
 int64_t request_chunk(int64_t tokens, int64_t max_chunk) {
