@@ -68,15 +68,27 @@ __device__ __forceinline__ float conv_silu(const float (&hist)[3], const float (
     return sum / (1.0f + __expf(-sum));
 }
 
+// (Lapilli, V100) row i of a register array read at a runtime index, by a select over every row: an array indexed at run time
+// lives in local memory for the whole kernel (rec_block's xq, xk and xv, the tree rows' parents read here), and every window
+// that is not a tree paid for it (rec_split_gates_kernel<16,20> 45.6 -> 56.7 us a call on the 27B, rec_split_kernel too)
+template<int MAXT>
+__device__ __forceinline__ float row_at(const float (&x)[MAXT], int i) {
+    float v = 0.0f;
+#pragma unroll
+    for (int t = 0; t < MAXT; ++t)
+        if (t == i) v = x[t];
+    return v;
+}
+
 template<int MAXT>
 __device__ __forceinline__ float conv_silu_tree(const float (&hist)[3], const float (&w)[4], const float (&xv)[MAXT],
                                                 int t, const int32_t* par) {
     const int p1 = par[t];
     const int p2 = p1 >= 0 ? par[p1] : -1;
     const int p3 = p2 >= 0 ? par[p2] : -1;
-    const float v2 = p1 >= 0 ? xv[p1] : hist[2];
-    const float v1 = p2 >= 0 ? xv[p2] : (p1 >= 0 ? hist[2] : hist[1]);
-    const float v0 = p3 >= 0 ? xv[p3] : (p2 >= 0 ? hist[2] : (p1 >= 0 ? hist[1] : hist[0]));
+    const float v2 = p1 >= 0 ? row_at(xv, p1) : hist[2];
+    const float v1 = p2 >= 0 ? row_at(xv, p2) : (p1 >= 0 ? hist[2] : hist[1]);
+    const float v0 = p3 >= 0 ? row_at(xv, p3) : (p2 >= 0 ? hist[2] : (p1 >= 0 ? hist[1] : hist[0]));
     float sum = v0 * w[0] + v1 * w[1] + v2 * w[2] + xv[t] * w[3];
     return sum / (1.0f + __expf(-sum));
 }
