@@ -85,6 +85,34 @@ constexpr int kSoloK = kMaxWindow * kMaxUsed;  // entries of a session's own dec
 constexpr int kLookupK = kBatchRows * kMaxUsed;   // entries of a batch window
 constexpr int kTypeNvfp4 = 40;                 // ggml's NVFP4: blobs end in the FP32 scales {s_gate, s_up, s_down, 0}
 
+// (Lapilli, STUDY GATES, 06/12/2026: removed before any release) the parts of upstream #1144's prompt path, each turned off by its
+// variable set to 0, to find which of them reads prompts slower on the V100 (v0.12 against v0.11). Off, a part runs the code from
+// before #1144:
+//   BASALT_HY4_PROMPT_BUFS  the pinned launch buffers, the router ids copied behind the router, the q8_1 activations kept for the
+//                           products of a step and the latent rows quantized once a layer;
+//   BASALT_HY4_PROMPT_FUSE  hc_post and its norm fused into the attention and the FFN tails (routed_up into moe_out_), the fused
+//                           SwiGLU-quantize of the dense, shared and routed down products;
+//   BASALT_HY4_ZERO_COPY    the card's own experts read in place (pointer arrays) instead of copied into the ring or the staging;
+//                           it needs the two others (pinned pointer arrays, the fused SwiGLU's tails through them): off with them.
+bool study_gate(const char* name) {
+    const char* e = std::getenv(name);
+    const bool on = !(e != nullptr && e[0] == '0' && e[1] == 0);
+    basalt::log::info("basalt hy4flash", "study gate %s: %s", name, on ? "on" : "OFF");
+    return on;
+}
+bool study_prompt_bufs() {
+    static const bool on = study_gate("BASALT_HY4_PROMPT_BUFS");
+    return on;
+}
+bool study_prompt_fuse() {
+    static const bool on = study_gate("BASALT_HY4_PROMPT_FUSE");
+    return on;
+}
+bool study_zero_copy() {
+    static const bool on = study_gate("BASALT_HY4_ZERO_COPY") && study_prompt_bufs() && study_prompt_fuse();
+    return on;
+}
+
 // One group's GPU plan for the grouped expert kernel, uploaded with a single copy: `G` experts at most over `N` entries.
 template <int G, int N>
 struct PlanOf {
@@ -570,7 +598,7 @@ public:
         }
         b.h_e = map_pin((int64_t) R * E, b.d_e);
         b.h_evalid = map_pin(R, b.d_evalid);
-        const bool prompt_mmq = R > kMaxWindow && basalt::prefill::mmq::built();
+        const bool prompt_mmq = R > kMaxWindow && basalt::prefill::mmq::built() && study_prompt_bufs();   // (study gate)
         if (prompt_mmq) {
             const int64_t n_pairs = (int64_t) R * g_.n_used;
             const int64_t bnd_cap = (int64_t) 2 * g_.n_expert + 64;
@@ -2405,7 +2433,7 @@ private:
     // multiple of 256 values is read on to the next multiple (zeros there, as a stray scale could be a NaN)
     bool layer_zero_copy(const ExpertLayer& el) const {
         namespace mmq = basalt::prefill::mmq;
-        return mmq::built() && mmq::supported(el.gu_type) && mmq::supported(el.d_type) &&
+        return study_zero_copy() && mmq::built() && mmq::supported(el.gu_type) && mmq::supported(el.d_type) &&
                mmq::read_past_bytes(el.gu_type, g_.n_latent) == 0 && mmq::read_past_bytes(el.d_type, g_.n_ff_exp) == 0;
     }
     bool all_layers_zero_copy() const {
@@ -3208,7 +3236,8 @@ private:
                 gemm_n(T(l, "ffn_up.weight"), up, g_.n_ff, n);
                 const DevTensor* wdn = T(l, "ffn_down.weight");
                 namespace mmq = basalt::prefill::mmq;
-                if (n > kMaxWindow && mmq::built() && mmq::fits(wdn->type, E) && g_.n_ff % 4 == 0 && g_.n_ff <= 16384) {
+                if (study_prompt_fuse() && n > kMaxWindow && mmq::built() && mmq::fits(wdn->type, E) && g_.n_ff % 4 == 0 &&
+                    g_.n_ff <= 16384) {   // (study gate)
                     if (loaded_.insert({(int) wdn->type + 100 * card_, E}).second) mmq::load(wdn->type, E);
                     mmq::swiglu_clamped_quantize(gate, up, mmq_xq_, wdn->type, n, g_.n_ff, 0.0f, stream_, nullptr,
                                                  /*exact_exp=*/true);
@@ -3368,7 +3397,7 @@ private:
             mmq::quantize(xlat_, nullptr, xq_lat_, el.gu_type, L, L, R, stream_);
         }
         const DevTensor* wsdn = T(l, "ffn_down_shexp.weight");
-        if (prompt && mmq::fits(wsdn->type, E) && g_.n_ff_exp % 4 == 0 && g_.n_ff_exp <= 16384) {
+        if (prompt && study_prompt_fuse() && mmq::fits(wsdn->type, E) && g_.n_ff_exp % 4 == 0 && g_.n_ff_exp <= 16384) {   // (study gate)
             if (loaded_.insert({(int) wsdn->type + 100 * card_, E}).second) mmq::load(wsdn->type, E);
             for (int r0 = 0; r0 < R; r0 += arows_) {
                 const int nb = std::min(arows_, R - r0);
@@ -3705,17 +3734,24 @@ private:
             p.ld_dst = p.w_rows;
             mmq_->run(p, st);
             // an NVFP4 blob's per-expert scales (its last 16 bytes), which the MMQ products leave out
-            mmq::ClampedTails tails;
-            if (el.gu_type == kTypeNvfp4) {
-                tails.ptrs = (const uint8_t* const*) w_gu;
-                tails.blobs = w_gu ? nullptr : blobs;
-                tails.stride = stride_;
-                tails.tail_off = (size_t) el.blob_bytes - 16;
-                tails.bounds = B.bounds;
-                tails.n = nb;
+            if (study_prompt_fuse()) {   // (study gate)
+                mmq::ClampedTails tails;
+                if (el.gu_type == kTypeNvfp4) {
+                    tails.ptrs = (const uint8_t* const*) w_gu;
+                    tails.blobs = w_gu ? nullptr : blobs;
+                    tails.stride = stride_;
+                    tails.tail_off = (size_t) el.blob_bytes - 16;
+                    tails.bounds = B.bounds;
+                    tails.n = nb;
+                }
+                mmq::swiglu_clamped_quantize(gu_, nullptr, xq2_, el.d_type, rows, F, g_.clamp_exp[(size_t) l], st,
+                                             el.gu_type == kTypeNvfp4 ? &tails : nullptr, /*exact_exp=*/true);
+            } else {   // (study gate) before #1144: the SwiGLU into h_, then its quantisation; staged blobs only (zero-copy is off)
+                ExpertTails tails;
+                if (el.gu_type == kTypeNvfp4) tails = ExpertTails{blobs, stride_, (size_t) el.blob_bytes - 16, B.bounds, nb};
+                swiglu_split_clamped(gu_, h_, rows, F, g_.clamp_exp[(size_t) l], st, el.gu_type == kTypeNvfp4 ? &tails : nullptr);
+                mmq::quantize(h_, nullptr, xq2_, el.d_type, F, F, rows, st);
             }
-            mmq::swiglu_clamped_quantize(gu_, nullptr, xq2_, el.d_type, rows, F, g_.clamp_exp[(size_t) l], st,
-                                         el.gu_type == kTypeNvfp4 ? &tails : nullptr, /*exact_exp=*/true);
             mmq::Product d;
             d.w = w_dn ? nullptr : (blobs + lay.down_off);
             d.w_ptrs = w_dn;
@@ -4346,7 +4382,7 @@ private:
             bk::hc_mixes_plain(X_, F(l, "hc_attn_fn.weight"), F(l, "hc_attn_scale.weight"), F(l, "hc_attn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
             bk::hc_pre_rms_norm(X_, coef_, bk::kHcCoef, F(l, "attn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
             if (diag(l)) dump("attn_norm-" + std::to_string(l), xn_, (int64_t) R * E);
-            const bool fuse_hc = m_.diag_dump().empty() && E == 3072;
+            const bool fuse_hc = m_.diag_dump().empty() && E == 3072 && study_prompt_fuse();   // (study gate)
             const double ta = now_ms();
             if (!attention(l, pos0, R, err, fuse_hc)) return false;
             t_att_ms_ += now_ms() - ta;
@@ -4421,7 +4457,7 @@ private:
             }
             bk::hc_mixes_plain(X_, F(l, "hc_attn_fn.weight"), F(l, "hc_attn_scale.weight"), F(l, "hc_attn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
             bk::hc_pre_rms_norm(X_, coef_, bk::kHcCoef, F(l, "attn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
-            const bool fuse_hc = E == 3072;
+            const bool fuse_hc = E == 3072 && study_prompt_fuse();   // (study gate)
             const double ta = now_ms();
             if (!attention(l, pos0, R, err, fuse_hc)) return false;
             t_att_ms_ += now_ms() - ta;
