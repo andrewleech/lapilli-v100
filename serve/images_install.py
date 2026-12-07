@@ -198,7 +198,10 @@ class Installer:
 
     # ------------------------------------------------------------------------------------------------ one file
     def _download(self, name: str, e: dict, dest: Path, step: int, url: str | None = None) -> None:
+        """One file, or with e["offset"] (Lapilli, About > Models) the e["size"] bytes of the remote file from there: a
+        section of a newer pack, without the rest of it."""
         url = url or HF.format(**e)
+        at = e.get("offset")                               # None: the whole file
         part = self.parts / (name + ".part")
         self._set(state="downloading", file=name, step=step)
         base = self.job["done"]
@@ -220,12 +223,16 @@ class Installer:
         try:
             while have < e["size"]:
                 headers = {"User-Agent": USER_AGENT}
-                if have:
+                if at is not None:
+                    headers["Range"] = f"bytes={at + have}-{at + e['size'] - 1}"
+                elif have:
                     headers["Range"] = f"bytes={have}-"
                 try:
                     with self.open(urllib.request.Request(url, headers=headers), timeout=60) as r:
-                        if have and getattr(r, "status", 200) != 206:   # the range was not served: from the start
-                            h, have = hashlib.sha256(), 0
+                        if (have or at is not None) and getattr(r, "status", 200) != 206:
+                            if at is not None:             # the whole file instead of the part: nothing to take from it
+                                raise InstallError(f"{name}: the server sent the whole file, not the part asked for.")
+                            h, have = hashlib.sha256(), 0  # the range was not served: from the start
                         with open(part, "ab" if have else "wb") as out:
                             while b := r.read(CHUNK):
                                 out.write(b)

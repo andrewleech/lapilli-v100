@@ -10,6 +10,7 @@ import http.server
 import importlib.util
 import json
 import os
+import re
 import shutil
 import socketserver
 import sys
@@ -67,8 +68,9 @@ def blob(n: int, seed: int) -> bytes:
 
 
 class Files(http.server.BaseHTTPRequestHandler):
-    """Serves /<repo>/<rev>/<path> from .data (keyed by that whole path); honors Range; .slow between chunks."""
-    data, slow, seen = {}, 0.0, []
+    """Serves /<repo>/<rev>/<path> from .data (keyed by that whole path); honors Range (its end too) but for the keys of
+    .whole, sent whole as some servers do; .slow between chunks."""
+    data, slow, seen, whole = {}, 0.0, [], set()
 
     def log_message(self, *a):
         pass
@@ -81,13 +83,15 @@ class Files(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
         body, start = Files.data[key], 0
+        end = len(body)
         rng = self.headers.get("Range")
-        if rng:
-            start = int(rng.split("=")[1].split("-")[0])
+        if rng and key not in Files.whole:
+            first, _, last = rng.split("=")[1].partition("-")
+            start, end = int(first), (int(last) + 1 if last else len(body))
             self.send_response(206)
         else:
             self.send_response(200)
-        part = body[start:]
+        part = body[start:end]
         self.send_header("Content-Length", str(len(part)))
         self.end_headers()
         for i in range(0, len(part), 4096):
@@ -122,7 +126,7 @@ if "--into" in a:
         f.write(b"drafter:" + digest([val("--dspark")]))
     sys.exit(0)
 srcs = []
-for flag in ("--checkpoint", "--drafter"):
+for flag in ("--checkpoint", "--drafter", "--experts-from"):
     if val(flag):
         srcs += sorted(str(p) for p in Path(val(flag)).iterdir())
 for flag in ("--gguf", "--mmproj", "--sections-from"):
@@ -165,7 +169,7 @@ class CatalogTest(unittest.TestCase):
     """The real catalog: what the page offers and the server serves must be whole and consistent."""
 
     def test_models_are_whole(self):
-        self.assertEqual(len(C.MODELS), 10)
+        self.assertEqual(len(C.MODELS), 12)
         ap = build_parser()
         for k, m in C.MODELS.items():
             with self.subTest(model=k):
@@ -188,6 +192,16 @@ class CatalogTest(unittest.TestCase):
                 cfg = config_from_raw({"version": 2, "models": [{"model": "/x/" + (m["pack"] or {"name": "p.basalt"})["name"],
                                                                  "alias": k, **m["settings"]}]}, Path("/x"), ap)
                 self.assertEqual(len(cfg.models), 1)
+
+    def test_the_french_page_translates_every_description(self):
+        """(Lapilli) The French page (serve/web/lapilli-langue.js) has the French text of each description of the catalog: two
+        were missing in v0.11 (the Qwen3.6-35B-A3B and Inkling 2 Mini with DFlash 2 read in English there)."""
+        js = (ROOT / "serve" / "web" / "lapilli-langue.js").read_text(encoding="utf-8")
+        texts = [re.compile(r) for r in re.findall(r"^  \[/(\^.+?\$)/,$", js, flags=re.M)]
+        self.assertGreater(len(texts), 10)
+        for k, m in C.MODELS.items():
+            with self.subTest(model=k):
+                self.assertTrue(any(r.match(m["description"]) for r in texts), m["description"])
 
     def test_build_arguments_name_their_sources(self):
         for k, m in C.MODELS.items():
@@ -225,6 +239,19 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(d2["uses"], ["inkling-2-mini"])
         self.assertEqual(d2["steps"][0]["args"][:6], ["--sections-from", "{pack:inkling-2-mini}", "--dflash2", "{src:dflash2}", "--out", "{pack}"])
         self.assertEqual(C.MODELS["inkling-2-mini-dflash2"]["settings"], C.MODELS["inkling-2-mini"]["settings"])
+        # (v0.12) the Qwen4 with GPTQ experts: the published pack with three parts of the newer one (its header, experts, meta)
+        gp = C.MODELS["qwen4-35b-a3b-gptq"]["build"]
+        self.assertEqual(gp["uses"], ["qwen4-35b-a3b"])
+        self.assertEqual(gp["steps"], [{"what": "pack", "args": ["--sections-from", "{pack:qwen4-35b-a3b}", "--experts-from", "{src:gptq}",
+                                                                 "--out", "{pack}"]}])
+        parts = {e["name"]: e for e in gp["sources"]}
+        self.assertEqual(sorted(parts), ["experts.section", "header.bin", "meta.section"])
+        self.assertEqual({e["dir"] for e in gp["sources"]}, {"gptq"})
+        self.assertEqual(len({(e["repo"], e["rev"], e["path"]) for e in gp["sources"]}), 1)      # one file, three parts of it
+        self.assertEqual((parts["header.bin"]["offset"], parts["header.bin"]["size"]), (0, 64 << 10))
+        self.assertLess(parts["experts.section"]["offset"] + parts["experts.section"]["size"], parts["meta.section"]["offset"])
+        self.assertNotEqual(gp["sources"][0]["rev"], C.MODELS["qwen4-35b-a3b"]["source"]["rev"])   # the newer pack
+        self.assertEqual(C.MODELS["qwen4-35b-a3b-gptq"]["settings"], C.MODELS["qwen4-35b-a3b"]["settings"])
 
     def test_built_packs_were_proven_with_this_converter(self):
         """A built pack's SHA-256 holds for the converter that made it: upstream's b5984918 (#740) writes the same meta in
@@ -365,7 +392,7 @@ class InstallTest(unittest.TestCase):
         cls.http.shutdown()
 
     def setUp(self):
-        Files.data, Files.slow, Files.seen = {}, 0.0, []
+        Files.data, Files.slow, Files.seen, Files.whole = {}, 0.0, [], set()
         self.tmp = Path(tempfile.mkdtemp(prefix="lapilli-models-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.folder = self.tmp / "models"
@@ -492,6 +519,71 @@ class InstallTest(unittest.TestCase):
                          self.catalog["two"]["pack"]["sha256"])
         self.assertTrue((self.folder / "Base.basalt").is_file())
         self.assertFalse((self.folder / ".install").exists())
+
+    def plus(self) -> bytes:
+        """(Lapilli) A model built from three parts of one newer remote pack (its header, experts and meta, as B+ takes
+        them) and the pack of another model it uses; returns the newer pack's bytes."""
+        newer = blob(400_000, 11)
+        Files.data[f"j/newer/{'1' * 40}/Newer.basalt"] = newer
+        parts = [("header.bin", 0, 65536), ("experts.section", 100_000, 250_000), ("meta.section", 360_000, 40_000)]
+        pack = converter_pack([(n, newer[o:o + k]) for n, o, k in sorted(parts)] + [("Base.basalt", blob(500_000, 2))], "")
+        self.catalog["plus"] = {
+            "label": "Plus", "description": "", "pack": {"name": "Plus.basalt", "size": len(pack),
+                                                        "sha256": hashlib.sha256(pack).hexdigest()},
+            "build": {"sources": [{"repo": "j/newer", "rev": "1" * 40, "path": "Newer.basalt", "offset": o, "size": k,
+                                   "sha256": hashlib.sha256(newer[o:o + k]).hexdigest(), "dir": "gptq", "name": n}
+                                  for n, o, k in parts],
+                      "uses": ["base"],
+                      "steps": [{"what": "pack", "args": ["--sections-from", "{pack:base}", "--experts-from", "{src:gptq}",
+                                                          "--out", "{pack}"]}]},
+            "needs": {"gpus": 1, "ram_gib": 0}, "settings": {"gpu": "0"}, "licenses": ["apache-2.0"]}
+        return newer
+
+    def test_parts_of_a_newer_pack_and_a_pack_it_uses(self):
+        self.plus()
+        plan = self.folder_obj.installer.plan("plus")
+        self.assertEqual((plan["files"], plan["download"]), (4, 500_000 + 65536 + 250_000 + 40_000))   # the parts, not the file
+        self.folder_obj.install("plus", True)
+        j = self.wait()
+        self.assertEqual((j["state"], j["error"]), ("done", None), j)
+        self.assertEqual(self.added, ["base", "plus"])
+        self.assertEqual(hashlib.sha256((self.folder / "Plus.basalt").read_bytes()).hexdigest(),
+                         self.catalog["plus"]["pack"]["sha256"])
+        asked = [r for k, r in Files.seen if k.startswith("j/newer/")]
+        self.assertEqual(asked, ["bytes=0-65535", "bytes=100000-349999", "bytes=360000-399999"])
+        self.assertFalse((self.folder / ".install").exists())
+
+    def test_a_part_resumes_where_it_stopped(self):
+        self.plus()
+        (self.folder / ".install").mkdir(parents=True)
+        (self.folder / "Base.basalt").write_bytes(blob(500_000, 2))   # the pack it uses, already here
+        Files.slow = 0.002
+        self.folder_obj.install("plus", True)
+        part = self.folder / ".install" / "plus" / "gptq" / "experts.section.part"
+        t = time.time() + 10
+        while time.time() < t and (part.stat().st_size if part.exists() else 0) < 60_000:
+            time.sleep(0.01)
+        self.folder_obj.cancel()
+        self.assertEqual(self.wait()["state"], "cancelled")
+        kept = part.stat().st_size
+        self.assertGreater(kept, 0)
+        Files.slow, Files.seen = 0.0, []
+        self.folder_obj.install("plus", True)
+        j = self.wait()
+        self.assertEqual((j["state"], j["error"]), ("done", None), j)
+        asked = [r for k, r in Files.seen if k.startswith("j/newer/")]
+        self.assertIn(f"bytes={100_000 + kept}-349999", asked)        # from where it stopped, to the part's end
+        self.assertEqual(hashlib.sha256((self.folder / "Plus.basalt").read_bytes()).hexdigest(),
+                         self.catalog["plus"]["pack"]["sha256"])
+
+    def test_a_server_that_sends_the_whole_file_is_refused(self):
+        self.plus()
+        Files.whole.add(f"j/newer/{'1' * 40}/Newer.basalt")
+        self.folder_obj.install("plus", True)
+        j = self.wait()
+        self.assertEqual(j["state"], "failed")
+        self.assertIn("header.bin: the server sent the whole file, not the part asked for.", j["error"])
+        self.assertFalse((self.folder / "Plus.basalt").exists())
 
     def test_converter_failure(self):
         self.catalog["built"]["build"]["sources"][0] = {**self.catalog["built"]["build"]["sources"][0], "name": "FAIL.json"}
