@@ -17,7 +17,12 @@ uint64_t QfnEngine::row_hash(int t) {
 
 // Before each round of the shared engine: the adaptive tier follows what all the slots' rows route (a round every
 // --adapt-every windows).  Its steps are taken once their copies are done; the copies out of the RAM tier (which may read the
-// experts file) are queued from a worker thread beside the windows, so no window waits for one.
+// experts file) are queued from a worker thread beside the windows, so no window waits for one.  (Lapilli) Whether an
+// expert is computed in VRAM or by the CPU (they round differently) then follows the copies' timing, and a greedy reply
+// may differ from run to run.  --adapt-fixed lands each step of a round at a fixed window instead, one window after the
+// step before it, waiting for its copies when they are not done, as Lapilli v0.11's requests did ("a fixed window, so
+// reproducible"), and the peer tiers' swaps likewise, issued at one window and landed at the next: the same reply each
+// time, the windows a little slower.
 bool QfnEngine::round_begin(int running, std::string& e) {
     const Clock::time_point rb0 = Clock::now();
     if (last_window_end_ != Clock::time_point{}) bt_gap += std::chrono::duration<double, std::milli>(rb0 - last_window_end_).count();
@@ -49,17 +54,21 @@ bool QfnEngine::round_begin(int running, std::string& e) {
     slots_running_ = running;
     kv_keep_routed = running > 1;   // a fit while slots decode keeps their routed experts
     room_take();
-    apply_pending(false);
+    const bool fixed = o.adapt_fixed;   // (Lapilli) --adapt-fixed: the steps at fixed windows (above)
+    apply_pending(fixed);
     if (batch_adapt) {
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;
         ++ba_win;
-        if (ba_job && ba_thr.finished()) ba_join();
+        if (fixed) ba_join();   // the copies the worker queued beside the last window land here, whatever their timing
+        else if (ba_job && ba_thr.finished()) ba_join();
         if (!ba_job) {
             if (xq_stage != 0) {
-                if (cudaEventQuery(adapt_ev) == cudaSuccess) {
+                if (fixed || cudaEventQuery(adapt_ev) == cudaSuccess) {
                     const int was = xq_stage;
-                    ok = xq_advance(true);
+                    // (Lapilli) a fixed step, as v0.11's: the evictions' copies are waited for; the incoming ones are
+                    // not, when the landed words are on (the next window's launches wait for each layer's own)
+                    ok = xq_advance(!fixed);
                     // the copies are taken here, on the windows' thread, so the next window's launch cannot reach
                     // for them while the worker runs them
                     if (ok && was == 1 && xq_stage == 2)

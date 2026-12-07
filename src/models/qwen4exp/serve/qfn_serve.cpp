@@ -51,6 +51,11 @@ int QfnEngine::init_slots() {
     logit_hash = basalt::core::exp_flag("concur9_logit_hash", 0) != 0;
     // adaptive tier rounds in the batch windows (routing counts from every row of every slot)
     batch_adapt = adapt_fast && !drive.d.usage.empty();
+    if (batch_adapt)   // (Lapilli) when a round's steps land decides which experts the CPU computes (QfnEngine::round_begin)
+        basalt::log::info("basalt serve", "adaptive tier: a round every %d window%s, %s", o.adapt_every,
+                          o.adapt_every == 1 ? "" : "s",
+                          o.adapt_fixed ? "each step at a fixed window (--adapt-fixed)"
+                                        : "each step at the first window whose copies are done");
     ba_win = ba_swaps = ba_rounds = ba_swaps_l = ba_rounds_l = ba_h_l = ba_m_l = ba_noplace = 0;
     ba_ms = 0;
     ba_job = false;
