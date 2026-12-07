@@ -59,9 +59,13 @@ public:
             return 1;
         }
         // one policy for the solo windows and one for the batch windows, whose rounds cost differently; (Lapilli) priced the
-        // model's way (ModelSession::draft_prior)
-        const double off_card = session().off_card_expert_share();
+        // model's way (ModelSession::draft_prior): a share of 1 is the CPU-spilled shape whole, DraftPolicy's default
         const auto prior = session().draft_prior();
+        const double off_card = prior.spilled_shape ? 1.0 : session().off_card_expert_share();
+        if (session().max_window() > 1)
+            basalt::log::info("basalt serve", "draft prior: %s, off-card share %.3f, round times %s",
+                              prior.v100_shape ? "the V100's shape" : prior.spilled_shape ? "the CPU-spilled shape" : "Basalt's blend",
+                              off_card, prior.timed ? "read" : "not read");
         policy.emplace(session().max_window(), 0.03, prior.timed, off_card, prior.v100_shape);
         bpolicy.emplace(session().max_window(), 0.03, prior.timed, off_card, prior.v100_shape);
         if (session().drafters() > 1) {   // a second drafter: its own costs and rates, and which of the two drafts

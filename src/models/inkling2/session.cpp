@@ -1593,6 +1593,21 @@ public:
         for (int l = 0; l < g_.n_layers; ++l) off -= m_.peer_n(l);
         return std::clamp((double) off / (double) expert_pairs(), 0.0, 1.0);
     }
+    // (Lapilli) With a V100 as the main card, the windows not timed yet are priced as every model's server policies priced
+    // them up to Lapilli v0.11: Basalt's CPU-spilled shape (kShape), round times read. Upstream's blend (Lapilli v0.12) gives
+    // the resident Tensor Core slope to a model whose experts all stay on its cards, as here: the prose drafts ran 3 to 5 %
+    // longer and 1.3 to 1.9 points less accepted, about 1 % slower a reply (basalt-bench, four sessions), and this shape gave
+    // v0.11's windows back. Elsewhere upstream's rule.
+    DraftPrior draft_prior() const override {
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, m_.device()) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return {};
+        }
+        DraftPrior p;
+        p.spilled_shape = major == 7;
+        return p;
+    }
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
         if (!refresh_tally()) return false;
         map_.take(tally_h_, total, homes, routed);

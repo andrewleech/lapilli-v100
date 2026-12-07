@@ -377,8 +377,10 @@ public:
     virtual double off_card_expert_share() const { return 0.0; }
     /// (Lapilli) How the server's draft policies price a window size they have not timed yet: by default Basalt's way (its
     /// shape bent by off_card_expert_share, round times read); with `v100_shape`, by the shape measured on a V100 main card
-    /// (spec/draft_policy.cpp, kShapeV70), and with `timed` false every round costs that shape (round times not read).
-    struct DraftPrior { bool timed = true; bool v100_shape = false; };
+    /// (spec/draft_policy.cpp, kShapeV70); with `spilled_shape`, by Basalt's CPU-spilled MoE shape (kShape) whatever the
+    /// share, the one every model's server policies had up to Lapilli v0.11; and with `timed` false every round costs that
+    /// shape (round times not read).
+    struct DraftPrior { bool timed = true; bool v100_shape = false; bool spilled_shape = false; };
     virtual DraftPrior draft_prior() const { return {}; }
     /// The VRAM the session's KV cache takes on its card now; -1 when the session does not say.
     virtual int64_t kv_bytes() const { return -1; }
