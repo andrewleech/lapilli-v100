@@ -227,8 +227,11 @@ using DmRecClusterPtr = BASALT_CLUSTER_T*;
 
 // One block of a head's cluster.  `head` = the launch's value head (head_map), `rank` = its column group.  SPLIT: no cluster and no z; the
 // head's raw output goes to a.o for dec_gdn_rec_norm.  GIN (with SPLIT): the gates come computed, alpha of token t at
-// gin_a[t * h_v + gh] and beta at gin_b[t * h_v + gh] (dec_gdn_gates).
-template<int MAXT, int NJ, bool SPLIT, bool SUB = false, bool GIN = false,
+// gin_a[t * h_v + gh] and beta at gin_b[t * h_v + gh] (dec_gdn_gates).  TREES: the rows may be a tree (UBTree's branching
+// windows: a.tree_parent, read at run time).  (Lapilli, V100) false: a chain's rows (the launcher's tree_parent is null), and
+// no tree code compiled: inside the unrolled loops it weighed on every window that is not a tree, row_at or not
+// (rec_split_gates_kernel<16,20> 45.6 -> 51.3 us a call on the 27B with it, <8,20> 22.7 -> 28.5; 166 -> 168 registers)
+template<int MAXT, int NJ, bool SPLIT, bool SUB = false, bool GIN = false, bool TREES = true,
          class Smem = RecSmem<NJ, rec_rows(MAXT), SPLIT, GIN>>
 __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, int rank, Smem& sm,
                                           DmRecClusterPtr cluster, const float* gin_a = nullptr,
@@ -326,7 +329,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
 
     // ---- conv + SiLU of the head's q and k channels (L2-normalized) and of the block's v columns
     float yq[MAXT], yk[MAXT];
-    const bool is_tree = a.tree_parent != nullptr;
+    const bool is_tree = TREES && a.tree_parent != nullptr;
 #pragma unroll
     for (int t = 0; t < MAXT; ++t) {
         if (t >= T) break;
@@ -456,7 +459,10 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
     }
     }
     stamp(a, 6);
-    if constexpr (SPLIT) {
+    // (Lapilli, V100) a one-row segment's state, written in place by the two-row code alone (rec_split_seg_kernel runs a
+    // one-row segment on it): in the wider code this write kept the state's addresses live across the window
+    // (rec_split_seg_kernel<16,…> 168 -> 201 registers, the tree code apart: two blocks an SM instead of three)
+    if constexpr (SPLIT && MAXT <= 2) {
         if (a.single_in_place && T == 1) {   // this block's slice of the state after the row, where it was read
             float* sb = const_cast<float*>(a.state) + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
 #pragma unroll
@@ -533,18 +539,19 @@ __global__ void BASALT_CLUSTER_DIMS(4, 1, 1) __launch_bounds__(S) rec_tree32_ker
 }
 #endif  // !DM_REC_NO_CLUSTERS
 
-template<int MAXT, int NJ>
+template<int MAXT, int NJ, bool TREES>
 __global__ void __launch_bounds__(S) rec_split_kernel(const DecRecArgs a, int T) {
     __shared__ RecSmem<NJ, rec_rows(MAXT), true, false> sm;
-    rec_block<MAXT, NJ, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
+    rec_block<MAXT, NJ, true, false, false, TREES>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
 }
 
 // (Lapilli) the same on the gates dec_gdn_gates wrote for the window's T rows (alpha [T][h_v], then beta): the four blocks of a
 // head then compute no gate, each of which read every row's activations
-template<int MAXT, int NJ>
+template<int MAXT, int NJ, bool TREES>
 __global__ void __launch_bounds__(S) rec_split_gates_kernel(const DecRecArgs a, int T, const float* gates) {
     __shared__ RecSmem<NJ, rec_rows(MAXT), true, true> sm;
-    rec_block<MAXT, NJ, true, false, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr, gates, gates + (size_t) T * a.h_v);
+    rec_block<MAXT, NJ, true, false, true, TREES>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr, gates,
+                                                  gates + (size_t) T * a.h_v);
 }
 
 // A segment's arguments: its state, its window rows and, with `dst`, its own sequence's rows
@@ -589,7 +596,7 @@ __global__ void BASALT_CLUSTER_DIMS(4, 1, 1) __launch_bounds__(S) rec_seg_kernel
 // rec_split_kernel over a segmented window (rec_seg_kernel's rows), without clusters (a cluster launch keeps at most two
 // blocks on an SM whatever its size, too few for two segments' heads in one wave), the gates from dec_gdn_gates (every
 // block of a head computing them would read each row's activations four times)
-template<int MAXT, int NJ>
+template<int MAXT, int NJ, bool TREES>
 __global__ void __launch_bounds__(S) rec_split_seg_kernel(const DecRecArgs a0, const SegRow* rows, size_t state_off,
                                                           const SegDst* dst, size_t off_c, size_t off_hv, const float* gates,
                                                           int n_tok) {
@@ -598,7 +605,14 @@ __global__ void __launch_bounds__(S) rec_split_seg_kernel(const DecRecArgs a0, c
     __shared__ RecSmem<NJ, rec_rows(MAXT), true, true> sm;
     const DecRecArgs a = seg_args(a0, r, state_off, dst, off_c, off_hv);
     const float* ga = gates + (size_t) r.row0 * a.h_v;   // dec_gdn_gates' rows: alpha [n_tok][h_v], then beta
-    rec_block<MAXT, NJ, true, false, true>(a, r.n, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr, ga, ga + (size_t) n_tok * a.h_v);
+    // (Lapilli, V100) a one-row segment on the two-row code, the one that writes its state in place (rec_block): the same
+    // bits, a row's sums do not depend on MAXT
+    if (MAXT > 2 && r.n == 1)
+        rec_block<2, NJ, true, false, true, TREES>(a, 1, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr, ga,
+                                                   ga + (size_t) n_tok * a.h_v);
+    else
+        rec_block<MAXT, NJ, true, false, true, TREES>(a, r.n, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr, ga,
+                                                      ga + (size_t) n_tok * a.h_v);
 }
 
 // alpha and beta of every (row, value head) of a window, ab_pair's sums: a block a head, a warp a row
@@ -713,10 +727,14 @@ static void by_width(int n_embd, int max_t, L launch) {
     else by_rows<K, 10>(max_t, launch);
 }
 template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_kernel<MAXT, NJ>; };
-template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
-template<int MAXT, int NJ> struct SplitGatesK { static constexpr auto f = rec_split_gates_kernel<MAXT, NJ>; };
+// (Lapilli, V100) the split kernels of a chain's rows (no tree code: rec_block's TREES), and of rows that may be a tree
+template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ, false>; };
+template<int MAXT, int NJ> struct SplitTreeK { static constexpr auto f = rec_split_kernel<MAXT, NJ, true>; };
+template<int MAXT, int NJ> struct SplitGatesK { static constexpr auto f = rec_split_gates_kernel<MAXT, NJ, false>; };
+template<int MAXT, int NJ> struct SplitGatesTreeK { static constexpr auto f = rec_split_gates_kernel<MAXT, NJ, true>; };
 template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kernel<MAXT, NJ>; };
-template<int MAXT, int NJ> struct SplitSegK { static constexpr auto f = rec_split_seg_kernel<MAXT, NJ>; };
+template<int MAXT, int NJ> struct SplitSegK { static constexpr auto f = rec_split_seg_kernel<MAXT, NJ, false>; };
+template<int MAXT, int NJ> struct SplitSegTreeK { static constexpr auto f = rec_split_seg_kernel<MAXT, NJ, true>; };
 
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     const bool wide_dense = a.n_embd == 5120 && n_tok <= 32;
@@ -784,7 +802,7 @@ void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
 }
 
 void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
-                           void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates) {
+                           void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates, bool trees) {
     if (n_rows < 1 || max_n < 1 || max_n > kDecMaxT || n_tok < 1 || n_tok > kDecBatchRows || !rows || !a.o || !gates ||
         !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || a.nk != 0) {
         basalt::log::error("basalt", "dec_gdn_rec_seg_split: invalid arguments");
@@ -792,8 +810,9 @@ void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state
     }
     const dim3 grid((unsigned) (a.h_v * 4), (unsigned) n_rows), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
-    by_width<SplitSegK>(a.n_embd, max_n,
-                        [&](auto k) { launch_pdl(k, grid, block, 0, s, a, rows, state_off, dst, off_c, off_hv, gates, n_tok); });
+    const auto launch = [&](auto k) { launch_pdl(k, grid, block, 0, s, a, rows, state_off, dst, off_c, off_hv, gates, n_tok); };
+    if (trees) by_width<SplitSegTreeK>(a.n_embd, max_n, launch);
+    else by_width<SplitSegK>(a.n_embd, max_n, launch);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_seg_split: %s", cudaGetErrorString(e)); std::exit(1); }
     dec_gdn_rec_norm(a, n_tok, stream);
@@ -807,7 +826,9 @@ void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
     }
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
-    by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
+    const auto launch = [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); };
+    if (a.tree_parent != nullptr) by_width<SplitTreeK>(a.n_embd, n_tok, launch);
+    else by_width<SplitK>(a.n_embd, n_tok, launch);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_split: %s", cudaGetErrorString(e)); std::exit(1); }
 }
@@ -820,7 +841,9 @@ void dec_gdn_rec_split_gates(const DecRecArgs& a, int n_tok, const float* gates,
     }
     const dim3 grid((unsigned) (a.h_v * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
-    by_width<SplitGatesK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok, gates); });
+    const auto launch = [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok, gates); };
+    if (a.tree_parent != nullptr) by_width<SplitGatesTreeK>(a.n_embd, n_tok, launch);
+    else by_width<SplitGatesK>(a.n_embd, n_tok, launch);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_split_gates: %s", cudaGetErrorString(e)); std::exit(1); }
     dec_gdn_rec_norm(a, n_tok, stream);

@@ -1470,10 +1470,15 @@ void batch_gdn(Model& m, const Layer& L, int gi, const BatchSeg* segs, int S, in
     // and it reads them after its wait); launched directly it follows the join the plain way
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(s, &cap);
+    // (Lapilli) a segment is a tree only in UBTree's branching windows (segs[k].tree, read here as the attention reads its
+    // masks): without one, the kernel without the tree code
+    bool trees = false;
+    for (int k = 0; k < S; ++k) trees = trees || segs[k].tree != nullptr;
     {
         kernels::PdlScope p(true, cap != cudaStreamCaptureStatusActive);
         kernels::dec_gdn_rec_seg_split(a, b.btab->first, (size_t) gi * segs[0].st->gdn_floats, S, max_n, rows, s,
-                                       b.btab->sdst, (size_t) gi * kBatch * C, (size_t) gi * kBatch * g.gdn_v_heads, b.gab);
+                                       b.btab->sdst, (size_t) gi * kBatch * C, (size_t) gi * kBatch * g.gdn_v_heads, b.gab,
+                                       trees);
     }
     prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), rows, s), b.x, rows, s);
 }
