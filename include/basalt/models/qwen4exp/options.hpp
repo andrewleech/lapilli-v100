@@ -97,6 +97,10 @@ struct Options : CommonOptions {
     /// place of the least-routed resident ones (decayed counts).  0 = static residency.
     int adapt_every = 4;
     bool adapt_every_given = false;   // --adapt-every on the command line
+    /// (Lapilli) --adapt-fixed: a server's adaptive rounds take each step (and land the peer tiers' swaps) at a fixed
+    /// window after the round, as Lapilli v0.11's requests did, so a greedy reply repeats from run to run; the windows
+    /// wait for the copies, a little slower.  Off by default: each step at the first window whose copies are done.
+    bool adapt_fixed = false;
     bool peer_exclusive_given = false;   // --peer-exclusive on the command line
     float adapt_decay = 0.7f;   ///< the usage counts are multiplied by this after each adaptation (--adapt-decay)
     bool adapt_decay_set = false;
