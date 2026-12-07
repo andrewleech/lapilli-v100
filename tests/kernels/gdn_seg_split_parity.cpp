@@ -2,6 +2,8 @@
 // the norm), against dec_gdn_rec_seg (a cluster per head) bitwise: h, gates, betas, the raw qkv channels, y, y16 and the q8_1 rows, over
 // segment mixes up to the batch window's 16 rows, with and without SegDst, both widths and both output gates, and the
 // norm in place (a.o == a.y).  dec_gdn_rec_seg is itself bitwise to dec_gdn_rec per segment (dec_gdn_parity).
+// (Lapilli) Without clusters (the V100), where dec_gdn_rec_seg refuses: a solo window's two split paths (run_solo), then the
+// batch path against its segments' solo windows and a one-row segment's in-place state against its commit (run_seg_split).
 // Exit 77 without a GPU.
 #include "basalt/kernels/dense_mmvq.hpp"
 #include "basalt/kernels/gdn_window.hpp"
@@ -11,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 using namespace basalt::kernels;
@@ -58,6 +61,28 @@ bool same(const char* what, const void* a, const void* b, size_t bytes) {
     for (size_t i = 0; i < bytes; ++i) d += x[i] != y[i];
     if (d) std::printf("  %s: %zu bytes differ\n", what, d);
     return d == 0;
+}
+// (Lapilli) whether two device buffers differ at all: a comparison's witness (what it compares did move)
+bool differs(const void* a, const void* b, size_t bytes) {
+    std::vector<unsigned char> x(bytes), y(bytes);
+    cudaStreamSynchronize(S0);
+    cudaMemcpy(x.data(), a, bytes, cudaMemcpyDeviceToHost);
+    cudaMemcpy(y.data(), b, bytes, cudaMemcpyDeviceToHost);
+    return x != y;
+}
+// (Lapilli) the microseconds of a call on S0: five to warm up, then the mean of a hundred
+template <class F> double us(F&& fn) {
+    for (int i = 0; i < 5; ++i) fn();
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0); cudaEventCreate(&e1);
+    cudaEventRecord(e0, S0);
+    for (int i = 0; i < 100; ++i) fn();
+    cudaEventRecord(e1, S0);
+    cudaEventSynchronize(e1);
+    float ms = 0;
+    cudaEventElapsedTime(&ms, e0, e1);
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    return 10.0 * ms;
 }
 
 struct Geo {
@@ -206,19 +231,6 @@ void run_solo(const Geo& g, int T, GdnGate gate) {
     dn.dense_q8 = (uint8_t*) qd;
     dec_gdn_rec_norm(dn, T, S0);
     ok = same("dense activations", qa, qd, qb) && ok;
-    auto us = [&](auto&& fn) {
-        for (int i = 0; i < 5; ++i) fn();
-        cudaEvent_t e0, e1;
-        cudaEventCreate(&e0); cudaEventCreate(&e1);
-        cudaEventRecord(e0, S0);
-        for (int i = 0; i < 100; ++i) fn();
-        cudaEventRecord(e1, S0);
-        cudaEventSynchronize(e1);
-        float ms = 0;
-        cudaEventElapsedTime(&ms, e0, e1);
-        cudaEventDestroy(e0); cudaEventDestroy(e1);
-        return 10.0 * ms;
-    };
     const double whole = us([&] { dec_gdn_rec(b[0], T, S0); }), gt = us([&] { dec_gdn_gates(b[1], T, gates, S0); }),
                  split = us([&] { dec_gdn_rec_split_gates(b[1], T, gates, S0); }), nm = us([&] { dec_gdn_rec_norm(b[0], T, S0); });
     const double dq = us([&] { dense_quantize_q8(o[0].y, T, VD, qa, S0); }), nd = us([&] { dec_gdn_rec_norm(dn, T, S0); });
@@ -234,6 +246,114 @@ void run_solo(const Geo& g, int T, GdnGate gate) {
         for (void* p : {(void*) x.h, (void*) x.gate, (void*) x.beta, (void*) x.y, (void*) x.o, x.yq}) cudaFree(p);
 }
 
+// (Lapilli, V100) a segmented window on a card without clusters, the engine's batch path: dec_gdn_gates then
+// dec_gdn_rec_seg_split, with the kernel of chains (trees false: the engine's when no segment is a tree) and with the one that
+// reads tree_parent (trees true), against each segment's own solo window (dec_gdn_rec: the split kernel, its gates, then the
+// norm) bitwise: h, gates, betas, the raw output, y and the q8_1 rows.  With single_in_place, as the engine runs it, a one-row
+// segment's state is written where it was read: bitwise the commit of that row (gdn_commit_layers on the solo window's rows);
+// its conv history, and every longer segment's state, are left as they were.  Then the microseconds of each kernel.
+void run_seg_split(const Geo& g, const std::vector<int>& seg, GdnGate gate) {
+    const int SS = 128, C = 2 * g.h_k * SS + g.h_v * SS, VD = g.h_v * SS, E = g.n_embd;
+    int rows = 0, max_n = 0;
+    for (int n : seg) { rows += n; max_n = std::max(max_n, n); }
+    const size_t st = (size_t) SS * g.h_v * SS, sf = st + (size_t) C * 3;   // the state, then its conv history
+    std::vector<float*> orig, work, committed;
+    std::vector<SegRow> first;
+    for (size_t k = 0, r0 = 0; k < seg.size(); r0 += seg[k++]) {
+        orig.push_back(up(randn(sf, 0.05f)));
+        work.push_back((float*) zeros(sf * 4));
+        committed.push_back(nullptr);
+        first.push_back(SegRow{work.back(), (int32_t) r0, 0, seg[k], seg[k], (int32_t) k, 0, nullptr});
+    }
+    SegRow* d_rows = up(first);
+    int32_t* one = up(std::vector<int32_t>{1});
+    DecRecArgs a;
+    a.qkv = up(randn((size_t) rows * C, 1.f));
+    a.conv_w = up(randn((size_t) C * 4, 0.5f));
+    a.x = up(randn((size_t) rows * E, 1.f));
+    a.w_alpha = up(randbf((size_t) g.h_v * E, 0.02f));
+    a.w_beta = up(randbf((size_t) g.h_v * E, 0.02f));
+    a.dt = up(randn(g.h_v, 0.5f));
+    a.ssm_a = up(randn(g.h_v, 0.5f));
+    a.z = up(randn((size_t) rows * VD, 1.f));
+    a.gamma = up(randn(SS, 1.f));
+    a.C = C; a.n_embd = E; a.h_k = g.h_k; a.h_v = g.h_v; a.eps = 1e-6f; a.gate_act = gate;
+    struct Out {
+        float *h, *gate, *beta, *y, *o;
+        void* yq;
+    } o[3];   // the solo windows, the kernel of chains, the kernel of trees
+    const size_t yq_row = (size_t) (VD / 32) * 36, yq_bytes = (size_t) rows * yq_row;
+    for (Out& x : o) {
+        x.h = (float*) zeros((size_t) rows * C * 4);
+        x.gate = (float*) zeros((size_t) rows * g.h_v * 4);
+        x.beta = (float*) zeros((size_t) rows * g.h_v * 4);
+        x.y = (float*) zeros((size_t) rows * VD * 4);
+        x.o = (float*) zeros((size_t) rows * VD * 4);
+        x.yq = zeros(yq_bytes);
+    }
+    float* gates = (float*) zeros((size_t) 2 * rows * g.h_v * 4);
+    // each segment's solo window from its untouched state, and the commit of a one-row segment's row on a copy of that state
+    for (size_t k = 0, r0 = 0; k < seg.size(); r0 += seg[k++]) {
+        DecRecArgs b = a;
+        b.state = orig[k];
+        b.qkv = a.qkv + r0 * C; b.x = a.x + r0 * E; b.z = a.z + r0 * VD;
+        b.h = o[0].h + r0 * C; b.gate = o[0].gate + r0 * g.h_v; b.beta = o[0].beta + r0 * g.h_v;
+        b.y = o[0].y + r0 * VD; b.o = o[0].o + r0 * VD; b.yq = static_cast<char*>(o[0].yq) + r0 * yq_row;
+        dec_gdn_rec(b, seg[k], S0);
+        if (seg[k] != 1) continue;
+        committed[k] = (float*) zeros(sf * 4);
+        cudaMemcpyAsync(committed[k], orig[k], sf * 4, cudaMemcpyDeviceToDevice, S0);
+        GdnCommitLayers c;
+        c.state = committed[k];
+        c.h = b.h; c.qkv = b.qkv; c.gate = b.gate; c.beta = b.beta;
+        c.C = C; c.h_k = g.h_k; c.h_v = g.h_v; c.n_layers = 1; c.n_keep = one;
+        gdn_commit_layers(c, S0);
+    }
+    bool ok = cudaStreamSynchronize(S0) == cudaSuccess;
+    for (size_t k = 0; k < seg.size(); ++k)
+        if (seg[k] == 1 && !differs(committed[k], orig[k], st * 4)) {   // the witness: a row's commit does move the state
+            std::printf("  the commit of a one-row segment's row left its state as it was\n");
+            ok = false;
+        }
+    DecRecArgs b[3] = {a, a, a};
+    for (int p = 1; p < 3; ++p) {
+        const std::string w = p == 1 ? "chains, " : "trees, ";
+        b[p].h = o[p].h; b[p].gate = o[p].gate; b[p].beta = o[p].beta; b[p].y = o[p].y; b[p].o = o[p].o; b[p].yq = o[p].yq;
+        b[p].single_in_place = true;
+        for (size_t k = 0; k < seg.size(); ++k) cudaMemcpyAsync(work[k], orig[k], sf * 4, cudaMemcpyDeviceToDevice, S0);
+        dec_gdn_gates(b[p], rows, gates, S0);
+        dec_gdn_rec_seg_split(b[p], d_rows, 0, (int) seg.size(), max_n, rows, S0, nullptr, 0, 0, gates, p == 2);
+        ok = cudaStreamSynchronize(S0) == cudaSuccess && ok;
+        ok = same((w + "h").c_str(), o[0].h, o[p].h, (size_t) rows * C * 4) && ok;
+        ok = same((w + "gate").c_str(), o[0].gate, o[p].gate, (size_t) rows * g.h_v * 4) && ok;
+        ok = same((w + "beta").c_str(), o[0].beta, o[p].beta, (size_t) rows * g.h_v * 4) && ok;
+        ok = same((w + "o").c_str(), o[0].o, o[p].o, (size_t) rows * VD * 4) && ok;
+        ok = same((w + "y").c_str(), o[0].y, o[p].y, (size_t) rows * VD * 4) && ok;
+        ok = same((w + "yq").c_str(), o[0].yq, o[p].yq, yq_bytes) && ok;
+        for (size_t k = 0; k < seg.size(); ++k) {
+            const bool lone = seg[k] == 1;
+            ok = same((w + (lone ? "state written in place" : "state of a longer segment")).c_str(), lone ? committed[k] : orig[k],
+                      work[k], st * 4) && ok;
+            ok = same((w + "conv history").c_str(), orig[k] + st, work[k] + st, (sf - st) * 4) && ok;
+        }
+    }
+    const int n_seg = (int) seg.size();
+    const double chains = us([&] { dec_gdn_rec_seg_split(b[1], d_rows, 0, n_seg, max_n, rows, S0, nullptr, 0, 0, gates, false); }),
+                 trees = us([&] { dec_gdn_rec_seg_split(b[2], d_rows, 0, n_seg, max_n, rows, S0, nullptr, 0, 0, gates, true); });
+    std::printf("n_embd %d segments", E);
+    for (int n : seg) std::printf(" %d", n);
+    std::printf("%s: %s | the kernel of chains %5.1f us, of trees %5.1f us (the norm included)\n",
+                gate == GdnGate::Silu ? ", silu" : "", ok ? "bitwise" : "FAIL", chains, trees);
+    if (!ok) ++fails;
+    for (size_t k = 0; k < seg.size(); ++k) { cudaFree(orig[k]); cudaFree(work[k]); cudaFree(committed[k]); }
+    for (const void* p : {(const void*) d_rows, (const void*) one, (const void*) a.qkv, (const void*) a.conv_w, (const void*) a.x,
+                          (const void*) a.w_alpha, (const void*) a.w_beta, (const void*) a.dt, (const void*) a.ssm_a, (const void*) a.z,
+                          (const void*) a.gamma, (const void*) gates})
+        cudaFree(const_cast<void*>(p));
+    for (Out& x : o)
+        for (void* p : {(void*) x.h, (void*) x.gate, (void*) x.beta, (void*) x.y, (void*) x.o, x.yq}) cudaFree(p);
+}
+
 }  // namespace
 
 int main() {
@@ -242,11 +362,17 @@ int main() {
     if (!dec_gdn_clusters()) {
         // (Lapilli) the reference, dec_gdn_rec_seg, is a cluster of blocks per head: without clusters it refuses (the engine's
         // own test, dec_gdn_clusters: compute capability 9.0 and up) and the engine runs the split path alone: what is compared
-        // here is a solo window's split path with its gates in the recurrence or apart
+        // here is a solo window's split path with its gates in the recurrence or apart, then the batch path against the solo
+        // windows of its segments (one-row segments beside longer ones: each row count's kernel, each width's)
         cudaStreamCreate(&S0);
         for (const Geo& g : {Geo{5120, 16, 48}, Geo{2048, 16, 32}})
             for (int T : {1, 2, 3, 4, 5, 8, 12, 16}) run_solo(g, T, GdnGate::Sigmoid);
         run_solo(Geo{5120, 16, 48}, 7, GdnGate::Silu);
+        const std::vector<std::vector<int>> mixes = {{1}, {2}, {1, 1, 1, 1}, {1, 3}, {4, 4, 4}, {1, 5}, {3, 1, 8},
+                                                     {16, 1}, {1, 16, 2}, {9, 7}};
+        for (const Geo& g : {Geo{5120, 16, 48}, Geo{2048, 16, 32}, Geo{2560, 16, 32}})
+            for (const auto& m : mixes) run_seg_split(g, m, GdnGate::Sigmoid);
+        run_seg_split(Geo{5120, 16, 48}, {1, 7, 2}, GdnGate::Silu);
         std::printf("%s\n", fails ? "FAIL" : "PASS");
         return fails ? 1 : 0;
     }
