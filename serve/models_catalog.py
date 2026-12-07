@@ -782,7 +782,7 @@ MODELS = {
         "settings": {
             "gpu": "0,1",
             "kv": "fp16",
-            "vram-reserve-mib": 700,
+            "vram-reserve-mib": 856,
             "ram-reserve-mib": 10240
         },
         "licenses": [
