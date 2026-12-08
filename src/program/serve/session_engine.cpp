@@ -1202,7 +1202,7 @@ private:
         rt_.session().end_prompt();
         return Flow::proceed;
     }
-    // the reply is out: the model's tiers land what they have in flight (Lapilli: Flash-Next's own request did it before
+    // the reply is out: the model's tiers land what they have in flight (Lapilli: one model's own request did it before
     // PR #1216; without it, its adaptive round in flight landed at the start of the next prompt's read, inside its time)
     bool tiers_settle() override {
         const basalt::model::Result r = rt_.session().tiers_settle();

@@ -54,7 +54,7 @@ int64_t draft_vocab(const Model& m) {
     const Linear& hd = m.w.head;
     // (Lapilli, V100) a Q8_0 head on a card without FP8 tensor cores is the pack's F8 head turned at load (models/qwen35/
     // adapter.cpp), rows in the same order. Its product is the window's staged MMVQ there, which the whole vocabulary that
-    // upstream scores since 67fca04f (kDraftVocab 262144, the 27B's 248320 rows) makes 75 % slower (1.56 -> 2.72 ms a window),
+    // upstream scores since 67fca04f (kDraftVocab 262144: every row of the 27B's head) makes 75 % slower (1.56 -> 2.72 ms a window),
     // for as many drafts accepted (27B, 7630 tokens: 7048 of 7772 against 7053 of 7774): the first kDraftVocabV70 rows,
     // as in v0.11. The drafter only proposes: the verified tokens are the same.
     if (hd.type == kTypeQ8_0 && !fp4_hardware()) return hd.rows > kDraftVocabV70 ? kDraftVocabV70 : m.g.n_vocab;
