@@ -31,7 +31,7 @@ ARG CUDA_TAG=12.6.3
 # ------------------------------------------------------------------ build stage
 FROM nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
 
-# Models built into the image (cmake -DBASALT_MODELS): by default the seven model families of the nine models
+# Models built into the image (cmake -DBASALT_MODELS): by default the seven model families of the ten models
 # Lapilli serves, the release's list (DaisyRose-27B and Tinfield-1 are fine-tunes of the 27B and the Flash-Next);
 # "all" would also build ERNIE-5.5-Flash and GLM-5.3-Flash, never built for V100 here. A semicolon list of
 # architecture ids from BASALT_BUILTIN_MODELS (see cmake/models.cmake) builds only those.
