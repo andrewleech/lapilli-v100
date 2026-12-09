@@ -1,7 +1,7 @@
 # Benchmarks
 
-What Lapilli v0.11 does on one Tesla V100 32 GB, model by model, against the other engines that run these models on the same
-card, and against Lapilli v0.10. Every figure of a chart is in the table under it, and every figure comes from
+What Lapilli v0.12 does on one Tesla V100 32 GB, model by model, against the other engines that run these models on the same
+card, and against Lapilli v0.11. Every figure of a chart is in the table under it, and every figure comes from
 [`benchmarks.json`](benchmarks.json), which `tools/bench_charts.py` draws: a chart, its table and the data can't disagree.
 
 **How to read them.** Solid bars were measured here, on the same machine, with the same client and the same prompts. Hatched
@@ -9,24 +9,72 @@ bars are another project's own published figures: another machine, other weights
 shown because their authors publish them for the same card, at the power limit we set for that comparison, and the conditions
 are written under each chart. Nothing hatched was run by us.
 
+**v0.11's comparisons, kept.** The charts against other engines, and those of v0.11's own changes, were measured with v0.11
+(December 3 and 4, 2026) and say so. v0.12 runs each of those models at v0.11's speed or faster, measured the same nights in
+alternation ([Against v0.11](#against-v011)); Qwen4-35B-A3B is new in v0.12.
+
 **One setting per engine.** Each engine runs one configuration for every prompt of a chart (NInfer's hatched bars are the
 faster of two of its configurations, prompt by prompt, as its own page shows them).
 
 ## Contents
 
+- [Qwen4-35B-A3B](#qwen4-35b-a3b)
 - [Qwen3.6-35B-A3B](#qwen36-35b-a3b)
 - [Qwen3.8-27B](#qwen38-27b)
 - [Inkling 2 Mini](#inkling-2-mini)
 - [Gemma 4 26B A4B](#gemma-4-26b-a4b)
 - [Qwen3.8-Flash-Next](#qwen38-flash-next)
 - [Long conversations](#long-conversations)
-- [Against v0.10](#against-v010)
+- [Against v0.11](#against-v011)
 - [The answers don't change](#the-answers-dont-change)
 - [Method](#method)
+
+## Qwen4-35B-A3B
+
+A mixture of experts of 35 billion parameters, 3 billion active, on one card, new in v0.12. Two packs on the same engine: the official
+one (45.4 GB) and its GPTQ version, which carries the experts of Basalt's newer pack, calibrated by GPTQ
+([both, and how to build the second](../README.md#qwen4-35b-a3b-on-one-v100)).
+
+<!-- sum-qwen4 -->
+The GPTQ version writes and reads as fast as the official pack (x0.99 to x1.02), and is closer to the full model: over 417 conversations, a mean KLD of 0.0703 against 0.0894, and the same first token as the full model 93.70% of the time against 92.80%.
+<!-- /sum-qwen4 -->
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/qwen4-dark.svg"><img src="assets/bench/qwen4-light.svg" alt="Qwen4-35B-A3B on one V100: writing and reading, its official pack and its GPTQ version"></picture>
+
+<details><summary>Table</summary>
+
+<!-- bench:qwen4 -->
+**Writing, with its MTP drafter**
+
+| | Lapilli v0.12, the official pack | Lapilli v0.12, its GPTQ version |
+|---|---:|---:|
+| conversation | **142** | 140 |
+| JSON | 180 | **184** |
+| prose | 131 | **133** |
+
+**Reading a prompt**
+
+| | Lapilli v0.12, the official pack | Lapilli v0.12, its GPTQ version |
+|---|---:|---:|
+| 4K | 2,826 | **2,835** |
+| 16K | 3,201 | **3,203** |
+| 32K | 3,179 | **3,180** |
+<!-- /bench:qwen4 -->
+
+</details>
+
+<!-- quality-qwen4 -->
+| Against BF16 (upstream's suite of 417 conversations) | Mean KLD | Same top-1 token |
+|---|---:|---:|
+| The official pack | 0.08935 | 92.80% |
+| Its GPTQ version | **0.07026** | **93.70%** |
+<!-- /quality-qwen4 -->
 
 ## Qwen3.6-35B-A3B
 
 A mixture of experts of 35 billion parameters, 3 billion active, on one card, with the official Basalt pack (22.6 GB).
+
+*Measured with v0.11, on December 3 and 4, 2026; v0.12 runs this model at v0.11's speed or faster ([Against v0.11](#against-v011)).*
 
 <!-- sum-a3b -->
 Against llama.cpp on the same card, at 250 W: **x1.50 to x2.52** in writing over the eight prompts (x1.81, geometric mean), **x2.17 to x6.26** in reading. Against NInfer's published figures, at 200 W: **x1.29 to x1.56** over their seven prompts (x1.39), **x1.37 to x1.49** in reading.
@@ -95,6 +143,8 @@ Against llama.cpp on the same card, at 250 W: **x1.50 to x2.52** in writing over
 ## Qwen3.8-27B
 
 A dense model of 27 billion parameters, on one card, with the official Basalt pack (21.1 GB).
+
+*Measured with v0.11, on December 3 and 4, 2026; v0.12 runs this model at v0.11's speed or faster ([Against v0.11](#against-v011)).*
 
 <!-- sum-27b -->
 Against NInfer's published figures, at 200 W: **x1.22 to x1.28** in reading; in writing, ahead on 2 of their 7 prompts, behind on 5 (x0.79 to x1.20; x0.96, geometric mean).
@@ -168,6 +218,8 @@ are the same at every width, so the answer is the one without drafts, letter for
 A looped mixture of experts of 26 billion parameters: 48 layer visits for each token. One card, the official `DQ8` pack
 (19.7 GB) and, for the charts that say so, the DFlash 2 drafter added to it ([how](configuration/models.md#downloading-models-from-the-page)).
 
+*Measured with v0.11, on December 3 and 4, 2026; v0.12 runs this model at v0.11's speed or faster ([Against v0.11](#against-v011)).*
+
 <!-- sum-inkling -->
 Against NInfer's published figures on the same prompts, at 200 W: **x1.44 to x1.50** with the DFlash 2 drafter, **x1.54 to x1.75** with DSpark, **x1.06 to x1.31** in reading.
 <!-- /sum-inkling -->
@@ -232,6 +284,8 @@ Against NInfer's published figures on the same prompts, at 200 W: **x1.44 to x1.
 A mixture of experts of 26 billion parameters, 4 billion active, on one card, with the official pack (18.4 GB). v0.11 gives it kernels
 of the V100's own where the ones it ran on were emulated ([how](v100.md#reading-a-prompt-the-fp16-tensor-cores)).
 
+*Measured with v0.11, on December 3 and 4, 2026; v0.12 runs this model at v0.11's speed or faster ([Against v0.11](#against-v011)).*
+
 <!-- sum-gemma4 -->
 Against v0.10, the same night: **x1.80 to x3.21** in writing, **x5.51 to x5.75** in reading.
 <!-- /sum-gemma4 -->
@@ -263,6 +317,8 @@ Against v0.10, the same night: **x1.80 to x3.21** in writing, **x5.51 to x5.75**
 
 ## Qwen3.8-Flash-Next
 
+*Measured with v0.11, on December 3 and 4, 2026.*
+
 On two cards. The pack carries a list of the tokens its drafter can propose (40,525, and 65,774 more after one of those): 9 to 11 % of
 the tokens of a French text are not in it, and each one ends a chain of drafts. v0.11's drafter picks from an index of the whole
 vocabulary. Thirty-two prompts of 300 tokens, one after the other, with the list (`BASALT_MTP_INDEX=0`) and with the index, at 300 W:
@@ -279,6 +335,8 @@ vocabulary. Thirty-two prompts of 300 tokens, one after the other, with the list
 <!-- /flashnext -->
 
 ## Long conversations
+
+*Measured with v0.11, on December 3 and 4, 2026.*
 
 A turn should read what is new, not the conversation again. One message of about 70 tokens at the end of a conversation of 16.7K, 66.6K and 133K tokens:
 
@@ -313,78 +371,100 @@ A turn should read what is new, not the conversation again. One message of about
 
 </details>
 
-## Against v0.10
+## Against v0.11
 
-The eight models of v0.10, in alternation, at 300 W, on December 3; Hy4-flash's and Inkling's reading again on December 4, after
-the last change to their router.
+The nine models of v0.11, in alternation, at 300 W, in two sessions on December 7, 2026 (the order turned for the second); the A3B's
+writing, Inkling's DFlash 2 drafter and Gemma 4's short prompts the same way on December 8 and 9.
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/releases-dark.svg"><img src="assets/bench/releases-light.svg" alt="Lapilli v0.11 against v0.10: writing and reading, model by model, at 300 W"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/releases-dark.svg"><img src="assets/bench/releases-light.svg" alt="Lapilli v0.12 against v0.11: writing and reading, model by model, at 300 W"></picture>
 
 <details><summary>Table</summary>
 
 <!-- bench:releases -->
 **Writing**
 
-| | Lapilli v0.11 over v0.10, measured the same day |
+| | Lapilli v0.12 over v0.11, measured the same nights |
 |---|---:|
-| Qwen3.8-27B, conversation | x0.96 (86 to 83 tokens/s) |
-| Qwen3.8-27B, JSON | x1.27 (184 to 234 tokens/s) |
-| Qwen3.8-27B, prose | x1.14 (65 to 74 tokens/s) |
-| DaisyRose-27B, conversation | x1.01 (85 to 85 tokens/s) |
-| DaisyRose-27B, JSON | x1.17 (173 to 203 tokens/s) |
-| DaisyRose-27B, prose | x0.98 (61 to 60 tokens/s) |
-| Inkling 2 Mini (DSpark), conversation | x1.14 (121 to 138 tokens/s) |
-| Inkling 2 Mini (DSpark), JSON | x1.22 (216 to 264 tokens/s) |
-| Inkling 2 Mini (DSpark), prose | x1.13 (105 to 119 tokens/s) |
-| Gemma 4 26B A4B, conversation | x2.05 (108 to 221 tokens/s) |
-| Gemma 4 26B A4B, JSON | x3.20 (109 to 350 tokens/s) |
-| Gemma 4 26B A4B, prose | x1.82 (95 to 173 tokens/s) |
-| Qwen3.8-Flash-Next, a short answer | x1.09 (92 to 100 tokens/s) |
-| Qwen3.8-Flash-Next, a long answer | x1.03 (129 to 133 tokens/s) |
-| Tinfield-1, a short answer | x1.13 (91 to 103 tokens/s) |
-| Tinfield-1, a long answer | x1.09 (128 to 139 tokens/s) |
-| DeepSeek-V4.1-Flash Coder, code | x1.00 (97 to 97 tokens/s) |
-| DeepSeek-V4.1-Flash Coder, text | x0.98 (65 to 63 tokens/s) |
-| Hy4-flash, code | x0.98 (82 to 80 tokens/s) |
-| Hy4-flash, text | x1.03 (58 to 60 tokens/s) |
-| Hy4-flash, a long answer | x1.01 (79 to 80 tokens/s) |
+| Qwen3.6-35B-A3B, conversation | x1.00 (278 to 278 tokens/s) |
+| Qwen3.6-35B-A3B, JSON | x1.00 (496 to 496 tokens/s) |
+| Qwen3.6-35B-A3B, prose | x1.00 (260 to 260 tokens/s) |
+| Qwen3.8-27B, conversation | x1.02 (84 to 86 tokens/s) |
+| Qwen3.8-27B, JSON | x1.01 (234 to 237 tokens/s) |
+| Qwen3.8-27B, prose | x1.01 (75 to 76 tokens/s) |
+| DaisyRose-27B, conversation | x1.01 (88 to 88 tokens/s) |
+| DaisyRose-27B, JSON | x1.01 (206 to 208 tokens/s) |
+| DaisyRose-27B, prose | x1.01 (60 to 60 tokens/s) |
+| Inkling 2 Mini (DSpark), conversation | x1.00 (138 to 137 tokens/s) |
+| Inkling 2 Mini (DSpark), JSON | x1.00 (264 to 264 tokens/s) |
+| Inkling 2 Mini (DSpark), prose | x0.99 (119 to 118 tokens/s) |
+| Gemma 4 26B A4B, conversation | x1.00 (220 to 220 tokens/s) |
+| Gemma 4 26B A4B, JSON | x1.00 (350 to 352 tokens/s) |
+| Gemma 4 26B A4B, prose | x1.00 (173 to 172 tokens/s) |
+| Inkling 2 Mini (DFlash 2), conversation | x1.00 (149 to 149 tokens/s) |
+| Inkling 2 Mini (DFlash 2), JSON | x1.00 (260 to 258 tokens/s) |
+| Inkling 2 Mini (DFlash 2), prose | x1.00 (139 to 139 tokens/s) |
+| Qwen3.8-Flash-Next, a short answer | x1.02 (100 to 101 tokens/s) |
+| Qwen3.8-Flash-Next, a long answer | x1.01 (135 to 136 tokens/s) |
+| Tinfield-1, a short answer | x0.96 (103 to 99 tokens/s) |
+| Tinfield-1, a long answer | x1.00 (138 to 138 tokens/s) |
+| DeepSeek-V4.1-Flash Coder, code | x0.97 (99 to 96 tokens/s) |
+| DeepSeek-V4.1-Flash Coder, text | x0.97 (64 to 62 tokens/s) |
+| Hy4-flash, code | x1.22 (75 to 92 tokens/s) |
+| Hy4-flash, text | x0.96 (62 to 60 tokens/s) |
+| Hy4-flash, a long answer | x1.05 (79 to 83 tokens/s) |
 
 **Reading a prompt**
 
-| | Lapilli v0.11 over v0.10, measured the same day |
+| | Lapilli v0.12 over v0.11, measured the same nights |
 |---|---:|
-| Qwen3.8-27B, 16K | x1.19 (979 to 1,164 tokens/s) |
-| Qwen3.8-27B, 32K | x1.20 (886 to 1,063 tokens/s) |
-| Qwen3.8-27B, 64K | x1.21 (740 to 897 tokens/s) |
-| DaisyRose-27B, 16K | x1.45 (814 to 1,183 tokens/s) |
-| DaisyRose-27B, 32K | x1.43 (748 to 1,069 tokens/s) |
-| Inkling 2 Mini (DSpark), 16K | x1.84 (1,584 to 2,910 tokens/s) |
-| Inkling 2 Mini (DSpark), 32K | x1.77 (1,454 to 2,580 tokens/s) |
-| Gemma 4 26B A4B, 16K | x5.64 (693 to 3,911 tokens/s) |
-| Gemma 4 26B A4B, 32K | x5.92 (548 to 3,246 tokens/s) |
-| Qwen3.8-Flash-Next, 4K | x1.01 (1,176 to 1,187 tokens/s) |
-| Qwen3.8-Flash-Next, 16K | x1.00 (1,447 to 1,448 tokens/s) |
-| Tinfield-1, 4K | x1.01 (1,174 to 1,182 tokens/s) |
-| Tinfield-1, 16K | x1.00 (1,448 to 1,447 tokens/s) |
-| Hy4-flash, 4K | x1.00 (629 to 628 tokens/s) |
-| Hy4-flash, 16K | x1.00 (819 to 819 tokens/s) |
+| Qwen3.6-35B-A3B, 4K | x0.99 (6,190 to 6,151 tokens/s) |
+| Qwen3.6-35B-A3B, 16K | x1.00 (5,367 to 5,362 tokens/s) |
+| Qwen3.6-35B-A3B, 32K | x1.00 (4,537 to 4,522 tokens/s) |
+| Qwen3.6-35B-A3B, 64K | x1.00 (3,434 to 3,430 tokens/s) |
+| Qwen3.8-27B, 16K | x1.00 (1,208 to 1,208 tokens/s) |
+| Qwen3.8-27B, 32K | x1.00 (1,085 to 1,086 tokens/s) |
+| Qwen3.8-27B, 64K | x1.00 (902 to 902 tokens/s) |
+| DaisyRose-27B, 16K | x0.99 (1,206 to 1,196 tokens/s) |
+| DaisyRose-27B, 32K | x1.00 (1,086 to 1,085 tokens/s) |
+| Inkling 2 Mini, 16K | x1.00 (2,888 to 2,890 tokens/s) |
+| Inkling 2 Mini, 32K | x1.00 (2,569 to 2,570 tokens/s) |
+| Gemma 4 26B A4B, 1K | x1.00 (4,500 to 4,520 tokens/s) |
+| Gemma 4 26B A4B, 4K | x1.03 (4,476 to 4,631 tokens/s) |
+| Gemma 4 26B A4B, 16K | x1.00 (3,918 to 3,918 tokens/s) |
+| Gemma 4 26B A4B, 32K | x1.00 (3,230 to 3,234 tokens/s) |
+| Qwen3.8-Flash-Next, 4K | x1.00 (1,196 to 1,201 tokens/s) |
+| Qwen3.8-Flash-Next, 16K | x1.00 (1,449 to 1,453 tokens/s) |
+| Tinfield-1, 4K | x1.00 (1,197 to 1,200 tokens/s) |
+| Tinfield-1, 16K | x1.00 (1,448 to 1,452 tokens/s) |
+| Hy4-flash, 4K | x1.00 (633 to 636 tokens/s) |
+| Hy4-flash, 16K | x1.01 (819 to 826 tokens/s) |
+
+**On two cards, over many prompts**
+
+| | Lapilli v0.12 over v0.11, measured the same nights |
+|---|---:|
+| Tinfield-1, 24 answers | x1.02 (+2.17%, six rounds) |
+| Qwen3.8-Flash-Next, 24 answers | x1.01 (+1.27%, six rounds) |
+| Hy4-flash, 12 prompts | x1.03 (+3.35%, two sessions) |
+| DeepSeek-V4.1-Flash Coder, 12 prompts | x1.00 (-0.34%, six rounds) |
 <!-- /bench:releases -->
 
 </details>
 
-A prompt's speed depends on its text. Some of v0.11's faster kernels round a result differently in its last bits, so an answer can
-part from v0.10's at a near-tie, and the new text keeps more or fewer drafts than the old one: alone, a prompt says little. Thirty-two
-prompts (French, English, code, Chinese, reasoning), written by both versions in alternation, at 300 W, the mean gap prompt by prompt and
-its standard error:
+On two cards, one prompt says little: the experts move while the model writes, an expert computed on the CPU or on a card rounds
+differently, so each release can write another text, and its drafter keep more or fewer of its tokens. Those four models were also
+measured over many prompts, both releases in alternation:
 
-<!-- thirtytwo -->
-| Model | French (10) | English (8) | code (6) | Chinese (4) | reasoning (4) | all 32 | same text in both |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Qwen3.8-27B | +16.7% ± 1.9 | +8.3% ± 2.5 | +18.9% ± 2.4 | +33.0% ± 8.1 | +11.7% ± 5.2 | **+16.4%** ± 1.9 | 8 of 32 |
-| DaisyRose-27B | +7.9% ± 2.0 | +5.5% ± 2.3 | +10.7% ± 2.7 | +8.6% ± 2.9 | +15.1% ± 1.2 | **+8.8%** ± 1.1 | 8 of 32 |
-| DeepSeek-V4.1-Flash Coder | +5.1% ± 4.9 | +1.2% ± 0.9 | +1.2% ± 1.0 | +8.4% ± 11.3 | -0.1% ± 1.0 | **+3.2%** ± 2.0 | 2 of 32 |
-| Hy4-flash | +0.8% ± 0.8 | -0.1% ± 0.7 | -0.2% ± 0.7 | -0.4% ± 0.8 | +1.0% ± 2.3 | **+0.3%** ± 0.4 | 0 of 32 |
-<!-- /thirtytwo -->
+<!-- twocards -->
+| Model | Prompts | Rounds | v0.12 against v0.11 |
+|---|---|---|---:|
+| Tinfield-1 | the writing bench, 24 answers | six, both orders | **+2.17%** |
+| Qwen3.8-Flash-Next | the writing bench, 24 answers | six, both orders | **+1.27%** |
+| Hy4-flash | twelve prompts (text, code, structured) | two sessions, both orders | **+3.35%** (text -0.27%, code +10.67%, structured +0.30%) |
+| DeepSeek-V4.1-Flash Coder | twelve prompts, two answers each | six, both orders | **-0.34%** |
+
+Tinfield-1, the Flash-Next and the DeepSeek Coder: the mean of the six rounds' gaps, both releases one after the other in each round, the order turned for half of them. Hy4-flash: in each session, the geometric mean of the twelve prompts' ratios, then the mean of the two sessions. The DeepSeek Coder's was measured with v0.12's code for this model, before a change to the Qwen4 family's code only.
+<!-- /twocards -->
 
 ## The answers don't change
 
@@ -395,36 +475,53 @@ windows of one token give; and it was checked on the answers themselves.
 <!-- exactness -->
 | Model | Drafter | Prompts with the same text as without drafts | Writing, without drafts | Writing, with | |
 |---|---|---:|---:|---:|---:|
-| Qwen3.6-35B-A3B | MTP | 8 of 8 | 143 tokens/s | **299** | x2.10 |
-| Qwen3.8-27B | DFlash 2 and MTP | 8 of 8 | 39 tokens/s | **97** | x2.51 |
-| DaisyRose-27B | DFlash 2 | 8 of 8 | 34 tokens/s | **85** | x2.46 |
-| Inkling 2 Mini | DFlash 2 | 8 of 8 | 105 tokens/s | **165** | x1.56 |
-| Inkling 2 Mini | DSpark | 8 of 8 | 105 tokens/s | **144** | x1.37 |
-| Gemma 4 26B A4B | its assistant | 8 of 8 | 116 tokens/s | **224** | x1.94 |
+| Qwen4-35B-A3B | MTP, the official pack | 8 of 8 | 96 tokens/s | **140** | x1.46 |
+| Qwen4-35B-A3B | MTP, its GPTQ version | 8 of 8 | 96 tokens/s | **141** | x1.46 |
+| Qwen3.6-35B-A3B | MTP | 8 of 8 | 142 tokens/s | **302** | x2.13 |
+| Qwen3.8-27B | DFlash 2 and MTP | 8 of 8 | 39 tokens/s | **98** | x2.52 |
+| DaisyRose-27B | DFlash 2 | 8 of 8 | 34 tokens/s | **85** | x2.48 |
+| Inkling 2 Mini | DFlash 2 | 8 of 8 | 105 tokens/s | **162** | x1.53 |
+| Inkling 2 Mini | DSpark | 8 of 8 | 105 tokens/s | **143** | x1.36 |
+| Gemma 4 26B A4B | its assistant | 8 of 8 | 116 tokens/s | **224** | x1.93 |
 
-Speeds: the geometric mean over the prompts (one V100 at 300 W). The text of every answer is compared by its SHA-256.
+Speeds: the geometric mean over the prompts (one V100 at 300 W, one warm-up and one pass). The text of every answer is compared by its SHA-256. Inkling's two packs, without drafts, wrote the same texts: 8 of 8.
 <!-- /exactness -->
 
 The quality of the engine's arithmetic, against the BF16 reference of each model (`basalt-bench --kld` or `--quality`, Basalt's own
-gate), is v0.10's, within the noise of each gate:
+gate), is v0.11's, within the noise of each gate:
 
 <!-- quality -->
-| Model | Reference | v0.11: mean KLD, same top-1 token | v0.10 | Basalt's published figures |
+| Model | Reference | v0.12: mean KLD, same top-1 token | v0.11 | Basalt's published figures |
 |---|---|---|---|---|
-| Qwen3.6-35B-A3B | quality suite, 417 conversations | **0.01220, 96.77%** | new in v0.11 | 0.0119, 96.82% (RTX 5090) |
-| Qwen3.8-27B | wikitext, 100 chunks | **0.02280, 93.32%** | 0.02297, 93.37% | 0.0259, 92.89% (RTX 5090) |
-| DaisyRose-27B | wikitext, 100 chunks | **0.02475, 92.31%** | 0.02467, 92.17% | none published |
-| Inkling 2 Mini | wikitext, 100 chunks | **0.00290, 97.82%** | 0.00288, 97.78% | 0.00305, 97.76% (RTX 5090) |
-| Gemma 4 26B A4B | quality suite, 417 conversations | **0.03057, 96.17%** | 0.03042, 96.19% | 0.0293, 96.25% (RTX 5090) |
+| Qwen4-35B-A3B, the official pack | quality suite, 417 conversations | **0.08935, 92.80%** | new in v0.12 | another reference |
+| Qwen4-35B-A3B, its GPTQ version | quality suite, 417 conversations | **0.07026, 93.70%** | new in v0.12 | another reference |
+| Qwen3.6-35B-A3B | quality suite, 417 conversations | **0.01220, 96.77%** | 0.01220, 96.77% | 0.0119, 96.82% (RTX 5090) |
+| Qwen3.8-27B | wikitext, 100 chunks | **0.02280, 93.32%** | 0.02280, 93.32% | 0.0259, 92.89% (RTX 5090) |
+| DaisyRose-27B | wikitext, 100 chunks | **0.02475, 92.31%** | 0.02475, 92.31% | none published |
+| Inkling 2 Mini | wikitext, 100 chunks | **0.00290, 97.82%** | 0.00290, 97.82% | 0.00305, 97.76% (RTX 5090) |
+| Gemma 4 26B A4B | quality suite, 417 conversations | **0.03057, 96.17%** | 0.03057, 96.17% | 0.0293, 96.25% (RTX 5090) |
+| Qwen3.8-Flash-Next | wikitext, 100 chunks | **0.04963, 92.68%** | 0.04900, 92.67% | 0.0496, 92.63% (RTX 5090) |
+| Tinfield-1 | wikitext, against the Flash-Next's BF16 | **0.04923, 92.68%** | 0.04850, 92.62% | none published |
+| Hy4-flash | wikitext, 100 chunks | **0.20857, 86.36%** | 0.21165, 86.11% | 0.201, 86.09% (RTX 5090 and 5060 Ti) |
+| DeepSeek-V4.1-Flash Coder | wikitext, against the full model's BF16 | **0.85408, 70.29%** | 0.85501, 70.32% | none published |
+
+v0.11's figures for the Flash-Next, Tinfield-1 and Hy4-flash are its gates run again the same night, with the same command (the ones v0.11 published came from earlier releases; the DeepSeek's still does). v0.12 computes these models of two cards a little differently: of the 25,500 tokens a gate scores, 3 and 2 come out identical to the bit on the Flash-Next and Tinfield-1, 226 on Hy4-flash, while v0.12 run twice on the Flash-Next gives the same tokens, all of them. Token by token, with a margin of one standard error from the spread between the 100 chunks:
+
+| v0.12 against v0.11, the same night | Mean KLD | Same top-1 token |
+|---|---:|---:|
+| Qwen3.8-Flash-Next | +0.00063 ± 0.00056 | +0.00 ± 0.11 points |
+| Tinfield-1 | +0.00073 ± 0.00042 | +0.05 ± 0.11 points |
+| Hy4-flash | -0.00308 ± 0.00370 | +0.25 ± 0.16 points |
 <!-- /quality -->
 
 ## Method
 
 - **Machine**: 2 × V100-SXM2-32GB (one used for every chart of one card), Intel Core i9-14900K, 96 GB of RAM, Windows 10, CUDA 12.6,
   NVIDIA driver 561.17. Power limit of the card: 300 W (its default), 250 W or 200 W, written in each chart, set and read back
-  before and after each run. The figures of a release are measured in one night, one model after the other: at 300 W the card reaches 83 to 84 °C (the
-  limit of a V100), its driver lowers its clocks (1.2 to 1.5 GHz instead of 1.53), and it draws about 200 W. So 300 W is here hardly faster than 200 W, and
-  a cooler card would be a little faster than these figures.
+  before and after each run. v0.12's figures: December 7 to 9, 2026, one model after the other through whole nights, in two sessions
+  where v0.11 ran beside it in alternation (the order turned for the second). The charts that say v0.11: December 3 and 4, 2026, in
+  one night, when at 300 W the card reached 83 to 84 °C (the limit of a V100), its driver lowered its clocks (1.2 to 1.5 GHz instead
+  of 1.53), and it drew about 200 W: 300 W was there hardly faster than 200 W, and a cooler card would be a little faster.
 - **Client**: [`tools/bench_serve.py`](../tools/bench_serve.py), the same for every engine: one warm-up pass thrown away, then three
   passes, the requests in file order on even passes and reversed on odd ones; two or three alternating rounds; medians. The
   speeds are the servers' own clocks (`timings`): tokens decoded over decode time, prompt tokens over prompt time.
