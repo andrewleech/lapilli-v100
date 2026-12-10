@@ -30,6 +30,8 @@
 namespace bk = basalt::kernels;
 
 namespace basalt::models::inkling2 {
+const int* attention_decode_int8_slices_device();
+
 namespace {
 
 constexpr int kPos = 64;                  // positions a block
@@ -995,8 +997,8 @@ constexpr int kSmPLd = 16 + 8;                                   // halves a row
 constexpr int kGrp = kDecodeGroupRows;
 static_assert(3 * kGrp <= 16, "the product has 16 rows");
 
-__device__ __forceinline__ int dec_span_of(int n) {
-    const int units = (n + kDecodeSpanUnit * kDecodeMaxSplits - 1) / (kDecodeSpanUnit * kDecodeMaxSplits);
+__device__ __forceinline__ int dec_span_of(int n, int slices) {
+    const int units = (n + kDecodeSpanUnit * slices - 1) / (kDecodeSpanUnit * slices);
     return (units > 1 ? units : 1) * kDecodeSpanUnit;
 }
 
@@ -1073,13 +1075,14 @@ __device__ __forceinline__ void dec_store(const DecPre<NT>& pre, __half (*tk)[kL
 // segment's rows, from group chunk * NG. Block x = chunk * kKvHeads + kvh: a chunk's eight heads side by side.
 template <int NG>
 __global__ void __launch_bounds__(kSmThreads * NG, NG == 1 ? 2 : 1) attn_decode_v70_kernel(const AttnArgs d, const int rows, const int z,
-                                                                                           float* __restrict__ part_ml, float* __restrict__ part_acc) {
+                                                                                           const int* slices_device, float* __restrict__ part_ml, float* __restrict__ part_acc) {
     using namespace nvcuda;
     constexpr int kThreads = kSmThreads * NG;
     extern __shared__ __align__(32) unsigned char smem_raw[];
     SmemDec<NG>& sm = *reinterpret_cast<SmemDec<NG>*>(smem_raw);
     const int tid = threadIdx.x, ltid = tid % kSmThreads, grp = tid / kSmThreads, lane = tid & 31, w = ltid >> 5;
     const int kvh = blockIdx.x % kKvHeads, chunk = blockIdx.x / kKvHeads, s = blockIdx.y, seg = blockIdx.z;
+    const int slices = *slices_device;
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     const bk::WindowSegs& at = seg_table(d.seg);
@@ -1094,7 +1097,7 @@ __global__ void __launch_bounds__(kSmThreads * NG, NG == 1 ? 2 : 1) attn_decode_
     if (nb <= 0) return;
     int64_t ulo = INT64_MAX, uhi = -1, pmin = INT64_MAX;
     for (int i = 0; i < nb; ++i) {
-        const int p = d.pos[bfirst + i], n = p + 1, span = dec_span_of(n);
+        const int p = d.pos[bfirst + i], n = p + 1, span = dec_span_of(n, slices);
         pmin = min(pmin, (int64_t) p);
         if ((int64_t) s * span < n) {
             const int64_t slo = (int64_t) s * span, shi = min((int64_t) p, slo + span - 1);
@@ -1118,7 +1121,7 @@ __global__ void __launch_bounds__(kSmThreads * NG, NG == 1 ? 2 : 1) attn_decode_
     if (tid < NG * kGrp) {
         int64_t lo = 0, hi = -1;
         if (tid < nb) {
-            const int p = d.pos[bfirst + tid], n = p + 1, span = dec_span_of(n);
+            const int p = d.pos[bfirst + tid], n = p + 1, span = dec_span_of(n, slices);
             if ((int64_t) s * span < n) {
                 lo = (int64_t) s * span;
                 hi = min((int64_t) p, lo + span - 1);
@@ -1133,7 +1136,7 @@ __global__ void __launch_bounds__(kSmThreads * NG, NG == 1 ? 2 : 1) attn_decode_
     for (int x = 0; x < 2; ++x) {
         const int i = (r0 + 2 * x) / 3;
         if (i < nr) {
-            const int p = d.pos[gfirst + i], n = p + 1, span = dec_span_of(n);
+            const int p = d.pos[gfirst + i], n = p + 1, span = dec_span_of(n, slices);
             pos_[x] = p;
             if ((int64_t) s * span < n) {
                 slo_[x] = (int64_t) s * span;
@@ -1358,14 +1361,15 @@ bool attention_decode_partials_v70(const AttnArgs& a, int rows, int z, float* pa
     }
     int nseg, max_rows;
     decode_shape(a, rows, nseg, max_rows);
+    const int* slices = attention_decode_int8_slices_device();
     const int groups = (max_rows + kGrp - 1) / kGrp;
     cudaStream_t s = (cudaStream_t) stream;
     if (groups == 1)
         bk::launch_pdl(attn_decode_v70_kernel<1>, dim3(kKvHeads, (unsigned) z, (unsigned) nseg), dim3(kSmThreads), sizeof(SmemDec<1>), s, a, rows, z,
-                       part_ml, part_acc);
+                       slices, part_ml, part_acc);
     else
         bk::launch_pdl(attn_decode_v70_kernel<2>, dim3((unsigned) (kKvHeads * ((groups + 1) / 2)), (unsigned) z, (unsigned) nseg), dim3(2 * kSmThreads),
-                       sizeof(SmemDec<2>), s, a, rows, z, part_ml, part_acc);
+                       sizeof(SmemDec<2>), s, a, rows, z, slices, part_ml, part_acc);
     check("attention_decode (V100 tensor cores)");
     return true;
 }
