@@ -149,8 +149,8 @@ struct AttnArgs {
     Segments seg;                      ///< a batch window's: each segment's caches
     int64_t min_full_keys = 0;          ///< proven lower bound for all rows, or zero; skips the shallow split launch
 };
-/// The key slices of a decode row: whole passes of kDecodeSpanUnit keys, at most kDecodeMaxSplits slices, from the row's own key
-/// count alone (attn.cu's kUnit and kMaxSplits; the scalar decode kernels and attn_prompt.cu's tensor-core ones slice by them).
+/// Decode slices cover whole passes of kDecodeSpanUnit keys, with at most kDecodeMaxSplits slices. Their span depends on
+/// the row's key count and, for INT8 caches, the current device's slice count; other cache formats use kDecodeMaxSplits.
 constexpr int kDecodeSpanUnit = 128;
 constexpr int kDecodeMaxSplits = 64;
 /// (Lapilli, V100) The tensor-core decode kernel takes a window's rows in groups of this many (the three heads of each row of

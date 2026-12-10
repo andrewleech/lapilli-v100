@@ -92,6 +92,11 @@ namespace basalt::models::inkling2 {
 
 void attention_decode_int8_init() { (void) mma_device(opt_in_device()); }
 
+// The V100 tensor-core reader uses the same device constant as the combine kernel.
+const int* attention_decode_int8_slices_device() {
+    return static_cast<const int*>(mma_device(opt_in_device()).slices_device);
+}
+
 // Only full-cache INT8 has an MMA reader. Its cutoff is a property of the row, not the padded launch bound.
 static bool mma_decode(const AttnArgs& a, int rows, int64_t max_keys) {
     const int limit = (a.seg.at.n > 0 || a.seg.at_d != nullptr) ? kBatchRows : kDecodeRows;
