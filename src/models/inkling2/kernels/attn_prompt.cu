@@ -1186,14 +1186,14 @@ __global__ void __launch_bounds__(kSmThreads * NG, NG == 1 ? 2 : 1) attn_decode_
                 wmma::mma_sync(fs, fa, fb, fs);
                 wmma::mma_sync(fs1, fa1, fb1, fs1);
             }
-            const bool near = pmin - (wk0 + 15) < kExtent;   // some row's keys here are within the bias's reach (its smallest position is nearest)
+            const bool in_reach = pmin - (wk0 + 15) < kExtent;   // some row's keys here are within the bias's reach (its smallest position is nearest)
             float mx_a = m_a, mx_b = m_b;
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const int x = (e & 2) ? 1 : 0, j = r0 + (e & 2);
                 const int64_t key = wk0 + acc_col70(lane, e);
                 float v = (fs.x[e] + fs1.x[e]) * scale2;
-                if (near) {
+                if (in_reach) {
                     const int64_t dist = pos_[x] - key;
                     if (dist >= 0 && dist < kExtent) {
                         float b = 0.f;
