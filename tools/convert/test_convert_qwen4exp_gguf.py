@@ -70,6 +70,17 @@ class MtpLayersTest(unittest.TestCase):
         self.assertEqual(arch.mtp_layers({"qwen4exp.block_count": 41, "qwen4exp.nextn_predict_layers": 1}), [40])
         self.assertEqual(arch.mtp_layers({"qwen4exp.block_count": 40}), [])
 
+    def test_main_metadata_drops_the_drafter_block(self):
+        arch = A.for_architecture("qwen4exp")
+        kv = {"qwen4exp.block_count": 41, "qwen4exp.nextn_predict_layers": 1, "qwen4exp.attention.compress_ratios": list(range(41)),
+              "qwen4exp.expert_count": 256}
+        got = arch.main_kv(kv, [40])
+        self.assertEqual(got["qwen4exp.block_count"], 40)
+        self.assertEqual(got["qwen4exp.attention.compress_ratios"], list(range(40)))
+        self.assertNotIn("qwen4exp.nextn_predict_layers", got)
+        self.assertEqual(got["qwen4exp.expert_count"], 256)
+        self.assertIs(arch.main_kv(kv, []), kv)
+
 
 @unittest.skipUnless(os.environ.get("BASALT_QWEN4_GGUF_DIR"), "set BASALT_QWEN4_GGUF_DIR to convert llama.cpp's tiny Qwen4 GGUFs")
 class TinyGgufTest(unittest.TestCase):
