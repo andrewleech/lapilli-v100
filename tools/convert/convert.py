@@ -468,6 +468,7 @@ def convert(a) -> None:
             kv.setdefault(k, v)
         hf_meta = arch.hf_meta(hf_dir) if hf_dir else {}
         mtp_ids = arch.mtp_layers(kv)
+        kv = arch.main_kv(kv, mtp_ids)
         if a.draft_vocab and not a.mtp_source and not mtp_ids:
             raise S.ConvertError("--draft-vocab needs --mtp-source or an MTP layer in the GGUF")
         in_mtp = lambda n: (m := re.match(r"blk\.(\d+)\.", n)) is not None and int(m.group(1)) in mtp_ids
