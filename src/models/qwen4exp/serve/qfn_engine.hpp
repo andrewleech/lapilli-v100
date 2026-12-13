@@ -376,6 +376,8 @@ private:
     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_evicted{};
     void* rows_host_ = nullptr;      // a layer split: pinned host bounce of the last stage's rows to the MTP drafter on CUDA0
     size_t rows_host_bytes_ = 0;
+    float* df_host_[2] = {};        // pinned window and prompt tap relays; each lane has a separate lifetime
+    bool df_prompt_host_ = false;   // the current prompt uses the host relay
     int64_t chunk_full{};
     int64_t kKvGrowCells{};
     static constexpr int64_t kKvWindowCells = 2* basalt::kernels::kVerifySegMaxT + 64;   // a decoding session's next window
