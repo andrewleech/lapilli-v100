@@ -21,6 +21,8 @@ public:
     int round_rows(int slots) const override;
     bool measured_rounds() const override { return true; }
     bool split_pipeline_overlap_check() const override { return batch_stage0_capable(); }
+    bool split_pipeline_defer_kept() const override { return e_.df_on && !e_.logit_hash; }
+    bool split_pipeline_measure_spec() const override { return e_.df_on; }
     basalt::model::Result round_begin(int running) override;
     basalt::model::Result decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) override;
     int max_window() const override;

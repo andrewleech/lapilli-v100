@@ -151,7 +151,7 @@ int QfnEngine::batch_check(basalt::model::Started& started) {
         basalt::log::error("basalt batch", "%s", r.message.c_str());
         return 1;
     }
-    if (multi_gpu && stages.size() == 1 && o.batch > 1 && mtp_on && !df_on && !o.adapt_fixed && !turns &&
+    if (multi_gpu && stages.size() == 1 && o.batch > 1 && (mtp_on || df_on) && !o.adapt_fixed && !turns &&
         (bc.staged_compared == 0 || bc.overlap_compared == 0)) {
         basalt::log::error("basalt batch", "split batch pipeline conformance was not exercised (staged %d, overlapped %d); pipeline may be disabled or out of room",
                            bc.staged_compared, bc.overlap_compared);

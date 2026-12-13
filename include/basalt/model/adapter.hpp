@@ -226,6 +226,11 @@ public:
     /// True when the drafter lives on card 1 (head card) rather than card 0,
     /// so draft_batch runs while card 1 is idle before launching the next microbatch's stage 1.
     virtual bool split_pipeline_draft_on_stage1() const { return false; }
+    /// True when decode_kept can run beside a disjoint stage 1. For qwen4exp, DFlash batch speculation starts the
+    /// verifier commit on card 0 here; its later settlement may also commit on card 1.
+    virtual bool split_pipeline_defer_kept() const { return false; }
+    /// Compare pipelined draft and single-row throughput separately from serial rounds.
+    virtual bool split_pipeline_measure_spec() const { return false; }
     /// Stage 0 of a 2-card split-pipelined batch (card 0: reserve, stage, layers [0, cut), hand-off out) over n >= 1
     /// distinct sessions of this model (this one first).
     virtual Result decode_batch_stage0(ModelSession* const* sessions, const DecodeRequest* reqs, int n) {
