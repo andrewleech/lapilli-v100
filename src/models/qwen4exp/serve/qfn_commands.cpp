@@ -227,7 +227,17 @@ QfnEngine::~QfnEngine() {
     for (float* hh : hand_hosts)
         if (hh != nullptr) cudaFreeHost(hh);
     hand_hosts.clear();
-    if (hb_host != nullptr) { cudaFreeHost(hb_host); hb_host = nullptr; }
+    for (const auto& [dev, p] : hand_devices) {
+        const basalt::core::OnDevice on(dev);
+        cudaFree(p);
+    }
+    hand_devices.clear();
+    if (hand_b_device != nullptr) {
+        const basalt::core::OnDevice on(hand_b_device_id);
+        cudaFree(hand_b_device);
+        hand_b_device = nullptr;
+    }
+    if (hand_b_host != nullptr) { cudaFreeHost(hand_b_host); hand_b_host = nullptr; }
     if (d_hist != nullptr) {
         const basalt::core::OnDevice on_h(hist_dev >= 0 ? hist_dev : 0);
         cudaFree(d_hist);
