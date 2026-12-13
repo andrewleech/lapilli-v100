@@ -108,6 +108,17 @@ or its room is gone) is refused too, with `use gpu 0`.
     card.
   - A peer's weights, prompt state and buffers go into its tier's last slots for the read, so outside a prompt decode does not change.
   - A loaded control vector is copied to every stage card.
+  - Flash-Next can hand prompt chunks directly between peer-accessible GPUs with
+    `BASALT_SPLIT_PEER_HANDOFF=1`. On Volta, also set `BASALT_PEER_NO_P2P=0`; otherwise its default disables peer access.
+    Each edge falls back to pinned host copies if peer access or memory is unavailable. The prefill log reports
+    `handoff CUDA...: peer` or `pinned host` when this opt-in is considered. Peer accessibility does not guarantee an
+    NVLink route; that depends on the hardware and driver.
+  - Each peer edge temporarily takes two producer-GPU buffers, each `chunk × hc × n_embd × 4` bytes, in addition to
+    the pinned host buffers used for fallback and draft rows. The allocation leaves the KV reserve and pool graph
+    headroom free, at least 256 MiB, and a tier card's peer reserve. A guard disables peer allocation if a read is
+    scheduled beside decoding slots; the current scheduler reads alone.
+    Device buffers are freed after the read; DFlash's host tap relay remains serialized. Like the decode opt-in,
+    this does not guarantee reliable transfers: validate peer copies on the hardware first.
 - **Per-operation splits (Flash-Next).** A peer whose memory is faster than the main card's takes a share of each GDN mixer and of the
   head ([the GDN split](../precision/qwen38-flash-next.md#gdn-split-across-two-cards)).
 - **Tuning:** `peer-reserve-mib` (default 600) is the VRAM a peer keeps free beside its experts and prompt buffers; `peer-exclusive`

@@ -200,14 +200,18 @@ public:
     const float* const* embd_rows = nullptr;
 
     /// LAYER SPLIT (multi-GPU): this prompt path runs layers [layer_begin, layer_end) (-1: to the last) on the
-    /// device `init` runs on.  A stage that does not start at layer 0 reads each chunk's residual rows from the
-    /// previous stage instead of embedding the tokens; a stage that does not end at the last layer copies its rows
-    /// to pinned host buffers (two, allocated by `init`) and runs `next` on them - on a thread, so the next stage
-    /// reads chunk c while this one reads chunk c + 1.  `on_chunk` belongs on the last stage.  Set before `init`, or
-    /// between runs (a successor set after `init` needs `reserve_hand_off` first).
+    /// device `init` runs on. A later stage reads residual rows from the previous stage instead of embedding tokens.
+    /// A stage with a successor uses two pinned host buffers, or
+    /// temporary producer-device buffers when peer hand-off is enabled and fits; the pinned buffers remain available
+    /// for draft-row relays. Stages overlap on separate threads. `on_chunk` belongs on the last stage.
+    /// Set before `init`, or between runs (a successor set after `init` needs `reserve_hand_off` first).
+    /// Peer buffers are released after each run, before elastic KV is priced again.
     void set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next);
     /// The two pinned hand-off buffers for chunks of up to `rows` tokens, for a successor set after `init`.
     bool reserve_hand_off(int64_t rows, std::string& err);
+    /// Minimum free device bytes left after peer slot allocation. Defaults to disabling peer allocation until
+    /// the caller supplies a budget; a read concurrent with other KV users must not enable it.
+    void set_hand_off_reserve(uint64_t bytes) { hand_reserve_ = bytes; }
     /// Layer split: the first stage keeps a run's last chunk - it reads that chunk's layers and neither hands it on nor
     /// reports it - for its card to read the later layers too (`continue_in_place`) once the later stages are done.
     void set_keep_last(bool on) { keep_last_ = on; }
@@ -227,6 +231,8 @@ private:
     // the direct successor. The public run() drains the chain once at prompt end.
     bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
     bool drain_pipeline(std::string& err);
+    void wait_pipeline();
+    void release_peer_handoffs();
 
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;
     int64_t stage_lb_ = 0, stage_le_ = -1;
@@ -237,7 +243,9 @@ private:
     std::vector<int> df_layers_;
     Prefill* next_ = nullptr;
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
-    const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
+    const float* hand_in_ = nullptr;    ///< pinned host slot, also used by the draft-row relay
+    const float* hand_in_peer_ = nullptr;
+    uint64_t hand_reserve_ = UINT64_MAX;
     bool rows_in_place_ = false;        ///< the next run's rows are in this stage's own buffers (continue_in_place)
     bool keep_last_ = false;            ///< set_keep_last
 
