@@ -1,6 +1,7 @@
 // Qwen4 layer-split [R][bo][inj] handoffs, in both directions and with either GPU owning the handoff.
 // CUDA_VISIBLE_DEVICES may select and order the two GPUs by UUID. Exit 77 without two peer-capable GPUs.
 // Do not use compute-sanitizer --force-blocking-launches: the flag waits require asynchronous launches.
+// Pass --prefill for the full 4096-row, 2048-wide prefill residual instead of decode cases.
 #include "basalt/kernels/elementwise.hpp"
 
 #include <cuda_runtime.h>
@@ -84,17 +85,19 @@ struct Chain {
     cudaGraphExec_t pe = nullptr, ce = nullptr;
 };
 
-void copies(Chain& c, size_t offset, int t, int width, bool producer) {
+void copies(Chain& c, size_t offset, int t, int width, bool producer, bool prefill) {
     const int64_t sizes[] = {int64_t(t) * kHC * width, int64_t(t) * width, int64_t(t) * kHC};
     int64_t pos = int64_t(offset);
-    for (int64_t n : sizes) {
+    const int segments = prefill ? 1 : 3;
+    for (int segment = 0; segment < segments; ++segment) {
+        const int64_t n = sizes[segment];
         if (producer) basalt::kernels::copy_to_peer_visible(c.handoff + pos, c.src + pos, n, c.ps);
         else basalt::kernels::copy_from_peer_visible(c.dst + pos, c.handoff + pos, n, c.cs);
         pos += n;
     }
 }
 
-void setup(Chain& c, size_t words, size_t offset, int t, int width, bool graphs) {
+void setup(Chain& c, size_t words, size_t offset, int t, int width, bool graphs, bool prefill) {
     const size_t bytes = words * sizeof(uint32_t);
     ck(cudaMallocHost(&c.input, bytes), "allocate input");
     ck(cudaMallocHost(&c.observed, bytes), "allocate result");
@@ -116,14 +119,14 @@ void setup(Chain& c, size_t words, size_t offset, int t, int width, bool graphs)
     if (graphs) {
         ck(cudaSetDevice(c.producer), "set producer for capture");
         ck(cudaStreamBeginCapture(c.ps, cudaStreamCaptureModeThreadLocal), "begin producer capture");
-        copies(c, offset, t, width, true);
+        copies(c, offset, t, width, true, prefill);
         basalt::kernels::signal_flag(c.producer_flag, 1, c.ps);
         ck(cudaStreamEndCapture(c.ps, &c.pg), "end producer capture");
         ck(cudaGraphInstantiate(&c.pe, c.pg, nullptr, nullptr, 0), "instantiate producer graph");
         ck(cudaSetDevice(c.consumer), "set consumer for capture");
         ck(cudaStreamBeginCapture(c.cs, cudaStreamCaptureModeThreadLocal), "begin consumer capture");
         basalt::kernels::wait_flag_ge(c.consumer_flag, 1, c.cs);
-        copies(c, offset, t, width, false);
+        copies(c, offset, t, width, false, prefill);
         ck(cudaStreamEndCapture(c.cs, &c.cg), "end consumer capture");
         ck(cudaGraphInstantiate(&c.ce, c.cg, nullptr, nullptr, 0), "instantiate consumer graph");
     }
@@ -166,7 +169,7 @@ bool run_case(int width, int t, size_t offset, bool mailbox_on_consumer, bool gr
         chains[d].producer = d;
         chains[d].consumer = 1 - d;
         chains[d].owner = mailbox_on_consumer ? 1 - d : d;
-        setup(chains[d], words, offset, t, width, graphs);
+        setup(chains[d], words, offset, t, width, graphs, false);
     }
     // cudaMemset uses the default stream, which does not order our nonblocking streams.
     progress("buffer initialization");
@@ -198,7 +201,7 @@ bool run_case(int width, int t, size_t offset, bool mailbox_on_consumer, bool gr
             ck(cudaSetDevice(c.producer), "set producer for launch");
             if (graphs) ck(cudaGraphLaunch(c.pe, c.ps), "launch producer graph");
             else {
-                copies(c, offset, t, width, true);
+                copies(c, offset, t, width, true, false);
                 basalt::kernels::signal_flag(c.producer_flag, 1, c.ps);
             }
         }
@@ -209,7 +212,7 @@ bool run_case(int width, int t, size_t offset, bool mailbox_on_consumer, bool gr
             if (graphs) ck(cudaGraphLaunch(c.ce, c.cs), "launch consumer graph");
             else {
                 basalt::kernels::wait_flag_ge(c.consumer_flag, 1, c.cs);
-                copies(c, offset, t, width, false);
+                copies(c, offset, t, width, false, false);
             }
             ck(cudaMemcpyAsync(c.observed, c.dst, bytes, cudaMemcpyDeviceToHost, c.cs), "download result");
         }
@@ -249,10 +252,148 @@ bool run_case(int width, int t, size_t offset, bool mailbox_on_consumer, bool gr
     return mismatches == 0;
 }
 
+bool run_prefill() {
+    constexpr int width = 2048, rows = 4096, slice_rows = 1100;
+    constexpr size_t row_words = size_t(kHC) * width;
+    constexpr size_t offset = 16, count = size_t(rows) * row_words;
+    constexpr size_t words = offset + count + 32, bytes = words * sizeof(uint32_t);
+    case_width.store(width);
+    case_t.store(rows);
+    case_owner.store(0);
+    case_graph.store(0);
+    case_round.store(-1);
+    std::fprintf(stderr, "START prefill width=%d rows=%d slices=4 slots=2\n", width, rows);
+    Chain slots[2][2];
+    for (int d = 0; d < 2; ++d) {
+        for (int slot = 0; slot < 2; ++slot) {
+            case_direction.store(d);
+            progress("prefill slot setup");
+            Chain& c = slots[d][slot];
+            c.producer = d;
+            c.consumer = 1 - d;
+            c.owner = d;
+            setup(c, words, offset, rows, width, false, true);
+        }
+    }
+    for (int d = 0; d < 2; ++d) {
+        progress("prefill initialization");
+        ck(cudaSetDevice(d), "set device for prefill initialization");
+        ck(cudaDeviceSynchronize(), "synchronize prefill initialization");
+    }
+    size_t mismatches = 0, compared = 0;
+    std::thread successors[2][2];
+    std::atomic<bool> consumer_started[2][2]{};
+    int slot_round[2] = {-1, -1};
+    auto prepare = [&](int slot, int round) {
+        for (int d = 0; d < 2; ++d) {
+            Chain& c = slots[d][slot];
+            case_direction.store(d);
+            for (size_t i = 0; i < words; ++i) {
+                if ((i % (1u << 20)) == 0) progress("prefill prepare input");
+                c.input[i] = pattern(i, round, d);
+            }
+        }
+    };
+    auto drain = [&](int slot) {
+        const int round = slot_round[slot];
+        if (round < 0) return;
+        case_round.store(round);
+        progress("prefill join successors");
+        for (int d = 0; d < 2; ++d) successors[d][slot].join();
+        for (int d = 0; d < 2; ++d) {
+            Chain& c = slots[d][slot];
+            case_direction.store(d);
+            progress("prefill download mailbox");
+            ck(cudaSetDevice(d), "set prefill mailbox owner");
+            ck(cudaMemcpy(c.mailbox, c.handoff, bytes, cudaMemcpyDeviceToHost), "download prefill mailbox");
+            for (size_t i = 0; i < words; ++i) {
+                if ((i % (1u << 20)) == 0) progress("prefill compare");
+                const uint32_t expected = i >= offset && i < offset + count ? c.input[i] : kGuard;
+                const uint32_t values[] = {c.mailbox[i], c.observed[i]};
+                for (int buffer = 0; buffer < 2; ++buffer) {
+                    ++compared;
+                    if (values[buffer] != expected) {
+                        if (mismatches < 8)
+                            std::fprintf(stderr, "prefill round=%d direction=%d slot=%d buffer=%s word=%zu expected=%08x got=%08x\n",
+                                         round, d, slot, buffer ? "result" : "mailbox", i, expected, values[buffer]);
+                        ++mismatches;
+                    }
+                }
+            }
+        }
+        slot_round[slot] = -1;
+    };
+    // Prepare both initial inputs before either successor starts, so the next producer can be
+    // submitted while the prior slot's successor is still reading it.
+    prepare(0, 0);
+    prepare(1, 1);
+    for (int round = 0; round < 4; ++round) {
+        const int slot = round % 2;
+        if (round >= 2) {
+            drain(slot);
+            prepare(slot, round);
+        }
+        case_round.store(round);
+        for (int d = 0; d < 2; ++d) {
+            Chain& c = slots[d][slot];
+            case_direction.store(d);
+            progress("prefill launch producer");
+            ck(cudaSetDevice(d), "set prefill producer");
+            ck(cudaMemcpyAsync(c.src, c.input, bytes, cudaMemcpyHostToDevice, c.ps), "upload prefill input");
+            basalt::kernels::copy_to_peer_visible(c.handoff + offset, c.src + offset, count, c.ps);
+        }
+        // The host launches the successor only after this producer's stream has completed.
+        for (int d = 0; d < 2; ++d) {
+            case_direction.store(d);
+            progress("prefill synchronize producer");
+            ck(cudaSetDevice(d), "set prefill producer for synchronization");
+            ck(cudaStreamSynchronize(slots[d][slot].ps), "synchronize prefill producer");
+        }
+        slot_round[slot] = round;
+        progress("prefill launch successors");
+        for (int d = 0; d < 2; ++d) {
+            consumer_started[d][slot].store(false);
+            successors[d][slot] = std::thread([&, d, slot] {
+                Chain& c = slots[d][slot];
+                ck(cudaSetDevice(c.consumer), "set prefill consumer");
+                for (int row = 0; row < rows; row += slice_rows) {
+                    const int nrows = rows - row < slice_rows ? rows - row : slice_rows;
+                    const size_t pos = offset + size_t(row) * row_words;
+                    basalt::kernels::copy_from_peer_visible(c.dst + pos, c.handoff + pos,
+                                                            size_t(nrows) * row_words, c.cs);
+                    progress("prefill successor slice submitted");
+                    if (row == 0) consumer_started[d][slot].store(true);
+                }
+                ck(cudaMemcpyAsync(c.observed, c.dst, bytes, cudaMemcpyDeviceToHost, c.cs), "download prefill result");
+                ck(cudaStreamSynchronize(c.cs), "synchronize prefill consumer");
+            });
+        }
+        progress("prefill wait for successor submission");
+        for (int d = 0; d < 2; ++d)
+            while (!consumer_started[d][slot].load()) std::this_thread::yield();
+    }
+    drain(0);
+    drain(1);
+    for (auto& direction : slots) {
+        for (Chain& c : direction) {
+            progress("prefill cleanup");
+            cleanup(c);
+        }
+    }
+    std::printf("prefill: %zu/%zu mismatches (%.4f%%)\n", mismatches, compared,
+                100.0 * double(mismatches) / double(compared));
+    return mismatches == 0;
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    const bool prefill = argc == 2 && std::strcmp(argv[1], "--prefill") == 0;
+    if (argc != 1 && !prefill) {
+        std::fprintf(stderr, "usage: %s [--prefill]\n", argv[0]);
+        return 1;
+    }
     const char* blocking = std::getenv("CUDA_LAUNCH_BLOCKING");
     if (blocking && std::strcmp(blocking, "1") == 0) {
         std::printf("SKIP: CUDA_LAUNCH_BLOCKING=1 prevents concurrent producer and consumer launches\n");
@@ -284,10 +425,14 @@ int main() {
     progress("case setup");
     Watchdog watchdog;
     bool ok = true;
-    for (int width : {2048, 2560})
-        for (int t : {1, 3, 4, 16, 64})
-            for (bool owner : {false, true})
-                for (bool graphs : {false, true})
-                    ok = run_case(width, t, size_t(16 + 4 * t), owner, graphs) && ok;
+    if (prefill) {
+        ok = run_prefill();
+    } else {
+        for (int width : {2048, 2560})
+            for (int t : {1, 3, 4, 16, 64})
+                for (bool owner : {false, true})
+                    for (bool graphs : {false, true})
+                        ok = run_case(width, t, size_t(16 + 4 * t), owner, graphs) && ok;
+    }
     return ok ? 0 : 1;
 }
