@@ -1401,12 +1401,14 @@ set_tests_properties(window_gemm_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 9
 add_executable(window_gemm_two_gpu tests/kernels/window_gemm_two_gpu.cpp)
 target_link_libraries(window_gemm_two_gpu PRIVATE window_gemm kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME window_gemm_two_gpu COMMAND window_gemm_two_gpu)
-set_tests_properties(window_gemm_two_gpu PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+set_tests_properties(window_gemm_two_gpu PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 RESOURCE_LOCK two_gpu)
 # Explicit peer-visible residual handoffs in both directions (two GPUs; skipped without).
 add_executable(peer_visible_parity tests/kernels/peer_visible_parity.cpp)
 target_link_libraries(peer_visible_parity PRIVATE kernels ${_gpu_runtime_target} Threads::Threads)
 basalt_gpu_test(NAME peer_visible_parity COMMAND peer_visible_parity)
-set_tests_properties(peer_visible_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+set_tests_properties(peer_visible_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60 RESOURCE_LOCK two_gpu)
+basalt_gpu_test(NAME peer_visible_parity_prefill COMMAND peer_visible_parity --prefill)
+set_tests_properties(peer_visible_parity_prefill PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180 RESOURCE_LOCK two_gpu)
 # the FP8 and FP4 codes as bf16x2 (narrow_bf16.cuh), including the scalar conversion on Volta
 add_executable(narrow_bf16_parity tests/kernels/narrow_bf16_parity.cu)
 set_target_properties(narrow_bf16_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})

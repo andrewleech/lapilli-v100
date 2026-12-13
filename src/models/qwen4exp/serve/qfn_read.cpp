@@ -351,6 +351,16 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
     head.on_chunk = on_chunk;
     const SplitPlan split = split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);
     bool ok = lend(b0 - a0, e, split.chunk, split.head);
+    // KV fitting reserves graph headroom on every split device. A read beside other slots cannot borrow
+    // their free KV growth room, so leave peer allocation disabled in that case.
+    const uint64_t main_reserve = std::max<uint64_t>(256ull << 20,
+        ((uint64_t) std::max<int64_t>(0, rt_.o.vram_reserve_mib) << 20) +
+        (uint64_t) std::max<int64_t>(0, rt_.pool_headroom()));
+    const uint64_t tier_reserve = std::max<uint64_t>(main_reserve,
+        (uint64_t) std::max(rt_.o.peer_reserve_mib, 128) << 20);
+    rt_.sp.set_hand_off_reserve(beside_ ? UINT64_MAX : main_reserve);
+    for (auto& st : rt_.stages) st->sp.set_hand_off_reserve(beside_ ? UINT64_MAX : main_reserve);
+    for (auto& st : rt_.pstages) st->sp.set_hand_off_reserve(beside_ ? UINT64_MAX : tier_reserve);
     bool ran = true;
     if (ok) {
         if (split.chunk > 0) ok = read_split(a0, b0, split, ran, e);
