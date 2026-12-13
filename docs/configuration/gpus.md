@@ -276,7 +276,7 @@ model's experts or caches.
   `pipe batch: off: experts would leave VRAM`, and the split runs as before. A new chat's prompt read drains the pipeline first.
   In reproducible mode the second chain is not built, and the pipeline is off. The batch line reports it: `pipelined N (chain A a, chain B b)` counts the windows run
   through the pipeline, and `drains D (K for upkeep)` counts the drains, K of them from upkeep, which runs every 256 jobs.
-  With the MTP drafter and 3 or more slots, the windows of the two chains hold 16 rows (an ordinary round's hold 8 at 8 slots, which leaves no
+  With 3 or more slots, the windows of the two chains hold 16 rows (an ordinary round's hold 8 at 8 slots, which leaves no
   room for drafts beside each slot's own row), so a pipelined round takes up to 32 rows between its two microbatches; the start log says
   `pipe batch: windows of 16 rows for the two microbatches`. Rounds that do not pipeline keep the ordinary rows. If the wide windows' graphs do not
   capture or one is later given up for room, the pipeline goes on with the ordinary rows (`pipe batch: the wide windows are off`).

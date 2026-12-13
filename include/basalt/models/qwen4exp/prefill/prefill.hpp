@@ -85,11 +85,21 @@ public:
     /// The block drafter's taps: when a chunk completes layer l (one of `layers`, slot k), the mean of the streams of its
     /// last min(T, rows) rows goes to taps + r * ld + k * n_embd (r from 0); on_chunk reads them.  Null: none.
     void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
+        df_taps_ring_.clear();
+        df_tap_slot_ = 0;
         df_taps_ = taps;
         df_ld_ = ld;
         df_rows_ = rows;
         df_layers_ = std::move(layers);
     }
+    /// A layer split's first stage: a ring of mapped tap buffers, one per stage, taken in turn chunk by chunk and handed
+    /// down to the later stages with the chunk's rows.
+    void set_dflash2_taps_ring(std::vector<float*> ring, int64_t ld, int64_t rows, std::vector<int> layers) {
+        set_dflash2_taps(ring.empty() ? nullptr : ring[0], ld, rows, std::move(layers));
+        df_taps_ring_ = std::move(ring);
+    }
+    /// The taps buffer of the chunk on_chunk is called with.
+    const float* last_dflash2_taps() const { return df_taps_; }
     /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
     void set_dmtp_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
         set_dflash2_taps(taps, ld, rows, std::move(layers));
@@ -258,6 +268,8 @@ private:
     int64_t head_chunk_ = 0;
     int64_t run_chunk_ = 0;
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
+    std::vector<float*> df_taps_ring_;   ///< set_dflash2_taps_ring
+    size_t df_tap_slot_ = 0;
     int64_t df_ld_ = 0, df_rows_ = 0;
     TapRows df_now_;
     std::vector<int> df_layers_;

@@ -1,5 +1,6 @@
 #include "run.hpp"
 #include "tap.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
@@ -63,8 +64,8 @@ bool Prefill::Run::Chunk::tap_last(int slot) {
     const bool img = mix_as_f16(m.gemm, tr.n);
     gr_silu(m.lo, m.lo16, tr.n, m.cs, nullptr, img);
     up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, R, m.grs, (const float*) wn->data, m.mixed, m.mixed_bf, m.mixed_h, tr.n, m.cs, img);
-    cudaMemcpy2DAsync(owner.df_taps_ + (size_t) (tr.row0 * owner.df_ld_ + slot * N), (size_t) owner.df_ld_ * sizeof(float), m.mixed,
-                      (size_t) N * sizeof(float), (size_t) N * sizeof(float), (size_t) tr.n, cudaMemcpyDeviceToDevice, m.cs);
+    basalt::kernels::copy_2d_to_mapped(owner.df_taps_ + (size_t) (tr.row0 * owner.df_ld_ + slot * N), owner.df_ld_, m.mixed, N, tr.n,
+                                       m.cs);
     return true;
 }
 
@@ -99,9 +100,8 @@ bool Prefill::Run::Chunk::read_half(int64_t l, int half, const core::LayerView& 
     up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs, (const float*) wn->data,
            half == 0 && tap < 0 ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs, img);
     if (const TapRows tr = tap_rows(); tap >= 0 && tr.n > 0)   // the chunk's last rows
-        cudaMemcpy2DAsync(owner.df_taps_ + (size_t) (tr.row0 * owner.df_ld_ + tap * N), (size_t) owner.df_ld_ * sizeof(float),
-                          m.mixed + (size_t) (T - tr.n) * N, (size_t) N * sizeof(float), (size_t) N * sizeof(float),
-                          (size_t) tr.n, cudaMemcpyDeviceToDevice, m.cs);
+        basalt::kernels::copy_2d_to_mapped(owner.df_taps_ + (size_t) (tr.row0 * owner.df_ld_ + tap * N), owner.df_ld_,
+                                           m.mixed + (size_t) (T - tr.n) * N, N, tr.n, m.cs);
     // a big chunk's peer activations leave now, before the routing (a small chunk's leave from Group::group, behind the
     // routing's copy)
     // (Lapilli) and a long chunk's first pieces (PeerShare::Dims::pieces)

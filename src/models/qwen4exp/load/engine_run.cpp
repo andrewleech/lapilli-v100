@@ -99,18 +99,16 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         const bool dmtp_on = has_dmtp && has_mtp && o.gpus.mode != basalt::program::GpuMode::Split &&
                              (o.drafter == "dmtp" || (o.drafter.empty() && whole_stack));
         // the pack's plain block drafter (one card, beside a peer, or across a layer split), or the MTP when --drafter mtp asks for it
-        // (Lapilli) never across a layer split: there its taps come from the last stage's prefill (upstream's
-        // Prefill::last_dflash2_taps), which Lapilli's prefill does not keep. A V100 keeps v0.16's choice: the block drafter
-        // where one card runs the whole stack, and the MTP when the pack has both (there the block drafter writes structured
-        // output 60% faster but prose 7% slower, and reads a prompt 1 to 3% slower: Qwen4-35B-A3B NVFP4, one card);
-        // --drafter dflash2 takes it
+        // (Lapilli) A V100 keeps v0.16's choice: the block drafter where one card runs the whole stack, and the MTP when the
+        // pack has both (there the block drafter writes structured output 60% faster but prose 7% slower, and reads a prompt
+        // 1 to 3% slower: Qwen4-35B-A3B NVFP4, one card); --drafter dflash2 takes it
         const bool volta = basalt::volta::card();
         const bool volta_mtp = has_mtp && volta;
-        const bool block = !dmtp_on && !srcs.dflash2.empty() && o.gpus.mode != basalt::program::GpuMode::Split &&
+        const bool block = !dmtp_on && !srcs.dflash2.empty() &&
                            (o.drafter == "dflash2" ||
                             (o.drafter.empty() && (!volta || (!volta_mtp && (whole_stack || !has_mtp)))));
         if (o.drafter == "dflash2" && !block)
-            return fatal_start_error(o.model + (srcs.dflash2.empty() ? " has no dflash2 section" : ": --drafter dflash2 is unavailable"));
+            return fatal_start_error(o.model + " has no dflash2 section");
         if (o.drafter == "dmtp") {
             if (!has_dmtp) return fatal_start_error(o.model + " has no dmtp section");
             if (!has_mtp) return fatal_start_error(o.model + " has no MTP drafter: the dmtp drafter needs it for its first token");

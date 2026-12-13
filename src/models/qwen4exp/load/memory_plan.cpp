@@ -219,7 +219,8 @@ std::vector<model::CardMemory> peer_cards(const model::MemoryAsk& ask, const Opt
 // within each card's free memory past the reserve and the cut's estimates; each card's expert cache, of its own layers'
 // experts, fills what is left, and the elastic KV's tail comes out of its last slots. False with p.reason.
 bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::ModelSources& srcs, const core::ModelGeometry& g,
-                 const core::ModelGeometry* draft, const DenseI8& i8, uint64_t reserve, uint64_t slot, int64_t want, model::MemoryPlan& p, int64_t& on_gpus_full) {
+                 const core::ModelGeometry* draft, const DenseI8& i8, uint64_t reserve, uint64_t slot, int64_t want,
+                 uint64_t drafter_mib, model::MemoryPlan& p, int64_t& on_gpus_full) {
     using engine_local::LayerSplit;
     const size_t n = ask.cards.size();
     const int64_t K = g.n_expert_used;
@@ -233,7 +234,7 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
     const uint64_t pipe_wide_mib = pair ? (uint64_t) generate::pipe_wide_cut_mib(o.batch, o.plan_spec) : 0;
     std::vector<uint64_t> extra(n, 0);
     for (size_t i = 0; i < n; ++i)
-        extra[i] = (pipe_wide_mib + (uint64_t) (i == 0 ? engine_local::kSplitDrafterMib
+        extra[i] = (pipe_wide_mib + (uint64_t) (i == 0 ? drafter_mib
                                                        : engine_local::kSplitWindowMib + (pair ? engine_local::kSplitPairLaterMib : 0) + (i + 1 == n ? engine_local::kSplitHeadMib : 0))) * kMiB;
     const int64_t floor = elastic_base(o, want);
     const int64_t cells = floor > 0 ? floor : want;
@@ -595,7 +596,12 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
 
     int64_t on_gpus_full = 0;
     if (split) {
-        if (!split_cards(ask, o, srcs, g, draft_ptr, k.i8, c.reserve, slot, want, p, on_gpus_full)) return;
+        // the first card's drafter, as layer_plan counts it: the block drafter runs on a split when asked for, or for a
+        // pack without an MTP (run_engine)
+        const bool block = k.dflash2 && (o.drafter == "dflash2" || k.srcs.mtp_dense.empty());
+        const uint64_t drafter_mib = block ? (k.dflash2_all + head_form.bytes() + kMiB - 1) / kMiB
+                                           : (uint64_t) engine_local::kSplitDrafterMib;
+        if (!split_cards(ask, o, srcs, g, draft_ptr, k.i8, c.reserve, slot, want, drafter_mib, p, on_gpus_full)) return;
     } else {
         // the RAM copy of the experts and its mapping on the card
         // the KV floor (--kv-pool), held once everything else is placed (Engine::hold_pool_floor): the conversations of every slot
