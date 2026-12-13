@@ -74,7 +74,7 @@ void QfnSession::batch_take(const basalt::model::BatchView& v, int i) {
 
 bool QfnSession::batch_stage0_capable() const {
     if (!e_.pipe_batch_on || !e_.pipe_ok_ || (!e_.o.diag_batch_check && (e_.pipe_since_upkeep_ & ~1) >= QfnEngine::kPipeUpkeepJobs) ||
-        !e_.mtp_on || e_.df_on || e_.turns || basalt::model::batch_capture_held().load() || !e_.reading_.empty()) return false;
+        (!e_.mtp_on && !e_.df_on) || e_.turns || basalt::model::batch_capture_held().load() || !e_.reading_.empty()) return false;
     const auto& vision = e_.vis_slot[(size_t) b_];
     const bool text = pipe_text_rope(vision.range, vision.off, !vision.imgs.empty());
     if (!text && !pipe_image_paused_) {
@@ -179,9 +179,17 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
         if (rt.n_stages > 1) {
             int rows = 0;
             for (int i = 0; i < n; ++i) rows = std::max(rows, r0[i] + nn[i]);
-            if (!rt.dflash2.upload_window_host(rt.df_host_[0], rows, ch.v0->stream(), err)) return {Status::Error, err};
+            if (!rt.dflash2.upload_window_host(rt.df_host_[kc == 0 ? 0 : 2], rows, rt.ver.stream(), err)) return {Status::Error, err};
         }
-        if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, ch.v0->stream(), err)) return {Status::Error, err};
+        // Both chains share lane 0's projection and draft workspace. Keep all of its work on one stream, even when
+        // the other verifier chain produced these taps.
+        if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, rt.ver.stream(), err)) return {Status::Error, err};
+        // Chain B's verifier commit uses another stream; finish its DFlash context before that commit can settle.
+        if (kc != 0) {
+            const basalt::core::OnDevice on(0);
+            if (cudaStreamSynchronize(rt.ver.stream()) != cudaSuccess)
+                return {Status::Error, "dflash2: committing window context failed"};
+        }
     }
     const Clock::time_point c0 = Clock::now();
     if (rt.batch_spec) {
@@ -226,7 +234,7 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
     });
     const int nfull = std::min(count, MR - count);
     if (rt.df_on) {   // the block drafter: each slot's kept rows join its context, then a block from its anchor
-        const cudaStream_t st = ch.v0->stream();
+        const cudaStream_t st = rt.ver.stream();
         for (int ci = 0; ci < count; ++ci) {
             QfnSession& s = *ss[ord[ci]];
             s.n_dr_ = 0;

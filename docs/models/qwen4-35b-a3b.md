@@ -138,12 +138,11 @@ Remaining gaps:
 With `--drafter dflash2`, the split keeps the drafter and a copy of the output head on the first card. Its target-layer
 features are relayed through pinned host memory, so the cards do not need peer access. During prompt reading, each chunk
 waits for all stages and its drafter context to finish before the next chunk starts; this conservative relay can make a
-split prompt slower. Each chunk supplies at most its last 2,048 rows to the drafter. Decode supports concurrent slots; the
-two-chain window pipeline is not used with DFlash 2.
+split prompt slower. Each chunk supplies at most its last 2,048 rows to the drafter.
 
-With two cards, an MTP drafter and at least two running slots, the server can overlap two groups of decode windows across
-the split. It does so automatically when each card holds every expert of its layers, the slots' KV is resident and the
-window graphs fit; `--adapt-fixed` and DFlash do not use this pipeline. Prompt reads and expert swaps can pause it.
+With two cards, an MTP or DFlash 2 drafter and at least two running slots, the server can overlap two groups of decode
+windows across the split. It does so automatically when each card holds every expert of its layers, the slots' KV is
+resident and the window graphs fit; `--adapt-fixed` does not use this pipeline. Prompt reads and expert swaps can pause it.
 Vision can stay enabled for text-only requests, but a round containing a slot with image positions runs without the
 pipeline. Once that slot is no longer in the round, eligible text-only rounds can pipeline again.
 

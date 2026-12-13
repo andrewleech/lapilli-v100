@@ -62,7 +62,7 @@ int QfnEngine::init_verify() {
     n_stages = split_devs.empty() ? 1 : (int) split_at.size() + 1;
     // two stages, the drafter and one conversation at a time: windows are pipelined over two chains of verifiers
     pipe_on = pipe_want && n_stages == 2 && !df_on;
-    pipe_batch_on = pipe_batch_want && n_stages == 2 && !split_same && !df_on;
+    pipe_batch_on = pipe_batch_want && n_stages == 2 && !split_same;
     if (pipe_batch_want && !pipe_batch_on) o.vram_reserve_mib -= kPipeReserveMib;
     if (pipe_batch_on && !g.dense() &&
         ((int64_t) host_res.size() < g.n_layers * g.n_expert ||
@@ -202,6 +202,9 @@ int QfnEngine::init_verify() {
             if (basalt::core::host_alloc((void**) &df_host_[1], bytes, cudaHostAllocPortable) != cudaSuccess ||
                 (n_stages > 1 && basalt::core::host_alloc((void**) &df_host_[0],
                     (size_t) basalt::kernels::kVerifyMaxT * (size_t) ld * sizeof(float),
+                    cudaHostAllocPortable) != cudaSuccess) ||
+                (pipe_batch_on && basalt::core::host_alloc((void**) &df_host_[2],
+                    (size_t) basalt::kernels::kVerifyMaxT * (size_t) ld * sizeof(float),
                     cudaHostAllocPortable) != cudaSuccess)) {
                 basalt::log::error("basalt serve", "dflash2: pinned split tap buffers could not be allocated");
                 return 1;
@@ -223,6 +226,12 @@ int QfnEngine::init_verify() {
     if ((pipe_on || pipe_batch_on) && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2}), err)) {
         basalt::log::error("basalt serve", "pipelined windows: %s", err.c_str());
         return 1;
+    }
+    if (df_on && pipe_batch_on) {
+        const auto& targets = dflash2.config().targets;
+        const int64_t ld = dflash2.tap_ld();
+        for (int st = 0; st < 2; ++st)
+            stage_verb(st).set_dflash2_taps(df_host_[2], ld, targets, true);
     }
     chains_[0].v0 = &ver;
     chains_[0].v1 = n_stages > 1 ? &stage_ver(1) : nullptr;
