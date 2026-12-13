@@ -132,10 +132,11 @@ Result QfnEngine::slot_kv_back(int b, int64_t positions) {
         basalt::core::SessionState& u = stage_state((size_t) k, b);
         if (basalt::core::session_kv_cells(u) <= agreed) continue;
         std::string re;
+        const uint64_t was = basalt::core::session_kv_mapped_bytes(u);
         // a failed give-back only leaves that side more cells than it needs: said, not refused
         if (!kv_release_side(kv_side(k), u, agreed, re, false))
             basalt::log::warn("basalt serve", "slot %d, KV side %d keeps its extra cells: %s", b, k, re.c_str());
-        regrow_due_ = true;
+        if (basalt::core::session_kv_mapped_bytes(u) != was) regrow_due_ = true;
     }
     for (int k = 0; k < n_sides; ++k) {
         if (!fresh[(size_t) k]) continue;
@@ -246,7 +247,7 @@ size_t QfnEngine::running_bytes(int b) {
 // the head holds the PLE hash's last two tokens; the regions: the GDN rows, the PLE's history, each layer's indexer tail
 bool QfnEngine::slot_running_state(int b, int64_t pos, bool save, basalt::core::RunningState& s, std::string& e) {
     solo_leave(e);
-    if (!commit_settle(e)) return false;   // a batch window's commit lands before the state is read or replaced
+    if (!pipe_land(e) || !commit_settle(e)) return false;
     basalt::core::SessionState& u = slot_state(b);
     basalt::core::ConversationStateSizes z;
     if (!basalt::core::conversation_session_sizes(g, u, z, e)) return false;
@@ -375,7 +376,7 @@ size_t QfnEngine::slot_cells_bytes(int b, int64_t positions) {
 
 bool QfnEngine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e) {
     solo_leave(e);
-    if (!commit_settle(e)) return false;   // a batch window's commit lands before the cells are read
+    if (!pipe_land(e) || !commit_settle(e)) return false;
     basalt::core::SessionState& u = slot_state(b);
     if (!ver.wait_commit(e) || cudaDeviceSynchronize() != cudaSuccess) {
         if (e.empty()) e = std::string("saving cells: ") + cudaGetErrorString(cudaGetLastError());
@@ -606,10 +607,11 @@ bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, in
         if (!res.ok()) { e = res.message; return false; }
         if (!commit_settle(e)) return false;
         if (mtp_on) {
-            // the draft layer's PLE rows follow the slot's own state when the window ran in a batch
-            if (!self.solo_now()) mtp.set_ple_session(bslot_ss[0][(size_t) self.slot()].get());
-            const bool ok = mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e);
-            if (!self.solo_now()) mtp.set_ple_session(&rviews[(size_t) self.slot()]);
+            const bool own = !self.solo_now();
+            if (own) mtp.set_ple_session(bslot_ss[0][(size_t) self.slot()].get());
+            const bool ok = batch_spec ? mtp.prefill_store(self.slot(), ver.final_R_all(), nxt.data(), T, q, e)
+                                       : mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e);
+            if (own) mtp.set_ple_session(&rviews[(size_t) self.slot()]);
             if (!ok) return false;
         }
         q += T;
