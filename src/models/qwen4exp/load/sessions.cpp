@@ -642,9 +642,9 @@ int sessions(Context& context) {
         grammar_vocab = std::move(pv);
     }
     basalt::core::NativeHead native_head;
-    basalt::core::NativeHead mtp_head;   // a layer split: the drafter's copy of the head on CUDA0
-    if (multi_gpu && mtp_on) {
-        if (!mtp_head.load(o.native_shards, *context.model_file, g.n_embd, n_vocab, *context.reads, err, true)) {
+    basalt::core::NativeHead mtp_head;   // a layer split: the drafter's (MTP or block) copy of the head on CUDA0
+    if (multi_gpu && (mtp_on || df_on)) {
+        if (!mtp_head.load(o.native_shards, *context.model_file, g.n_embd, n_vocab, *context.reads, err, mtp_on)) {
             basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;
         }

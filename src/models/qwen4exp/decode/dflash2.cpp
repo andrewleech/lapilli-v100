@@ -171,6 +171,7 @@ void Dflash2Drafter::destroy_batch_graphs() {
 }
 
 Dflash2Drafter::~Dflash2Drafter() {
+    const OnDevice on(device_);
     destroy_batch_graphs();
     for (void* p : allocs_) cudaFree(p);
     if (h_meta_) cudaFreeHost(h_meta_);
@@ -274,6 +275,7 @@ bool Dflash2Drafter::shortlist_selector(const uint16_t* pred, const uint16_t* su
 
 bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions,
                           int window_rows, std::string& err) {
+    if (cudaGetDevice(&device_) != cudaSuccess) { err = "dflash2: cannot identify the drafter device"; return false; }
     if (!Dflash2Config::from_meta(meta, g, section.bytes, c_, err)) return false;
     vocab_ = vocab;
     const Json* tens = meta.get("dflash2")->get("tensors");
@@ -612,6 +614,7 @@ uint64_t Dflash2Drafter::bind_bytes(const NativeHead& head, int64_t n_vocab) con
 }
 
 bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err) {
+    const OnDevice on(device_);
     if (head == nullptr || !head->loaded() || (head->i8() == nullptr && !kernels::native_mmvq_supported(head->type()))) {
         err = "dflash2: the target's head is not in a form the drafter reads";
         return false;
@@ -706,6 +709,7 @@ void Dflash2Drafter::skip_prompt_gap(int sess, int64_t tail) {
 }
 
 bool Dflash2Drafter::rings_for(int sess, std::string& err) {
+    const OnDevice on(device_);
     if (sess < 0 || (size_t) sess >= rings_.size()) {
         err = "dflash2: rings for a session the drafter does not hold";
         return false;
@@ -736,6 +740,7 @@ bool Dflash2Drafter::rings_for(int sess, std::string& err) {
 }
 
 bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err) {
+    const OnDevice on(device_);
     if (n <= 0) return true;
     if (lane < 0 || lane > 1 || sess < 0 || (size_t) sess >= rings_.size() || row0 < 0 || row0 + n > lane_[lane].rows) {
         err = "dflash2: a commit outside the drafter's rows";
@@ -783,7 +788,33 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
     return true;
 }
 
+bool Dflash2Drafter::commit_host(int sess, const float* taps, int row0, int n, int64_t pos, std::string& err) {
+    const OnDevice on(device_);
+    if (n <= 0) return true;
+    if (row0 < 0 || row0 + n > lane_[1].rows) { err = "dflash2: a prompt commit outside the tap rows"; return false; }
+    const size_t off = (size_t) row0 * (size_t) tap_ld();
+    if (cudaMemcpyAsync(lane_[1].taps + off, taps + off, (size_t) n * (size_t) tap_ld() * sizeof(float),
+                        cudaMemcpyHostToDevice, own_) != cudaSuccess) {
+        err = "dflash2: uploading split prompt taps failed";
+        return false;
+    }
+    return commit(1, sess, row0, n, pos, own_, err);
+}
+
+bool Dflash2Drafter::upload_window_host(const float* taps, int n, cudaStream_t stream, std::string& err) {
+    const OnDevice on(device_);
+    if (n <= 0) return true;
+    if (n > lane_[0].rows) { err = "dflash2: a window outside the tap rows"; return false; }
+    if (cudaMemcpyAsync(lane_[0].taps, taps, (size_t) n * (size_t) tap_ld() * sizeof(float), cudaMemcpyHostToDevice,
+                        stream) != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {
+        err = "dflash2: uploading split window taps failed";
+        return false;
+    }
+    return true;
+}
+
 bool Dflash2Drafter::commit_after(cudaEvent_t after, int sess, int n, int64_t pos, cudaStream_t s, std::string& err) {
+    const OnDevice on(device_);
     if (cudaStreamWaitEvent(early_, after, 0) != cudaSuccess) { err = "dflash2: an early commit could not wait"; return false; }
     if (!commit(0, sess, 0, n, pos, early_, err)) return false;
     if (cudaEventRecord(early_done_, early_) != cudaSuccess || cudaStreamWaitEvent(s, early_done_, 0) != cudaSuccess) {
@@ -795,6 +826,7 @@ bool Dflash2Drafter::commit_after(cudaEvent_t after, int sess, int n, int64_t po
 
 bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* n, const int64_t* pos, int count,
                                    cudaStream_t s, std::string& err) {
+    const OnDevice on(device_);
     int T = 0;
     for (int i = 0; i < count; ++i) {
         if (sess[i] < 0 || (size_t) sess[i] >= rings_.size() || row0[i] < 0 || n[i] < 0 || row0[i] + n[i] > lane_[0].rows) {
@@ -862,6 +894,7 @@ bool Dflash2Drafter::retire_scratch(std::string& err) {
 
 bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err,
                            const kernels::CandidateDraw* draw_in) {
+    const OnDevice on(device_);
     if (!retire_scratch(err)) return false;
     ++launch_gen_;
     batch_count_ = 0;
@@ -998,6 +1031,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
 
 bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const int64_t* pos, int count, cudaStream_t s,
                                  std::string& err, const kernels::CandidateDraw* draws) {
+    const OnDevice on(device_);
     if (head_ == nullptr || !batch_plan_valid(sess, count)) {
         err = "dflash2: invalid batch draft slots or missing head";
         return false;

@@ -234,6 +234,11 @@ Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const 
             const Session& s = *static_cast<Session*>(sessions[i]);
             sb[i] = s.b_; r0[i] = s.r0_; nn[i] = s.kept_; p0[i] = s.pos0_;
         }
+        if (rt.n_stages > 1) {   // the stages wrote the window's taps to host memory
+            int rows = 0;
+            for (int i = 0; i < n; ++i) rows = std::max(rows, r0[i] + nn[i]);
+            if (!rt.dflash2.upload_window_host(rt.df_host_[0], rows, ch.v0->stream(), err)) return {Status::Error, err};
+        }
         if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, ch.v0->stream(), err)) return {Status::Error, err};
     }
     if (rt.dm_on) {   // the DMTP drafter's context: the same rows, all slots in one pass

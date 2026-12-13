@@ -4,6 +4,8 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "prompt_read.hpp"
 
+#include <functional>
+
 namespace basalt::models::qwen4exp::serve {
 
 PromptRead::SplitPlan PromptRead::split_plan(int64_t a0, int64_t b0, const char* no_split) {
@@ -171,6 +173,28 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
             return false;
         }
     }
+    // the block drafter's taps of the stages' layers: every card of the read writes them to pinned host memory (the drafter's
+    // card reads them), and a chunk is taken before the next one's rows are written (Prefill's host taps drain the pipeline
+    // behind each hand-off); put back when the read ends, whichever way
+    const bool old_df_host = rt_.df_prompt_host_;
+    struct AtExit {
+        std::function<void()> f;
+        ~AtExit() { f(); }
+    } df_taps{[&] {
+        if (!rt_.df_on) return;
+        rt_.df_prompt_host_ = old_df_host;
+        rt_.sp.set_dflash2_taps(old_df_host ? rt_.df_host_[1] : rt_.dflash2.taps(1), rt_.dflash2.tap_ld(),
+                                basalt::core::Dflash2Drafter::kTapRows, rt_.dflash2.config().targets, old_df_host);
+        for (PromptStage* st : run) st->sp.set_dflash2_taps(nullptr, 0, 0, {});
+    }};
+    if (rt_.df_on) {
+        const auto& targets = rt_.dflash2.config().targets;
+        const int64_t ld = rt_.dflash2.tap_ld();
+        rt_.df_prompt_host_ = true;
+        rt_.sp.set_dflash2_taps(rt_.df_host_[1], ld, basalt::core::Dflash2Drafter::kTapRows, targets, true);
+        for (PromptStage* st : run)
+            st->sp.set_dflash2_taps(rt_.df_host_[1], ld, basalt::core::Dflash2Drafter::kTapRows, targets, true);
+    }
     const double ms_setup = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     ran = true;
     // the main card: layers [0, lb) of every chunk, handing each but the last on; the tier cards compute no
@@ -251,6 +275,12 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
         return true;
     };
     last.sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& ce) -> bool {
+        if (rt_.df_on) {   // the block drafter's context: the chunk's last rows, up from the host taps
+            const basalt::prefill::Prefill::TapRows taps = last.sp.dflash2_tap_rows();
+            const int64_t tail = p0 + T - taps.n;
+            if (taps.n < T) rt_.dflash2.skip_prompt_gap(rt_.df_read_sess, tail);
+            if (!rt_.dflash2.commit_host(rt_.df_read_sess, rt_.df_host_[1], (int) taps.row0, (int) taps.n, tail, ce)) return false;
+        }
         const int64_t HCN = rt_.g.hc * rt_.g.n_embd;
         const int64_t r0 = std::max<int64_t>(0, first_cell - p0);
         for (int64_t r = r0; r < T && p0 < in_place_from;) {

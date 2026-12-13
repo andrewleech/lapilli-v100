@@ -428,6 +428,8 @@ private:
     int home_dev_ = -1;
     void* rows_host_ = nullptr;      // a layer split: pinned host bounce of the last stage's rows to the MTP drafter on CUDA0
     size_t rows_host_bytes_ = 0;
+    float* df_host_[2] = {};        // the block drafter's taps in pinned host memory, a layer split's and a prompt split's: [0] the windows', [1] the prompt's
+    bool df_prompt_host_ = false;   // the prompt's taps are in df_host_[1] (a layer split; a prompt split while it reads)
     int home_dev() { if (home_dev_ < 0 && cudaGetDevice(&home_dev_) != cudaSuccess) home_dev_ = -1; return home_dev_; }
     int64_t chunk_full{};
     int64_t kKvGrowCells{};

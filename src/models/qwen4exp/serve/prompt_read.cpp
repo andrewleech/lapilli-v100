@@ -650,10 +650,13 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
                            [&] { return rt_.mtp.prefill(R_rows, nxt.data(), T, p0, ce); })) return false;
         }
         if (rt_.df_on) {   // the block drafter's context: the chunk's last rows, the ones its window can still reach
-            const basalt::prefill::Prefill::TapRows taps = rt_.sp.dflash2_tap_rows();
+            // (a layer split's chunk ends on its last stage, which holds the rows)
+            const basalt::prefill::Prefill::TapRows taps = (rt_.multi_gpu ? rt_.stages.back()->sp : rt_.sp).dflash2_tap_rows();
             const int64_t tail = p0 + T - taps.n;
             if (taps.n < T) rt_.dflash2.skip_prompt_gap(rt_.df_read_sess, tail);
-            if (!rt_.dflash2.commit(1, rt_.df_read_sess, (int) taps.row0, (int) taps.n, tail, nullptr, ce)) return false;
+            if (rt_.df_prompt_host_
+                    ? !rt_.dflash2.commit_host(rt_.df_read_sess, rt_.df_host_[1], (int) taps.row0, (int) taps.n, tail, ce)
+                    : !rt_.dflash2.commit(1, rt_.df_read_sess, (int) taps.row0, (int) taps.n, tail, nullptr, ce)) return false;
         }
         if (rt_.dm_on) {   // the DMTP drafter's context: the same chunk rows
             const basalt::prefill::Prefill::TapRows taps = rt_.sp.dflash2_tap_rows();

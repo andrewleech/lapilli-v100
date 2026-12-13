@@ -128,6 +128,11 @@ public:
     /// writes before it reads them (pos + kept onwards, fewer than a block), so a window's rows commit before the host
     /// knows how many it keeps.
     bool commit_after(cudaEvent_t after, int sess, int n, int64_t pos, cudaStream_t s, std::string& err);
+    /// A layer split's prompt taps, which the stages wrote to pinned host memory laid out as lane 1's: rows [row0, row0 + n)
+    /// go up on the prompt lane's stream and commit as `commit(1, ...)` does, returning once run.
+    bool commit_host(int sess, const float* taps, int row0, int n, int64_t pos, std::string& err);
+    /// A layer split's window taps (pinned host rows [0, n)) go up to lane 0 on `stream`; the host buffer is reusable on return.
+    bool upload_window_host(const float* taps, int n, cudaStream_t stream, std::string& err);
     /// A batch window's context on lane 0 at once: slot i's tap rows [row0[i], row0[i] + n[i]) are positions pos[i] ..
     /// of session sess[i].  One pass of the projections over the window's rows (each row's result is its own, so the
     /// same as `commit` slot by slot), then each slot's rows into its rings.
@@ -200,6 +205,7 @@ private:
     void destroy_batch_graphs();
 
     Dflash2Config c_;
+    int device_ = -1;   // the device owning the streams, tap lanes and weights (the one current at load)
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
     std::vector<void*> allocs_;
     uint8_t* w_ = nullptr;   // the section's bytes on the device

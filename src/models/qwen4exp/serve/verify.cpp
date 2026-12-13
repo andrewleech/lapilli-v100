@@ -4,6 +4,7 @@
 #include "engine.hpp"
 #include "../cli/kv_batch.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/host_plan.hpp"
 
 #include <cstdlib>   // getenv
 
@@ -179,7 +180,7 @@ int Engine::init_verify() {
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o), err) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err)) ||
-        (df_on && !dflash2.bind(&native_head, n_vocab, err)) ||
+        (df_on && !dflash2.bind(multi_gpu ? &mtp_head : &native_head, n_vocab, err)) ||
         (dm_on && !dmtp.bind(&native_head, n_vocab, err))) {
         basalt::log::error("basalt serve", "%s", err.c_str());
         return 1;
@@ -193,8 +194,27 @@ int Engine::init_verify() {
         basalt::log::warn("basalt serve", "verify window arena %.1f MiB, the expert cache was sized for %.1f MiB",
                           (double) ver.arena_held() / 1048576.0, (double) window_arena_planned / 1048576.0);
     if (df_on) {   // the windows and the prompt chunks write the block drafter's taps
-        ver.set_dflash2_taps(dflash2.taps(0), dflash2.tap_ld(), dflash2.config().targets);
-        sp.set_dflash2_taps(dflash2.taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets);
+        const auto& targets = dflash2.config().targets;
+        const int64_t ld = dflash2.tap_ld();
+        if (n_stages > 1 || split_ready) {   // the stages' cards write them to pinned host memory, the drafter's card reads them
+            if (basalt::core::host_alloc((void**) &df_host_[1], (size_t) basalt::core::Dflash2Drafter::kTapRows * (size_t) ld * sizeof(float),
+                                         cudaHostAllocPortable) != cudaSuccess ||
+                (n_stages > 1 && basalt::core::host_alloc((void**) &df_host_[0], (size_t) dflash2.tap_rows(0) * (size_t) ld * sizeof(float),
+                                                          cudaHostAllocPortable) != cudaSuccess)) {
+                basalt::log::error("basalt serve", "dflash2: the pinned tap buffers of a split could not be allocated");
+                return 1;
+            }
+        }
+        if (n_stages > 1) {
+            for (int st = 0; st < n_stages; ++st) stage_ver(st).set_dflash2_taps(df_host_[0], ld, targets, true);
+        } else {
+            ver.set_dflash2_taps(dflash2.taps(0), ld, targets);
+        }
+        df_prompt_host_ = multi_gpu;
+        sp.set_dflash2_taps(df_prompt_host_ ? df_host_[1] : dflash2.taps(1), ld, basalt::core::Dflash2Drafter::kTapRows, targets,
+                            df_prompt_host_);
+        if (df_prompt_host_)
+            for (auto& st : stages) st->sp.set_dflash2_taps(df_host_[1], ld, basalt::core::Dflash2Drafter::kTapRows, targets, true);
     }
     if (dm_on) {   // the DMTP drafter's taps take the same wiring (the two block drafters never load together)
         ver.set_dmtp_taps(dmtp.taps(0), dmtp.tap_ld(), dmtp.config().targets);
