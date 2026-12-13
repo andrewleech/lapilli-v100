@@ -208,6 +208,14 @@ QfnEngine::~QfnEngine() {
         const basalt::core::OnDevice on(st->dev);
         (void) cudaDeviceSynchronize();
     }
+    for (auto& st : pstages) {
+        const basalt::core::OnDevice on(st->dev);
+        (void) cudaDeviceSynchronize();
+    }
+    for (float*& p : df_host_) {
+        if (p != nullptr) cudaFreeHost(p);
+        p = nullptr;
+    }
     for (PfPart& p : pf_parts) {   // a read beside the decoding slots that ended with its own memory still held
         if (p.own == nullptr) continue;
         const basalt::core::OnDevice on(p.dev);
