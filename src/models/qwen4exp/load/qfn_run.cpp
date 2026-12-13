@@ -184,7 +184,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     constexpr int kPairMib0 = serve::kPipeReserveMib, kPairMibLater = 160;
     if (pipe_want) o.vram_reserve_mib += kPairMib0;
     if (const auto code = cli::resolve_model_options(o, multi_gpu)) return *code;
-    bool pipe_batch_want = multi_gpu && o.gpus.cards.size() == 2 && !o.mtp.empty() && o.dflash2.empty() && !o.adapt_fixed &&
+    bool pipe_batch_want = multi_gpu && o.gpus.cards.size() == 2 && (!o.mtp.empty() || !o.dflash2.empty()) && !o.adapt_fixed &&
                            o.serve && o.batch > 1 && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
     if (pipe_batch_want) o.vram_reserve_mib += kPairMib0;
     if (o.serve) basalt::platform::watch_resident_ram(o.resident_cpu_experts, 0);
