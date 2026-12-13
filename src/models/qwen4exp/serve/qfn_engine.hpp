@@ -259,14 +259,17 @@ private:
     std::vector<int32_t> fixed_res{};
     std::vector<std::pair<int, int32_t*>> fixed_res_d{};
     // Layer split: `ver` runs layers [0, K1) and hands its residual to the next stage's verifier, and so on; the
-    // last runs the head.  The hand-offs are mapped pinned memory, portable: a stage on another GPU reads it.
+    // last runs the head. Hand-offs are portable pinned memory or peer-visible producer VRAM.
     basalt::core::Verifier ver_same{};
     SplitDrive split_drive{};
     SplitDrive split_drive_b{};
     basalt::core::Verifier ver_b{};   // pipelined windows: the second chain over the same sessions (stage 0)
     void* pair_snap{};
     std::vector<float*> hand_hosts{};
-    float* hb_host{};
+    std::vector<std::pair<int, float*>> hand_devices{};
+    float* hand_b_device{};
+    int hand_b_device_id{};
+    float* hand_b_host{};
     int n_stages{};
     bool pipe_on{};
     bool pipe_batch_on{};

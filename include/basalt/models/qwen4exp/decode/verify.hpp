@@ -244,11 +244,12 @@ public:
     /// does not end at the last layer writes its residual to `handoff_out` and has no head.  The hand-off holds,
     /// per token, the residual R (hc x n_embd), the last layer's pending write bo (n_embd) and inject (hc): the next
     /// stage folds that write into its first read exactly as the unsplit window does, so the split is bit-exact.
-    /// Both pointers must be device-visible (mapped pinned memory, portable when the stages are on two devices).
+    /// Both pointers must be device-visible: portable mapped host memory or peer-accessible device memory.
     /// Set before `init`.  Default: the whole model, no hand-off.
     void set_stage(int64_t layer_begin, int64_t layer_end, const float* handoff_in, float* handoff_out) {
         lb_ = layer_begin; le_ = layer_end; hand_in_ = handoff_in; hand_out_ = handoff_out;
     }
+    void set_peer_handoff(bool input, bool output) { hand_in_peer_ = input; hand_out_peer_ = output; }
     /// The next stage: `run` and `commit` continue into it (its pool calls get `next_user`); sampling settings
     /// and `final_R` are the last stage's.
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
@@ -600,6 +601,7 @@ private:
     int64_t lb_ = 0, le_ = -1;           ///< set_stage: the layers this verifier runs (-1: to the last)
     const float* hand_in_ = nullptr;
     float* hand_out_ = nullptr;
+    bool hand_in_peer_ = false, hand_out_peer_ = false;
     Verifier* next_ = nullptr;
     void* next_user_ = nullptr;
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs

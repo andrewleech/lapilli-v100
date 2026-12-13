@@ -205,6 +205,16 @@ bool QfnEngine::pipe_give_back(std::string& e) {
     if (!kv_drain(e)) return false;
     ver_b.give_back();
     stages[0]->ver_b.give_back();
+    // kv_drain landed both devices and give_back destroyed the graphs that reference this chain's hand-off.
+    if (hand_b_device != nullptr) {
+        const basalt::core::OnDevice on(hand_b_device_id);
+        cudaFree(hand_b_device);
+        hand_b_device = nullptr;
+    }
+    if (hand_b_host != nullptr) {
+        cudaFreeHost(hand_b_host);
+        hand_b_host = nullptr;
+    }
     pipe_batch_on = false;
     pipe_ok_ = false;
     chains_[1] = Chain{};
