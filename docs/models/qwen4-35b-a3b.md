@@ -117,6 +117,16 @@ waits for all stages and its drafter context to finish before the next chunk sta
 split prompt slower. Each chunk supplies at most its last 2,048 rows to the drafter. Decode supports concurrent slots; the
 two-chain window pipeline is not used with DFlash 2.
 
+With two cards, an MTP drafter and at least two running slots, the server can overlap two groups of decode windows across
+the split. It does so automatically when each card holds every expert of its layers, the slots' KV is resident and the
+window graphs fit; `--adapt-fixed` and DFlash do not use this pipeline. Prompt reads and expert swaps can pause it.
+Vision can stay enabled for text-only requests, but a round containing a slot with image positions runs without the
+pipeline. Once that slot is no longer in the round, eligible text-only rounds can pipeline again.
+
+When elastic KV needs room that would take expert-cache slots, the second batch chain gives up its device memory when it
+is safe to do so. The server continues without the batch pipeline, which stays off until restart; the log reports the
+give-back. The `basalt batch` line also reports how many windows used the pipeline.
+
 Measured on 2 x Tesla V100-SXM2-16GB (NVLink, P2P off), the NVFP4 pack, `--max-context 750000`, 5 slots, MTP drafter on, against `--gpu-mode peer`:
 
 | | peer | split |
