@@ -130,3 +130,19 @@ Remaining gaps:
 - Prompt reading is about 1.7 times slower than NVFP4 (50K tokens: 20.9 s against 12.3 s), and 4 request throughput is 30% lower.
 - The converter needs the GGUF's MTP tensors (`fa6f8273`, `5912ee40`); a GGUF without them gives a pack with no drafter.
 - No test was added: the check was a load and generation run on the two cards.
+
+## Layer split with elastic KV on two V100s
+
+`--gpu-mode split` backs each session's first cells on every card and gives the rest of its K/V to that card's expert cache as an elastic tail. Each card has its own cache and its own KV side. A request that needs more cells takes them from the cache of every card, and idle conversations give them back. The start log has one `kv` line per card, and the slot line names each stage cache.
+
+Measured on 2 x Tesla V100-SXM2-16GB (NVLink, P2P off), the NVFP4 pack, `--max-context 750000`, 5 slots, MTP drafter on, against `--gpu-mode peer`:
+
+| | peer | split |
+| --- | ---: | ---: |
+| 1 conversation, decode (tok/s) | 104 | 111-123 |
+| 4 conversations, total (tok/s) | 94-98 | 96-101 |
+| 50k-token prompt, first token (s) | 12.3 | 15.6 |
+| Main / second card utilisation | 95% / 19% | 48% / 54% |
+| Main / second card power | 178 W / 71 W | 131 W / 138 W |
+
+With `--vram-reserve-mib 5500` to force the pressure, five 16k-token prompts at the same time shrank each card's cache (4528 to 3859 slots on CUDA0) with no refused request, and a needle in a 12k-word prompt came back correctly after the shrinks. Not tested: more than two cards and images.
