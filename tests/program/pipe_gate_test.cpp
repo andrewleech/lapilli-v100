@@ -8,7 +8,102 @@
 using namespace basalt::models::qwen4exp::serve;
 using namespace std::chrono_literals;
 
+namespace {
+struct GraphFixture {
+    static constexpr int count = 4, narrow = 8, maximum = 16;
+    bool graphs[count][maximum + 1]{};
+    int fail_row = 0;
+    bool evict_narrow = false;
+    bool evicted = false;
+    bool usable = true;
+    bool invalidate_after_full = false;
+    bool invalidate_during_restore = false;
+    int restores = 0;
+
+    PipeGraphs warm(std::string& error) {
+        int warmed = 0;
+        std::string wide_error;
+        return warm_pipe_graphs(count, narrow, maximum, true,
+            [&](int k, int r, std::string& e) {
+                if (r == fail_row && k == 1) { e = "capture failed"; return; }
+                if (evict_narrow && !evicted && r == narrow + 1 && k == 0) {
+                    graphs[2][3] = false;
+                    evicted = true;
+                }
+                if (evicted && r == 3 && k == 2) {
+                    ++restores;
+                    if (invalidate_during_restore) usable = false;
+                }
+                if (invalidate_after_full && r == maximum && k == count - 1) usable = false;
+                graphs[k][r] = true;
+            },
+            [&](int k, int r) { return graphs[k][r]; },
+            [&] {
+                for (auto& verifier : graphs)
+                    for (int r = narrow + 1; r <= maximum; ++r) verifier[r] = false;
+            },
+            [&](std::string& e) { if (!usable) e = "verifier unavailable"; },
+            warmed, error, wide_error);
+    }
+    PipeGraphs available(bool wide) const {
+        return pipe_graphs_held(count, narrow, maximum, wide,
+                                [&](int k, int r) { return graphs[k][r]; });
+    }
+};
+
+bool graph_fallback_tests() {
+    {
+        GraphFixture f;
+        f.fail_row = 11;
+        std::string error;
+        if (f.warm(error) != PipeGraphs::Narrow || !error.empty() ||
+            f.available(false) != PipeGraphs::Narrow || f.graphs[0][9]) return false;
+    }
+    for (int fail_row : {0, 12}) {
+        GraphFixture f;
+        f.evict_narrow = true;
+        f.fail_row = fail_row;
+        std::string error;
+        if (f.warm(error) != PipeGraphs::Narrow || !error.empty() ||
+            f.restores != 1 || !f.graphs[2][3] || f.available(false) != PipeGraphs::Narrow) return false;
+    }
+    {
+        GraphFixture f;
+        f.fail_row = 5;
+        std::string error;
+        if (f.warm(error) != PipeGraphs::Off || error.empty()) return false;
+    }
+    {
+        GraphFixture f;
+        f.invalidate_after_full = true;
+        std::string error;
+        if (f.warm(error) != PipeGraphs::Off || error != "verifier unavailable" ||
+            !f.graphs[GraphFixture::count - 1][GraphFixture::maximum]) return false;
+    }
+    {
+        GraphFixture f;
+        f.evict_narrow = true;
+        f.fail_row = 12;
+        f.invalidate_during_restore = true;
+        std::string error;
+        if (f.warm(error) != PipeGraphs::Off || error != "verifier unavailable" ||
+            f.restores != 1 || !f.graphs[2][3]) return false;
+    }
+    {
+        GraphFixture f;
+        std::string error;
+        if (f.warm(error) != PipeGraphs::Wide || !error.empty()) return false;
+        f.graphs[1][12] = false;
+        if (f.available(true) != PipeGraphs::Narrow || f.available(false) != PipeGraphs::Narrow) return false;
+        f.graphs[3][4] = false;
+        if (f.available(true) != PipeGraphs::Off) return false;
+    }
+    return true;
+}
+}
+
 int main() {
+    if (!graph_fallback_tests()) return 1;
     PipeGate gate;
     if (!gate.land(1ms)) return 1;
     gate.open();

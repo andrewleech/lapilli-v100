@@ -21,6 +21,8 @@ public:
     int round_rows(int slots) const override;
     bool measured_rounds() const override { return true; }
     bool split_pipeline_overlap_check() const override { return batch_stage0_capable(); }
+    int split_pipeline_spec_rows() const override;
+    void set_split_pipeline_drafting(bool on) override { pipe_drafting_ = on; }
     basalt::model::Result round_begin(int running) override;
     basalt::model::Result decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) override;
     int max_window() const override;
@@ -118,6 +120,7 @@ private:
     int n_dr_ = 0;
     bool solo_now() const { return e_.solo() || solo_win_; }
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
+    bool pipe_drafting_ = false;
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)
 };
 

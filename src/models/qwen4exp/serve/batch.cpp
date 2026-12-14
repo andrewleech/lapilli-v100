@@ -142,12 +142,20 @@ bool QfnEngine::round_begin(int running, std::string& e) {
                                 !experts_home(host_res, 0, g.n_layers * g.n_expert))) why = 3;
         else {
             basalt::core::Verifier* const vs[4] = {chains_[0].v0, chains_[0].v1, chains_[1].v0, chains_[1].v1};
+            const int narrow_rows = pipe_narrow_rows();
             for (auto* v : vs) {
                 if (!v->zero_doorbell()) { why = 4; break; }
                 if (v->batch_streamed()) { why = 5; break; }
-                for (int rows = 1; rows <= ver.max_t(); ++rows)
-                    if (!v->batch_rows_held(rows)) { why = 6; break; }
-                if (why) break;
+            }
+            if (!why) {
+                const PipeGraphs graphs = pipe_graphs_held(4, narrow_rows, ver.max_t(), pipe_wide_mtp_,
+                    [&](int k, int rows) { return vs[k]->batch_rows_held(rows); });
+                if (graphs == PipeGraphs::Off) why = 6;
+                else if (graphs == PipeGraphs::Narrow && pipe_wide_mtp_) {
+                    pipe_wide_mtp_ = false;
+                    for (auto* v : vs) v->clear_batch_graphs_above(narrow_rows);
+                    basalt::log::warn("basalt batch", "pipe batch: a wide graph was evicted; retaining narrow pipeline");
+                }
             }
         }
         pipe_ok_ = why == 0;

@@ -206,6 +206,7 @@ bool QfnEngine::pipe_give_back(std::string& e) {
     ver_b.give_back();
     stages[0]->ver_b.give_back();
     pipe_batch_on = false;
+    pipe_wide_mtp_ = false;
     pipe_ok_ = false;
     chains_[1] = Chain{};
     regrow_due_ = true;

@@ -200,7 +200,8 @@ public:
             return {Status::NotImplemented, who + ": a session is not eligible for the split pipeline"};
         BatchWindow w;
         std::string err;
-        if (!w.build(reqs, n, batch_rows(), batch_context(), err)) return {Status::Error, who + ": " + err};
+        const int stage_rows = std::max(batch_rows(), split_pipeline_spec_rows() / 2);
+        if (!w.build(reqs, n, stage_rows, batch_context(), err)) return {Status::Error, who + ": " + err};
         for (int i = 0; i < n; ++i)
             if (!ss[(size_t) i]->batch_reserve_stage0(reqs[i], err)) return {Status::Refused, who + ": " + err};
         const cudaStream_t st0 = batch_stream_stage0();

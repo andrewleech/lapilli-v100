@@ -119,6 +119,8 @@ public:
     void give_back();
     /// Drop batch graphs while no window is in flight.
     void clear_batch_graphs();
+    /// Drop batch graphs above a row limit while no window is in flight.
+    void clear_batch_graphs_above(int rows);
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
     /// Before init: the window's main stream outranks other streams' kernels (a prompt read running beside the windows).

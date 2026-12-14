@@ -270,6 +270,7 @@ private:
     int n_stages{};
     bool pipe_on{};
     bool pipe_batch_on{};
+    bool pipe_wide_mtp_{};   // wide MTP rows are available on both pipeline chains
     basalt::core::PoolMultiFn win_pool_fn{};
     void* win_pool_user{};
     std::vector<basalt::core::SessionState> rviews{};
@@ -415,6 +416,9 @@ private:
     PipeGate pipe_gate_;
     bool pipe_ok_ = false;
     int pipe_why_ = -1;
+    int pipe_narrow_rows() const {
+        return std::min(ver.max_t(), verify_rows(o.spec, o.batch, false));
+    }
     int pipe_since_upkeep_ = 0;
     static constexpr int kPipeUpkeepJobs = 256;
     int64_t bt_pipe_ = 0, bt_chain_[2] = {};

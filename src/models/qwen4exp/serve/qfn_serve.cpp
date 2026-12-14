@@ -73,32 +73,58 @@ int QfnEngine::init_slots() {
     if (pipe_batch_on) {
         basalt::core::Verifier* const vs[4] = {chains_[0].v0, chains_[0].v1, chains_[1].v0, chains_[1].v1};
         const int devices[4] = {0, stages[0]->dev, 0, stages[0]->dev};
+        const int pipe_rows = ver.max_t();
+        const int narrow_rows = pipe_narrow_rows();
         const uint64_t reserve = (uint64_t) o.vram_reserve_mib << 20;
         const uint64_t headroom = (uint64_t) pool_headroom();
         int warmed = 0;
         std::string why;
         if (!batch_spec || turns) why = "batch speculation or batch KV kernels unavailable";
-        for (int rows = 1; why.empty() && rows <= ver.max_t(); ++rows) {
-            for (int k = 0; k < 4 && why.empty(); ++k) {
-                const basalt::core::OnDevice on(devices[k]);
-                size_t free = 0, total = 0;
-                if (basalt::core::gpu_mem_info(&free, &total) != cudaSuccess) {
-                    why = "free-VRAM query failed";
-                } else if (!pipe_graph_room(free, reserve, headroom, kPipeGraphBudgetBytes)) {
-                    why = "graph would consume the elastic KV reserve or window headroom";
-                } else if (!vs[k]->capture_batch_rows(rows, why)) {
-                    if (why.empty()) why = "graph capture failed";
-                } else if (basalt::core::gpu_mem_info(&free, &total) != cudaSuccess || !pipe_graph_room(free, reserve, headroom, 0)) {
-                    why = "graph capture consumed the elastic KV reserve or window headroom";
+        const auto check_verifiers = [&](std::string& error) {
+            for (int k = 0; k < 4 && error.empty(); ++k) {
+                if (!vs[k]->zero_doorbell()) error = "a verifier requires host-planned experts";
+                else if (vs[k]->batch_streamed()) error = "a verifier streams KV from host memory";
+                else {
+                    const basalt::core::OnDevice on(devices[k]);
+                    size_t free = 0, total = 0;
+                    if (basalt::core::gpu_mem_info(&free, &total) != cudaSuccess ||
+                        !pipe_graph_room(free, reserve, headroom, 0))
+                        error = "graph capture consumed the elastic KV reserve or window headroom";
                 }
             }
-            if (why.empty()) ++warmed;
-        }
-        for (int k = 0; k < 4 && why.empty(); ++k) {
-            if (!vs[k]->zero_doorbell()) why = "a verifier requires host-planned experts";
-            else if (vs[k]->batch_streamed()) why = "a verifier streams KV from host memory";
-            else for (int rows = 1; rows <= ver.max_t(); ++rows)
-                if (!vs[k]->batch_rows_held(rows)) { why = "a warmed graph was evicted"; break; }
+        };
+        const auto capture_row = [&](int k, int rows, std::string& error) {
+            const basalt::core::OnDevice on(devices[k]);
+            size_t free = 0, total = 0;
+            if (basalt::core::gpu_mem_info(&free, &total) != cudaSuccess)
+                error = "free-VRAM query failed";
+            else if (!pipe_graph_room(free, reserve, headroom, kPipeGraphBudgetBytes))
+                error = "graph would consume the elastic KV reserve or window headroom";
+            else {
+                std::string capture_error;
+                if (!vs[k]->capture_batch_rows(rows, capture_error))
+                    error = capture_error.empty() ? "graph capture failed" : capture_error;
+                else if (basalt::core::gpu_mem_info(&free, &total) != cudaSuccess ||
+                         !pipe_graph_room(free, reserve, headroom, 0))
+                    error = "graph capture consumed the elastic KV reserve or window headroom";
+            }
+            return error.empty();
+        };
+        const auto held = [&](int k, int rows) { return vs[k]->batch_rows_held(rows); };
+        const auto clear_wide = [&]() {
+            for (int k = 0; k < 4; ++k) {
+                const basalt::core::OnDevice on(devices[k]);
+                (void) cudaGetLastError();
+                vs[k]->clear_batch_graphs_above(narrow_rows);
+            }
+        };
+        std::string wide_why;
+        const PipeGraphs graphs = warm_pipe_graphs(4, narrow_rows, pipe_rows, pipe_wide_mtp_, capture_row,
+                                                   held, clear_wide, check_verifiers, warmed, why, wide_why);
+        if (graphs == PipeGraphs::Narrow && pipe_wide_mtp_) {
+            pipe_wide_mtp_ = false;
+            basalt::log::warn("basalt serve", "pipe batch: wide warm-up failed: %s; retaining narrow pipeline",
+                             wide_why.c_str());
         }
         if (!why.empty()) {
             (void) cudaGetLastError();
