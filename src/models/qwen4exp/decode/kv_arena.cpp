@@ -3,13 +3,22 @@
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/vmm.hpp"
 
+#include "basalt/log.hpp"
+
 #include <cuda_runtime.h>
+#include <cstdlib>
+#include <string>
 
 #include <algorithm>
 #include <cstdint>
 #include <utility>
 
 namespace basalt::core {
+
+namespace {
+// Address trace of KV map/unmap, on unless BASALT_KV_TRACE=0: a GPU fault address is matched against it.
+bool kv_trace() { static const bool on = [] { const char* e = std::getenv("BASALT_KV_TRACE"); return e == nullptr || std::string(e) != "0"; }(); return on; }
+}
 
 KvArena::~KvArena() { close(); }
 
@@ -65,6 +74,7 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
             return false;
         }
         arrays_.push_back(a);
+        if (kv_trace()) basalt::log::info("basalt kv", "open array %zu %p..%p", arrays_.size() - 1, (void*) a.base, (void*) (a.base + a.reserved));
     }
     if (whole_) {
         recount();
@@ -157,6 +167,7 @@ bool KvArena::map(int64_t cells, std::string& err) {
                 return false;
             }
             a.extents.push_back({at, end - at, h});
+            if (kv_trace()) basalt::log::info("basalt kv", "map %p..%p", (void*) (a.base + at), (void*) (a.base + end));
             const uint64_t have = at < a.contents.size() ? std::min<uint64_t>(end - at, a.contents.size() - at) : 0;
             if (cudaMemset(a.base + at, 0, (size_t) (end - at)) != cudaSuccess ||
                 (have > 0 && basalt::core::device_copy(a.base + at, a.contents.data() + at, (size_t) have, cudaMemcpyHostToDevice) != cudaSuccess)) {
@@ -191,6 +202,7 @@ bool KvArena::unmap(int64_t cells, std::string& err) {
                 synced = true;
             }
             const Extent x = a.extents.back();
+            if (kv_trace()) basalt::log::info("basalt kv", "unmap %p..%p", (void*) (a.base + x.off), (void*) (a.base + x.off + x.bytes));
             if (!vmm::unmap(a.base + x.off, x.bytes, x.handle)) {
                 recount();
                 err = "the driver refused to release a KV pool mapping";

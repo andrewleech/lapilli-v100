@@ -111,6 +111,10 @@ bool MtpDrafter::prefill_cur(const float* R_rows, const int32_t* next_tokens, in
         }
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {
             err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
+            if (n_stores_ > 0 && (size_t) cur_ < store_arena_.size())
+                err += " [store " + std::to_string(cur_) + " cell0 " + std::to_string(cell0) + " n " + std::to_string(n) + " dirty " +
+                       std::to_string(dirty_lo_) + ".." + std::to_string(dirty_hi_) + " store_hi " + std::to_string(store_hi_[(size_t) cur_]) +
+                       " mapped_pages " + std::to_string(store_mapped(cur_)) + " ring " + std::to_string(store_ring_[(size_t) cur_]) + "]";
             return false;
         }
         ms_prefill += ms_since(t0);
