@@ -1,5 +1,6 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "../serve/pipe_budget.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -65,8 +66,10 @@ int layer_plan(Context& context) {
         if (const cudaError_t e = basalt::core::gpu_mem_info(&fb, &tb); e != cudaSuccess)
             basalt::log::warn("basalt generate", "layer split: CUDA%d free memory: %s", dev < 0 ? 0 : dev,
                          cudaGetErrorString(e));
-        const int64_t reserve = ((int64_t) o.vram_reserve_mib + split_pf_mib + (later ? kWindowMib + ((pipe_want || pipe_batch_want) ? kPairMibLater : 0) : 0) +
-                                 extra_mib) << 20;
+        const int64_t wide_mib = serve::wide_verify_mib(o.spec, o.batch, pipe_batch_want && !o.mtp.empty() && o.dflash2.empty());
+        const int64_t reserve = ((int64_t) o.vram_reserve_mib + split_pf_mib +
+                                 (later ? kWindowMib + ((pipe_want || pipe_batch_want) ? kPairMibLater : 0) : 0) +
+                                 wide_mib + extra_mib) << 20;
         return std::max<int64_t>((int64_t) fb - reserve, 0);
     };
     if (multi_gpu || *context.split_same) {

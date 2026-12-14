@@ -247,6 +247,11 @@ public:
     /// Marks whether another microbatch's card-1 stage 1 is concurrently in flight, so card-0 drafting skips
     /// card-1 work that stage 1 owns.
     virtual void set_split_pipeline_overlap(bool) {}
+    /// Total speculative rows for a split pipeline round, or 0 to use the ordinary batch policy.
+    /// Each microbatch is separately limited to half this budget.
+    virtual int split_pipeline_spec_rows() const { return 0; }
+    /// Marks drafting for a planned split-pipeline microbatch.
+    virtual void set_split_pipeline_drafting(bool) {}
     /// Before each batch round, with the `running` slots about to run (this one among them, the first): the model's upkeep
     /// between rounds (an expert tier that follows what the slots route); a failure ends the round.
     virtual Result round_begin(int running) {
