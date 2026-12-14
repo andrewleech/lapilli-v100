@@ -37,7 +37,13 @@ int QfnSession::round_rows(int slots) const {
     return std::min(batch_rows(), std::max(slots, dm));
 }
 
-int QfnSession::batch_rows() const { return e_.solo() || e_.turns ? 0 : std::min(basalt::kernels::kVerifyMaxT, e_.ver.max_t()); }
+int QfnSession::batch_rows() const {
+    return e_.solo() || e_.turns ? 0 : std::min(e_.ver.max_t(), verify_rows(e_.o.spec, e_.o.batch, false));
+}
+int QfnSession::split_pipeline_spec_rows() const {
+    if (!e_.pipe_batch_on || !e_.mtp_on || e_.df_on) return 0;
+    return split_mtp_spec_rows(e_.ver.max_t());
+}
 int QfnSession::max_window() const { return e_.solo() ? (e_.mtp_on || e_.df_on ? e_.S : 1) : e_.batch_spec ? e_.S : 1; }
 
 // (Lapilli) On a V100 main card the rule qwen4exp's own server kept up to Lapilli v0.11 (verify.cpp, batch.cpp): the shape
@@ -211,7 +217,7 @@ Result QfnSession::draft_begin(int32_t anchor, int64_t pos, int n) {
 // The next windows' drafts of the slots that go on, one slot at a time on its own draft K/V, beside the last window's
 // commit.  When not every slot can verify drafts (the window holds as many rows as slots), the slots likeliest to use
 // them draft and the others only advance their draft K/V.
-Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int*, int count) {
+Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
     QfnEngine& rt = e_;
     if (count == 1 && static_cast<QfnSession*>(peers[0])->solo_now()) return rt.solo_draft(anchors[0], pos[0], 1);
@@ -261,11 +267,15 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
         if (anchors != nullptr && s.kept_ > 0 && s.kept_ <= MR) picks[s.kept_ - 1] = anchors[ord[ci]];
         rt.mtp.set_ple_session(rt.bslot_ss[0][(size_t) s.b_].get());
         s.n_dr_ = 0;
-        if (ci < nfull) {
+        if (ci < nfull && (!s.pipe_drafting_ || n[ord[ci]] > 0)) {
             rt.mtp.set_cum_th(s.cum_.th());
             int nd = 0;
-            if (!rt.mtp.draft_seq(s.b_, rows, s.rows_, picks, s.pos0_, s.kept_ - 1, s.dr_, err, s.dp_, &nd))
-                return {Status::Error, err};
+            const bool wide_pipe = s.pipe_drafting_;
+            const int previous_max_drafts = rt.mtp.max_drafts();
+            if (wide_pipe) rt.mtp.set_max_drafts(std::min(n[ord[ci]], previous_max_drafts));
+            const bool ok = rt.mtp.draft_seq(s.b_, rows, s.rows_, picks, s.pos0_, s.kept_ - 1, s.dr_, err, s.dp_, &nd);
+            if (wide_pipe) rt.mtp.set_max_drafts(previous_max_drafts);
+            if (!ok) return {Status::Error, err};
             s.n_dr_ = nd;
             s.since_draft_ = 0;
         } else {

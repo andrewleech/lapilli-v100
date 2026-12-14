@@ -73,12 +73,13 @@ int QfnEngine::init_slots() {
     if (pipe_batch_on) {
         basalt::core::Verifier* const vs[4] = {chains_[0].v0, chains_[0].v1, chains_[1].v0, chains_[1].v1};
         const int devices[4] = {0, stages[0]->dev, 0, stages[0]->dev};
+        const int pipe_rows = ver.max_t();
         const uint64_t reserve = (uint64_t) o.vram_reserve_mib << 20;
         const uint64_t headroom = (uint64_t) pool_headroom();
         int warmed = 0;
         std::string why;
         if (!batch_spec || turns) why = "batch speculation or batch KV kernels unavailable";
-        for (int rows = 1; why.empty() && rows <= ver.max_t(); ++rows) {
+        for (int rows = 1; why.empty() && rows <= pipe_rows; ++rows) {
             for (int k = 0; k < 4 && why.empty(); ++k) {
                 const basalt::core::OnDevice on(devices[k]);
                 size_t free = 0, total = 0;
@@ -97,7 +98,7 @@ int QfnEngine::init_slots() {
         for (int k = 0; k < 4 && why.empty(); ++k) {
             if (!vs[k]->zero_doorbell()) why = "a verifier requires host-planned experts";
             else if (vs[k]->batch_streamed()) why = "a verifier streams KV from host memory";
-            else for (int rows = 1; rows <= ver.max_t(); ++rows)
+            else for (int rows = 1; rows <= pipe_rows; ++rows)
                 if (!vs[k]->batch_rows_held(rows)) { why = "a warmed graph was evicted"; break; }
         }
         if (!why.empty()) {

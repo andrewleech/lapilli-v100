@@ -142,10 +142,11 @@ bool QfnEngine::round_begin(int running, std::string& e) {
                                 !experts_home(host_res, 0, g.n_layers * g.n_expert))) why = 3;
         else {
             basalt::core::Verifier* const vs[4] = {chains_[0].v0, chains_[0].v1, chains_[1].v0, chains_[1].v1};
+            const int pipe_rows = ver.max_t();
             for (auto* v : vs) {
                 if (!v->zero_doorbell()) { why = 4; break; }
                 if (v->batch_streamed()) { why = 5; break; }
-                for (int rows = 1; rows <= ver.max_t(); ++rows)
+                for (int rows = 1; rows <= pipe_rows; ++rows)
                     if (!v->batch_rows_held(rows)) { why = 6; break; }
                 if (why) break;
             }
