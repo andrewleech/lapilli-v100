@@ -65,7 +65,7 @@ int QfnEngine::init_verify() {
     if (pipe_batch_want && !pipe_batch_on) o.vram_reserve_mib -= kPipeReserveMib;
     if (pipe_batch_on && !g.dense() &&
         ((int64_t) host_res.size() < g.n_layers * g.n_expert ||
-         !experts_home(host_res, 0, g.n_layers * g.n_expert))) {
+         (!partial_pipe() && !experts_home(host_res, 0, g.n_layers * g.n_expert)))) {
         pipe_batch_on = false;
         o.vram_reserve_mib -= kPipeReserveMib;
         basalt::log::info("basalt serve", "pipe batch: off: not every expert is resident");

@@ -163,7 +163,10 @@ int cache_size(Context& context) {
         int64_t reserve = base_bytes() + mapped_bytes();
         const int64_t blob = (int64_t) cache_slot_bytes;
         int64_t slots = ((int64_t) free_b - reserve) / blob;
-        if (multi_gpu && *context.pipe_batch_want && slots < (*context.split_at)[0] * g.n_expert) {
+        if (multi_gpu && *context.pipe_batch_want && serve::partial_pipe()) {
+            reserve += serve::partial_graph_mib(serve::verify_rows(o.spec, o.batch, !o.mtp.empty() && o.dflash2.empty())) << 20;
+            slots = ((int64_t) free_b - reserve) / blob;
+        } else if (multi_gpu && *context.pipe_batch_want && slots < (*context.split_at)[0] * g.n_expert) {
             *context.pipe_batch_want = false;
             o.vram_reserve_mib -= serve::kPipeReserveMib;
             reserve_b = std::max<int64_t>((int64_t) o.vram_reserve_mib << 20, late_room + ((int64_t) vram_floor_mib() << 20));
@@ -258,7 +261,10 @@ int cache_size(Context& context) {
         int64_t reserve = ((int64_t) o.vram_reserve_mib + prefill_mib +
                            serve::wide_verify_mib(o.spec, o.batch, *context.pipe_batch_want && !o.mtp.empty() && o.dflash2.empty())) << 20;
         int64_t fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) cache_slot_bytes, 0);
-        if (*context.pipe_batch_want && std::min<int64_t>(o.expert_cache, fit) < (*context.split_at)[0] * g.n_expert) {
+        if (*context.pipe_batch_want && serve::partial_pipe()) {
+            reserve += serve::partial_graph_mib(serve::verify_rows(o.spec, o.batch, !o.mtp.empty() && o.dflash2.empty())) << 20;
+            fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) cache_slot_bytes, 0);
+        } else if (*context.pipe_batch_want && std::min<int64_t>(o.expert_cache, fit) < (*context.split_at)[0] * g.n_expert) {
             *context.pipe_batch_want = false;
             o.vram_reserve_mib -= serve::kPipeReserveMib;
             reserve = ((int64_t) o.vram_reserve_mib + prefill_mib) << 20;

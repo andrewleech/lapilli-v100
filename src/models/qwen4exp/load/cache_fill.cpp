@@ -162,7 +162,9 @@ int cache_fill(Context& context) {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         // the drafter and the head are already allocated by now (they load above, before this), so what is left
         // to hold back is the windows - and `free_b` has already lost the drafter.
-        int64_t room = stage_room(st.dev, true, 0);
+        const bool partial = *context.pipe_batch_want && serve::partial_pipe();
+        const int64_t graphs = partial ? serve::partial_graph_mib(serve::verify_rows(o.spec, o.batch, !o.mtp.empty() && o.dflash2.empty())) : 0;
+        int64_t room = stage_room(st.dev, true, graphs);
         const basalt::core::OnDevice on(st.dev);
         {
             size_t fb = 0, tb = 0;
@@ -182,7 +184,7 @@ int cache_fill(Context& context) {
             return result;
         };
         std::vector<int64_t> sized = sized_in(room);
-        if (*context.pipe_batch_want && sized.size() < (size_t) (st.le - st.lb) * (size_t) g.n_expert) {
+        if (*context.pipe_batch_want && !partial && sized.size() < (size_t) (st.le - st.lb) * (size_t) g.n_expert) {
             *context.pipe_batch_want = false;
             o.vram_reserve_mib -= serve::kPipeReserveMib;
             room = stage_room(st.dev, true, 0);

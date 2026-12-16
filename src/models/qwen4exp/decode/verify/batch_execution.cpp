@@ -57,8 +57,8 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             return false;
         }
     refresh_ar();
-    if (piped && (!ar_on() || batch_stream_ || !batch_rows_held(R))) {
-        err = "verify: a pipelined window lost its resident experts, resident KV or captured graphs";
+    if (piped && ((!ar_on() && !(batch_dm_ && R <= dm_rows())) || batch_stream_ || !batch_rows_held(R))) {
+        err = "verify: a pipelined window lost its device plan, resident KV or captured graphs";
         return false;
     }
     // a row count's graphs are captured by its first window, with room made for them first (they are never warmed)

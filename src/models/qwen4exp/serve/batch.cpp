@@ -6,6 +6,23 @@
 
 namespace basalt::models::qwen4exp::serve {
 
+namespace {
+// Only CPU dispatch is shared. Each stage has its own device plan, ring and completion flags.
+struct PipePool {
+    std::mutex& mutex;
+    void* split;
+    std::string& error;
+    static void run(void* user, const float* x, const int32_t* ids, int64_t n, int64_t k, float* out, int64_t layer) {
+        auto& p = *static_cast<PipePool*>(user);
+        std::lock_guard<std::mutex> lock(p.mutex);
+        auto& d = static_cast<SplitDrive*>(p.split)->base->d;
+        d.failed = false;
+        drive_pool_split(p.split, x, ids, n, k, out, layer);
+        if (d.failed && p.error.empty()) p.error = d.fail ? d.fail : "pipeline: CPU expert dispatch failed";
+    }
+};
+}
+
 uint64_t QfnEngine::row_hash(int t, int c) {
     lh_buf.resize((size_t) n_vocab);
     if (!chain(c).v0->copy_logits(t, lh_buf.data())) return 0;
@@ -138,13 +155,19 @@ bool QfnEngine::round_begin(int running, std::string& e) {
         int why = 0;
         if (n_stages != 2) why = 1;
         else if (xq_stage != 0 || ba_job || !pending.empty()) why = 2;
-        else if (!g.dense() && ((int64_t) host_res.size() < g.n_layers * g.n_expert ||
-                                !experts_home(host_res, 0, g.n_layers * g.n_expert))) why = 3;
+        else if (!g.dense() && !partial_pipe() && !experts_home(host_res, 0, g.n_layers * g.n_expert)) why = 3;
         else {
             basalt::core::Verifier* const vs[4] = {chains_[0].v0, chains_[0].v1, chains_[1].v0, chains_[1].v1};
             const int narrow_rows = pipe_narrow_rows();
             for (auto* v : vs) {
-                if (!v->zero_doorbell()) { why = 4; break; }
+                if (v->zero_doorbell()) {
+                    const bool first = v == chains_[0].v0 || v == chains_[1].v0;
+                    if (!g.dense() && partial_pipe() && !experts_home(host_res, first ? 0 : split_at[0] * g.n_expert,
+                                                                    (first ? split_at[0] : g.n_layers) * g.n_expert)) {
+                        why = 3;
+                        break;
+                    }
+                } else if (!partial_pipe() || v->dm_rows() < pipe_rows) { why = 4; break; }
                 if (v->batch_streamed()) { why = 5; break; }
             }
             if (!why) {
@@ -243,8 +266,10 @@ bool QfnEngine::slot_windows_s0(QfnSession* const* ss, const basalt::model::Deco
     w.n = n;
     w.R = R;
     w.w0 = Clock::now();
-    if (!ch.v0->run_slot_segs_one(slots, lens, n, tok, pos, win_pool_fn,
-                                   c != 0 ? (void*) &split_drive_b : win_pool_user, ch.out, e, w.piped)) {
+    void* user = c != 0 ? (void*) &split_drive_b : win_pool_user;
+    PipePool pool{pipe_pool_mu, user, e};
+    if (!ch.v0->run_slot_segs_one(slots, lens, n, tok, pos, w.piped ? PipePool::run : win_pool_fn,
+                                   w.piped ? &pool : user, ch.out, e, w.piped) || (w.piped && !e.empty())) {
         if (!w.piped && drive.d.failed && drive.d.fail) e = drive.d.fail;
         return false;
     }
@@ -258,7 +283,9 @@ bool QfnEngine::slot_windows_s1(WinArgs& w, std::string& e) {
     Chain& ch = chain(w.chain);
     for (basalt::core::Verifier* v = ch.v0; ok && v->continues();) {
         basalt::core::Verifier* next = v->next_stage();
-        ok = next->run_slot_segs_one(w.slots, w.lens, w.n, w.tok, w.pos, win_pool_fn, v->next_user(), ch.out, e, w.piped);
+        PipePool pool{pipe_pool_mu, v->next_user(), e};
+        ok = next->run_slot_segs_one(w.slots, w.lens, w.n, w.tok, w.pos, w.piped ? PipePool::run : win_pool_fn,
+                                     w.piped ? &pool : v->next_user(), ch.out, e, w.piped) && (!w.piped || e.empty());
         v = next;
     }
     if (!ok || (!w.piped && drive.d.failed)) {
