@@ -60,16 +60,17 @@ int layer_plan(Context& context) {
         drafter_mib = (int64_t) ((df_bytes + head_bytes + (1ull << 20) - 1) >> 20);
     }
     const int64_t kHeadMib = 600;        // the head, on the last stage
-    auto stage_room = [&](int dev, bool later, int64_t extra_mib) -> int64_t {
+    auto stage_room = [&, split_pf_mib](int dev, bool later, int64_t extra_mib) -> int64_t {
         const basalt::core::OnDevice on(dev);
         size_t fb = 0, tb = 0;
         if (const cudaError_t e = basalt::core::gpu_mem_info(&fb, &tb); e != cudaSuccess)
             basalt::log::warn("basalt generate", "layer split: CUDA%d free memory: %s", dev < 0 ? 0 : dev,
                          cudaGetErrorString(e));
         const int64_t wide_mib = serve::wide_verify_mib(o.spec, o.batch, pipe_batch_want && !o.mtp.empty() && o.dflash2.empty());
-        const int64_t reserve = ((int64_t) o.vram_reserve_mib + split_pf_mib +
-                                 (later ? kWindowMib + ((pipe_want || pipe_batch_want) ? kPairMibLater : 0) : 0) +
-                                 wide_mib + extra_mib) << 20;
+        // The shared reserve already includes the first card's second chain. Replace it on later stages.
+        const int64_t pair_delta = later && (pipe_want || pipe_batch_want) ? kPairMibLater - serve::kPipeReserveMib : 0;
+        const int64_t reserve = ((int64_t) o.vram_reserve_mib + split_pf_mib + (later ? kWindowMib : 0) +
+                                 pair_delta + wide_mib + extra_mib) << 20;
         return std::max<int64_t>((int64_t) fb - reserve, 0);
     };
     if (multi_gpu || *context.split_same) {
