@@ -12,10 +12,38 @@ struct PipePool {
     std::mutex& mutex;
     void* split;
     std::string& error;
+    int64_t hits = 0, calls = 0;
+
+    ~PipePool() {
+        if (!hits) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        auto& drive = *static_cast<SplitDrive*>(split)->base;
+        drive.d.cache_hits += hits;
+        drive.d.experts += hits;
+        drive.calls += calls;
+    }
+
     static void run(void* user, const float* x, const int32_t* ids, int64_t n, int64_t k, float* out, int64_t layer) {
         auto& p = *static_cast<PipePool*>(user);
+        auto& split = *static_cast<SplitDrive*>(p.split);
+        auto& d = split.base->d;
+        // Stages own disjoint usage rows. A resident layer need not wait for the other card's CPU misses.
+        const auto* plan = split.plan[layer >= split.end[0]];
+        const int64_t entries = n * k;
+        if (!d.map && !split.base->routing && plan && plan->ext_kind) {
+            int64_t i = 0;
+            while (i < entries && plan->ext_kind[i] == 0 && ids[i] >= 0 && ids[i] < d.n_expert) ++i;
+            if (i == entries) {
+                if (!d.usage.empty()) {
+                    float* usage = d.usage.data() + layer * d.n_expert;
+                    for (i = 0; i < entries; ++i) ++usage[ids[i]];
+                }
+                p.hits += entries;
+                ++p.calls;
+                return;
+            }
+        }
         std::lock_guard<std::mutex> lock(p.mutex);
-        auto& d = static_cast<SplitDrive*>(p.split)->base->d;
         d.failed = false;
         drive_pool_split(p.split, x, ids, n, k, out, layer);
         if (d.failed && p.error.empty()) p.error = d.fail ? d.fail : "pipeline: CPU expert dispatch failed";
@@ -154,7 +182,8 @@ bool QfnEngine::round_begin(int running, std::string& e) {
     if (pipe_batch_on) {
         int why = 0;
         if (n_stages != 2) why = 1;
-        else if (xq_stage != 0 || ba_job || !pending.empty()) why = 2;
+        // Split swaps unpublish the victim before launch and publish the replacement only after both copies land.
+        else if (xq_stage != 0 || ba_job || (!pending.empty() && !partial_pipe())) why = 2;
         else if (!g.dense() && !partial_pipe() && !experts_home(host_res, 0, g.n_layers * g.n_expert)) why = 3;
         else {
             basalt::core::Verifier* const vs[4] = {chains_[0].v0, chains_[0].v1, chains_[1].v0, chains_[1].v1};
