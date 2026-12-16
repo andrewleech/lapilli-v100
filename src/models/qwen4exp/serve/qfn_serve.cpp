@@ -96,7 +96,8 @@ int QfnEngine::init_slots() {
             if (why.empty()) ++warmed;
         }
         for (int k = 0; k < 4 && why.empty(); ++k) {
-            if (!vs[k]->zero_doorbell()) why = "a verifier requires host-planned experts";
+            if (!vs[k]->zero_doorbell() && (!partial_pipe() || vs[k]->dm_rows() < pipe_rows))
+                why = "a verifier requires host-planned experts";
             else if (vs[k]->batch_streamed()) why = "a verifier streams KV from host memory";
             else for (int rows = 1; rows <= pipe_rows; ++rows)
                 if (!vs[k]->batch_rows_held(rows)) { why = "a warmed graph was evicted"; break; }

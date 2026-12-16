@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include <algorithm>
@@ -9,6 +10,15 @@ namespace basalt::models::qwen4exp::serve {
 inline constexpr int kPipeReserveMib = 280;
 inline constexpr uint64_t kPipeGraphBudgetBytes = 28ull << 20;
 inline constexpr int kPipeMtpRows = 32;
+inline bool partial_pipe() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("BASALT_PIPE_PARTIAL");
+        return v && v[0] == '1' && !v[1];
+    }();
+    return enabled;
+}
+// Both chains capture every row count before serving. Leave the KV growth margin above the graphs.
+inline int64_t partial_graph_mib(int rows) { return 2LL * rows * 14 + 128; }
 inline int verify_rows(int spec, int batch, bool wide_mtp) {
     return std::min(basalt::kernels::kVerifyMaxT,
                     std::max({spec, std::min(batch, basalt::kernels::kVerifyMaxT), 2, wide_mtp ? kPipeMtpRows / 2 : 0}));

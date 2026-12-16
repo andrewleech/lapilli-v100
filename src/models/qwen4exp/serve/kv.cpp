@@ -408,7 +408,12 @@ bool QfnEngine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int
     if (add > room && xc.segmented()) {
         if (!kv_drain(e)) return false;
         std::string why;
-        if (pipe_give_back(why)) {
+        const int64_t floor = admission_floor_slots(cache_floor_slots_side(sd), split_floor, read_new, kPeerTakeCells, peers);
+        const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
+        const int64_t keep = std::max<int64_t>(0, (xc.mapped_bytes() - (add - room)) / gran * gran);
+        const bool keep_pipe = pipe_batch_on && partial_pipe() && stage_ver(sd.idx).dm_rows() >= ver.max_t() &&
+                               xc.slots_after_shrink(keep) >= floor;
+        if (!keep_pipe && pipe_give_back(why)) {
             basalt::core::gpu_mem_info(&free_b, &total_b);
             room = (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) - headroom;
         } else if (!why.empty()) {
