@@ -54,6 +54,7 @@ private:
     static void push(Slot* s, size_t end);
     uint64_t key_at(size_t end) const;
     uint64_t long_key_at(size_t end) const;
+    int lookup(const int32_t* extra, size_t extra_n, int max_k, int32_t* out, int* match, uint32_t* period) const;
     void grow();   // both tables twice as wide, the keys in again
     bool is_prefix_of(const int32_t* tokens, size_t n) const;
     void sync_prefix(const int32_t* tokens, size_t n, bool extend);
@@ -68,6 +69,7 @@ private:
     size_t max_cap_ = 1;
     size_t used_[2] = {0, 0};   // the slots in use in table_ and long_
     int last_match_ = 0;
+    uint32_t period_ = 0;   // distance to a live continuation in newest-match mode
 };
 
 }  // namespace basalt::spec
