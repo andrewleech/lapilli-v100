@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdlib>
 
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include <algorithm>
 #include <string>
@@ -13,8 +14,13 @@ inline constexpr uint64_t kPipeGraphBudgetBytes = 28ull << 20;
 inline constexpr int kPipeMtpRows = 32;
 inline bool partial_pipe() {
     static const bool enabled = [] {
-        const char* v = std::getenv("BASALT_PIPE_PARTIAL");
-        return v && v[0] == '1' && !v[1];
+        if (const char* v = std::getenv("BASALT_PIPE_PARTIAL")) return v[0] == '1' && !v[1];
+        // Reserve the extra graphs for Q6_K, not at the expense of a fully resident NVFP4 split.
+        const auto& layout = basalt::kernels::cpu::expert_layout();
+        return layout.native && !layout.fmt.empty() &&
+               std::all_of(layout.fmt.begin(), layout.fmt.end(), [](const auto& f) {
+                   return f.gu_type == 14 && f.up_type == 14 && f.d_type == 14;
+               });
     }();
     return enabled;
 }
