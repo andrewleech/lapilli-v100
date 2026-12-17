@@ -147,6 +147,7 @@ ConvStateSizes conv_state_sizes(const basalt::core::ModelGeometry& g, const basa
 bool checkpoint_save(ConvCheckpoint& c, const basalt::core::SessionState& ss, const basalt::core::ModelGeometry& g);
 bool checkpoint_restore(const ConvCheckpoint& c, basalt::core::SessionState& ss, const basalt::core::ModelGeometry& g);
 uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeometry& g);
+
 void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
                             const std::vector<int32_t>& host_res, int64_t n_expert, const basalt::core::PeerExperts& peer);
 
@@ -391,6 +392,9 @@ private:
     int64_t chunk_full{};
     int64_t kKvGrowCells{};
     static constexpr int64_t kKvWindowCells = 2* basalt::kernels::kVerifySegMaxT + 64;   // a decoding session's next window
+    static int64_t cells_needed(const basalt::core::SessionState& u, int64_t positions) {
+        return positions >= u.max_cells - kKvWindowCells ? u.max_cells : positions + kKvWindowCells;
+    }
     static constexpr int64_t kPeerTakeCells = 32768;   // a fit backing this many new cells hands its experts to the peer
     int64_t kv_moves{};
     int64_t kv_ceiling_sent = -1;   // the elastic KV's ceiling the server was last told (INFO elastic_kv_ceiling)
@@ -524,6 +528,9 @@ private:
     };
     KvSide kv_side(int k);
     int64_t cache_floor_slots_side(const KvSide& sd);
+    int64_t kv_target_cells(const basalt::core::SessionState& s, int64_t cells);
+    int64_t kv_room(int64_t headroom);
+    int64_t kv_admission_floor(const KvSide& sd, const basalt::core::SessionState& s, int64_t new_cells);
     int64_t kv_ceiling_side(const KvSide& sd);
     bool kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
     bool kv_release_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow = true, bool to_zero = false);
@@ -583,6 +590,7 @@ private:
     basalt::core::SessionState& stage_state(size_t k, int b);
     bool zero_slot(int b, std::string& e);
     basalt::model::Result slot_kv_back(int b, int64_t positions);
+    bool kv_can_back(int b, int64_t positions);
     void slot_kv_trim(int b, int64_t positions);
     void room_take();
     uint64_t slot_room_wanted(int b, int64_t positions);

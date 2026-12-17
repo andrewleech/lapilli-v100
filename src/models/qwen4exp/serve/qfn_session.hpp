@@ -45,6 +45,7 @@ public:
 
     // the cells and the running state
     basalt::model::Result kv_back(int64_t positions) override;
+    basalt::model::Result kv_admit(int64_t positions) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
     int64_t kv_bytes() const override;
@@ -124,6 +125,8 @@ private:
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
     bool pipe_drafting_ = false;
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)
+    int64_t prefill_target_ = 0;
+    int64_t prefill_backed_ = 0;
 };
 
 }  // namespace basalt::models::qwen4exp::serve

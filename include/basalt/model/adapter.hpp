@@ -449,6 +449,8 @@ public:
         (void) rows; (void) n_rows; (void) pos; (void) grid;
         return {Status::NotImplemented, "this model takes no images"};
     }
+    /// Admit a cold exclusive prompt and its first decode window; models may defer backing after checking the full fit.
+    virtual Result kv_admit(int64_t positions) { return kv_back(positions); }
 };
 
 /// A model and its sessions.  Its start runs in three steps (ModelAdapter::start): the model's plan, the one pass that
