@@ -1,6 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "../serve/admission.hpp"
 #include "../serve/pipe_budget.hpp"
 #include "context.hpp"
 
@@ -117,9 +118,8 @@ int cache_size(Context& context) {
         int64_t late_room = 0;
         {
             const char* ml = std::getenv("CUDA_MODULE_LOADING");
-            constexpr int64_t kLazyKernelsMib = 96;
             constexpr int64_t kSlotWindowsMib = 24;   // one session's solo windows, or the batch windows
-            if (o.serve || ml == nullptr || std::strcmp(ml, "EAGER") != 0) late_room += kLazyKernelsMib << 20;
+            if (o.serve || ml == nullptr || std::strcmp(ml, "EAGER") != 0) late_room += serve::kLazyKernelsMib << 20;
             // a batch window's graphs (one per row count) are captured by their first window, with room made from the cache
             // then (QfnEngine::graph_room): a start holds none back, whatever the slots
             if (o.serve && o.batch >= 2 && slot0_is_solo) late_room += kSlotWindowsMib << 20;

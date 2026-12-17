@@ -2,6 +2,8 @@
 // rows committed at once, its drafts from the drafter's store of the slot, its cells, state and prompt reads.
 #include "basalt/models/qwen4exp/draft_shape.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "admission.hpp"
+#include "qfn_read.hpp"
 #include "qfn_session.hpp"
 
 namespace basalt::models::qwen4exp::serve {
@@ -337,9 +339,27 @@ Result QfnSession::set_logit_bias(const float* bias) {
 
 // ---- the cells and the running state
 
-Result QfnSession::kv_back(int64_t positions) { return e_.slot_kv_back(b_, positions); }
+Result QfnSession::kv_back(int64_t positions) {
+    prefill_target_ = prefill_backed_ = 0;
+    return e_.slot_kv_back(b_, positions);
+}
 
-void QfnSession::kv_trim(int64_t positions) { e_.slot_kv_trim(b_, positions); }
+Result QfnSession::kv_admit(int64_t positions) {
+    if (positions <= kPrefillGrowth || !e_.kv_can_back(b_, positions)) return kv_back(positions);
+    prefill_target_ = prefill_backed_ = 0;
+    const int64_t initial = prefill_limit(0, positions);
+    Result result = e_.slot_kv_back(b_, initial);
+    if (result.ok()) {
+        prefill_target_ = positions;
+        prefill_backed_ = initial;
+    }
+    return result;
+}
+
+void QfnSession::kv_trim(int64_t positions) {
+    if (prefill_target_) prefill_backed_ = std::min(prefill_backed_, std::max<int64_t>(0, positions));
+    e_.slot_kv_trim(b_, positions);
+}
 
 std::string QfnSession::kv_pool_line() const { return e_.kv_line(b_); }
 
@@ -386,20 +406,58 @@ Result QfnSession::set_history(const int32_t* tokens, int64_t n) {
 
 // ---- the prompt
 
-// Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are
-// lent from the expert cache for the part and stay lent until end_prompt, while the read goes on in more parts.
+// Positions [pos, pos + n) read into the slot, on the main card (or across the cards). Prompt buffers are
+// lent from the expert cache until a progressive KV growth or end_prompt releases them.
 Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
     std::string err;
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
-    if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
+    if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();
     reading_ = true;
-    const int64_t stopped = e_.slot_read(b_, r, err, this);
-    if (stopped == 0) return {};
-    if (r.stop && r.stop()) return {};   // the engine ends a cancelled read
-    return {Status::Error, err};
+    bool stopped = false;
+    const auto read = [&](const basalt::model::PrefillRequest& request) -> Result {
+        if ((stopped = e_.slot_read(b_, request, err, this) != 0)) {
+            if (r.stop && r.stop()) return {};
+            return {Status::Error, err};
+        }
+        return {};
+    };
+    if (!prefill_target_) return read(r);
+    const auto grow = [&](int64_t positions) -> Result {
+        if (positions <= prefill_backed_) return {};
+        QfnRead loan(e_, nullptr, nullptr, 0);
+        if (!loan.finish(err)) return {Status::Error, err};
+        Result result = e_.slot_kv_back(b_, positions);
+        if (result.ok()) prefill_backed_ = positions;
+        return result;
+    };
+    int done = 0;
+    do {
+        if (r.stop && r.stop()) return {};
+        basalt::model::PrefillRequest part = r;
+        const int64_t at = r.pos + done;
+        if (at >= prefill_backed_) {
+            Result result = grow(prefill_limit(at, prefill_target_));
+            if (!result.ok()) return result;
+        }
+        const int n = (int) std::min<int64_t>(r.n_tokens - done, prefill_backed_ - at);
+        part.tokens = r.tokens + done;
+        part.pos = at;
+        part.n_tokens = n;
+        part.total_tokens = r.total_tokens - done;
+        if (r.progress) part.progress = [&r, done](int count) { r.progress(done + count); };
+        if (r.live) part.live = [&r, done](int count) { r.live(done + count); };
+        Result result = read(part);
+        if (stopped) return result;
+        done += part.n_tokens;
+    } while (done < r.n_tokens);
+    if (r.stop && r.stop()) return {};
+    // Decode may start at the growth boundary, so back the whole admission before the last part returns.
+    if (!r.more) return grow(prefill_target_);
+    return {};
 }
 
 void QfnSession::end_prompt() {
+    prefill_target_ = prefill_backed_ = 0;
     if (!reading_) return;
     reading_ = false;
     std::string err;
