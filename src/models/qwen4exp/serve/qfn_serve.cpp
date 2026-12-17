@@ -82,7 +82,8 @@ int QfnEngine::init_slots() {
         if (!batch_spec || turns) why = "batch speculation or batch KV kernels unavailable";
         const auto check_verifiers = [&](std::string& error) {
             for (int k = 0; k < 4 && error.empty(); ++k) {
-                if (!vs[k]->zero_doorbell()) error = "a verifier requires host-planned experts";
+                if (!vs[k]->zero_doorbell() && (!partial_pipe() || vs[k]->dm_rows() < pipe_rows))
+                    error = "a verifier requires host-planned experts";
                 else if (vs[k]->batch_streamed()) error = "a verifier streams KV from host memory";
                 else {
                     const basalt::core::OnDevice on(devices[k]);

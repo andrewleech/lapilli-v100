@@ -196,7 +196,7 @@ bool QfnEngine::round_begin(int running, std::string& e) {
                         why = 3;
                         break;
                     }
-                } else if (!partial_pipe() || v->dm_rows() < pipe_rows) { why = 4; break; }
+                } else if (!partial_pipe() || v->dm_rows() < ver.max_t()) { why = 4; break; }
                 if (v->batch_streamed()) { why = 5; break; }
             }
             if (!why) {

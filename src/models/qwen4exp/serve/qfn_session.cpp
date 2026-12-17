@@ -79,7 +79,11 @@ void QfnSession::batch_take(const basalt::model::BatchView& v, int i) {
 }
 
 bool QfnSession::batch_stage0_capable() const {
-    if (!e_.pipe_batch_on || !e_.pipe_ok_ || (!e_.o.diag_batch_check && (e_.pipe_since_upkeep_ & ~1) >= QfnEngine::kPipeUpkeepJobs) ||
+    // Publish pending expert copies after the next pair of windows.
+    const bool adapting = partial_pipe() && e_.pipe_batch_on && e_.o.adapt_every > 0 && !e_.drive.d.usage.empty() &&
+                          (e_.ver.dm_rows() || e_.stage_ver(1).dm_rows());
+    const int upkeep = adapting ? (e_.pending.empty() ? 8 : 2) : QfnEngine::kPipeUpkeepJobs;
+    if (!e_.pipe_batch_on || !e_.pipe_ok_ || (!e_.o.diag_batch_check && (e_.pipe_since_upkeep_ & ~1) >= upkeep) ||
         !e_.mtp_on || e_.df_on || e_.turns || basalt::model::batch_capture_held().load() || !e_.reading_.empty()) return false;
     const auto& vision = e_.vis_slot[(size_t) b_];
     const bool text = pipe_text_rope(vision.range, vision.off, !vision.imgs.empty());
