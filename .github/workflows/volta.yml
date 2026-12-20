@@ -33,11 +33,34 @@ jobs:
           docker cp "$container:/opt/basalt/bin" .
           docker rm "$container"
 
-      - uses: ./.github/actions/toolchain
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         if: runner.os == 'Windows'
         with:
-          cuda-version: '12.6.3'
-          cache-key: volta-win-12.6.3
+          arch: x64
+
+      - name: Install CUDA from NVIDIA's Windows redistributables
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $base = 'https://developer.download.nvidia.com/compute/cuda/redist'
+          $manifest = Invoke-RestMethod "$base/redistrib_12.6.3.json"
+          $cuda = New-Item -ItemType Directory "$env:RUNNER_TEMP\cuda"
+          foreach ($name in 'cuda_nvcc','cuda_cudart','cuda_cccl','cuda_nvrtc','cuda_nvtx','libcublas') {
+            $pkg = $manifest.$name.'windows-x86_64'
+            curl.exe -fsSL --retry 3 "$base/$($pkg.relative_path)" -o cuda.zip
+            if ((Get-FileHash cuda.zip).Hash -ne $pkg.sha256) { throw "Invalid $name archive" }
+            tar.exe -xf cuda.zip -C $cuda --strip-components 1
+            if ($LASTEXITCODE) { throw "Cannot unpack $name" }
+          }
+          Remove-Item cuda.zip
+          "CUDA_PATH=$cuda" >> $env:GITHUB_ENV
+          "$cuda\bin" >> $env:GITHUB_PATH
+
+      - uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26
+        if: runner.os == 'Windows'
+        with:
+          key: volta-win-12.6.3
+          max-size: 2G
 
       - name: Build the same model families on Windows
         if: runner.os == 'Windows'
