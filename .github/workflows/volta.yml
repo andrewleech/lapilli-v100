@@ -62,7 +62,8 @@ jobs:
           models=$(sed -n 's/^ARG BASALT_MODELS="\([^"]*\)".*/\1/p' Dockerfile)
           test -n "$models"
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CUDA_ARCHITECTURES=70 -DBASALT_MODELS="$models"
+            -DCMAKE_CUDA_ARCHITECTURES=70 -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared \
+            -DBASALT_MODELS="$models"
           cmake --build build --parallel 4
 
       - name: Package the native build
