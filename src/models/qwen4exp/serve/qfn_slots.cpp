@@ -134,7 +134,8 @@ Result QfnEngine::slot_kv_back(int b, int64_t positions) {
     }
     for (int k = 0; k < n_sides; ++k) {
         if (!fresh[(size_t) k]) continue;
-        const std::optional<basalt::core::OnDevice> dev_on = k > 0 ? std::optional<basalt::core::OnDevice>(std::in_place, stages[(size_t) k - 1]->dev) : std::nullopt;   // (the page tables are on the side's card)
+        std::optional<basalt::core::OnDevice> dev_on;
+        if (k > 0) dev_on.emplace(stages[(size_t) k - 1]->dev);
         basalt::core::slot_state_remap(stage_state((size_t) k, b));
     }
     return {};
@@ -183,7 +184,8 @@ uint64_t QfnEngine::slot_room_wanted(int b, int64_t positions) {
         const int64_t cells = o.batch > 0 ? slot_cells(u, positions) : std::min<int64_t>(std::max<int64_t>(positions + kKvGrowCells, kv_floor), u.max_cells);
         const int64_t add = std::max<int64_t>(0, (int64_t) basalt::core::session_kv_grow_bytes(u, cells));
         if (add <= 0) continue;
-        const std::optional<basalt::core::OnDevice> dev_on = sd.dev >= 0 ? std::optional<basalt::core::OnDevice>(std::in_place, sd.dev) : std::nullopt;
+        std::optional<basalt::core::OnDevice> dev_on;
+        if (sd.dev >= 0) dev_on.emplace(sd.dev);
         const int64_t room = room_above_reserve();
         if (add > room) want = std::max<uint64_t>(want, (uint64_t) (add - room));
     }

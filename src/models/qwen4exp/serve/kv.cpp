@@ -54,7 +54,8 @@ QfnEngine::KvSide QfnEngine::kv_side(int k) {
 // for (kv_fit's test; past it a request is refused).  -1 without an elastic KV.  On a layer split each side has its own
 // figure and the ceiling is the least: a conversation holds the same cells on every card.
 int64_t QfnEngine::kv_ceiling_side(const KvSide& sd) {
-    const std::optional<basalt::core::OnDevice> dev_on = sd.dev >= 0 ? std::optional<basalt::core::OnDevice>(std::in_place, sd.dev) : std::nullopt;
+    std::optional<basalt::core::OnDevice> dev_on;
+    if (sd.dev >= 0) dev_on.emplace(sd.dev);
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
     int64_t spare = std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20));
@@ -409,8 +410,8 @@ bool QfnEngine::kv_can_back(int b, int64_t positions) {
         const int64_t cells = kv_target_cells(s, need);
         const int64_t add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
         if (add <= 0) continue;
-        const std::optional<basalt::core::OnDevice> dev_on = sd.dev >= 0
-            ? std::optional<basalt::core::OnDevice>(std::in_place, sd.dev) : std::nullopt;
+        std::optional<basalt::core::OnDevice> dev_on;
+        if (sd.dev >= 0) dev_on.emplace(sd.dev);
         const int64_t room = kv_room(pool_headroom() + (kLazyKernelsMib << 20));
         if (add <= room) continue;
         const auto& cache = *sd.cache;
