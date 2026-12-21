@@ -17,6 +17,8 @@ from serve.models.inkling2 import Inkling2
 from serve.models.qwen import Qwen
 from serve.router import Router
 from serve.service import Service
+from serve.tests.test_gemma4_dialect import service as gemma4_service
+from serve.tests.test_qwen4_encoder import service as qwen4_service
 from serve.util.text import IM_END, ByteTokenizer
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -31,7 +33,8 @@ class HyTokenizer(ByteTokenizer):
 
 
 def services():
-    """One service per dialect, each with its own template (the vendored ones for Hy4-flash and Inkling 2)."""
+    """One service per dialect Lapilli builds, each with its own template (the vendored ones for Hy4-flash, Inkling 2
+    and Gemma 4, Qwen4's own encoder)."""
     tok = ByteTokenizer()
     out = {"qwen": Service(MockEngine(tok, "ok", max_context=8192), tok, ChatTemplate.from_file(QWEN), model_name="qwen", dialect=Qwen()),
            "deepseek": Service(MockEngine(tok, "ok", max_context=8192), tok, DeepseekTemplate(), model_name="ds", dialect=DeepSeek41())}
@@ -43,6 +46,8 @@ def services():
     out["inkling"] = Service(MockEngine(tok, "ok", max_context=8192), tok,
                              ink.template((FIXTURES / "inkling2_chat_template.jinja").read_text(encoding="utf-8")),
                              model_name="inkling", dialect=ink)
+    out["gemma4"] = gemma4_service()
+    out["qwen4"] = qwen4_service()
     return out
 
 
@@ -126,6 +131,17 @@ class Switch(unittest.TestCase):
         self.assertTrue(parse([], {"server": {"prefill-assistant": True}})[0].prefill_assistant)
 
 
+def post(port, path, body):
+    """(status, JSON body) of a POST to the test server."""
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    try:
+        c.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+        r = c.getresponse()
+        return r.status, json.loads(r.read())
+    finally:
+        c.close()
+
+
 class OverHttp(unittest.TestCase):
     def test_the_reply_is_only_the_new_text_and_the_engine_reads_the_open_message(self):
         tok = ByteTokenizer()
@@ -153,6 +169,28 @@ class OverHttp(unittest.TestCase):
             code, body = post({"model": "qwen", "messages": openai_to_messages({"messages": conversation(content=PARTIAL)})[0][:1],
                                "continue_final_message": True})
             self.assertEqual(code, 400, body)
+        finally:
+            router.stop()
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_apply_template_shows_the_prompt_a_request_continues(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=8192), tok, ChatTemplate.from_file(QWEN), model_name="qwen",
+                      dialect=Qwen())
+        router = Router([svc])
+        httpd = serve(router, port=0)
+        port = httpd.server_address[1]
+        try:
+            code, out = post(port, "/apply-template", {"messages": conversation(content=PARTIAL)})
+            self.assertEqual(code, 200, out)
+            self.assertEqual(out["prompt"], text_of(svc, conversation(content=PARTIAL))[0])    # what the engine reads
+            body = {"messages": conversation(content=PARTIAL), "continue_final_message": False}
+            code, out = post(port, "/apply-template", body)
+            self.assertEqual(code, 200, out)
+            self.assertTrue(out["prompt"].endswith("<|im_start|>assistant\n<think>\n"), repr(out["prompt"][-60:]))
+            code, out = post(port, "/apply-template", {**body, "continue_final_message": "yes"})
+            self.assertEqual(code, 400, out)
         finally:
             router.stop()
             httpd.shutdown()

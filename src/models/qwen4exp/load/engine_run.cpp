@@ -16,6 +16,7 @@
 #include "basalt/platform/system.hpp"
 #include "context.hpp"
 #include "basalt/kernels/volta_card.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "dense_i8.hpp"
 #include "../../../program/generate/run.hpp"
@@ -46,15 +47,28 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // a dense model (no qwen4exp.expert_count) has no experts section; the pack's metadata says which it is
         {
             basalt::core::ModelGeometry gm;
+            int64_t n_vocab = 0;   // the vocabulary: the embedding's rows
             try {
                 const basalt::GgufFile pack_meta(o.native_shards.front());
                 if (const std::string refused = geometry_from_meta(pack_meta, gm); !refused.empty())
                     return fatal_start_error(o.model + ": " + refused);
+                const basalt::TensorInfo* embd = pack_meta.find("token_embd.weight");
+                if (embd != nullptr && embd->shape.size() == 2) n_vocab = (int64_t) embd->shape[1];
             } catch (const std::exception& e) {
                 return fatal_start_error(o.model + ": " + e.what());
             }
             dense_pack = gm.dense();
             a3b_pack = shape_of(gm) == kA3bShape;
+            // --draft-vocab FILE: read and checked once, whether or not a drafter runs; the drafters read these bytes
+            // where they would read the pack's mtp/draft_vocab section
+            if (!o.draft_vocab.empty()) {
+                std::string verr = n_vocab > 0 ? "" : "the pack has no token_embd.weight to size the vocabulary";
+                if (verr.empty() && !basalt::core::draft_list_read(o.draft_vocab, n_vocab, srcs.mtp_draft_vocab, verr))
+                    verr = verr.empty() ? "cannot be read" : verr;
+                if (!verr.empty()) return fatal_start_error("--draft-vocab " + o.draft_vocab + ": " + verr);
+                basalt::log::info("basalt generate", "draft vocabulary: %llu tokens from %s",
+                                  (unsigned long long) (srcs.mtp_draft_vocab.size() / 4), o.draft_vocab.c_str());
+            }
             if (dense_pack) {   // nothing of the expert machinery exists: its options mean nothing
                 o.expert_cache = 0;
                 o.no_pool = true;
@@ -84,16 +98,19 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         const bool whole_stack = o.gpus.mode == basalt::program::GpuMode::One || o.gpus.mode == basalt::program::GpuMode::Peer;
         const bool dmtp_on = has_dmtp && has_mtp && o.gpus.mode != basalt::program::GpuMode::Split &&
                              (o.drafter == "dmtp" || (o.drafter.empty() && whole_stack));
-        // the pack's plain block drafter where one card runs the whole stack (one card, or beside a peer), the MTP with a
-        // layer split or when --drafter mtp asks for it
-        // (Lapilli) a V100 keeps the MTP when the pack has both: there the block drafter writes structured output 60% faster
-        // but prose 7% slower, and reads a prompt 1 to 3% slower (Qwen4-35B-A3B NVFP4, one card); --drafter dflash2
-        // takes it
-        const bool volta_mtp = has_mtp && basalt::volta::card();
+        // the pack's plain block drafter (one card, beside a peer, or across a layer split), or the MTP when --drafter mtp asks for it
+        // (Lapilli) never across a layer split: there its taps come from the last stage's prefill (upstream's
+        // Prefill::last_dflash2_taps), which Lapilli's prefill does not keep. A V100 keeps v0.16's choice: the block drafter
+        // where one card runs the whole stack, and the MTP when the pack has both (there the block drafter writes structured
+        // output 60% faster but prose 7% slower, and reads a prompt 1 to 3% slower: Qwen4-35B-A3B NVFP4, one card);
+        // --drafter dflash2 takes it
+        const bool volta = basalt::volta::card();
+        const bool volta_mtp = has_mtp && volta;
         const bool block = !dmtp_on && !srcs.dflash2.empty() && o.gpus.mode != basalt::program::GpuMode::Split &&
-                           (o.drafter == "dflash2" || (o.drafter.empty() && !volta_mtp && (whole_stack || !has_mtp)));
+                           (o.drafter == "dflash2" ||
+                            (o.drafter.empty() && (!volta || (!volta_mtp && (whole_stack || !has_mtp)))));
         if (o.drafter == "dflash2" && !block)
-            return fatal_start_error(o.model + (srcs.dflash2.empty() ? " has no dflash2 section" : ": --drafter dflash2 runs without a layer split"));
+            return fatal_start_error(o.model + (srcs.dflash2.empty() ? " has no dflash2 section" : ": --drafter dflash2 is unavailable"));
         if (o.drafter == "dmtp") {
             if (!has_dmtp) return fatal_start_error(o.model + " has no dmtp section");
             if (!has_mtp) return fatal_start_error(o.model + " has no MTP drafter: the dmtp drafter needs it for its first token");
@@ -259,8 +276,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     if (const auto code = cli::resolve_model_options(o, multi_gpu)) return *code;
     // chain B for batch windows (batch > 1 takes no pair): on by rule, no flag. The first-card reserve is added here
     // and taken back by chain_b_off when the experts would not fit beside it.
-    bool pipe_batch_want = multi_gpu && o.gpus.cards.size() == 2 && !o.mtp.empty() && o.serve && o.batch > 1 &&
-                           o.dflash2.empty() && o.dmtp.empty() && !o.reproducible && !o.vision &&
+    bool pipe_batch_want = multi_gpu && o.gpus.cards.size() == 2 && (!o.mtp.empty() || !o.dflash2.empty()) && o.serve && o.batch > 1 &&
+                           o.dmtp.empty() && !o.reproducible && !o.vision &&
                            cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
     if (pipe_batch_want) o.vram_reserve_mib += kPairMib0;
     if (o.serve) basalt::platform::watch_resident_ram(o.resident_cpu_experts, 0);

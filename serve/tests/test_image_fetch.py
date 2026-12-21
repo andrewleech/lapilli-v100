@@ -632,7 +632,8 @@ class LocalBounds(unittest.TestCase):
             with self.subTest(local=allowed.local), mock.patch.object(image_source, "IMAGE_READ_S", 0.3), \
                     mock.patch.object(ssl.SSLContext, "wrap_socket", handshake_past_the_deadline):
                 base = sum(t.name == "image-read" for t in threading.enumerate())
-                with self.assertRaisesRegex(ValueError, "did not answer within"):
+                # the request's deadline and the connection's own (both IMAGE_READ_S) race: either one ends it
+                with self.assertRaisesRegex(ValueError, "did not answer within|could not be read|could not be fetched"):
                     load_image(f"https://127.0.0.1:{port}/x", allowed)
                 self._no_read_threads_left(base)
 

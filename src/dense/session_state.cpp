@@ -181,7 +181,7 @@ Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positi
 }
 
 Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
-    if (!sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+    if (!join_commit() || !sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
     if (kv.size() != kv_layers() + (drafter_ ? 1 : 0)) return fail(m_.o.arch + ": a parked conversation has other caches");
     if (positions < 0 || positions > m_.o.max_context) return fail(m_.o.arch + ": a parked conversation is longer than the context");
     if (Result b = kv_back(positions); !b.ok()) return b;

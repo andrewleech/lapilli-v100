@@ -19,7 +19,7 @@ import tarfile
 import zipfile
 from pathlib import Path
 
-EXECUTABLES = ("basalt", "basalt-bench", "basalt-vision")
+EXECUTABLES = ("basalt", "basalt-bench", "basalt-device", "basalt-vision")
 TOOLS = ("tools/tokenizer.py", "tools/model_file.py", "tools/migrations/config_v1_to_v2.py",
          # (Lapilli v0.8) what the converter reads besides its own folder: About > Models builds DaisyRose, the DeepSeek Coder
          # and Tinfield with it (serve/models_install.py)

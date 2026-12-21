@@ -131,12 +131,18 @@ void rows_from_b10_mapped(float* dst, const void* src, int64_t rows, int64_t wid
 /// in the same order, as one accumulate_rows per expert.
 void accumulate_rows_csr(float* acc, const float* rows, const float* w, const int32_t* utok, const int32_t* off,
                          const int32_t* idx, int64_t n_tokens, int64_t width, void* stream);
+/// Copies `rows` contiguous rows of `cols` floats from `src` into strided `dst` (`dst + r * dst_ld`), where `dst` may
+/// be device memory or a mapped portable host pointer.  `cols` and `dst_ld` must be multiples of 4 and both pointers
+/// 16-byte aligned (float4 transfer).  Launched as a normal kernel node so it stays graph-safe.
+void copy_2d_to_mapped(float* dst, int64_t dst_ld, const float* src, int64_t cols, int64_t rows, void* stream);
 /// `rows` rows of `width` floats from mapped memory, except the rows listed in hit_rows[0, *count) (device),
 /// which are written +0.0 instead (a verify window's GPU-computed entries: the pool leaves zeros there).
 /// multi-GPU: dst[rows[r] * width ..] = src[r * width ..] for r < n (float4; dst may be mapped host memory).  With
 /// `count` (device), only r < *count: n is then the most there can be.
 void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream,
                       const int32_t* count = nullptr);
+/// dst row i = src row ids[i] (row_bytes each), for n rows.
+void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int64_t n, uint8_t* dst, void* stream);
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
                            const int32_t* count, void* stream);
 /// Accumulates `acc[tok[r]] += w[pair[r]] * rows[r]` for `r` in `[0, rows_n)` (`width` floats per row, multiple of 4).

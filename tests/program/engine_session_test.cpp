@@ -24,9 +24,25 @@ void check(bool ok, const std::string& what, const std::string& got = "") {
 }
 
 // The stand-in: `--serve ok` logs a warning and an error line, then serves; `--serve die` logs an error line and exits;
-// `--serve lossy` starts as an engine with --route-tail-skip 7 does.
+// `--serve lossy` starts as an engine with --route-tail-skip 7 does. `--serve continuous` serves requests in slot 0.
 int stand_in(const std::string& mode) {
     if (mode == "continuous") {
+        std::printf("INFO batch_slots=1 continuous=1\nREADY 4096 stop\n");
+        std::fflush(stdout);
+        int run = 0;
+        for (std::string line; std::getline(std::cin, line);) {
+            if (line == "QUIT") break;
+            if (line.rfind("BGEN 0 ", 0) != 0) return 1;
+            std::printf("T 7\nDONE 1 3 2.0 1.0 length 0 0 0 4 5 0 0 0.0 3 1 1\n");
+            // A missed CRLF terminator must fail the test instead of waiting for a BDONE that never comes.
+            if (++run == 3) std::printf("BADM 0 0\r\nERR read past BADM\n");
+            else std::printf("BADM 0 1\nBT 0 8\nBT 0 9\nBDONE 0 3 stop 20.0 0 2 2%s\n", run == 1 ? " 27 30 4" : "");
+            std::fflush(stdout);
+        }
+        return 0;
+    }
+    // (Lapilli) each BGEN line carries its request's own id (rid), one more for every request
+    if (mode == "continuous-ids") {
         std::printf("INFO continuous=1 batch_slots=2\nREADY 4096 stop\n");
         std::fflush(stdout);
         int rid = 0;
@@ -140,8 +156,26 @@ int main(int argc, char** argv) {
     {
         const std::string log = dir + "/engine_session_test_continuous.log";
         basalt::program::Engine e;
+        basalt::program::Done d;
         std::string err;
         const bool up = e.start(self, {"continuous"}, log, err);
+        check(up, "a continuous engine starts", err);
+        if (up) {
+            check(e.request("", 8, {1, 2, 3}, d) && d.hits == 27 && d.lookups == 30,
+                  "BDONE gives the slot's expert counts", d.err);
+            check(e.request("", 8, {1, 2, 3}, d) && d.hits == 0 && d.lookups == 0,
+                  "a short BDONE carries no expert counts", d.err);
+            check(e.request("", 1, {1, 2, 3}, d) && d.hits == 4 && d.lookups == 5,
+                  "CRLF admission end keeps DONE's expert counts", d.err);
+        }
+        e.stop();
+        std::filesystem::remove(log);
+    }
+    {
+        const std::string log = dir + "/engine_session_test_continuous_ids.log";
+        basalt::program::Engine e;
+        std::string err;
+        const bool up = e.start(self, {"continuous-ids"}, log, err);
         check(up, "a continuous engine starts", err);
         if (up) {
             for (int i = 0; i < 2; ++i) {

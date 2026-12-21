@@ -84,10 +84,10 @@ public:
     // session_decode.cpp
     Result decode_window(const model::DecodeRequest& r) override;
 
-    Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override;   // (Lapilli)
     // (Lapilli, V100) the rows dense_mmvq takes in one product: past them a window's products go to iq_mmvq, which reads its
     // activations again for every row (the 27B's gate, 17,408 x 5,120: 142 us for 16 rows on dense_mmvq, 447 on iq_mmvq).
     int batch_rows() const override { return fp4_hardware() ? m_.rows : std::min(m_.rows, kernels::kDenseMaxRows); }
+    Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override;
     int round_rows(int slots) const override;
 
 protected:
@@ -187,7 +187,7 @@ private:
     }
     bool join_commit();
     Result settle(int64_t pos, bool defer = false);
-    Result commit_rows(int n, int T);   // (Lapilli) the first n of the last window's T rows into the recurrent state
+    Result commit_rows(int n, int T);
     core::HeadRows head_rows() const { return {st_.logits, st_.stream, d_hist_, history_len_, output_row_}; }
     bool lp_buffers(std::string& err);
     bool prepare_draw(const model::DecodeRequest& r, std::string& err);
@@ -227,7 +227,7 @@ private:
     bool wide_ = false;            // the last settled window kept most of a block (block - 2 rows or more)
     int64_t pend_pos_ = 0;
     int pend_T_ = 0;
-    int committed_ = -1;           // (Lapilli) of those rows, the ones decode_kept put in the recurrent state (-1: not yet)
+    int committed_ = -1;           // the last window's rows decode_kept committed (-1: none yet, settle does it)
     kernels::SamplerParams sampling_{};
     core::HeadDraws draws_;        // the request's bias and the requests on the last window's head rows
     int history_len_ = 0;

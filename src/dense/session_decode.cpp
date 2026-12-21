@@ -167,22 +167,6 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     return {};
 }
 
-// (Lapilli) The rows a window keeps go into its session's recurrent state here, as soon as they are known: they wait for it
-// in the window scratch, where the next window of any session writes its own. Left to the session's next call, they were
-// lost when its answer ended beside others, and in a round of two windows without drafts (17 slots on a V100): the
-// conversation went on from its neighbours' rows.
-Result Session::decode_kept(model::ModelSession* const* sessions, const int* kept, int n) {
-    for (int i = 0; i < n; ++i) {
-        Session* s = dynamic_cast<Session*>(sessions[i]);
-        if (!s || &s->m_ != &m_) return fail(m_.o.arch + ": the rows of a session of another model");
-        if (s->pend_T_ == 0 || s->committed_ >= 0) continue;   // no window since the last commit
-        if (kept[i] < 0 || kept[i] > s->pend_T_) return fail(m_.o.arch + ": a window does not hold the rows it keeps");
-        if (Result r = s->commit_rows(kept[i], s->pend_T_); !r.ok()) return r;
-        s->committed_ = kept[i];
-    }
-    return {};
-}
-
 // the dense stack's products are compute-bound past a few rows: from kOneRowSlots slots a round takes one row a slot
 // (no drafts, and a one-row window writes its state in place, so no state commit either); (Lapilli) on a V100 from the
 // slots whose shares of its rows would hold one draft each, behind a whole block of the drafter's
@@ -449,10 +433,24 @@ bool Session::join_commit() {
     return true;
 }
 
+// The rows a window keeps go into its session's recurrent state as soon as they are known: they wait for it in the window
+// scratch, where the next window of any session writes its own.
+Result Session::decode_kept(model::ModelSession* const* sessions, const int* kept, int n) {
+    for (int i = 0; i < n; ++i) {
+        Session* s = dynamic_cast<Session*>(sessions[i]);
+        if (!s || &s->m_ != &m_) return fail(m_.o.arch + ": the rows of a session of another model");
+        if (s->pend_T_ == 0 || s->committed_ >= 0) continue;   // no window since the last commit
+        if (kept[i] < 0 || kept[i] > s->pend_T_) return fail(m_.o.arch + ": a window does not hold the rows it keeps");
+        if (Result r = s->commit_rows(kept[i], s->pend_T_); !r.ok()) return r;
+        s->committed_ = kept[i];
+    }
+    return {};
+}
+
 // `defer`: the commit's join is left to the caller (join_commit), which queues work beside it first
 Result Session::settle(int64_t pos, bool defer) {
     if (pos == 0) {   // a new conversation: the running state starts empty
-        if (!join_commit()) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");   // (Lapilli) after decode_kept's commit
+        if (!join_commit()) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");   // after decode_kept's commit
         pend_T_ = 0;
         committed_ = -1;
         st_.rope_delta = 0;
@@ -500,7 +498,7 @@ Result Session::settle(int64_t pos, bool defer) {
     }
     if (drafter_ && n > 0 && hist_out_ != nullptr) {   // the batched settle runs the history for several sessions at once
         *hist_out_ = {&st_, (int) n, pend_pos_, st_.tail_cell == pend_pos_ - 1,
-                      {st_.tail_pos3[0], st_.tail_pos3[1], st_.tail_pos3[2]}};
+                      {st_.tail_pos3[0], st_.tail_pos3[1], st_.tail_pos3[2]}};   // (Lapilli) the waiting row's rope position
         st_.tail_cell = pend_pos_ + n - 1;   // (the tail row moves once the batch has run)
         st_.tail_pos3[0] = st_.tail_pos3[1] = st_.tail_pos3[2] = (int32_t) (st_.tail_cell + st_.rope_delta);
         return {};
@@ -539,7 +537,7 @@ Result Session::commit_rows(int n, int T) {
     if (n > 0 && !swapped && m_.n_gdn) {
         cudaEventRecord(st_.fork, st_.stream);
         cudaStreamWaitEvent(st_.side, st_.fork, 0);
-        commit_window(m_, st_, (int) n, st_.side, written);
+        commit_window(m_, st_, n, st_.side, written);
         cudaEventRecord(st_.join, st_.side);
         commit_pending_ = true;
     }
@@ -552,7 +550,7 @@ Result Session::commit_rows(int n, int T) {
         if (n > 0 && !card_swapped && card.n_gdn) {
             cudaEventRecord(ss.fork, ss.stream);
             cudaStreamWaitEvent(ss.side, ss.fork, 0);
-            commit_window(card, ss, (int) n, ss.side, card_written);
+            commit_window(card, ss, n, ss.side, card_written);
             cudaEventRecord(ss.join, ss.side);
             commit_pending_ = true;
         }

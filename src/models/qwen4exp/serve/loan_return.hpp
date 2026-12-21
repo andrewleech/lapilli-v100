@@ -53,6 +53,9 @@ public:
     bool start(std::vector<LentEntry> entries, std::vector<const uint8_t*> blobs, size_t n_experts, LoanCopies& copies);
 
     bool active() const { return state_.active(); }
+    /// (for upstream's save_profile) the experts coming back, and how many of them the residency table holds already
+    const std::vector<LentEntry>& entries() const { return state_.entries; }
+    size_t published() const { return state_.published; }
     size_t size() const { return state_.entries.size(); }
     size_t batches() const { return (size() + kLoanReturnBatch - 1) / kLoanReturnBatch; }
 

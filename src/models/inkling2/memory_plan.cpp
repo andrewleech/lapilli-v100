@@ -95,12 +95,21 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = "inkling2: --diag-gpu-same has no dry run";
         return;
     }
-    Pack pack;
-    std::string err;
-    if (req.paths.empty() || !open_pack(req.paths.front(), pack, err)) {
-        p.reason = "inkling2: " + (req.paths.empty() ? std::string("no model path") : err);
+    struct Read {
+        Pack pack;
+        std::string err;
+        bool ok = false;
+    };
+    const Read& read = ask.reads->get<Read>([&](Read& r) {
+        r.ok = !req.paths.empty() && open_pack(req.paths.front(), r.pack, r.err);
+        if (req.paths.empty()) r.err = "no model path";
+    });
+    if (!read.ok) {
+        p.reason = "inkling2: " + read.err;
         return;
     }
+    const Pack& pack = read.pack;
+    std::string err;
     // (Lapilli, V100) a card without virtual memory management sizes every slot's whole context from its start, as the
     // start does (InklingModel::kv_pooled): whole bytes, no floor to hold (held already), no expert in RAM
     const bool pooled = core::vmm::supported();

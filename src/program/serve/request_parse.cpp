@@ -9,7 +9,10 @@
 namespace basalt::program::serve {
 
 Flow Request::parse() {
-    runtime_.ram_stop.store(false);
+    {
+        std::lock_guard<std::mutex> lock(runtime_.ram_stop_mu);
+        runtime_.ram_stop_reason.clear();
+    }
     runtime_.err.clear();
     if (!parse_begin()) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }   // (batch windows swap the draft K/V)
     geni = runtime_.line.rfind("GENI ", 0) == 0;

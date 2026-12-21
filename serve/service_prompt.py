@@ -82,7 +82,12 @@ class ServicePrompt:
                 levels.setdefault(rendered, tier)
         kwargs, rendered = request(None)
         default = "none" if kwargs.get("enable_thinking") is False else levels.get(rendered)
-        result = ([*levels.values(), "none"], default)
+        # a template whose `none` still thinks (`none_effort`) and renders what a listed tier renders, as Mistral 5's does (it has no
+        # switch: `none` asks for `low`), has no thinking-off level to list
+        none_same = self.dialect.none_effort and request("none")[1] in levels
+        if none_same and default == "none":
+            default = levels[request("none")[1]]
+        result = ([*levels.values(), *([] if none_same else ["none"])], default)
         self._effort_probe = (key, result)
         return result
 
@@ -123,7 +128,20 @@ class ServicePrompt:
         text, and the offsets where tokenizing starts afresh. A template of segments (a model's own encoder) says both:
         its data segments are text, and each segment is tokenized on its own as the model's tokenizer does. Otherwise
         think tags and control-token text inside messages are text, only the template's own are special, and the
-        prompt is tokenized whole."""
+        prompt is tokenized whole.
+        (Lapilli) `continued` (continuation()): the conversation rendered whole, its final assistant message left
+        open right after its text or its thinking. A text continued with thinking off is Basalt's begun reply
+        instead: the header a new reply opens with (on Gemma 4 its empty thought channel), then the text, tokenized
+        afresh from its start as the model's own reply would be; the message's own thinking stays out, as thinking
+        off leaves it out. Its text is plain only where it spells a control text, so a reply cut short goes on from
+        the whole cache (_exact_resume). A reply with no message before it has no header to follow: it goes on in
+        its own turn, as with thinking on (a template refuses a conversation with no message)."""
+        if continued == "content" and len(messages) > 1 and not self.thinking_on(kwargs):
+            prompt, plain, cuts = self.render_text(messages[:-1], tools, kwargs)
+            start = len(prompt)
+            prompt += _open_text(messages, continued)
+            plain = [*plain, *self._literal_spans(prompt, [(start, len(prompt))])]
+            return prompt, plain, [*cuts, *([start] if start else [])]
         segmented = getattr(self.template, "render_spans", None)
         if segmented is not None:
             args = self.template_args(kwargs)
@@ -180,17 +198,23 @@ class ServicePrompt:
             return kwargs
         return {**kwargs, **effort_kwargs(self.reasoning_effort)}
 
-    def encode_prompt(self, messages, tools, kwargs, videos=None, continued=None) -> list[int]:
+    def encode_prompt(self, messages, tools, kwargs, videos=None, continued=None, force=None) -> list[int]:
         """The rendered, tokenized prompt (see render_text). `videos`: the text standing for each video in prompt order,
         put in place of the template's marker before the prompt is tokenized, so its timestamps are tokenized with the
-        text around them as the reference processor's are."""
+        text around them as the reference processor's are. `force` (frontend.forced_call): with thinking off, the
+        forced call's opening ends the prompt, as a generation reads it. (Lapilli) `continued` (continuation()): the
+        final assistant message goes on (render_text)."""
         kwargs = self.thinking_kwargs(kwargs)
         prompt, plain, cuts = self.render_text(messages, tools, kwargs, continued)
         if videos is not None:
             prompt, plain, cuts = self._splice_videos(prompt, plain, cuts, videos)
         if not plain and not cuts:
-            return self.tok.encode(prompt, parse_special=True)
-        return self.tok.encode(prompt, parse_special=True, plain=plain, cuts=cuts)
+            ids = self.tok.encode(prompt, parse_special=True)
+        else:
+            ids = self.tok.encode(prompt, parse_special=True, plain=plain, cuts=cuts)
+        if force and kwargs.get("enable_thinking", True) is False:
+            ids = ids + self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
+        return ids
 
     def _splice_videos(self, prompt: str, plain: list, cuts: list, videos: list[str]) -> tuple[str, list, list]:
         """Each of the template's video markers replaced by its video's text, in order; the plain spans and cuts after
@@ -373,22 +397,37 @@ class ServicePrompt:
         if not all(images):
             _refuse_images(IMAGE_USAGE)
 
+    def count_media_tokens(self, messages, tools, kwargs, force, image_access, media, continued=None):
+        """Count even an over-context prompt. No generation will consume the embeddings."""
+        self.embeddings.path = None
+        try:
+            return len(self._prompt_ids(messages, tools, self.thinking_kwargs(kwargs), force, image_access, media, continued))
+        finally:
+            if self.embeddings.path:
+                Path(self.embeddings.path).unlink(missing_ok=True)
+                self.embeddings.path = None
+
     def _prepare(self, messages, tools, kwargs, max_new, force, image_access, fit=False, continued=None):
         media = media_of(messages)
+        if not media and getattr(self.engine, "takes_text", False) and not getattr(self.engine, "batch", 0):
+            return self._prepare_text(messages, tools, kwargs, max_new, force, fit, continued)
+        ids = self._prompt_ids(messages, tools, kwargs, force, image_access, media, continued)
+        return self._fit(ids, kwargs, max_new, fit)
+
+    def _prompt_ids(self, messages, tools, kwargs, force, image_access, media, continued=None):
         images = [item["source"] for item in media if item["type"] == "image"]
         videos = [item for item in media if item["type"] == "video"]
         if images:
             self._check_images(messages, images)
         if videos:
             self._check_videos(videos)
-        if not media and getattr(self.engine, "takes_text", False) and not getattr(self.engine, "batch", 0):
-            return self._prepare_text(messages, tools, kwargs, max_new, force, fit, continued)
         results, spliced = [], None
         if media:
             results = self._encode_media(media, images, videos, image_access)
             # each video's marker becomes its groups' text before the prompt is tokenized
             spliced = [self.dialect.video_text(r.times, r.rows) for r in results if not isinstance(r, int)] if videos else None
-        ids = self.encode_prompt(messages, tools, kwargs, spliced, continued)
+        # (Lapilli) the reply's head is measured on the rendered prompt, before a forced call's opening ends it
+        ids = self.encode_prompt(messages, tools, kwargs, spliced, continued=continued)
         count, opens, _ = self._reply_head(kwargs) if continued is None else (0, [], "")
         head = count if count and ids[len(ids) - count:] == opens else 0
         if force and kwargs.get("enable_thinking", True) is False:
@@ -400,7 +439,7 @@ class ServicePrompt:
         if head:
             ids = PromptIds(ids)
             ids.head = head
-        return self._fit(ids, kwargs, max_new, fit)
+        return ids
 
     def _expand_images(self, ids: list[int], counts: list[int]) -> list[int]:
         """Each image's pad expanded to one per image token; a pad not after <|vision_start|> is message text."""

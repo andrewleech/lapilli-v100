@@ -10,6 +10,7 @@ void SessionRequest::decode_state_begin() {
     draws_ = head_at >= 0 && !batch_first ? (uint64_t) 0 - (uint64_t) (n - 1 - fold_p0) : (uint64_t) reply_drawn();
     n_draft_ = 0;
     hybrid_drafts_ = false;
+    drafter_before_ = drafter_after_ = false;
     if (rt_.choice) rt_.choice->begin();
     drafts_by_ = window_by_ = rt_.choice ? rt_.choice->pick() : 0;
     drafts_.assign((size_t) max_window(), 0);
@@ -194,6 +195,8 @@ void SessionRequest::observe_policy(bool from_sfx, bool from_grammar, int n_neur
                           ? 0.0
                           : std::chrono::duration<double, std::milli>(Clock::now() - round0).count() - s.window_capture_ms();
     basalt::spec::DraftPolicy& policy = rt_.policy_of(window_by_);
+    // (Lapilli) upstream's DraftPolicy::observe_round (drafting against plain rounds) is not fed: draft_next() then
+    // drafts every round, as before, and which drafter drafts stays rt_.choice's
     if (from_grammar) {   // a window the grammar pruned or extended: its cost, and its neural drafts' chances only
         policy.observe_cost(T, ms);
         if (!from_sfx && n_neural > 0 && (int) window_conf_.size() >= n_neural)

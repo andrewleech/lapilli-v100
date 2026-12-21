@@ -223,7 +223,7 @@ UPSTREAM_ASKED = [
     ("Which KV format should I use for Qwen4-35B-A3B?", "models/qwen4-35b-a3b.md", "Settings"),
     ("How do I turn speculative drafting off?", "configuration/index.md", "Drafting"),
     ("What settings should I use for a low-VRAM card?", "configuration/examples.md", "A low-VRAM card"),
-    ("Is my decode speed normal or is something slow?", "models/qwen4-35b-a3b.md", "Speed"),
+    ("Is my decode speed normal or is something slow?", "models/", "Speed"),   # names no model: any model's Speed section
 ]
 LAPILLI_ASKED = [   # the page that answers each question
     ("How do I talk to the model with my voice?", "voice.md"),
@@ -240,9 +240,14 @@ BOUND = 16
 
 def _far_answers(docs: Path) -> list[tuple[str, str, str]]:
     """(Lapilli) The upstream questions whose answer is not within the first BOUND hits of `docs` (the reference's ranking:
-    the index's own, past its TOP)."""
+    the index's own, past its TOP). A path that ends in "/" is any page of that folder (a question that names no model
+    takes any model's section, as upstream's test reads it)."""
+    def found(path, heading, hits):
+        if path.endswith("/"):
+            return any(p.startswith(path) and p.endswith(".md") and h == heading for p, h in hits)
+        return (path, heading) in hits
     return [(q, path, heading) for q, path, heading in UPSTREAM_ASKED
-            if (path, heading) not in [(x["path"], x["heading"]) for x in _reference_search(docs, q, BOUND)]]
+            if not found(path, heading, [(x["path"], x["heading"]) for x in _reference_search(docs, q, BOUND)])]
 
 
 class RealDocs(unittest.TestCase):
