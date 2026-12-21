@@ -804,10 +804,12 @@ add_executable(head_topk_parity tests/models/qwen4exp/kernels/head_topk_parity.c
 target_include_directories(head_topk_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(head_topk_parity PRIVATE model_qwen4exp_kernels kernels_tile ${_gpu_runtime_target})
 basalt_gpu_test(NAME head_topk_parity COMMAND head_topk_parity)
+set_tests_properties(head_topk_parity PROPERTIES SKIP_RETURN_CODE 77)   # (Lapilli) skipped on a V100
 add_executable(i8p_head_parity tests/models/qwen4exp/kernels/i8p_head_parity.cpp)
 target_include_directories(i8p_head_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(i8p_head_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME i8p_head_parity COMMAND i8p_head_parity 20096 2)
+set_tests_properties(i8p_head_parity PROPERTIES SKIP_RETURN_CODE 77)   # (Lapilli) skipped on a V100
 add_executable(q80_vhead_parity tests/models/qwen4exp/kernels/q80_vhead_parity.cpp)
 target_include_directories(q80_vhead_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(q80_vhead_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})

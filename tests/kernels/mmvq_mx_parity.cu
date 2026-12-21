@@ -25,6 +25,7 @@
 #include <random>
 #include <string>
 #include <vector>
+#include "../volta_skip.hpp"   // (Lapilli)
 
 namespace {
 
@@ -347,6 +348,7 @@ void mmq_case(int rows, int cols, int T, bool bench) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (skip_on_volta("mmvq_mx_parity")) return 77;   // (Lapilli) MXFP8 and BF16 rows on m16n8k16 tensor cores: native_mmvq_supported says no on a V100
     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {

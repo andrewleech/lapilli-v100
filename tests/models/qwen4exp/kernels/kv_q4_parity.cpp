@@ -368,11 +368,16 @@ int main() {
         uint8_t* d_vs_ref = dalloc<uint8_t>(pool_bytes);
         uint8_t* d_ks_new = dalloc<uint8_t>(pool_bytes);
         uint8_t* d_vs_new = dalloc<uint8_t>(pool_bytes);
-        std::vector<uint8_t> h_kh_ref(pool_bytes, 0), h_vh_ref(pool_bytes, 0);
-        std::vector<uint8_t> h_kh_new(pool_bytes, 0), h_vh_new(pool_bytes, 0);
+        // (Lapilli) the host pools in pinned memory, as KvHostPools asks (device-mapped pointers into pinned memory): a card
+        // writes pageable memory only where the system maps it for it (Linux's HMM), never under Windows
+        uint8_t* pinned[4] = {};
+        for (uint8_t*& p : pinned) {
+            ck(cudaMallocHost((void**) &p, pool_bytes), "cudaMallocHost");
+            std::memset(p, 0, pool_bytes);
+        }
         k::KvHostPools host_ref{}, host_new{}, stage_ref{}, stage_new{};
-        host_ref.k_q4 = h_kh_ref.data(); host_ref.v_q4 = h_vh_ref.data();
-        host_new.k_q4 = h_kh_new.data(); host_new.v_q4 = h_vh_new.data();
+        host_ref.k_q4 = pinned[0]; host_ref.v_q4 = pinned[1];
+        host_new.k_q4 = pinned[2]; host_new.v_q4 = pinned[3];
         stage_ref.k_q4 = d_ks_ref; stage_ref.v_q4 = d_vs_ref;
         stage_new.k_q4 = d_ks_new; stage_new.v_q4 = d_vs_new;
 
@@ -396,7 +401,8 @@ int main() {
         ck(cudaMemcpy(stg_v_new.data(), d_vs_new, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
 
         const bool eq_vram = vram_k_ref == vram_k_new && vram_v_ref == vram_v_new;
-        const bool eq_host = h_kh_ref == h_kh_new && h_vh_ref == h_vh_new;
+        const bool eq_host = std::memcmp(pinned[0], pinned[2], pool_bytes) == 0 && std::memcmp(pinned[1], pinned[3], pool_bytes) == 0;
+        for (uint8_t* p : pinned) cudaFreeHost(p);
         const bool eq_stg = stg_k_ref == stg_k_new && stg_v_ref == stg_v_new;
         if (!eq_vram || !eq_host || !eq_stg) {
             std::fprintf(stderr, "FAIL: kv_append_fp4_bf16 differs from fwht256 + kv_append_q4 (vram=%d host=%d stage=%d)\n",

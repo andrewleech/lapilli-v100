@@ -37,6 +37,7 @@
 #include <random>
 #include <string>
 #include <vector>
+#include "../../../volta_skip.hpp"   // (Lapilli)
 
 namespace k = basalt::kernels;
 
@@ -571,6 +572,7 @@ int bench(const std::string& path, const std::vector<int64_t>& layers, bool band
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (skip_on_volta("qsa_prompt_union_parity")) return 77;   // (Lapilli) the block-union prompt attention (cp.async, ldmatrix, mma.sync): Lapilli's V100 prompt path does not call it
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // keep the progress visible when stdout is a pipe
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {

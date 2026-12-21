@@ -24,6 +24,7 @@
 // SOFTWARE.
 
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/dp4a.hpp"
@@ -630,6 +631,9 @@ void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
 }
 
 bool native_mmvq_supported(int ggml_type) noexcept {
+    // (Lapilli, V100) MXFP8 (46) and BF16 (30) rows run on m16n8k16 tensor cores (native_mmvq_mx.cu), which a V100 does not
+    // have: not supported there, so a caller takes the path it took before they were (a refusal, or another form)
+    if ((ggml_type == 30 || ggml_type == 46) && basalt::core::kCudaCC == 70) return false;
     return ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 11 ||
            ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
            ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
@@ -676,6 +680,8 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     // the types whose kernels take at most MAX_NCOLS columns run a wider call in tiles of MAX_NCOLS columns: a column's
     // dots are its own, so its bits do not depend on its tile (the weights come from L2 after the first)
     if (ggml_type == kNativeI8Row) return native_i8row_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+    if ((ggml_type == 46 || ggml_type == 30) && basalt::core::kCudaCC == 70)   // (Lapilli) native_mmvq_supported said no
+        throw std::invalid_argument("native MMVQ: MXFP8 and BF16 rows need tensor cores a V100 does not have");
     if (ggml_type == 46) return native_mxfp8_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
     if (ggml_type == 30) return native_bf16_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
     const bool tiled = ncols > MAX_NCOLS && ggml_type != 7 && ggml_type != 16 && ggml_type != 17 && ggml_type != 18 &&

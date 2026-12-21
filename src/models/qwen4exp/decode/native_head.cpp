@@ -3,6 +3,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/kernels/head_index_build.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_index.hpp"
@@ -61,6 +62,11 @@ NativeHead::~NativeHead() {
 bool NativeHead::plan_form(const std::vector<std::string>& shards, const ModelFile& mf, Form& out, std::string& err) {
     out = Form{};
     if (const Json* rec = mf.meta().get("head_i8")) {   // the int8 rows, the head's only form
+        if (basalt::core::kCudaCC == 70) {   // (Lapilli, V100) its kernels (i8p_head's TMA GEMM, head_topk) are for newer cards
+            err = "native head: this pack keeps its output head as int8 rows (head_i8), which a V100 cannot read; "
+                  "use a pack made without --head-i8 or --one-copy";
+            return false;
+        }
         const Json *in = rec->get("in"), *n = rec->get("out");
         if (in == nullptr || n == nullptr) {
             err = "native head: meta.head_i8 has no shape";

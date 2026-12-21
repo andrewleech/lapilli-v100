@@ -22,6 +22,7 @@
 #include <random>
 #include <string>
 #include <vector>
+#include "../../../volta_skip.hpp"   // (Lapilli)
 
 namespace {
 
@@ -206,6 +207,7 @@ double graph_us(cudaStream_t s, F&& body) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (skip_on_volta("i8p_head_parity")) return 77;   // (Lapilli) the int8 head's GEMM reads its matrices through TMA: a V100 refuses a pack with an int8 head
     int n_out = 20096, seeds = 2;
     bool bench = false;
     std::vector<int> pos;

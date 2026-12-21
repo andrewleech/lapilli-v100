@@ -20,6 +20,7 @@
 #include <random>
 #include <string>
 #include <vector>
+#include "../../../volta_skip.hpp"   // (Lapilli)
 
 namespace {
 
@@ -43,6 +44,7 @@ int fails = 0;
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (skip_on_volta("head_topk_parity")) return 77;   // (Lapilli) the drafters' int8 head top-k (mma.sync m16n8k16, ldmatrix, cp.async): a V100 refuses a pack with an int8 head
     std::string dump, compare;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
