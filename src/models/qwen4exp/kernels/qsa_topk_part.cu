@@ -11,6 +11,7 @@
 // selects among the partitions' candidates, FAN lists of candidates a CTA: past FAN partitions a level of merges
 // first leaves each group of FAN lists its K best (and again past FAN groups), so the context's depth adds levels and
 // never another kernel. The kept blocks' cells go out in ascending order.
+#include "basalt/kernels/volta_reduce.cuh"   // (Lapilli, V100) __reduce_or_sync, __reduce_max_sync
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/log.hpp"
 
@@ -23,18 +24,7 @@
 namespace basalt::kernels {
 namespace {
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800   // (Lapilli, V100) sm_80's warp reductions, over the whole warp
-__device__ __forceinline__ unsigned __reduce_or_sync(unsigned mask, unsigned v) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v |= __shfl_xor_sync(mask, v, o);
-    return v;
-}
-__device__ __forceinline__ unsigned __reduce_max_sync(unsigned mask, unsigned v) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = max(v, __shfl_xor_sync(mask, v, o));
-    return v;
-}
-#endif
+// (Lapilli, V100) sm_80's warp reductions, over the whole warp: basalt/kernels/volta_reduce.cuh (included above)
 
 constexpr int PT = 256;            // threads a CTA
 constexpr int PART = 4096;         // blocks a partition

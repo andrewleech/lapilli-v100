@@ -15,6 +15,7 @@
 #include <cuda_bf16.h>
 #include <cooperative_groups.h>
 #include <cstdint>
+#include "basalt/kernels/volta_reduce.cuh"   // sm_80's warp reductions below 8.0
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
 #define BASALT_VOLTA_ASM 1

@@ -21,6 +21,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "basalt/models/qwen4exp/kernels/native_router.hpp"
+#include "basalt/kernels/volta_reduce.cuh"   // (Lapilli, V100) sm_80's warp reductions
 #include "basalt/kernels/pdl.hpp"
 #include "resident_plan.cuh"
 #include <cuda_runtime.h>

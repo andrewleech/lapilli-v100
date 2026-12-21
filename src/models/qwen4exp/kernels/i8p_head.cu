@@ -4,6 +4,7 @@
 // next row loaded while this one is computed.  The window's activations sit in shared memory per block half, so the
 // lanes' 16-byte reads are contiguous.
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
+#include "basalt/kernels/volta_reduce.cuh"   // (Lapilli, V100) sm_80's warp reductions
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/i8p.cuh"
 #include "basalt/kernels/pdl.hpp"

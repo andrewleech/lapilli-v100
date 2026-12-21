@@ -48,11 +48,36 @@
 
 namespace basalt::models::inkling2 {
 
+// (Lapilli) a V100 (compute capability 7.x) keeps Lapilli's decode kernels (attn_rows, attn_split) in place of upstream's
+// tensor-core ones (attn_mma_kernel and the INT8 plans: Ampere's mma.sync, which a V100 only emulates), and the prompt's
+// controller its v0.7 tiling (prompt_ops.cu)
+bool volta_device() {
+    static std::atomic<int> cc[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        cudaGetLastError();
+        return false;
+    }
+    int c = cc[dev].load(std::memory_order_acquire);
+    if (c == 0) {
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            cudaGetLastError();
+            major = 0;
+        }
+        c = major == 7 ? 1 : -1;
+        cc[dev].store(c, std::memory_order_release);
+    }
+    return c > 0;
+}
+
 int opt_in_device() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kOptInDevices) throw std::runtime_error("inkling2: device out of range");
     return dev;
 }
+
+void attention_rows_mode(int mode) { rows_mode.store(mode, std::memory_order_relaxed); }   // (Lapilli)
 
 size_t attention_decode_scratch(int rows, int64_t max_keys) {
     const size_t slots = (size_t) rows * kHeads * (size_t) launch_splits(max_keys, kMaxSplits);   // any card's count
