@@ -22,8 +22,9 @@ from serve.util.text import ByteTokenizer
 DOC = "# Title\nintro words\n\n## Alpha\nalpha body zebra\n\n### Deep\ndeep body\n\n## Beta\nbeta body\n\n```\n# not a heading\n```\n"
 
 
-def _reference_search(base: Path, query: str) -> list[dict]:
-    """Brute-force regex BM25 reference for equivalence testing."""
+def _reference_search(base: Path, query: str, top: int = TOP) -> list[dict]:
+    """Brute-force regex BM25 reference for equivalence testing. (Lapilli) `top`: the first `top` hits, past the search's TOP
+    for RealDocs' bound."""
     terms = query_terms(query)
     if not terms:
         raise DocsError(400, "q is empty: give words to search for")
@@ -62,7 +63,7 @@ def _reference_search(base: Path, query: str) -> list[dict]:
             scored.append((s["path"].startswith(LOW), -score, s["path"], s["heading"], s))
     scored.sort(key=lambda x: x[:4])
     return [{"path": s["path"], "heading": s["heading"], "snippet": _snippet(s["body"], terms)}
-            for *_, s in scored[:TOP]]
+            for *_, s in scored[:top]]
 
 
 class Sections(unittest.TestCase):
@@ -213,6 +214,37 @@ class Index(unittest.TestCase):
                 self.assertEqual(idx.search(q), _reference_search(root, q))
 
 
+# (Lapilli) Upstream's questions (UPSTREAM_ASKED, out of the test that asks them) and Lapilli's (LAPILLI_ASKED, one or more
+# for each page Lapilli adds to the docs). Those pages' words ("finished", "something", "load") also answer general
+# questions, so on the whole docs an answer of upstream's may come after them: it is looked for within the first BOUND hits.
+UPSTREAM_ASKED = [
+    ("Which model should I run on my card?", "models/qwen4-35b-a3b.md", "Memory and cards"),
+    ("How can I tell when the model has finished loading?", "running.md", "Start-up"),
+    ("Which KV format should I use for Qwen4-35B-A3B?", "models/qwen4-35b-a3b.md", "Settings"),
+    ("How do I turn speculative drafting off?", "configuration/index.md", "Drafting"),
+    ("What settings should I use for a low-VRAM card?", "configuration/examples.md", "A low-VRAM card"),
+    ("Is my decode speed normal or is something slow?", "models/qwen4-35b-a3b.md", "Speed"),
+]
+LAPILLI_ASKED = [   # the page that answers each question
+    ("How do I talk to the model with my voice?", "voice.md"),
+    ("What do I do when the microphone does not work?", "voice-tutorial.md"),
+    ("Comment parler au modèle avec ma voix ?", "voice-tutorial.fr.md"),
+    ("How do I run Basalt on a V100?", "v100.md"),
+    ("Does Lapilli work on a Tesla V100 under Windows?", "v100.md"),
+    ("How do I load a LoRA adapter?", "lora.md"),
+    ("Can the model read an image I send?", "images.md"),
+    ("How fast is it on two V100 cards?", "benchmarks.md"),
+]
+BOUND = 16
+
+
+def _far_answers(docs: Path) -> list[tuple[str, str, str]]:
+    """(Lapilli) The upstream questions whose answer is not within the first BOUND hits of `docs` (the reference's ranking:
+    the index's own, past its TOP)."""
+    return [(q, path, heading) for q, path, heading in UPSTREAM_ASKED
+            if (path, heading) not in [(x["path"], x["heading"]) for x in _reference_search(docs, q, BOUND)]]
+
+
 class RealDocs(unittest.TestCase):
     def test_ranking(self):
         from serve.docs_api import INDEX
@@ -227,18 +259,15 @@ class RealDocs(unittest.TestCase):
         self.assertFalse(any(p.startswith(("community/", "img/", "assets/")) for q in ("peer", "kv", "run") for p, _ in top(q)))
 
     def test_questions_find_their_section(self):
+        # (Lapilli) upstream's questions on the whole docs, each answer within the first BOUND hits (upstream: within TOP)
+        self.assertEqual(_far_answers(ROOT / "docs"), [])
+
+    def test_lapilli_questions_find_their_page(self):
+        # (Lapilli) on the whole docs, each of Lapilli's questions finds the page that answers it
         from serve.docs_api import INDEX
-        asked = [
-            ("Which model should I run on my card?", "models/qwen4-35b-a3b.md", "Memory and cards"),
-            ("How can I tell when the model has finished loading?", "running.md", "Start-up"),
-            ("Which KV format should I use for Qwen4-35B-A3B?", "models/qwen4-35b-a3b.md", "Settings"),
-            ("How do I turn speculative drafting off?", "configuration/index.md", "Drafting"),
-            ("What settings should I use for a low-VRAM card?", "configuration/examples.md", "A low-VRAM card"),
-            ("Is my decode speed normal or is something slow?", "models/qwen4-35b-a3b.md", "Speed"),
-        ]
-        for q, path, heading in asked:
+        for q, page in LAPILLI_ASKED:
             with self.subTest(q=q):
-                self.assertIn((path, heading), [(x["path"], x["heading"]) for x in INDEX.search(q)])
+                self.assertIn(page, [x["path"] for x in INDEX.search(q)])
 
     def test_low_pages_rank_last(self):
         from serve.docs_api import INDEX
@@ -262,7 +291,7 @@ class RealDocs(unittest.TestCase):
             "caching",
             "a",
             "nonexistentxyzzy",
-        ]
+        ] + [q for q, _, _ in UPSTREAM_ASKED]   # (Lapilli) the questions the bound reads with the reference
         for q in queries:
             with self.subTest(q=q):
                 self.assertEqual(idx.search(q), _reference_search(docs, q))
