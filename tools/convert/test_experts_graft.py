@@ -12,7 +12,7 @@ import unittest
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-from model_file import HEADER_BYTES, ModelFile, ModelWriter  # noqa: E402
+from model_file import HEADER_BYTES, ModelFile, ModelWriter, build_header, resplit  # noqa: E402
 
 EXPERTS = 3 * 4096 + 17
 LAYOUT = b'{"experts":4,"rows":[1,2,3]}'
@@ -27,6 +27,29 @@ def write_pack(path: pathlib.Path, sections: list[tuple[str, bytes]]) -> None:
     for name, data in sections:
         w.add_bytes(name, data)
     w.close()
+
+
+def as_version_2(path: pathlib.Path) -> None:
+    """(Lapilli) The pack as the version 2 writer wrote it: a one-file version 3 header is that one but for its version
+    (its part, parts and pack_id are the zeros version 2 reserved)."""
+    raw = bytearray(path.read_bytes())
+    raw[8:12] = (2).to_bytes(4, "little")
+    path.write_bytes(bytes(raw))
+
+
+def v2_rule(base: bytes, total: int, entries: dict[str, tuple[int, bytes]]) -> bytes:
+    """(Lapilli) The header the version 2 tool wrote, from BASE's own: its every byte but the file's size and the size and
+    SHA-256 of the sections of `entries` (the layout of version 2: a 64-byte head, then 128-byte entries)."""
+    head = bytearray(base[:HEADER_BYTES])
+    head[16:24] = total.to_bytes(8, "little")
+    for i in range(int.from_bytes(head[12:16], "little")):
+        at = 64 + 128 * i
+        name = bytes(head[at:at + 64]).rstrip(b"\0").decode()
+        if name in entries:
+            size, digest = entries[name]
+            head[at + 72:at + 80] = size.to_bytes(8, "little")
+            head[at + 80:at + 112] = digest
+    return bytes(head)
 
 
 def run_tool(*args, fails: bool = False) -> str:
@@ -107,6 +130,8 @@ class ExpertsGraft(unittest.TestCase):
         self.assertEqual(raw[HEADER_BYTES:e_off], base_raw[HEADER_BYTES:e_off])   # every byte before the experts is BASE's
         self.assertEqual(raw[e_off + e_size:m_off], base_raw[e_off + e_size:m_off])
         self.assertEqual(len(raw), m_off + len(m.read("meta")))
+        # (Lapilli) the header is model_file.build_header's for the new table, in BASE's version (3 here)
+        self.assertEqual(raw[:HEADER_BYTES], build_header(0, 0, bytes(32), len(raw), [(n, 0, *m.sections[n]) for n in m.names()]))
         self.assertIn(f"SHA-256 {sha(out)}", said)
         self.assertEqual({p: sha(p) for p in (self.base, self.newer)}, self.before)
         self.assertEqual(self.left("model"), ["model.basalt"])
@@ -116,6 +141,60 @@ class ExpertsGraft(unittest.TestCase):
         self.graft(self.newer, a)
         self.graft(self.pieces(), b)
         self.assertEqual(a.read_bytes(), b.read_bytes())
+
+    def test_a_version_2_base_gives_the_file_the_version_2_tool_wrote(self):
+        # (Lapilli) packs of version 2, as the first Qwen4 pack and the pieces About > Models downloads of the newer one: the
+        # file stays version 2, its header BASE's but for the file's size and the experts' and meta's entries
+        for p in (self.base, self.newer):
+            as_version_2(p)
+        a, b = self.dir / "from_pack.basalt", self.dir / "from_pieces.basalt"
+        self.graft(self.newer, a)
+        self.graft(self.pieces(), b)
+        self.assertEqual(a.read_bytes(), b.read_bytes())
+        raw, base_raw = a.read_bytes(), self.base.read_bytes()
+        m, base = ModelFile(str(a)), ModelFile(str(self.base))
+        self.assertEqual((m.version, base.version), (2, 2))
+        self.assertEqual(raw[:HEADER_BYTES], v2_rule(base_raw, len(raw), {n: m.sections[n][1:] for n in ("experts", "meta")}))
+        e_off, e_size = base.section("experts")
+        m_off = base.section("meta")[0]
+        self.assertEqual(raw[HEADER_BYTES:e_off], base_raw[HEADER_BYTES:e_off])
+        self.assertEqual(raw[e_off:e_off + e_size], self.newer_experts)
+        self.assertEqual(raw[e_off + e_size:m_off], base_raw[e_off + e_size:m_off])
+        record = json.loads(m.read("meta"))["checkpoint"]["sections_from"]
+        self.assertEqual(record, {"size": self.newer.stat().st_size,
+                                  "header_sha256": hashlib.sha256(self.newer.read_bytes()[:HEADER_BYTES]).hexdigest(),
+                                  "copied": ["experts"]})
+
+    def test_a_newer_pack_in_parts_and_its_pieces_give_the_same_file(self):
+        # (Lapilli) a newer pack of version 3 in parts: its experts come from the part that holds them, its size is every
+        # part's, and the pieces of its first file make the same file
+        split = self.dir / "split"
+        split.mkdir()
+        parts = [pathlib.Path(p) for p in resplit(str(self.newer), str(split), 3 << 20)]
+        n = ModelFile(str(parts[0]))
+        self.assertGreater(n.part_of["experts"], 0)
+        a, b = self.dir / "from_parts.basalt", self.dir / "from_pieces.basalt"
+        self.graft(parts[0], a)
+        self.graft(self.pieces("pieces", parts[0]), b)
+        self.assertEqual(a.read_bytes(), b.read_bytes())
+        m = ModelFile(str(a))
+        self.assertEqual(m.read("experts"), self.newer_experts)
+        self.assertEqual(json.loads(m.read("meta"))["checkpoint"]["sections_from"]["size"], n.total_bytes)
+        self.assertIn("is a file it reads", self.graft(parts[0], parts[n.part_of["experts"]], "--force", fails=True))
+
+    def test_a_base_in_parts_or_with_bytes_build_header_does_not_write_is_refused(self):
+        # (Lapilli) BASE is one file, and every byte of its header is kept but the new entries' and the file's size
+        split = self.dir / "split"
+        split.mkdir()
+        parts = resplit(str(self.base), str(split), 5 << 20)
+        self.assertGreater(len(parts), 1)
+        self.assertIn("join it first", self.graft(self.newer, self.dir / "out.basalt", base=parts[0], fails=True))
+        raw = bytearray(self.base.read_bytes())
+        raw[40] = 1   # inside the pack_id, which a pack of one file leaves zero
+        bad = self.dir / "bad.basalt"
+        bad.write_bytes(bytes(raw))
+        self.assertIn("build_header does not write", self.graft(self.newer, self.dir / "out.basalt", base=bad, fails=True))
+        self.assertEqual(self.left("out"), [])
 
     def test_convert_py_writes_the_same_file(self):
         a, b = self.dir / "tool.basalt", self.dir / "convert.basalt"

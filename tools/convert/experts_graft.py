@@ -18,6 +18,13 @@ is the pack or its pieces. Checked before anything is written: both headers, BAS
 NEWER's meta against its header; while the file is written, each section against the header it comes from (BASE's, or
 NEWER's for the experts). MODEL is written as MODEL.partial and renamed when whole; the SHA-256 of the whole file, computed
 as it is written, is printed at the end. It reads and writes 64 MiB at a time.
+
+Both packs are read as model_file.ModelFile reads them (NEWER's pieces in the same layout), .basalt versions 2 and 3.
+NEWER may come in parts: the pack is then its first file, NAME-01.basalt, whose first 64 KiB is header.bin, and its size
+is every part's. BASE is one file, as MODEL is (tools/resplit.py joins a pack of parts, and cuts one). MODEL keeps BASE's
+version, and its header is the one model_file.build_header writes for BASE's table with the new `experts` and `meta`
+entries; BASE's own header is first checked to be build_header's for its own table, so that every byte of it is kept but
+those.
 """
 from __future__ import annotations
 
@@ -31,7 +38,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-from model_file import COPY_CHUNK, ENTRY, HEADER, HEADER_BYTES, MAGIC, SECTION_ALIGN, VERSION  # noqa: E402
+from model_file import (COPY_CHUNK, ENTRY, HEADER, HEADER_BYTES, LEGACY_VERSION, MAGIC, PART, SECTION_ALIGN,  # noqa: E402
+                        VERSION, ModelFile, build_header)
 
 PIECES = ("header.bin", "experts.section", "meta.section")
 
@@ -41,31 +49,52 @@ def die(msg: str) -> None:
 
 
 class Header:
-    """A version 2 header: the file's size and each section's offset, size, SHA-256 and place in the table."""
+    """A pack's 64 KiB header, versions 2 and 3 (model_file.py's layout): its version, the size of the whole pack (every
+    part's), and each section's offset in its part's file, size and SHA-256, in the table's order."""
 
     def __init__(self, raw: bytes, what: str):
         if len(raw) < HEADER_BYTES:
             die(f"{what}: {len(raw)} bytes, not a whole header")
-        magic, version, n, total, _ = HEADER.unpack_from(raw, 0)
+        magic, version, n, file_bytes, part, extra, _, _ = HEADER.unpack_from(raw, 0)
         if magic != MAGIC:
             die(f"{what}: not a .basalt model file")
-        if version != VERSION:
-            die(f"{what}: .basalt version {version}, this tool reads version {VERSION}")
-        if not 0 < n <= (HEADER_BYTES - HEADER.size) // ENTRY.size:
+        if version not in (LEGACY_VERSION, VERSION):
+            die(f"{what}: .basalt version {version}, this tool reads versions {LEGACY_VERSION} and {VERSION}")
+        if part != 0 or (version == LEGACY_VERSION and extra):
+            die(f"{what}: not the header of a pack's first file")
+        if not 0 < n or HEADER.size + n * ENTRY.size + extra * PART.size > HEADER_BYTES:
             die(f"{what}: {n} sections")
-        self.raw, self.total, self.what = bytes(raw[:HEADER_BYTES]), total, what
-        self.sections: dict[str, tuple[int, int, bytes, int]] = {}
+        self.raw, self.version, self.what = bytes(raw[:HEADER_BYTES]), version, what
+        later = (PART.unpack_from(raw, HEADER.size + n * ENTRY.size + i * PART.size)[0] for i in range(extra))
+        self.total = file_bytes + sum(later)
+        self.sections: dict[str, tuple[int, int, bytes]] = {}
         for i in range(n):
-            name, off, size, digest, _ = ENTRY.unpack_from(raw, HEADER.size + i * ENTRY.size)
+            name, off, size, digest, pt, _ = ENTRY.unpack_from(raw, HEADER.size + i * ENTRY.size)
             name = name.rstrip(b"\0").decode("utf-8")
             if name in self.sections:
                 die(f"{what}: two sections named {name}")
-            self.sections[name] = (off, size, digest, i)
+            if pt > extra:
+                die(f"{what}: its {name} section is in a part the pack does not have")
+            self.sections[name] = (off, size, digest)
 
-    def get(self, name: str) -> tuple[int, int, bytes, int]:
+    def get(self, name: str) -> tuple[int, int, bytes]:
         if name not in self.sections:
             die(f"{self.what}: no {name} section")
         return self.sections[name]
+
+
+def open_pack(path: Path, one_file: bool) -> tuple[Header, ModelFile]:
+    """The pack at `path` (one file, or the first of its parts unless `one_file`), every file of it the size its header
+    gives."""
+    try:
+        m = ModelFile(str(path), one_file=one_file)
+    except (ValueError, OSError) as e:
+        die(str(e))
+    for p, size in zip(m.parts, m.part_bytes):
+        if os.path.getsize(p) != size:
+            die(f"{p}: {os.path.getsize(p)} bytes, its header says {size}")
+    with path.open("rb") as f:
+        return Header(f.read(HEADER_BYTES), str(path)), m
 
 
 class Newer:
@@ -85,18 +114,18 @@ class Newer:
             if self.experts_file.stat().st_size != size:
                 die(f"{self.experts_file}: {self.experts_file.stat().st_size} bytes, its header says {size}")
             self.meta = (path / "meta.section").read_bytes()
+            self.files = [path / p for p in PIECES]
         elif path.is_file():
-            with path.open("rb") as f:
-                self.header = Header(f.read(HEADER_BYTES), str(path))
-                if path.stat().st_size != self.header.total:
-                    die(f"{path}: {path.stat().st_size} bytes, its header says {self.header.total}")
-                self.experts_file, self.experts_at = path, self.header.get("experts")[0]
-                off, size, _, _ = self.header.get("meta")
-                f.seek(off)
-                self.meta = f.read(size)
+            self.header, m = open_pack(path, one_file=False)
+            self.header.get("experts")   # refused by name here, not by a KeyError of ModelFile.at
+            self.header.get("meta")
+            where, self.experts_at, _ = m.at("experts")
+            self.experts_file = Path(where)
+            self.meta = m.read("meta")
+            self.files = [Path(p) for p in m.parts]
         else:
             die(f"missing input: {path}")
-        _, size, digest, _ = self.header.get("meta")
+        _, size, digest = self.header.get("meta")
         if len(self.meta) != size or hashlib.sha256(self.meta).digest() != digest:
             die(f"{path}: its meta is not the one its header names")
         try:
@@ -127,17 +156,14 @@ def copy_with(newer_path: Path, base: Path, out: Path, force: bool) -> str:
     if not base.is_file():
         die(f"missing input: {base}")
     newer = Newer(newer_path)
-    with base.open("rb") as f:
-        b = Header(f.read(HEADER_BYTES), str(base))
-    if base.stat().st_size != b.total:
-        die(f"{base}: {base.stat().st_size} bytes, its header says {b.total}")
+    b, _ = open_pack(base, one_file=True)
     if out.exists():
-        if out.samefile(base) or (newer_path.is_file() and out.samefile(newer_path)):
+        if out.samefile(base) or any(out.samefile(p) for p in newer.files if p.exists()):
             die(f"{out} is a file it reads")
         if not force:
             die(f"{out} exists; use --force to overwrite")
-    _, e_size, e_digest, _ = b.get("experts")
-    _, n_size, n_digest, _ = newer.header.get("experts")
+    _, e_size, e_digest = b.get("experts")
+    _, n_size, n_digest = newer.header.get("experts")
     if n_size != e_size:
         die(f"experts: {e_size} bytes in {base}, {n_size} in {newer_path}: not the same model")
     if b.get("experts.layout")[2] != newer.header.get("experts.layout")[2]:
@@ -146,13 +172,16 @@ def copy_with(newer_path: Path, base: Path, out: Path, force: bool) -> str:
         die(f"{base} already holds these experts")
     order = sorted(b.sections.items(), key=lambda kv: kv[1][0])
     end = HEADER_BYTES
-    for name, (off, size, _, _) in order:
+    for name, (off, size, _) in order:
         if off % SECTION_ALIGN or off < end:
             die(f"{base}: its {name} section at byte {off} is not where a pack's next section starts")
         end = off + size
-    m_off, m_size, m_digest, m_index = b.get("meta")
+    m_off, m_size, m_digest = b.get("meta")
     if order[-1][0] != "meta" or end != b.total:
         die(f"{base}: meta is not its last section, or the file goes on past it")
+    table = [(name, 0, off, size, digest) for name, (off, size, digest) in b.sections.items()]
+    if build_header(0, 0, b"\0" * 32, b.total, table, version=b.version) != b.raw:
+        die(f"{base}: its header holds bytes model_file.build_header does not write, which this tool would not keep")
 
     with base.open("rb") as f:
         f.seek(m_off)
@@ -170,14 +199,10 @@ def copy_with(newer_path: Path, base: Path, out: Path, force: bool) -> str:
                            "copied": ["experts"]}
     new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
-    head = bytearray(b.raw)
     total = m_off + len(new_meta)
-    HEADER.pack_into(head, 0, MAGIC, VERSION, len(b.sections), total, b.raw[HEADER.size - 40:HEADER.size])
-    for name, digest, size in (("experts", n_digest, e_size), ("meta", hashlib.sha256(new_meta).digest(), len(new_meta))):
-        off, _, _, i = b.get(name)
-        at = HEADER.size + i * ENTRY.size
-        reserved = b.raw[at + ENTRY.size - 16:at + ENTRY.size]
-        ENTRY.pack_into(head, at, name.encode("utf-8"), off, size, digest, reserved)
+    new = {"experts": (e_size, n_digest), "meta": (len(new_meta), hashlib.sha256(new_meta).digest())}
+    head = build_header(0, 0, b"\0" * 32, total,
+                        [(name, pt, off) + new.get(name, (size, digest)) for name, pt, off, size, digest in table], version=b.version)
 
     part = out.with_name(out.name + ".partial")
     whole = hashlib.sha256()
@@ -186,7 +211,7 @@ def copy_with(newer_path: Path, base: Path, out: Path, force: bool) -> str:
             w.write(head)
             whole.update(head)
             pos = HEADER_BYTES
-            for name, (off, size, digest, _) in order:
+            for name, (off, size, digest) in order:
                 fb.seek(pos)
                 gap = fb.read(off - pos)
                 if gap.strip(b"\0"):
@@ -225,8 +250,9 @@ def copy_with(newer_path: Path, base: Path, out: Path, force: bool) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--experts-from", metavar="NEWER", required=True,
-                    help="the newer pack, or a directory of its pieces: header.bin, experts.section, meta.section")
-    ap.add_argument("--base", metavar="BASE.basalt", required=True, help="the pack whose experts are replaced")
+                    help="the newer pack (its first file if it comes in parts), or a directory of its pieces: header.bin, "
+                         "experts.section, meta.section")
+    ap.add_argument("--base", metavar="BASE.basalt", required=True, help="the pack whose experts are replaced (one file)")
     ap.add_argument("--out", metavar="MODEL.basalt", required=True)
     ap.add_argument("--force", action="store_true", help="overwrite --out")
     a = ap.parse_args()
