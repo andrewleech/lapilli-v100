@@ -14,6 +14,7 @@
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/core/xid_diag.hpp"
 
 #include <cuda_runtime.h>
 #include <chrono>
@@ -382,6 +383,12 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
                 hot_ = nullptr;
                 cudaGetLastError();
             }
+        }
+        if (xid::on()) {
+            xid::map("embed host_ (mapped host)", host_, bytes_);
+            xid::map("embed dev_ (table as read)", dev_, bytes_);
+            xid::map("embed hot_", hot_device_, hot_, (uint64_t) n_hot_ * row_);
+            xid::line("embed n_vocab %lld row %llu n_hot %lld", (long long) n_vocab, (unsigned long long) row_, (long long) n_hot_);
         }
         type_ = (int) t->type;
         n_embd_ = n_embd;

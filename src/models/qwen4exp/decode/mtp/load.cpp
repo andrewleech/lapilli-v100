@@ -1,6 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/core/xid_diag.hpp"
 #include "common.hpp"
 
 #include <numeric>
@@ -33,10 +34,15 @@ struct DraftKvFormat {
     }
 };
 
-bool mapped(size_t bytes, void** h, void** d) {
+bool mapped(const char* what, size_t bytes, void** h, void** d) {
     if (cudaHostAlloc(h, bytes, cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) != cudaSuccess) return false;
     std::memset(*h, 0, bytes);
-    return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
+    if (cudaHostGetDevicePointer(d, *h, 0) != cudaSuccess) return false;
+    if (xid::on()) {
+        xid::map((std::string(what) + " (mapped host)").c_str(), *h, bytes);
+        xid::map((std::string(what) + " (device alias)").c_str(), *d, bytes);
+    }
+    return true;
 }
 
 }  // namespace
@@ -211,6 +217,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
             return false;
         }
         if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the draft layer's experts do not fit in VRAM"; return false; }
+        xid::map("mtp experts_", device_, experts_, bytes);
         LoadItem it;
         it.file = plan.file(files.experts.path);
         it.off = files.experts.offset;
@@ -264,6 +271,10 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                 return false;
             }
         }
+    }
+    if (xid::on()) {
+        xid::map("mtp dense_", device_, dense_, dense_bytes_);
+        xid::map("mtp state_arena_", device_, state_arena_, sb);
     }
     if (st_.kv_arena != nullptr) ss.kv_extra.push_back(st_.kv_arena);
     if (in_place) {
@@ -341,6 +352,9 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                 }
                 a->set_ring(l.ahead);
                 store_arena_[id] = a;
+                if (xid::on())
+                    xid::line("mtp store %zu arena base %p ring_pages %lld pages %lld store_ps %llu dev %d", id, (void*) a->array(0),
+                              (long long) store_ring_[id], (long long) store_pages_[id], (unsigned long long) store_ps_, device_);
                 if (!lazy_stores_ && !a->map(a->max_cells(), err)) return false;
                 draft_kv_bytes += a->mapped_bytes();
                 vram_ += a->mapped_bytes();
@@ -359,6 +373,8 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                     return false;
                 }
                 st_.page_table = st_.map.page_table = view_live_;
+                xid::map("mtp view_tabs_", device_, view_tabs_, tab.size() * 4);
+                xid::map("mtp view_live_", device_, view_live_, (uint64_t) np * 4);
                 const uint64_t tb = (tab.size() + (size_t) np) * 4, vb = view_work_->mapped_bytes();
                 draft_kv_bytes += vb + tb;
                 vram_ += tb;
@@ -376,18 +392,19 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
     const uint64_t NH = (uint64_t) g.n_head;
     const uint64_t R2 = 2 * T;   // step/pos rows: T catch-up rows + up to T-2 chain steps
-    bool ok = mapped(T * 4 + 64, (void**) &h_tok_, (void**) &m_tok_) &&
-              mapped(R2 * 4 * 4 + 64, (void**) &h_step_, (void**) &m_step_) &&
-              mapped(R2 * NH * 4 + 64, (void**) &h_pos_, (void**) &m_pos_) &&
-              mapped(256, (void**) &h_row_, (void**) &m_row_) &&
-              mapped(T * 4 + 64, (void**) &h_out_, (void**) &m_out_) &&
-              mapped(T * 4 + 64, (void**) &h_prob_, (void**) &m_prob_);
+    bool ok = mapped("mtp h_tok_", T * 4 + 64, (void**) &h_tok_, (void**) &m_tok_) &&
+              mapped("mtp h_step_", R2 * 4 * 4 + 64, (void**) &h_step_, (void**) &m_step_) &&
+              mapped("mtp h_pos_", R2 * NH * 4 + 64, (void**) &h_pos_, (void**) &m_pos_) &&
+              mapped("mtp h_row_", 256, (void**) &h_row_, (void**) &m_row_) &&
+              mapped("mtp h_out_", T * 4 + 64, (void**) &h_out_, (void**) &m_out_) &&
+              mapped("mtp h_prob_", T * 4 + 64, (void**) &h_prob_, (void**) &m_prob_);
     if (!ok) { err = "mtp: mapped staging failed"; return false; }
     const uint64_t buffers = carve_buffers(nullptr, g, T, K);
     if (cudaMalloc(&arena_, buffers) != cudaSuccess) { err = "mtp: buffers do not fit"; return false; }
     cudaMemset(arena_, 0, buffers);
     carve_buffers((uint8_t*) arena_, g, T, K);
     vram_ += buffers;
+    xid::map("mtp arena_ (tok_/step_/pos_/Rin_/...)", device_, arena_, buffers);
     if (n_stores_ > 0) {   // (staging_bytes counts these)
         if (cudaMalloc((void**) &rstage_, T * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row staging"; return false; }
         vram_ += T * HC * N * sizeof(float);
@@ -399,6 +416,11 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         for (float*& r : pend_R_) {
             if (cudaMalloc((void**) &r, (size_t) kPendRows * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row staging"; return false; }
             vram_ += (uint64_t) kPendRows * HC * N * sizeof(float);
+        }
+        if (xid::on()) {
+            xid::map("mtp rstage_", device_, rstage_, T * HC * N * sizeof(float));
+            xid::map("mtp rkeep_", device_, rkeep_, basalt::kernels::kVerifyMaxT * HC * N * sizeof(float));
+            for (size_t i = 0; i < pend_R_.size(); ++i) xid::map("mtp pend_R_", device_, pend_R_[i], (uint64_t) kPendRows * HC * N * sizeof(float));
         }
     }
     if (in_place) {

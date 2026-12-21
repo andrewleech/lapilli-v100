@@ -5,6 +5,7 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/window_clock.hpp"
+#include "basalt/core/xid_diag.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -210,6 +211,14 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
         ck(cudaMalloc((void**) &d_q8_, (size_t) g_cap * act_row_bytes(n_embd)), "activations", err) &&
         ck(cudaMalloc(&d_scratch_, scratch), "scratch", err);
     if (!alloc_ok) { close(); return false; }
+    if (xid::on()) {
+        xid::map("peer h_x_ (mapped host)", device_, h_x_, (uint64_t) g_cap * n_embd * sizeof(float));
+        xid::map("peer h_out_ (mapped host)", device_, h_out_, (uint64_t) g_cap * n_embd * sizeof(float));
+        xid::map("peer h_meta_ (mapped host)", device_, h_meta_, sizeof(Meta));
+        xid::map("peer d_x_", device_, d_x_, (uint64_t) g_cap * n_embd * sizeof(float));
+        xid::map("peer d_out_", device_, d_out_, (uint64_t) g_cap * n_embd * sizeof(float));
+        xid::map("peer d_scratch_", device_, d_scratch_, scratch);
+    }
     if (!preload_kernels(err)) { close(); return false; }
     return true;
 }
@@ -251,6 +260,15 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
     }
     d_scratch_bytes_ = scratch;
     std::memset(go_, 0, 64);   // the word, and the empty plan a layout's first run reads
+    if (xid::on()) {
+        xid::map("peer rows_map_ (mapped rows alias, first g_cap rows)", device_, rows_map_, (uint64_t) row_bytes * g_cap);
+        xid::map("peer h_meta_ (mapped host)", device_, h_meta_, sizeof(Meta));
+        xid::map("peer meta_map_ (device alias)", device_, meta_map_, sizeof(Meta));
+        xid::map("peer go_ (mapped host)", device_, go_, 64);
+        xid::map("peer go_map_ (device alias)", device_, go_map_, 64);
+        xid::map("peer d_x_", device_, d_x_, (uint64_t) row_bytes * g_cap);
+        xid::map("peer d_out_", device_, d_out_, (uint64_t) row_bytes * g_cap);
+    }
     if (!preload_kernels(err)) { close(); return false; }
     return true;
 }
@@ -266,6 +284,7 @@ bool PeerExperts::ensure_stq_scratch(std::string& err) {
     if (d_scratch_) cudaFree(d_scratch_);
     d_scratch_ = next;
     d_scratch_bytes_ = need;
+    xid::map("peer d_scratch_ (stq)", device_, d_scratch_, need);
     return true;
 }
 

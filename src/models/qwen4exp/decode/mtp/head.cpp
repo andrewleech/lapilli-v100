@@ -1,5 +1,6 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/xid_diag.hpp"
 #include "common.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -103,6 +104,11 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 return false;
             }
             vram_ += (uint64_t) (max_t_ + kRelayRows) * row;
+            if (xid::on()) {
+                xid::map("mtp own_R_", device_, own_R_, (uint64_t) max_t_ * row);
+                xid::map("mtp relay_", device_, relay_, (uint64_t) kRelayRows * row);
+                xid::map("mtp window_R (relay source, first max_t rows)", pa.device, window_R, (uint64_t) max_t_ * row);
+            }
             relay_src_ = window_R;
             window_R_ = own_R_;
         }

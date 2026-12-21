@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/slots.cpp - what a slot's session asks of the engine: its state, cells, running state, prompt
 // reads and the facts the shared server reports.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/xid_diag.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/serve/kv_line.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -47,6 +48,7 @@ void Engine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
 
 // a request that starts at position 0 finds the slot's state as a new sequence's: zeroed, on every stage
 bool Engine::zero_slot(int b, std::string& e) {
+    if (basalt::core::xid::on()) basalt::core::xid::note("zero_slot b %d", b);
     // the last window's commit lands first, on the state it belongs to: a batch window's left open beside the drafts (the slot
     // may have run in it), a slot bound to the solo windows, or the main session that a start without slots runs every window
     // on, unbound (a commit that lands after the zeroing lands on the new sequence)
@@ -98,6 +100,9 @@ Result Engine::slot_kv_back(int b, int64_t positions) {
     // a slot's first request brings its drafter ring set at admission: short of room it waits or is refused like its KV
     if (std::string re; !df_rings(b, re)) return {kv_short ? Status::Refused : Status::Error, re};
     if (kv_floor <= 0) return {};
+    if (basalt::core::xid::on())
+        basalt::core::xid::note("kv_back b %d positions %lld held %lld", b, (long long) positions,
+                                (long long) basalt::core::session_kv_cells(slot_state(b)));
     const int n_sides = (int) stages.size() + 1;   // side 0 is CUDA0, k >= 1 the stages
     if (stages.empty()) {   // one card: no side to agree with, so no vectors unless a grow is due
         basalt::core::SessionState& u = stage_state((size_t) 0, b);
@@ -145,11 +150,15 @@ Result Engine::slot_kv_back(int b, int64_t positions) {
     }
     for (int k = 0; k < n_sides; ++k)
         if (fresh[(size_t) k]) basalt::core::slot_state_remap(stage_state((size_t) k, b));
+    if (basalt::core::xid::on())
+        basalt::core::xid::note("kv_back b %d done cells %lld", b, (long long) basalt::core::session_kv_cells(slot_state(b)));
     return {};
 }
 
 void Engine::slot_kv_trim(int b, int64_t positions) {
     std::string e;
+    if (basalt::core::xid::on())
+        basalt::core::xid::note("kv_trim b %d positions %lld%s", b, (long long) positions, positions <= 0 && b > 0 ? " (park)" : "");
     if (positions <= 0 && !mrope_host.empty()) vis_set(b, {}, false, e);
     if (kv_floor <= 0) return;
     // A prompt's loan is out (a read between its batched part and its window part, which parks idle conversations for
@@ -160,6 +169,7 @@ void Engine::slot_kv_trim(int b, int64_t positions) {
     if (b >= 0 && lent) {
         if (trim_due_.size() <= (size_t) b) trim_due_.resize((size_t) b + 1, -1);
         trim_due_[(size_t) b] = positions;
+        if (basalt::core::xid::on()) basalt::core::xid::note("kv_trim b %d waits for the loan", b);
         return;
     }
     if ((size_t) b < trim_due_.size()) trim_due_[(size_t) b] = -1;
@@ -367,6 +377,7 @@ bool Engine::slot_running_state(int b, int64_t pos, bool save, basalt::core::Run
 
 bool Engine::slot_running_restored(int b, int64_t pos, const uint8_t* head, std::string& e) {
     solo_leave(e);
+    if (basalt::core::xid::on()) basalt::core::xid::note("running_restored b %d pos %lld", b, (long long) pos);
     if (!commit_settle(e)) return false;   // (Lapilli) a batch window's commit lands before the restored state takes the slot
     basalt::core::SessionState& u = slot_state(b);
     std::memcpy(u.ple_prev, head, 2 * sizeof(int32_t));
@@ -456,6 +467,8 @@ bool Engine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& k
 
 bool Engine::slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e) {
     solo_leave(e);
+    if (basalt::core::xid::on())
+        basalt::core::xid::note("restore_cells b %d positions %lld parts %zu", b, (long long) positions, kv.size());
     if (!pipe_land(e) || !commit_settle(e)) return false;   // as slot_running_state: an open commit writes the indexer's rows
     size_t layers = 0;
     for (size_t k = 0; k <= stages.size(); ++k) layers += (size_t) stage_state(k, b).qsa_alloc;
@@ -711,6 +724,9 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     } mixed_rows_guard{*this, r, has_mixed_images};
     const bool own_table = vis_rope_offset(b) != 0;
     if (mtp_on) mtp.set_rope_offset(mtp.main_store(), vis_rope_offset(b));   // vis_set sets the slot store's offset
+    if (basalt::core::xid::on())
+        basalt::core::xid::note("slot_read b %d pos %lld n %lld total %lld rope_off %d", b, (long long) r.pos, (long long) r.n_tokens,
+                                (long long) r.total_tokens, (int) vis_rope_offset(b));
     read_no_split_ = own_table || sp.embd_rows != nullptr;
     make_view(view, b);
     sp.set_session(view);   // (it waits for the last read's warm-up of the PLE rows: the tokens below may go)
@@ -846,6 +862,10 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
         d.pos = q;
         d.next_token = &pick;
         int keep = T;
+        if (basalt::core::xid::on())
+            basalt::core::xid::note("read window b %d %s cells %lld..%lld rope_off %d mtp %s", self.slot(), self.solo_now() ? "solo" : "batch",
+                                    (long long) q, (long long) (q + T), (int) vis_rope_offset(self.slot()),
+                                    !mtp_on ? "off" : batch_spec ? "store" : "main");
         drive.d.prompt = true;   // the pool's tuning counts decode windows only
         basalt::model::Result res = self.decode_window(d);
         if (res.ok()) res = self.decode_kept(&ms, &keep, 1);

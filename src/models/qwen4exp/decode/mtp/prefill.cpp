@@ -30,12 +30,14 @@ void MtpDrafter::kv_restore(int64_t upto) {
 }
 
 bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
+    if (xid::on()) xid_fence(xid_at(device_, n_stores_, n_stores_, cur_, cell0, n, rope_off_), cs_);
     if (!use_main(err)) return false;
     return prefill_cur(R_rows, next_tokens, n, cell0, err, first_needed());
 }
 
 bool MtpDrafter::prefill_store(int id, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                                std::string& err, int64_t first_needed) {
+    if (xid::on()) xid_fence(xid_at(device_, id, n_stores_, cur_, cell0, n, rope_off_), cs_);
     if (!use_store(id, err)) return false;
     return prefill_cur(R_rows, next_tokens, n, cell0, err, first_needed);
 }
@@ -47,6 +49,15 @@ bool MtpDrafter::prefill_cur(const float* R_rows, const int32_t* next_tokens, in
     const int64_t batch = prefill_group();
     const int64_t skip = split_bounce_first_row(first_needed, cell0, n, batch);
     const OnDevice on_device(device_);
+    if (xid::on()) {
+        int32_t tmin = next_tokens[0], tmax = next_tokens[0];
+        for (int64_t i = 1; i < n; ++i) { tmin = std::min(tmin, next_tokens[i]); tmax = std::max(tmax, next_tokens[i]); }
+        const int64_t lo = cell0 + rope_off(), hi = cell0 + n - 1 + rope_off(), rows = xid::mrope_rows();
+        if (lo < 0 || (rows > 0 && hi >= rows) || tmin < 0 || (n_vocab_ > 0 && tmax >= n_vocab_))
+            xid::line("mtp prefill anomaly: dev %d store %d main %d cell0 %lld n %lld rope_off %d pos %lld..%lld mrope_rows %lld "
+                      "tok_min %d tok_max %d n_vocab %lld", device_, cur_, n_stores_, (long long) cell0, (long long) n, (int) rope_off(),
+                      (long long) lo, (long long) hi, (long long) rows, (int) tmin, (int) tmax, (long long) n_vocab_);
+    }
     note_cells(cell0 + skip, cell0 + n);
     const Clock::time_point t0 = Clock::now();
     const int64_t HCN = g_->hc * g_->n_embd;
@@ -107,11 +118,14 @@ bool MtpDrafter::prefill_cur(const float* R_rows, const int32_t* next_tokens, in
                 cudaMemcpyAsync(Rin_, rows, (size_t) T * HCN * sizeof(float), cudaMemcpyDefault,   // (or pinned host rows)
                                 cs_) != cudaSuccess ||
                 cudaGraphLaunch(prefill_dev_exec_[T], cs_) != cudaSuccess) {
+                if (xid::on() && !xid_pending_seen())
+                    xid_report("raised BY mtp prefill (enqueue)", cudaPeekAtLastError(), xid_at(device_, cur_, n_stores_, cur_, cell0, n, rope_off_));
                 err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
         }
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        if (const cudaError_t se = cudaStreamSynchronize(cs_); se != cudaSuccess) {
+            if (xid::on() && !xid_pending_seen()) xid_report("raised BY mtp prefill", se, xid_at(device_, cur_, n_stores_, cur_, cell0, n, rope_off_));
             err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }

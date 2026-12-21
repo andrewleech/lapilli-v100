@@ -60,6 +60,8 @@ bool MtpDrafter::pass_alloc(std::string& err) {
         return false;
     }
     vram_ += bytes;
+    xid::map("mtp pass_arena_", device_, pass_arena_, bytes);
+    xid::map("mtp h_pout_ (pinned host)", device_, h_pout_, (uint64_t) kPassSlots * 8);
     basalt::log::info("basalt mtp", "slot drafts in one pass: up to %d slots and %d window rows, %llu bytes of buffers",
                       kPassSlots, kPassRows, (unsigned long long) bytes);
     return true;
@@ -593,6 +595,7 @@ bool MtpDrafter::slot_pass(const SlotDraft* s, int n, const int* orig, const int
         err = "mtp: a slot pass past its buffers";
         return false;
     }
+    if (xid::on()) xid::note("mtp slot_pass dev %d slots %d rows %d first store %d", device_, n, R, s[0].id);
     try {
         // ---- the rows' tokens, step records and positions (draft_rows's), and their residuals
         {
