@@ -201,8 +201,6 @@ const SERVEUR_FR = [
   [/^this server cannot change its engine settings$/, () => "ce serveur ne peut pas changer les réglages de son moteur"],
   [/^the context is set on the server's command line \(--max-context\): change it there$/,
    () => "le contexte vient de la ligne de commande du serveur (--max-context)\u00a0: change-le là"],
-  [/^several slots each hold the whole context \(--no-kv-pool\): set --max-context on the command line$/,
-   () => "plusieurs places gardent chacune tout le contexte (--no-kv-pool)\u00a0: donne --max-context sur la ligne de commande"],
   [/^image input is set on the server's command line \(--vision\): change it there$/,
    () => "la lecture des images vient de la ligne de commande du serveur (--vision)\u00a0: change-la là"],
   [/^this model file carries no image projector$/, () => "ce fichier de modèle n'a pas de projecteur de vision"],

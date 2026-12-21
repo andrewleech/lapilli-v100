@@ -44,7 +44,7 @@ class Offered(unittest.TestCase):
 
 
 class StartOrder(unittest.TestCase):
-    def settings_for(self, arch, saved=None, file_engine=(), cli_engine=(), kv_pool=True):
+    def settings_for(self, arch, saved=None, file_engine=(), cli_engine=()):
         from serve import server
         with tempfile.TemporaryDirectory() as d:
             store = Path(d)
@@ -52,7 +52,7 @@ class StartOrder(unittest.TestCase):
                 page.save(store / page.FILE, saved)
             meta = {"gguf_kv": {"x.context_length": 65536, "general.architecture": arch}}
             mf = types.SimpleNamespace(read=lambda name: json.dumps(meta), sections={})
-            a = types.SimpleNamespace(model="m.basalt", kv_pool=kv_pool, max_running=0, vision=None, advised=set())
+            a = types.SimpleNamespace(model="m.basalt", vision=None, advised=set())
             fe, ce = list(file_engine), list(cli_engine)
             with mock.patch("serve.engine.modelfile.ModelFile", return_value=mf), mock.patch("serve.engine.modelfile.cache_dir", return_value=store):
                 _, ps = server.page_settings_for(a, fe, ce)
@@ -77,12 +77,6 @@ class StartOrder(unittest.TestCase):
     def test_a_count_it_does_not_offer_is_not_kept(self):
         ps, fe, ce = self.settings_for("qwen35", {"slots": "3"})
         self.assertEqual(ps["choices"]["slots"], {"source": "default"})
-        self.assertNotIn("--max-running", fe + ce)
-
-    def test_without_the_pool_the_page_does_not_choose(self):
-        """--no-kv-pool: each slot holds the whole context, so their count is the command line's (the engine refuses it with one)."""
-        ps, fe, ce = self.settings_for("qwen35", {"slots": "4"}, kv_pool=False)
-        self.assertEqual(ps["choices"]["slots"], {"source": "command line"})
         self.assertNotIn("--max-running", fe + ce)
 
     def test_a_count_not_measured_for_the_family_is_not_kept(self):

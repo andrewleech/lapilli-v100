@@ -270,8 +270,6 @@ class ServiceTurn:
         if context is not None:
             if ps.get("context_source") == "command line":
                 raise ValueError("the context is set on the server's command line (--max-context): change it there")
-            if ps.get("context_source") == "slots":
-                raise ValueError("several slots each hold the whole context (--no-kv-pool): set --max-context on the command line")
             job["context"] = page.check_context(context, ps.get("native_context"))
         if vision is not None:
             if vision not in ("on", "off"):

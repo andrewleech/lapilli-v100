@@ -273,8 +273,6 @@ def page_settings_for(a, file_engine: list[str], cli_engine: list[str]) -> tuple
     has_projector = "vision/mmproj" in mf.sections
     if page.flag_given(file_engine + cli_engine, "--max-context"):
         context_source = "command line"
-    elif not a.kv_pool and (a.max_running or 0) > 1:    # slots of their own, each with the whole context's cache
-        context_source = "slots"
     else:
         want = saved.get("max_context")
         if want:
@@ -309,8 +307,6 @@ def page_settings_for(a, file_engine: list[str], cli_engine: list[str]) -> tuple
         if arch not in c.values:
             continue
         given, want = page.flag_given(file_engine + cli_engine, c.flag), saved.get(key)
-        if key == "slots" and not a.kv_pool:            # (v0.16) --no-kv-pool: slots of the whole context each, set beside it, never by the page
-            given = True
         if given and c.flag not in getattr(a, "advised", ()):
             choices[key] = {"source": "command line"}
             continue

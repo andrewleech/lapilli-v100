@@ -44,7 +44,7 @@ class StartOrder(unittest.TestCase):
                 page.save(store / page.FILE, saved)
             mf = types.SimpleNamespace(read=lambda name: json.dumps({"gguf_kv": {"x.context_length": 65536}}),
                                        sections={})
-            a = types.SimpleNamespace(model="m.basalt", kv_pool=True, max_running=0, vision=None)
+            a = types.SimpleNamespace(model="m.basalt", vision=None)
             fe, ce = list(file_engine), list(cli_engine)
             with mock.patch("serve.engine.modelfile.ModelFile", return_value=mf), \
                     mock.patch("serve.engine.modelfile.cache_dir", return_value=store):

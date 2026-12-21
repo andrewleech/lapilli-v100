@@ -8,6 +8,7 @@ needs no real vocabulary). A C++ session test opens the produced pack with the s
     python3 tools/convert/glm5next_tiny_pack.py [out.basalt]   # default /tmp/glm5next_tiny.basalt
 """
 import json
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -42,7 +43,10 @@ def build(out: str, quant_dense: bool = False, embed_type: str = "F32") -> Path:
         gguf=[str(gguf)], mmproj=None, out=str(out), mtp_source=None, mtp_dense=None, draft_vocab=None,
         profile=None, profile_from=None, hc8=None, name="GLM-Tiny", compat_bf16=False, no_vision=False, force=True,
         sections_from=None))()
-    convert.convert(args)
+    try:
+        convert.convert(args)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)   # (Lapilli) the GGUF it converts, 10.6 MB, once the pack is written
     return out
 
 
