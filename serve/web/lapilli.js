@@ -228,7 +228,7 @@ $("cle-api").onchange = () => {
 // written has finished; settings that cannot start give way to the previous ones. The card's state line follows a change
 // this page made or saw happen (waiting, restarting with the load's percent, then its result, closable), never an old one.
 let reglagesMoteur = null, choixMoteur = null, minuterieMoteur = null, dernierEtatMoteur = "";
-let suiviMoteur = false, resultatMoteur = "", resultatFerme = "", lectureMoteur = "", refusMoteur = "", hvConnu = 0;
+let suiviMoteur = false, resultatMoteur = "", resultatFerme = "", lectureMoteur = "", refusMoteur = "", hvConnu = 0, vmmConnu = null;
 const sansPoint = (t) => String(t || "").trim().replace(/[.\s]+$/, "");
 async function lireReglagesMoteur() {
   clearTimeout(minuterieMoteur);
@@ -316,8 +316,8 @@ const CHOIX_MOTEUR = {
   // (v0.16) the requests served at once (--max-running): one by default since Basalt 0.7.2, Linux too; the counts measured for the family
   slots: {drapeau: "--max-running", ligne: "m-places-champ", note: "m-places-note",
     dire: () => { const m = PLACES_MESUREES, chacune = nf(Math.round(m.huit / 8));
-      return tr(`One at a time, the others wait their turn. Several share the card: each answer is written more slowly, all together faster on most models. On a V100, ${m.modele} writes ${nf(m.deux)} tokens/s in all with 2 at once, ${nf(m.huit)} with 8, so ${chacune} each. Each one more sets some card memory aside at start.`,
-        `Une à la fois, les autres attendent leur tour. À plusieurs, elles se partagent la carte\u00a0: chaque réponse s'écrit plus lentement, toutes ensemble plus vite sur la plupart des modèles. Sur une V100, ${m.modele} écrit ${nf(m.deux)}\u00a0jetons/s en tout à 2 à la fois, ${nf(m.huit)} à 8, soit ${chacune} chacune. Chaque demande de plus garde un peu de mémoire de la carte dès le démarrage.`); }},
+      return tr(`One at a time, the others wait their turn. Several share the card: each answer is written more slowly, all together faster on most models. On a V100, ${m.modele} writes ${nf(m.deux)} tokens/s in all with 2 at once, ${nf(m.huit)} with 8, so ${chacune} each. ${vmmConnu === 0 ? "Each one more keeps a whole context on the card from the start: the longer the context, the fewer the card holds." : "Each one more sets some card memory aside at start."}`,
+        `Une à la fois, les autres attendent leur tour. À plusieurs, elles se partagent la carte\u00a0: chaque réponse s'écrit plus lentement, toutes ensemble plus vite sur la plupart des modèles. Sur une V100, ${m.modele} écrit ${nf(m.deux)}\u00a0jetons/s en tout à 2 à la fois, ${nf(m.huit)} à 8, soit ${chacune} chacune. ${vmmConnu === 0 ? "Chaque demande de plus garde un contexte entier sur la carte dès le démarrage\u00a0: plus le contexte est long, moins la carte en tient." : "Chaque demande de plus garde un peu de mémoire de la carte dès le démarrage."}`); }},
   cache: {drapeau: "--kv", ligne: "m-cache-champ", note: "m-cache-note",
     dire: () => tr("In 8-bit it takes a little over half the room on the card: the context can be twice as long. Prompts are read as fast; writing is up to 8% slower, and the answers are almost as exact (measured on a V100).",
       "En 8\u00a0bits, elle prend un peu plus de la moitié de la place sur la carte\u00a0: le contexte peut être deux fois plus long. La lecture est aussi rapide\u00a0; l'écriture est jusqu'à 8\u00a0% plus lente, et les réponses sont presque aussi exactes (mesuré sur une V100).")},
@@ -701,6 +701,12 @@ function dessinerReglagesMoteur() {
   bv.disabled = !v.available || v.source === "command line" || occupeM;
   // what is served now (the switch shows the choice, "Not applied yet." the difference); the encoder's size from the engine
   if (mesures && mesures.live && mesures.live.state !== "loading") hvConnu = +(mesures.engine || {}).host_vision_bytes || 0;
+  // (v0.17) whether the card grows its caches from a shared pool (the engine's INFO vmm=); without, each request served at once
+  // holds a whole context from the start (a V100 under Windows). The last known while the engine loads; unknown: today's words
+  if (mesures && mesures.live && mesures.live.state !== "loading") {
+    const vm = (mesures.engine || {}).vmm;
+    if (vm === 0 || vm === 1) vmmConnu = vm;
+  }
   const hv = hvConnu;                              // the last known while the engine loads (its facts are gone meanwhile)
   const encodeur = tr(`the encoder waits in RAM${hv ? ` (${go(hv)}\u00a0GB)` : ""} and uses a card only while it reads an image.`, `l'encodeur attend en RAM${hv ? ` (${go(hv)}\u00a0Go)` : ""} et n'utilise une carte que pendant qu'il lit une image.`);
   if (!v.available) $("m-vision-note").textContent = tr("This model file carries no image encoder.", "Ce fichier de modèle n'a pas d'encodeur d'images.");

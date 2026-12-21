@@ -1,6 +1,7 @@
 // src/program/serve/session_engine.cpp - the session server's start: its model and slots, the info lines, the memory
 // commands, and run_session.
 #include "session_runtime.hpp"
+#include "basalt/core/vmm.hpp"   // (Lapilli) INFO vmm=
 
 namespace basalt::program::serve {
 
@@ -156,6 +157,10 @@ void SessionRuntime::print_info() {
     basalt::lora::Model lm;
     model_.lora_model(lm);
     std::printf("INFO lora=%d\n", lm.sites.empty() ? 0 : basalt::kernels::lora::kAdapters);
+    // (Lapilli, v0.17) whether this card grows the KV caches from a pool (the driver's virtual memory management): without
+    // it each slot holds its whole context from its start (a V100 under Windows), which the page's note on the requests
+    // served at once says
+    std::printf("INFO vmm=%d\n", basalt::core::vmm::supported() ? 1 : 0);
 }
 
 bool SessionRuntime::prompt_window_ready() {
