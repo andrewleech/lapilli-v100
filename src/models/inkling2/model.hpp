@@ -97,6 +97,10 @@ public:
     int split_cut() const { return cut_; }
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
     const model::LoadRequest& flags() const { return flags_; }
+    /// (Lapilli, V100) Whether the sessions' cells grow from the card's KV pool, through the driver's virtual memory
+    /// management. Without it each cache is one allocation of its whole range (core::ElasticArray's plain arrays): every
+    /// slot holds its whole context from its start, counted once per slot (plan), as v0.16 ran it (--kv-pool off).
+    bool kv_pooled() const { return kv_pooled_; }
     bool cache_fp8() const { return fp8_; }
     /// Card `card`'s KV pool: the full visits' cells of every session on it (the drafter's full layers on the main card).
     core::SharedKvPool& kv_pool(int card) { return kv_pool_[card]; }
@@ -314,6 +318,7 @@ private:
     int cut_ = 0, second_ = -1;              ///< the layer split's cut (0: none) and the second card's device
     std::vector<uint64_t> split_need_;       ///< the split's bytes on each card, as the cut counted them
     model::LoadRequest flags_;
+    bool kv_pooled_ = true;                  ///< kv_pooled(), set by plan (Lapilli, V100)
     int device_ = 0, fd_ = -1;
     int ldev_ = 0;                           ///< the card the weights being planned load to
     bool fp8_ = false, int8_ = false, nvfp4_ = false;

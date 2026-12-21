@@ -227,8 +227,14 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         return {model::Status::Error, "inkling2: --kv nvfp4 needs a card newer than a V100 (its windows' attention); use --kv "
                                       "fp8, int8 or fp16 (the default)"};
     flags_ = req;
-    // (Lapilli, v0.17, to restore) v0.16 ran a card without virtual memory management (a V100 under Windows)
-    // as --kv-pool off, each slot its whole context; Basalt 0.8.0 has no --kv-pool off and refuses that card below
+    // (Lapilli, V100) A card without the driver's virtual memory management (a V100 under Windows) grows no cache from the
+    // KV pool: each cache is one allocation of its whole range from its session's start (core::ElasticArray's plain
+    // arrays), so every slot holds its whole context, counted once per slot below, and a --kv-pool floor is held already
+    kv_pooled_ = core::vmm::supported();
+    if (!kv_pooled_ && req.kv_floor != 0)
+        basalt::log::info("basalt inkling2", "--kv-pool %s: with no virtual memory management on this card every slot's cells for "
+                          "the whole --max-context are allocated at start and held, so the floor is held already",
+                          core::kv_floor_text(req.kv_floor).c_str());
     // one slot's window graphs: a slot beside it counts its own as it takes a conversation (Session::ensure_positions)
     elastic_keep_ = inkling2::elastic_keep(1, batch_graphs_bytes(std::max(req.sessions, 1)), driver_floor());
     {
@@ -475,8 +481,8 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         const uint64_t spare = spare_base > vision_modules ? spare_base - vision_modules : 0;   // [vision]
         // the slots: --max-running's count, fewer when the card cannot hold them beside one conversation of the whole context
         int n_sess = std::max(req.sessions, 1);
-        if (!core::vmm::supported()) return fail("the KV pool needs virtual memory management, which this card does not offer");
-        const uint64_t gran = core::vmm::granularity();
+        // (Lapilli, V100) without virtual memory management (kv_pooled_) the sizes are whole bytes, as plan_cards counts them
+        const uint64_t gran = kv_pooled_ ? core::vmm::granularity() : 1;
         // DSPARK HOOK: a session's drafter beside its own buffers, its full layers' cells in the main card's pool
         // with the pool a session's rings are a fixed region of it (ring_on), mapped while it holds a conversation
         const auto ring_on = [&](int c) { return session_ring_bytes(g, want, fp8_, int8_, nvfp4_, cut_, c); };
@@ -490,7 +496,11 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         // the least pool: one session at the whole context with its rings (the pool takes what is left after the experts, and
         // the card's idle room holds expert copies that give way as caches grow; a conversation beyond the pool waits for room
         // or is refused)
-        const auto pool_at = [&](int c, int64_t positions) { return one_on(c, positions, gran) + ring_on(c); };
+        // (Lapilli, V100) Without the pool's growth (kv_pooled_) every slot holds the whole context and its rings from its
+        // start: the least is all of them
+        const auto pool_at = [&](int c, int64_t positions) {
+            return (kv_pooled_ ? 1 : (uint64_t) n_sess) * (one_on(c, positions, gran) + ring_on(c));
+        };
         // --kv-pool full|N: the floor held from start (card c's pages, kv_floor_shape), which the pool is at least; it is
         // sized for the slots asked
         const auto floor_shape = [&](int c) {
@@ -498,6 +508,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                                   cards() > 1 ? "CUDA" + std::to_string(card_device(c)) : std::string());
         };
         int64_t floor_tok = req.kv_floor;   // the floor the placement is sized for (floor_fit below tries smaller ones)
+        if (!kv_pooled_) floor_tok = 0;     // (Lapilli, V100) held already: every slot holds its whole context from start
         const auto floor_on = [&](int c) { return core::kv_floor_size(floor_tok, n_sess, want, floor_shape(c).plan.conv); };
         const auto pool_on = [&](int c) { return std::max(pool_at(c, want), floor_on(c)); };
         // a position's bytes in card c's pool, granules aside
@@ -513,7 +524,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             const uint64_t kept = kept_on(c);
             const uint64_t least = pool_at(c, want);
             if (free_b < kept + least) {
-                const uint64_t per = per_on(c);
+                const uint64_t per = per_on(c) * (kv_pooled_ ? 1 : (uint64_t) n_sess);   // (Lapilli, V100) a position in every slot
                 const uint64_t room = free_b > kept ? free_b - kept : 0;
                 return {model::Status::Error, "inkling2: --max-context " + std::to_string(want) + " with " + std::to_string(n_sess) +
                                                   " slot" + (n_sess == 1 ? "" : "s") + " needs a KV pool of " + std::to_string(least >> 20) +
@@ -542,7 +553,8 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             }
             cudaSetDevice(device_);
             // a floor past either card's room is refused with the count both cards hold, once the context itself fits
-            if (req.kv_floor != 0 && fb[0] >= kept_on(0) + pool_at(0, want) && fb[1] >= kept_on(1) + pool_at(1, want)) {
+            // ((Lapilli, V100) floor_tok: none without the pool's growth, held already)
+            if (floor_tok != 0 && fb[0] >= kept_on(0) + pool_at(0, want) && fb[1] >= kept_on(1) + pool_at(1, want)) {
                 std::vector<model::KvFloorAt> rooms;
                 for (int c = 0; c < 2; ++c) rooms.push_back({floor_shape(c), fb[(size_t) c] - kept_on(c)});
                 std::vector<model::KvFloorLaid> laid;
@@ -629,7 +641,8 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 }
                 // a floor is never cut with the slots: one that would hold less on fewer slots (full, or more tokens than
                 // they hold) is refused with the numbers for the slots asked
-                if (req.kv_floor != 0 && core::kv_floor_size(req.kv_floor, lo, want, floor_shape(0).plan.conv) <
+                // ((Lapilli, V100) floor_tok: none without the pool's growth, held already)
+                if (floor_tok != 0 && core::kv_floor_size(req.kv_floor, lo, want, floor_shape(0).plan.conv) <
                                              core::kv_floor_size(req.kv_floor, asked, want, floor_shape(0).plan.conv))
                     return floor_refusal(asked);
                 if (fits(lo))
@@ -733,6 +746,12 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             return fail("out of device memory for the sampler's list (" + std::to_string(kernels::sampler_wide_bytes((int) g.n_vocab) >> 20) +
                         " MiB)");
         for (int c = 0; c < cards(); ++c)
+            if (!kv_pooled_)   // (Lapilli, V100) no pool to size: each slot's caches are whole from its start
+                basalt::log::info("basalt inkling2", "KV%s: each of the %d slot%s holds its own %lld positions from its start (no "
+                                  "virtual memory management on this card)",
+                                  cards() > 1 ? (" on CUDA" + std::to_string(card_device(c))).c_str() : "", n_sess, n_sess == 1 ? "" : "s",
+                                  (long long) want);
+            else
             {
                 // the positions a slot backs when `slots` slots back as many and the rest one granule each, the caches'
                 // granules counted whole (each grow maps a granule of every cache, the drafter's rings too)

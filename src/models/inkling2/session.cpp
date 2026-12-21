@@ -344,6 +344,9 @@ bool Session::init(std::string& err) {
                       m_.cache_int8(), err))
         return false;
     count_backed();
+    // (Lapilli, V100) without the KV pool's growth (InklingModel::kv_pooled) the caches are whole from here: they back the
+    // whole context now (the drafter's rings count theirs), so no request grows them and a slot takes no room
+    if (!m_.kv_pooled() && !ensure_positions(m_.context(), err)) return false;
     if (heat_tally_) sh_->heat_sessions.push_back(this);
     return true;
 }

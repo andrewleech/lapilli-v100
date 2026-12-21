@@ -170,6 +170,9 @@ private:
     bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
     std::unique_ptr<core::ExpertTier> tier_;
     int64_t kv_floor_ = 0;   // --kv-pool: the tokens held from start (core::kKvFloorFull: every slot at the whole context)
+    // (Lapilli, V100) the sessions' cells grow from the pool (the driver's virtual memory management); false: each cache is
+    // one allocation of its whole range from its session's start (core::ElasticArray's plain arrays), counted once a slot
+    bool kv_pooled_ = true;
     core::SharedKvPool kv_pool_;
     cudaStream_t clear_stream_ = nullptr;
     uint64_t least_ = 0, pool_spare_ = 0, floor_extra_ = 0;   // floor_extra_: the held floor beyond one conversation

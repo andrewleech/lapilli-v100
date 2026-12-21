@@ -38,9 +38,12 @@ namespace {
 
 // A layer's caches of one visit on the split's card: a sliding-window visit's rings in every slot; a full visit's cells in
 // the card's KV pool, at least one slot at the whole context or every slot at one granule.
-uint64_t split_visit_kv(const Geometry& g, int l, int64_t want, uint64_t n_sess, bool fp8, bool int8, bool nvfp4, uint64_t gran) {
+// (Lapilli, V100) Without the pool's growth (`pooled` false: InklingModel::kv_pooled), every slot's cells at the whole context.
+uint64_t split_visit_kv(const Geometry& g, int l, int64_t want, uint64_t n_sess, bool fp8, bool int8, bool nvfp4, uint64_t gran,
+                        bool pooled) {
     const uint64_t cells = (uint64_t) kKvHeads * kv_cache_row_bytes(fp8, int8, nvfp4) * (uint64_t) want;
     const uint64_t full = (cells + gran - 1) / gran * gran;
+    if (!pooled && !g.swa[(size_t) l]) return 2 * n_sess * full;   // (Lapilli, V100)
     return g.swa[(size_t) l] ? visit_cache_bytes(g, l, want, fp8, int8, nvfp4) * n_sess : 2 * std::max(full, n_sess * gran);
 }
 
@@ -67,11 +70,12 @@ model::SplitSpec split_bytes(const Pack& pack, const model::LoadRequest& req, ui
     const bool fp8 = req.kv == "fp8", int8 = req.kv == "int8", nvfp4 = req.kv == "nvfp4";
     const std::vector<int> visits = layer_visits(g);
     const uint64_t dense = layer_dense_bytes(pack, trunk_bf16(pack));
+    const bool pooled = core::vmm::supported();   // (Lapilli, V100) InklingModel::kv_pooled
     model::SplitSpec s;
     for (int l = 0; l < g.n_layers; ++l) {
         const ExpertLayer& el = pack.experts[(size_t) l];
         s.layer.push_back((uint64_t) g.n_expert * expert_stride(el.gu_type, el.d_type, el.blob_bytes) + dense +
-                          (uint64_t) visits[(size_t) l] * split_visit_kv(g, l, want, n_sess, fp8, int8, nvfp4, gran));
+                          (uint64_t) visits[(size_t) l] * split_visit_kv(g, l, want, n_sess, fp8, int8, nvfp4, gran, pooled));
     }
     const uint64_t slot_rest = session_bytes(g, want, fp8, int8, nvfp4, g.n_layers, 1);   // a slot's own beyond its caches (no layer on card 1)
     s.fixed = {kCardSpare + shared_bytes(g, req.spec >= 2, true, (int) n_sess) + batch_graphs_bytes((int) n_sess) + slot_rest * n_sess +
@@ -97,14 +101,13 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = "inkling2: " + (req.paths.empty() ? std::string("no model path") : err);
         return;
     }
-    if (!core::vmm::supported()) {
-        p.reason = "inkling2: the KV pool needs virtual memory management, which this card does not offer";
-        return;
-    }
+    // (Lapilli, V100) a card without virtual memory management sizes every slot's whole context from its start, as the
+    // start does (InklingModel::kv_pooled): whole bytes, no floor to hold (held already), no expert in RAM
+    const bool pooled = core::vmm::supported();
     const Geometry& g = pack.geo;
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
     const bool fp8 = ask.kv == "fp8", int8 = ask.kv == "int8", nvfp4 = ask.kv == "nvfp4";
-    const uint64_t gran = core::vmm::granularity();
+    const uint64_t gran = pooled ? core::vmm::granularity() : 1;
     const bool bf16_trunk = trunk_bf16(pack);
     const std::vector<int> visits = layer_visits(g);
     p.kv = ask.kv;
@@ -146,10 +149,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         }
         model::SplitKv kv;
         for (int l = 0; l < g.n_layers; ++l) {
-            const uint64_t one = (uint64_t) visits[(size_t) l] * split_visit_kv(g, l, want, (uint64_t) n_sess_asked, fp8, int8, nvfp4, gran);
+            const uint64_t one = (uint64_t) visits[(size_t) l] * split_visit_kv(g, l, want, (uint64_t) n_sess_asked, fp8, int8, nvfp4, gran, pooled);
             kv.layer.push_back(one);
             kv.layer_full.push_back(one);
             kv.layer_token.push_back(g.swa[(size_t) l] ? 0 : (uint64_t) visits[(size_t) l] * 2 * kKvHeads * kv_cache_row_bytes(fp8, int8, nvfp4));
+            if (!pooled) kv.layer_token.back() *= (uint64_t) n_sess_asked;   // (Lapilli, V100) a position more in every slot
         }
         const model::SplitCut cut = model::plan_split(req.gpus, ask.cards, s, kv, p);
         // each card holds every expert of its layers; of what it holds whatever its layers, the spare is its reserve, the
@@ -198,7 +202,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const core::KvFloorShape floor_shape = kv_floor_shape(g, want, fp8, int8, nvfp4, gran, 0, 0, n_sess_asked, "");
     int n_sess = n_sess_asked;
     int64_t floor_tok = req.kv_floor;   // the floor the placement is sized for (floor_fit tries smaller ones)
-    const auto pool_on = [&] { return std::max(pool_at(want), core::kv_floor_size(floor_tok, n_sess, want, floor_shape.plan.conv)); };
+    if (!pooled) floor_tok = 0;         // (Lapilli, V100) held already
+    // (Lapilli, V100) without the pool's growth every slot holds the whole context from its start (the start's pool_at)
+    const auto pool_on = [&] {
+        return std::max(pool_at(want) * (pooled ? 1 : (uint64_t) n_sess), core::kv_floor_size(floor_tok, n_sess, want, floor_shape.plan.conv));
+    };
     const auto kept = [&] { return own * (uint64_t) n_sess + shared_bytes(g, drafter, true, n_sess) + batch_graphs_bytes(n_sess) + spare; };
     // every expert as load_experts maps it, each layer's range rounded to the granule past what the products read beyond it
     uint64_t full = 0;
@@ -211,7 +219,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         full += resident.back();
     }
     const auto short_now = [&] {
-        const uint64_t need = full + kept() + pool_on() + vmm_margin(pool_on());
+        const uint64_t need = full + kept() + pool_on() + (pooled ? vmm_margin(pool_on()) : 0);   // (Lapilli, V100) as the start
         return need > free_b ? need - free_b : 0;
     };
     const int64_t keep = req.expert_cache > 0 ? req.expert_cache : -1;
@@ -221,7 +229,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         if (short_now() == 0) return true;
         SpillPlan probe;
         std::string e;
-        return plan_spill(g.n_layers, g.n_expert, stride, gran, rank, short_now(), keep, probe, e, visits, resident);
+        return pooled && plan_spill(g.n_layers, g.n_expert, stride, gran, rank, short_now(), keep, probe, e, visits, resident);   // (Lapilli, V100)
     };
     // the start's floor refusal beside `slots` slots (floor_fit: the largest count the experts' spill makes room for)
     const auto floor_refusal = [&](int slots) {
@@ -241,7 +249,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         }
         n_sess = lo;
         // a floor is never cut with the slots: one that would hold less on fewer slots is refused for the slots asked
-        if (req.kv_floor != 0 && core::kv_floor_size(req.kv_floor, lo, want, floor_shape.plan.conv) <
+        // ((Lapilli, V100) floor_tok: none without the pool's growth, held already)
+        if (floor_tok != 0 && core::kv_floor_size(req.kv_floor, lo, want, floor_shape.plan.conv) <
                                      core::kv_floor_size(req.kv_floor, n_sess_asked, want, floor_shape.plan.conv))
             p.why = floor_refusal(n_sess_asked);
     }
@@ -250,11 +259,14 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.workspace = shared_bytes(g, drafter, true, n_sess) + batch_graphs_bytes(n_sess) + own * (uint64_t) n_sess;
     c.kv = pool_on();
     c.kv_per_token = one_at(2, 1) - one_at(1, 1);
-    c.runtime = vmm_margin(pool_on());
+    if (!pooled) c.kv_per_token *= (uint64_t) n_sess;   // (Lapilli, V100) a position more in every slot
+    c.runtime = pooled ? vmm_margin(pool_on()) : 0;     // (Lapilli, V100) as the start
     if (!p.why.empty()) {
     } else if (c.weights > c.free) {
         p.why = "inkling2: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
                 std::to_string(c.free >> 20) + " MiB are free";
+    } else if ((short_b > 0 || keep >= 0) && !pooled) {   // (Lapilli, V100) the start's refusal: no expert leaves for RAM
+        p.why = "inkling2: the experts do not fit beside the context and this card has no virtual memory management";
     } else if ((short_b > 0 || keep >= 0) &&
                !plan_spill(g.n_layers, g.n_expert, stride, gran, rank, short_b, keep, spill, err, visits, resident)) {
         // a floor that the context alone does not need: its own refusal

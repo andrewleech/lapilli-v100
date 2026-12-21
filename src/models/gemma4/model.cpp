@@ -182,6 +182,32 @@ uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64
            PromptPath::bytes(g, n_ff_pad, mlp_nvfp4, context, kv, mxfp8);
 }
 
+namespace {
+
+// (Lapilli, V100) A card without the driver's virtual memory management (a V100 under Windows) grows no cache from the
+// pool: each session's caches are whole allocations from its start (core::ElasticArray's plain arrays). The card then holds
+// every slot's whole context, session_bytes each (its graphs and own buffers in kSessionFixed), beside what the slots share,
+// as v0.16 counted it (--kv-pool off): plan()'s need and plan_memory's, the spare aside.
+uint64_t whole_slots_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, uint64_t n_sess) {
+    return session_bytes(g, context, kv) * n_sess + shared_bytes(g, n_ff_pad, mlp_nvfp4, context, kv, mxfp8, (int) n_sess);
+}
+
+// (Lapilli, V100) Their refusal when they do not fit in `free_b` beside `beside` (the spare and the experts' least), with
+// the positions that would (v0.16's words); "" when they fit.
+std::string whole_slots_refusal(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t want, KvType kv, bool mxfp8, uint64_t n_sess,
+                                uint64_t beside, uint64_t free_b) {
+    const auto at = [&](int64_t p) { return whole_slots_bytes(g, n_ff_pad, mlp_nvfp4, p, kv, mxfp8, n_sess); };
+    if (at(want) + beside <= free_b) return "";
+    const uint64_t per = at(2) - at(1), base = at(0) + beside;
+    const int64_t fits = free_b > base && per > 0 ? (int64_t) ((free_b - base) / per) : 0;
+    return "--max-context " + std::to_string(want) + " with " + std::to_string(n_sess) + " slot" + (n_sess == 1 ? "" : "s") +
+           " needs " + std::to_string((at(want) + beside) >> 20) + " MiB beside the weights (each slot holds its whole context: no " +
+           "virtual memory management on this card), " + std::to_string(free_b >> 20) + " MiB are free: at most about " +
+           std::to_string(fits) + " positions fit (a smaller --max-context, --kv fp8 or a lower --max-running)";
+}
+
+}  // namespace
+
 Gemma4Model::Gemma4Model() = default;
 
 ExpertRoom Gemma4Model::expert_room() const {
@@ -551,19 +577,30 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     // tier, which keeps its least placement beside them; a floor past what the card has left for it is refused with the
     // count that fits (model::plan_kv_floor, as --gpu-plan lays it out)
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
-    if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
-    kv_floor_ = req.kv_floor;
+    // (Lapilli, V100) without virtual memory management (gran 0) each session's caches are whole from its start
+    // (whole_slots_bytes): a floor is held already, and every slot's whole context is counted below
+    kv_pooled_ = gran != 0;
+    if (!kv_pooled_ && req.kv_floor != 0)
+        basalt::log::info("basalt gemma4", "--kv-pool %s: with no virtual memory management on this card every slot's cells for "
+                          "the whole --max-context are allocated at start and held, so the floor is held already",
+                          core::kv_floor_text(req.kv_floor).c_str());
+    kv_floor_ = kv_pooled_ ? req.kv_floor : 0;
     floor_shape_ = kv_floor_shape(pack_, kv_, drafter_ != nullptr, want, (int) n_sess, gran);
+    if (!kv_pooled_)   // (Lapilli, V100) every slot's whole context beside the experts' least (the tier's, floor_shape_.after)
+        if (std::string e = whole_slots_refusal(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_, n_sess, spare + floor_shape_.after, free_b);
+            !e.empty())
+            return {model::Status::Error, core::refuse_settings(e)};
     if (one_conv > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(one_conv >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) +
                                                             " MiB available; lower --max-context or use --kv fp8")};
     const uint64_t one_cells = floor_shape_.plan.conv(want);
     std::vector<model::KvFloorLaid> laid;
-    if (const std::string e = model::plan_kv_floor(req.kv_floor, {{floor_shape_, free_b - one_conv, UINT64_MAX, 0, one_cells}}, laid); !e.empty())
+    if (const std::string e = model::plan_kv_floor(kv_floor_, {{floor_shape_, free_b - one_conv, UINT64_MAX, 0, one_cells}}, laid); !e.empty())
         return {model::Status::Error, e};
     floor_extra_ = laid[0].extra;
-    const uint64_t need = one_conv + floor_extra_;
+    const uint64_t need = kv_pooled_ ? one_conv + floor_extra_
+                                     : whole_slots_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_, n_sess) + spare;   // (Lapilli, V100)
     ctx_ = want;
     uint64_t experts = 0;
     if (g.moe()) {   // the tier: the card's experts beside what the context needs, the rest in RAM
@@ -676,7 +713,9 @@ model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std
         if (model::Result r = s->prepare(); !r.ok()) return r;
     {
         const uint64_t budget = pool_room();
-        const core::KvFloorPlan one{1, ctx_, [&](int64_t p) { return floor_shape_.plan.conv(p) + kSessionGraphs; }};
+        // (Lapilli, V100) without virtual memory management the sessions made hold their cells already (plan): the pool
+        // keeps only the running slots' graphs
+        const core::KvFloorPlan one{1, ctx_, [&](int64_t p) { return (kv_pooled_ ? floor_shape_.plan.conv(p) : 0) + kSessionGraphs; }};
         if (std::string e = core::kv_pool_context_refusal("", one, budget); !e.empty()) return {model::Status::Error, e};
         kv_pool_.pool.set_budget(budget);
         if (kv_floor_ != 0) {   // --kv-pool full|N: the floor's pages are held now, the tier having left room for them
@@ -686,6 +725,12 @@ model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std
             if (!core::hold_kv_floor(kv_pool_, kv_floor_, held, budget, e, true) ||
                 !core::check_kv_floors({{&kv_pool_, (uint64_t) held.plan.slots * kSessionGraphs}}, e))
                 return {model::Status::Error, e};
+        }
+        if (!kv_pooled_) {   // (Lapilli, V100) the cells are the sessions' own, whole from their start
+            basalt::log::info("basalt gemma4", "KV: each of the %zu slot%s holds its own %lld positions from its start (no virtual "
+                              "memory management on this card); %.2f GiB left for the running slots' graphs",
+                              sessions.size(), sessions.size() == 1 ? "" : "s", (long long) ctx_, (double) budget / (double) kGiB);
+            return {};
         }
         basalt::log::info("basalt gemma4", "KV pool: %.2f GiB for the running slots' logits (%.0f MiB each at least), rings and cells, "
                           "%lld positions in all (%.1f KiB each)", (double) budget / (double) kGiB, (double) least_ / (double) kMiB,
@@ -823,7 +868,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     const uint64_t shared = shared_bytes(g, n_ff_pad, mlp_nvfp4, want, kv, mxfp8, (int) n_sess);
     const uint64_t conv = kSessionOwn + (session_bytes(g, want, kv) - kSessionFixed);
-    uint64_t need = shared + c.reserve + conv;
+    // (Lapilli, V100) a card without virtual memory management holds every slot's whole context from its start, as the start
+    // counts it (Gemma4Model::kv_pooled_): whole_slots_bytes, a floor held already, the pool's budget for the graphs only
+    const bool pooled = (core::vmm::supported() ? core::vmm::granularity() : 0) != 0;
+    const int64_t kv_floor = pooled ? req.kv_floor : 0;
+    uint64_t need = pooled ? shared + c.reserve + conv : whole_slots_bytes(g, n_ff_pad, mlp_nvfp4, want, kv, mxfp8, n_sess) + c.reserve;
     c.workspace = shared;
     c.kv_full = conv;
     for (int l = 0; l < g.n_layers; ++l)
@@ -831,6 +880,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             const LayerShape s = g.shape(l);
             c.kv_per_token += (uint64_t) s.n_kv * s.hd * kv_elem_bytes(kv) * (s.one ? 1 : 2);
         }
+    if (!pooled) c.kv_per_token *= n_sess;   // (Lapilli, V100) a position more in every slot
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
     const core::KvFloorShape shape = kv_floor_shape(pack, kv, drafter, want, (int) n_sess, core::vmm::supported() ? core::vmm::granularity() : 0);
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
@@ -838,17 +888,22 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     } else if (c.weights > c.free) {
         p.why = "gemma4: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
                 std::to_string(c.free >> 20) + " MiB are free";
+    } else if (std::string w = pooled ? std::string() : whole_slots_refusal(g, n_ff_pad, mlp_nvfp4, want, kv, mxfp8, n_sess,
+                                                                            c.reserve + shape.after, free_b);
+               !w.empty()) {   // (Lapilli, V100) the start's refusal
+        p.why = w;
     } else if (need > free_b) {
         p.why = "--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) + " MiB, " +
                 std::to_string(free_b >> 20) + " MiB available; lower --max-context or use --kv fp8";
     } else {
         // the start's KV floor (--kv-pool full|N), held before the tier: what it holds and its refusal, the start's own call
         std::vector<model::KvFloorLaid> laid;
-        p.why = model::plan_kv_floor(req.kv_floor, {{shape, free_b - need, UINT64_MAX, 0, shape.plan.conv(want)}}, laid);
+        p.why = model::plan_kv_floor(kv_floor, {{shape, free_b - need, UINT64_MAX, 0, shape.plan.conv(want)}}, laid);
         need += laid[0].extra;
         c.kv = laid[0].bytes;
         c.kv_full = std::max(c.kv_full, c.kv);
     }
+    if (!pooled) c.kv = c.kv_full = n_sess * shape.plan.conv(want);   // (Lapilli, V100) every slot's cells from its start
     if (g.moe()) {   // open_tier: h homes in every layer beside two layers' staging of the other experts
         uint64_t one_each = 0, slot = 0, blobs = 0;
         for (const ExpertLayer& el : pack.experts) {
@@ -874,16 +929,18 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // left above the spare; one conversation of the whole context beside its graphs, then the floor beside every running
     // slot's graphs (the start's own calls, deferred to here)
     if (p.why.empty()) {
+        // ((Lapilli, V100) without virtual memory management the sessions' whole cells are placed too, and the pool keeps
+        // only the graphs)
         const uint64_t placed = attach_bytes(pack, n_ff_pad, mlp_nvfp4, want, kv, mxfp8, drafter, (int) n_sess) + c.expert_bytes +
-                                (c.workspace - shared) + c.reserve;
+                                (c.workspace - shared) + c.reserve + (pooled ? 0 : n_sess * shape.plan.conv(want));
         const uint64_t budget = free_b > placed ? free_b - placed : 0;
-        const core::KvFloorPlan one{1, want, [&](int64_t q) { return shape.plan.conv(q) + kSessionGraphs; }};
+        const core::KvFloorPlan one{1, want, [&](int64_t q) { return (pooled ? shape.plan.conv(q) : 0) + kSessionGraphs; }};
         p.why = core::kv_pool_context_refusal("", one, budget);
-        if (p.why.empty() && req.kv_floor != 0) {
+        if (p.why.empty() && kv_floor != 0) {
             core::KvFloorShape held = shape;
             held.after = 0;   // the tier is placed
             std::vector<model::KvFloorLaid> laid;
-            p.why = model::plan_kv_floor(req.kv_floor, {{held, budget, budget, (uint64_t) held.plan.slots * kSessionGraphs, 0}}, laid);
+            p.why = model::plan_kv_floor(kv_floor, {{held, budget, budget, (uint64_t) held.plan.slots * kSessionGraphs, 0}}, laid);
         }
     }
     p.cards.push_back(c);

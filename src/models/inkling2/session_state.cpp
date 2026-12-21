@@ -47,7 +47,9 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
     const int64_t target = std::min<int64_t>(m_.context(), (positions + kv_step() - 1) / kv_step() * kv_step());
     // without --vram-reserve-mib a slot that takes a conversation beside another one counts its window graphs at their
     // cap (InklingModel::slots_holding): the keep counts one slot's
-    const bool takes = !holding_;
+    // (Lapilli, V100) without the pool's growth (InklingModel::kv_pooled) a slot holds its context from its start: it takes
+    // no room, and its window graphs stay when its conversation leaves
+    const bool takes = !holding_ && m_.kv_pooled();
     const uint64_t graph_room = takes && !m_.spare_given() && m_.slots_holding() > 0
                                     ? (uint64_t) kWindowGraphs * kWindowGraphMiB * kPlanMiB : 0;
     uint64_t grow = grow_bytes(target, positions) + graph_room;
@@ -414,6 +416,7 @@ std::string Session::kv_pool_line() const {
 
 // The RAM experts want the card back (InklingModel::copy_room_wanted), this slot's caches grown to `positions` first.
 uint64_t Session::kv_room_wanted(int64_t positions) {
+    if (!m_.kv_pooled()) return 0;   // (Lapilli, V100) the caches are held whole: an idle one gives nothing back
     const int64_t target = std::min<int64_t>(m_.context(), (positions + kv_step() - 1) / kv_step() * kv_step());
     return m_.copy_room_wanted(m_.held_free(m_.elastic_keep()) + (target > backed_ ? grow_bytes(target, positions) : 0));
 }
