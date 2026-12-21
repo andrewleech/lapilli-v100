@@ -83,8 +83,15 @@ bool Prefill::Run::Chunk::Experts::Group::walk_v70() {
 
     for (size_t j = 0; j < order.size(); ++j) {
         if (!resident(order[j])) continue;
+        const uint8_t* const blob = resident_blob(j);
+        // (Lapilli) a residency entry past the expert cache's live end has no blob: refused in the fused paths' words,
+        // never handed to the kernels
+        if (blob == nullptr) {
+            err = "prefill: a resident expert's slot is past the expert cache's live end";
+            return false;
+        }
         ++owner.stats_.experts_resident;
-        add(j, resident_blob(j));
+        add(j, blob);
         if (vg.n == v70::kMaxExperts) launch_v70();
     }
     if (vg.n > 0) launch_v70();

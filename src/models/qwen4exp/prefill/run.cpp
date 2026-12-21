@@ -1,6 +1,7 @@
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -53,6 +54,12 @@ bool Prefill::Run::execute() {
     // depend only on the tokens (the two before a position name its n-grams), so this is the same data.
     cut();
     for (size_t i = 0; i < cuts.size(); ++i) {
+        // (Lapilli) as upstream: the latch is drained at each boundary, so an error is named where it was first seen and
+        // fails the read it belongs to (a clean drain proves nothing on its own: a queued kernel may not have faulted yet)
+        if (!core::cuda_drain_error("an error was first seen between the prompt read's chunks")) {
+            err = "prefill: a CUDA error was pending between chunks";
+            return false;
+        }
         if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
         if (cuts[i].lead) {
             if (!pair(cuts[i].at, cuts[i + 1].at)) return false;
@@ -81,6 +88,11 @@ bool Prefill::Run::finish() {
     // an expert copy that failed on the copy stream surfaces here, not in the next request
     if (const cudaError_t cst = cudaStreamSynchronize(m.copy); cst != cudaSuccess) {
         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
+        return false;
+    }
+    // (Lapilli) the drains run at the top of a chunk or a layer: after the last layer's work, nothing else would
+    if (!core::cuda_drain_error("an error was first seen after the prompt read's last layer")) {
+        err = "prefill: a CUDA error was pending after the last layer";
         return false;
     }
     static const bool tp_check = basalt::core::exp_flag("qsa_two_pass_check", 0) != 0 &&
@@ -122,6 +134,11 @@ bool Prefill::Run::steps(int64_t a, int64_t b) {
     }
     m.slots_kept = 0;
     for (int64_t l = LB; l <= LE; ++l) {
+        // (Lapilli) a step is both lanes' work at a layer: drained between steps as a lone chunk is between layers
+        if (!core::cuda_drain_error("an error was first seen between the prompt read's layers")) {
+            err = "prefill: a CUDA error was pending between layers";
+            return false;
+        }
         if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
         for (int i = 0; i < 2; ++i) {
             m.use_lane(i);
@@ -143,6 +160,11 @@ bool Prefill::Run::Chunk::execute() {
     if (!start_stream()) return false;
     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;
     for (int64_t l = LB; l < LE; ++l) {
+        // (Lapilli) as at the chunk boundaries; without it a one-chunk read's layers have no bounded interval
+        if (!core::cuda_drain_error("an error was first seen between the prompt read's layers")) {
+            err = "prefill: a CUDA error was pending between layers";
+            return false;
+        }
         if (!layer(l)) return false;
     }
     return true;
