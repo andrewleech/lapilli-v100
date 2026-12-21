@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/core/xid_diag.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include <algorithm>
 #include <chrono>
@@ -32,10 +33,15 @@ struct Bump {
     }
 };
 
-inline bool mapped(size_t bytes, void** h, void** d) {
+inline bool mapped(size_t bytes, void** h, void** d, const char* what = "verify staging") {
     if (cudaHostAlloc(h, bytes, cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) != cudaSuccess) return false;   // multi-GPU: portable only with a peer - the peer card writes its rows into them
     std::memset(*h, 0, bytes);
-    return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
+    if (cudaHostGetDevicePointer(d, *h, 0) != cudaSuccess) return false;
+    if (xid::on()) {
+        xid::map((std::string(what) + " (mapped host)").c_str(), *h, bytes);
+        xid::map((std::string(what) + " (device alias)").c_str(), *d, bytes);
+    }
+    return true;
 }
 
 inline basalt::kernels::QsaShapes shapes_of(const ModelGeometry& g) {

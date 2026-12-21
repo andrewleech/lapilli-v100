@@ -1,5 +1,6 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/xid_diag.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/vmm.hpp"
@@ -187,6 +188,7 @@ int sessions(Context& context) {
                 basalt::log::error("basalt generate", "layer split, CUDA%d: the image position table failed", st.dev);
                 return 1;
             }
+            basalt::core::xid::map("stage mrope (image position table)", st.dev, st.mrope, mrope_host.size() * sizeof(int32_t));
             basalt::kernels::mrope_table_set(st.mrope);
         }
         // its own PCIe share of the missed experts (the same rule as CUDA0's above: its link is probed)

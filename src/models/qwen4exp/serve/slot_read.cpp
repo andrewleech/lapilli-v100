@@ -3,6 +3,7 @@
 #include "prompt_read.hpp"
 #include "session.hpp"
 #include "slot_read.hpp"
+#include "basalt/core/xid_diag.hpp"
 
 #include <algorithm>
 #include <vector>
@@ -131,6 +132,9 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     } mixed_rows_guard{*this, r, has_mixed_images};
     const bool own_table = vis_rope_offset(b) != 0;
     if (mtp_on) mtp.set_rope_offset(mtp.main_store(), vis_rope_offset(b));   // vis_set sets the slot store's offset
+    if (basalt::core::xid::on())
+        basalt::core::xid::note("slot_read b %d pos %lld n %lld total %lld rope_off %d", b, (long long) r.pos, (long long) r.n_tokens,
+                                (long long) r.total_tokens, (int) vis_rope_offset(b));
     read_no_split_ = own_table || sp.embd_rows != nullptr;
     make_view(view, b);
     sp.set_session(view);   // (it waits for the last read's warm-up of the PLE rows: the tokens below may go)
@@ -279,6 +283,10 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
         d.pos = q;
         d.next_token = &pick;
         int keep = T;
+        if (basalt::core::xid::on())
+            basalt::core::xid::note("read window b %d %s cells %lld..%lld rope_off %d mtp %s", self.slot(), self.solo_now() ? "solo" : "batch",
+                                    (long long) q, (long long) (q + T), (int) vis_rope_offset(self.slot()),
+                                    !mtp_on ? "off" : batch_spec ? "store" : "main");
         drive.d.prompt = true;   // the pool's tuning counts decode windows only
         basalt::model::Result res = self.decode_window(d);
         if (res.ok()) res = self.decode_kept(&ms, &keep, 1);

@@ -11,6 +11,7 @@
 // or continued finds its positions again.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/xid_diag.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
 #include "image_refusal.hpp"
@@ -25,6 +26,13 @@ using basalt::model::Result;
 using basalt::model::Status;
 
 // ---- the table's rows
+
+namespace {
+void xid_vis_set(int b, int32_t off, bool rows, size_t n_imgs, int range, const char* kind) {
+    if (off < 0) basalt::core::xid::line("vis_set b %d off %d rows %d imgs %zu range %d %s", b, (int) off, (int) rows, n_imgs, range, kind);
+    basalt::core::xid::note("vis_set b %d off %d rows %d imgs %zu range %d %s", b, (int) off, (int) rows, n_imgs, range, kind);
+}
+}  // namespace
 
 // every batch chain stages the slot's rotary positions from its own copy of the offset
 void Engine::set_slot_ropes(int b, int32_t off) {
@@ -49,6 +57,7 @@ bool Engine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e)
         sv.needs_sync = false;
         set_slot_ropes(b, sv.off);
         if (mtp_on) mtp.set_rope_offset(b, sv.off);
+        if (basalt::core::xid::on()) xid_vis_set(b, sv.off, rows, sv.imgs.size(), 0, "identity");
         return true;
     }
     int range = sv.range;
@@ -85,6 +94,7 @@ bool Engine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e)
     sv.off = (int32_t) (range * cells);
     set_slot_ropes(b, sv.off);
     if (mtp_on) mtp.set_rope_offset(b, sv.off);
+    if (basalt::core::xid::on()) xid_vis_set(b, sv.off, rows, sv.imgs.size(), range, "table");
     return true;
 }
 
@@ -205,6 +215,7 @@ void Engine::vis_table_shift(int32_t off) {
 
 void Engine::vis_select(int b) {
     const int32_t off = vis_rope_offset(b);
+    if (basalt::core::xid::on()) basalt::core::xid::note("vis_select b %d off %d", b, (int) off);
     vis_table_shift(off);
     vis_sel_off_ = off;
 }

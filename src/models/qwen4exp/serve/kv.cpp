@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/kv.cpp - kv operations.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/xid_diag.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../load/split_budget.hpp"
 #include "admission.hpp"
@@ -805,6 +806,9 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
                  (double) mapped_delta / 1048576.0, (long long) before, (long long) xc.slots(),
                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     kv_ceiling_note();
+    if (basalt::core::xid::on())
+        basalt::core::xid::note("kv grow side %d dev %d cells %lld cache %lld -> %lld", sd.idx, sd.dev,
+                                (long long) basalt::core::session_kv_cells(s), (long long) before, (long long) xc.slots());
     return true;
 }
 
@@ -983,6 +987,9 @@ bool Engine::kv_release_side(const KvSide& sd, basalt::core::SessionState& s, in
                  (long long) before, (long long) xc.slots(),
                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     kv_ceiling_note();
+    if (basalt::core::xid::on())
+        basalt::core::xid::note("kv shrink side %d dev %d cells %lld -> %lld cache %lld -> %lld", sd.idx, sd.dev, (long long) had,
+                                (long long) basalt::core::session_kv_cells(s), (long long) before, (long long) xc.slots());
     return true;
 }
 

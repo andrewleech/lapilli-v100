@@ -133,6 +133,9 @@ bool MtpDrafter::copy_pages(int to, bool to_work, int from, bool from_work, int6
         const int64_t ring = work ? work_ring : store_ring_[(size_t) id];
         return ring > 0 ? ring - p % ring : b - p;
     };
+    if (xid::on() && b > a && na > 0)
+        xid::note("mtp copy_pages %d%s <- %d%s pages %lld..%lld na %d dst0 %p src0 %p", to, to_work ? "w" : "s", from,
+                  from_work ? "w" : "s", (long long) a, (long long) b, na, (void*) at(to, to_work, 0, a), (void*) at(from, from_work, 0, a));
     for (int64_t p = a; p < b;) {
         const int64_t n = std::min({b - p, run(to, to_work, p), run(from, from_work, p)});
         for (int i = 0; i < na; ++i)
@@ -151,7 +154,11 @@ bool MtpDrafter::spill() {
         const int64_t ps = shapes_of(*g_).page_size;
         const size_t c = (size_t) cur_;
         const int64_t pg1 = std::min<int64_t>({store_pages_[c], (std::min(dirty_hi_, store_hi_[c]) + ps - 1) / ps, store_mapped(cur_) < store_ring_[c] ? store_mapped(cur_) : INT64_MAX});
-        if (!copy_pages(cur_, false, cur_, true, std::max<int64_t>(dirty_lo_ / ps, pg1 - store_ring_[c]), pg1, lay, na))
+        const int64_t pg0 = std::max<int64_t>(dirty_lo_ / ps, pg1 - store_ring_[c]);
+        if (xid::on())
+            xid::note("mtp spill %d dirty %lld..%lld back pages %lld..%lld", cur_, (long long) dirty_lo_, (long long) dirty_hi_,
+                      (long long) pg0, (long long) pg1);
+        if (!copy_pages(cur_, false, cur_, true, pg0, pg1, lay, na))
             return false;
     }
     dirty_lo_ = dirty_hi_ = 0;
@@ -175,6 +182,9 @@ bool MtpDrafter::enter_view(int id, std::string& err) {
     if (view_ && id == cur_) return true;
     const OnDevice on_device(device_);
     if (!spill()) { err = "mtp: spilling the working K/V failed"; return false; }
+    if (xid::on())
+        xid::note("mtp enter_view %d->%d mapped %lld ring %lld hi %lld", cur_, id, (long long) store_mapped(id),
+                  (long long) store_ring_[(size_t) id], (long long) store_hi_[(size_t) id]);
     if (cudaMemcpyAsync(st_.page_table, view_tabs_ + (size_t) (id + 1) * (size_t) st_.n_pages, (size_t) st_.n_pages * 4,
                         cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
         err = "mtp: pointing the draft K/V at a store failed";
@@ -193,24 +203,39 @@ bool MtpDrafter::use_store(int id, std::string& err) {
     KvArr lay[4];
     const int na = kv_layout(lay);
     const int64_t ps = shapes_of(*g_).page_size;
+    const int was = cur_;
+    const bool from_view = view_;
+    // a copy or table upload that fails leaves before the check below: attributed here
+    auto fail = [&](const char* msg) {
+        if (xid::on()) xid_report("at mtp use_store", cudaPeekAtLastError(), xid_at(device_, id, n_stores_, was, 0, 0, rope_off_));
+        err = msg;
+        return false;
+    };
     if (view_) {   // the sequence held in place is in its store already: st_'s table back to the working K/V
         if (cudaMemcpyAsync(st_.page_table, view_tabs_, (size_t) st_.n_pages * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
-            err = "mtp: pointing the draft K/V back at its working pages failed";
-            return false;
+            return fail("mtp: pointing the draft K/V back at its working pages failed");
         }
         view_ = false;
         dirty_lo_ = dirty_hi_ = 0;
     }
-    if (!spill()) { err = "mtp: spilling the working K/V failed"; return false; }
+    if (!spill()) return fail("mtp: spilling the working K/V failed");
     // the new sequence's last pages: all its window reads
     const int64_t n1 = std::min<int64_t>({store_pages_[(size_t) id], (store_hi_[(size_t) id] + ps - 1) / ps, store_mapped(id) < store_ring_[(size_t) id] ? store_mapped(id) : INT64_MAX});
-    if (!copy_pages(id, true, id, false, std::max<int64_t>(0, n1 - store_ring_[(size_t) id]), n1, lay, na)) {
+    if (!copy_pages(id, true, id, false, std::max<int64_t>(0, n1 - store_ring_[(size_t) id]), n1, lay, na))
+        return fail("mtp: swapping the K/V failed");
+    if (xid::on())
+        xid::note("mtp use_store %d->%d%s in pages %lld..%lld mapped %lld/%lld ring %lld/%lld hi %lld/%lld",
+                  was, id, from_view ? " (from in place)" : "",
+                  (long long) std::max<int64_t>(0, n1 - store_ring_[(size_t) id]), (long long) n1, (long long) store_mapped(was),
+                  (long long) store_mapped(id), (long long) store_ring_[(size_t) was], (long long) store_ring_[(size_t) id],
+                  (long long) store_hi_[(size_t) was], (long long) store_hi_[(size_t) id]);
+    cur_ = id;
+    dirty_lo_ = dirty_hi_ = 0;
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+        if (xid::on()) xid_report("at mtp use_store", e, xid_at(device_, id, n_stores_, was, 0, 0, rope_off_));
         err = "mtp: swapping the K/V failed";
         return false;
     }
-    cur_ = id;
-    dirty_lo_ = dirty_hi_ = 0;
-    if (cudaGetLastError() != cudaSuccess) { err = "mtp: swapping the K/V failed"; return false; }
     return true;
 }
 

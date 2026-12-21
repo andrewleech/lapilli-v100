@@ -1,6 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/xid_diag.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 #include "basalt/core/loader.hpp"
@@ -314,6 +315,11 @@ int weights(Context& context) {
                 cudaSuccess) {
             basalt::log::error("basalt generate", "cannot allocate the image position table");
             return 1;
+        }
+        basalt::core::xid::mrope_rows() = cells * ranges;
+        if (basalt::core::xid::on()) {
+            basalt::core::xid::map("d_mrope (CUDA0 image position table)", d_mrope, mrope_host.size() * sizeof(int32_t));
+            basalt::core::xid::line("d_mrope cells %lld ranges %lld (int32 x3 per cell)", (long long) cells, (long long) ranges);
         }
         basalt::kernels::mrope_table_set(d_mrope);
         if (tp_on) {

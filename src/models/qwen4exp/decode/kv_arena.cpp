@@ -3,6 +3,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/vmm.hpp"   // only what the layout rounds to: the ranges are core::ElasticArray
+#include "basalt/core/xid_diag.hpp"
 
 #include <cuda_runtime.h>
 
@@ -70,6 +71,7 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
             return false;
         }
         arrays_.push_back(std::move(a));
+        xid::map(flat_ ? "kv arena array (whole)" : "kv arena array (reserved)", arrays_.back().range->data(), arrays_.back().reserved);
     }
     return true;
 }
@@ -105,6 +107,7 @@ bool KvArena::open_at(const std::vector<uint8_t*>& bases, const std::vector<uint
             return false;
         }
         arrays_.push_back(std::move(a));
+        xid::map("kv arena array (borrowed)", arrays_.back().range->data(), arrays_.back().reserved);
     }
     return true;
 }

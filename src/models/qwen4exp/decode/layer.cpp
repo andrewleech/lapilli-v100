@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "basalt/core/xid_diag.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -497,6 +498,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         qsa_state_release(st);
         return 0;   // the caller sees a zero byte count; a half-built state is worse than none
     }
+    if (xid::on()) {
+        xid::map("qsa host_step (mapped host)", st.host_step, basalt::kernels::qsa_step_bytes());
+        xid::map("qsa host_pos (mapped host)", st.host_pos, (uint64_t) s.n_head * 4);
+    }
     // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
     // (or a circular RAM ring when disk-backed INT8 KV is enabled).
     st.host = basalt::kernels::KvHostPools{};
@@ -524,6 +529,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         }
         st.host_pinned = h;
         g_kv_host_bytes += bytes;
+        xid::map("qsa kv host copy (pinned)", h, bytes);
+        xid::map("qsa kv host copy (device alias)", d, bytes);
         Cursor hc{d};
         if (st.kv_k8v5) {
             st.host.k_q80 = hc.take<uint8_t>(hrows * k80_row);
@@ -581,6 +588,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         basalt::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
     }
     cudaDeviceSynchronize();
+    xid::map("qsa state arena", base, c.used);
     return c.used;
 }
 

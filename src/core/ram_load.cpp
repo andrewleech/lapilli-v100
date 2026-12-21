@@ -4,6 +4,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
+#include "basalt/core/xid_diag.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
@@ -174,7 +175,13 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
         void* at = (uint8_t*) base + off;
         const char* operation;
         const cudaError_t e = register_ram(at, (size_t) n, flags, device ? &alias : nullptr, operation);
-        if (e == cudaSuccess) return true;
+        if (e == cudaSuccess) {
+            if (xid::on()) {
+                xid::map(mapped ? "ram registration (mapped host)" : "ram registration (host)", at, n);
+                xid::map("ram registration (device alias)", alias, n);
+            }
+            return true;
+        }
         p.refused = std::string(operation) + ": " + cudaGetErrorString(e);
         if (off != 0 || n != bytes)
             basalt::log::warn("RAM registration", "%s at %llu MiB for %llu MiB: %d (%s)", operation,
@@ -241,6 +248,10 @@ RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const s
     const char* operation;
     const cudaError_t e = register_ram(base, (size_t) register_bytes, flags, device, operation);
     if (e == cudaSuccess) {
+        if (xid::on()) {
+            xid::map(mapped ? "ram registration (mapped host)" : "ram registration (host)", base, register_bytes);
+            if (device) xid::map("ram registration (device alias)", *device, register_bytes);
+        }
         p.registered_bytes = register_bytes;
         return p;
     }

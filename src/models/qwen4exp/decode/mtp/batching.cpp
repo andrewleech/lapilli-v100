@@ -43,6 +43,7 @@ bool MtpDrafter::flush(int id, std::string& err) {
     if (id < 0 || id >= (int) pend_tok_.size() || pend_tok_[(size_t) id].empty()) return true;
     std::vector<int32_t> tk;
     tk.swap(pend_tok_[(size_t) id]);
+    if (xid::on()) xid_fence(xid_at(device_, id, n_stores_, cur_, pend_cell0_[(size_t) id], (int64_t) tk.size(), rope_off_), cs_);
     // in place when st_ holds the store there and the rows' cells are backed
     const int64_t c0 = pend_cell0_[(size_t) id];
     if (!(view_ && cur_ == id && view_ok(id, c0, c0 + (int64_t) tk.size())) && !use_store(id, err)) return false;
@@ -70,7 +71,9 @@ bool MtpDrafter::defer_rows(int id, const float* R_rows, const int32_t* next_tok
 }
 
 bool MtpDrafter::catch_up(int id, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
-    if (!flush(id, err) || !use_store(id, err)) return false;
+    if (!flush(id, err)) return false;
+    if (xid::on()) xid_fence(xid_at(device_, id, n_stores_, cur_, cell0, n, rope_off_), cs_);
+    if (!use_store(id, err)) return false;
     return prefill_cur(R_rows, next_tokens, n, cell0, err);
 }
 
