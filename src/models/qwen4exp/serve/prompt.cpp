@@ -26,7 +26,7 @@ uint64_t Engine::part_bytes(const PfPart& p, int32_t first) {
 void Engine::prompt_cpu() {
     using basalt::prefill::kCpuShare;
     sp.set_cpu_pool(&pool);
-    const double share = probe_share_ >= 0 ? probe_share_ : o.prefill_cpu_share;
+    const double share = o.prefill_cpu_share;   // -1: by cost
     const bool fixed = share >= 0 || o.adapt_fixed;
     if (!fixed && !cpu_costs_) {
         cpu_costs_ = basalt::prefill::Prefill::measure_cpu_costs(pool, *srcp, g, main_link_gbps);

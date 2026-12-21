@@ -39,7 +39,7 @@ class TotalsUptime(unittest.TestCase):
         totals_write_file(self.saved_path, {"since": self.saved_since, "requests": 12, "written": 500})
         tok = ByteTokenizer()
         self.engine = UnloadableEngine(tok)
-        with patch("serve.service.time.time", return_value=self.started):
+        with patch("serve.service_core.time.time", return_value=self.started):
             self.service = Service(self.engine, tok, ChatTemplate.from_file(TEMPLATE))
         self.service.totals_path = str(self.saved_path)
         self.service.load_totals()

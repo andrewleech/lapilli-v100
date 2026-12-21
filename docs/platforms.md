@@ -16,25 +16,34 @@ compute capability. For a Blackwell card, or the Arm64 machines of [arm64](arm64
 | Cards, driver | V100, a driver that supports CUDA 12.6 (tested: 561.17) | V100, a driver that supports CUDA 12.6 |
 | CUDA | 12.6 to 12.9 (CUDA 13 dropped the V100) | 12.6 to 12.9 |
 | Compiler, build | MSVC 19.44 (VS 2022), CMake 3.24+, Ninja | GCC 13 (the newest CUDA 12.6 takes), CMake 3.24+ |
-| Python | 3.10+ | 3.10+ |
+| Python | 3.12+ (uv installs it) | 3.12+ (uv installs it) |
+
+CMake 3.30 is what `CMakePresets.json` needs; a configure by hand takes 3.24. The configure checks the CUDA version, the
+compiler and the generator before anything compiles ([building](building.md#what-a-build-needs)). uv makes the Python
+environment and installs a Python 3.12+ where there is none.
 
 ## Release archives
 
-Each release carries one archive, `lapilli-v100-vX.Y.Z-v100.N-windows-x64.zip`: `bin\` (`basalt`, `basalt-bench`, `basalt-probe` and
+Each release carries one archive, `lapilli-v100-vX.Y.Z-v100.N-windows-x64.zip`: `bin\` (`basalt`, `basalt-bench` and
 `basalt-vision`; `sd-server` and `sd-cli` for the [Images tab](images.md); `speech` for [the voice](voice.md)), `serve\`, `tools\`
-(what the server and the converter import), `data\`, `docs\`, `requirements.txt` and the licences. It is built for the seven model
+(what the server and the converter import), `data\`, `docs\`, `pyproject.toml` and `uv.lock`, and the licences. It is built for the seven model
 families of the [README](../README.md#build), and holds no CUDA libraries and no Python environment. Needs:
 
 - An NVIDIA driver that supports CUDA 12.6.
-- The CUDA 12 runtime libraries on the `PATH` (`cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`): the CUDA Toolkit 12.6 to
-  12.9 installs them.
+- cuBLAS 12 on the `PATH` (`cublas64_12.dll`, `cublasLt64_12.dll`): the CUDA Toolkit 12.6 to 12.9 installs it. The CUDA runtime is
+  linked into the programs. Without cuBLAS the programs still start; `bin\basalt doctor` and `bin\basalt serve` say that it is
+  missing and how to install it.
 - The Microsoft Visual C++ 2015-2022 Redistributable (x64).
-- Python 3.10+ with the requirements in a `.venv` at the archive's top directory, which `bin\basalt serve` uses when it is there:
+- The server's Python environment in a `.venv` at the archive's top directory, which `bin\basalt serve` uses when it is there.
+  [uv](https://docs.astral.sh/uv/getting-started/installation/) makes it with the versions `uv.lock` pins, and installs a
+  Python 3.12+ when the machine has none:
 
 ```bat
-py -3 -m venv .venv
-.venv\Scripts\pip install -r requirements.txt
+uv sync
+bin\basalt doctor
 ```
+
+`bin\basalt doctor` checks the driver, the cards, cuBLAS and the Python packages, one line per problem.
 
 Then follow the README's quick start from the model download on. `bin\basalt-bench` starts the `basalt` beside it and reads the
 archive's `data\bench`.
@@ -109,28 +118,52 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
 - Large pages need "Lock pages in memory" (Administrators). Without it the engine uses 4 KiB pages and says so at start.
 - No shared arena files and no cgroup limits. `--ple-io direct` reads through the file cache.
 - `basalt serve` runs the Python server as a child.
-- The driver gives a V100 no virtual memory (CUDA VMM) under Windows, so the KV pool stays off there; under Linux it has it.
+- The driver gives a V100 no virtual memory (CUDA VMM) under Windows, so the KV pool stays off there (each slot holds its
+  whole context, one request at a time unless `--max-running` asks for more); under Linux it has it.
 
 ## Building on Windows
 
-From a Developer command prompt for the architecture being built (or after `vcvarsall.bat x64`, `vcvarsall.bat arm64` on an Arm64
-machine):
+From any shell, with Visual Studio 2022 or newer (its "Desktop development with C++" workload) and the CUDA toolkit
+installed after it:
 
 ```bat
-cmake -S . -B build70 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared -DBUILD_TESTING=ON ^
+cmake -S . -B build70 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70 -DBUILD_TESTING=ON ^
   "-DBASALT_MODELS=qwen4exp;deepseek41;qwen35;qwen35moe;hy4flash;inkling2;gemma4"
 cmake --build build70
 ctest --test-dir build70 -L cpu -j 8 --output-on-failure
 ```
+
+Run configure and build with the same console code page and compiler language. If a previous build printed
+`/showIncludes` lines and `ninja -C build -t deps` shows zero dependencies for C++ objects, reconfigure and run
+`cmake --build build --clean-first` once to replace those objects and their missing header records.
 
 On Arm64 the CUDA architecture defaults to 121 and CUDA 13.4 or newer is needed, the first with Windows-on-Arm support
 ([arm64](arm64.md)). An x64 prompt on an Arm64 machine builds an x86-64 binary, which then refuses that GPU at start.
 
 The executables land in `bin/` whatever the generator is (a Visual Studio generator would otherwise put them in `bin/Release`, away from `data/`).
 
-`-DBASALT_MODELS` is required here as everywhere: `all`, or the ids of the models you want ([building](building.md#building-only-some-models)).
+`-DBASALT_MODELS` builds some models only, as everywhere ([building](building.md#building-only-some-models)).
 
 If tests fail to create fixtures, point `TEMP` and `TMP` into the build tree.
+
+### Checking incremental builds with Ninja
+
+If MSVC's `/showIncludes` prefix differs from the one CMake recorded for Ninja, a header edit can leave objects built
+against different layouts. With `-DBUILD_TESTING=ON`, check that Ninja recorded a known C++ header before a full build:
+
+```bat
+cmake --build build --target platform_compiler_test
+ctest --test-dir build -R "^ninja_header_deps$" --no-tests=error --output-on-failure
+```
+
+For Ninja Multi-Config, add `--config Release` to the build and `-C Release` to CTest. A `STALE` entry means the dependency
+log no longer matches the object. Rebuild the test target first.
+
+If Ninja reports `#deps 0` or omits `basalt/platform/compiler.hpp`, configure in a fresh build folder and build from the
+same Developer command prompt, keeping the compiler language and code page unchanged. With the English MSVC language
+pack installed, you can run `set VSLANG=1033` before both steps. If using a compiler cache, retry without it. Repeat
+the check in the new folder, then rebuild all targets there. Until the check passes, use `cmake --build build --clean-first`
+after each header change.
 
 ## Numerics across the two builds
 

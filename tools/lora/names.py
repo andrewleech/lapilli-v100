@@ -146,7 +146,7 @@ def from_globals(rules: dict) -> dict:
 
 
 def qwen4exp() -> dict:
-    m = tree("checkpoint.py")
+    m = tree("checkpoint_tensors.py")   # Basalt 0.8.0 split checkpoint.py by section (18851d547): the tables live here
     layer = from_rules(literal(m, "LAYER"), {"MAT", "BF16"})
     qk = literal(m, "INDEXER_QK")
     if not isinstance(qk, str):
@@ -183,7 +183,7 @@ def inkling2() -> dict:
 
 
 def deepseek41() -> dict:
-    m = tree("checkpoint_deepseek41.py")
+    m = tree("deepseek41_release.py")   # Basalt 0.8.0: the release checkpoint's tables moved here
     layer = {}
     for src, dst in literal(m, "LAYER").items():
         # the projections: `.weight` on both sides and not a norm (DeepSeek's table names no form)

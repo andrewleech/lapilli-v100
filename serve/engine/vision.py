@@ -427,7 +427,7 @@ class Vision:
             import io
             from PIL import Image, UnidentifiedImageError
         except ImportError:
-            raise ValueError("this image format needs Pillow (python -m pip install pillow); JPEG, PNG, BMP and "
+            raise ValueError("this image format needs Pillow (`uv sync` in the Basalt folder); JPEG, PNG, BMP and "
                              "GIF work without it") from None
         try:
             Image.init()                                 # plugin sets differ between builds
@@ -912,6 +912,8 @@ def child_env(cfg: dict) -> dict:
     if gpu_list(cfg):                              # number cards as nvidia-smi does
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # CUDA's default order differs
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
+    if cfg.get("ram_table_share"):
+        env["BASALT_RAM_TABLE_SHARE"] = str(cfg["ram_table_share"])
     return env
 
 

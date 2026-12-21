@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/prompt_read.cpp - how Flash-Next lends the prompt path its buffers: slots of the expert cache, or
 // memory of its own, and gives them back.
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "prompt_read.hpp"
@@ -130,9 +131,9 @@ void PromptRead::free_own(PfPart& p) {
 // with several stages every stage's copies go out first (each card on its own link), then each is waited
 // for - the same copies into the same slots, so the same cache; one stage: refill_one exactly.
 bool PromptRead::refill(std::string& e) {
-    int64_t n_lent = 0, n_parts = 0;
+    int64_t n_parts = 0;
     for (PfPart& p : rt_.pf_parts)
-        if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
+        if (!p.lent.empty()) ++n_parts;
     if (n_parts > 1) {
         for (PfPart& p : rt_.pf_parts)
             if (!p.lent.empty() && !refill_issue(p, e)) return false;
@@ -294,6 +295,9 @@ uint64_t Engine::read_room_wanted(int64_t tokens) {
     if (tokens <= 0 || pf_parts.size() != 1 || !stages.empty() || pf_parts[0].first < 0) return 0;
     static const bool keep_loan = basalt::core::exp_flag("beside_loan", 0) == 1;
     if (keep_loan) return 0;
+    // with a KV floor held (--kv-pool full|N) and no page out above it, an idle conversation's cells go back to the floor,
+    // not to the card: none leaves VRAM for this read's buffers
+    if (!park_frees_vram(0)) return 0;
     PfPart& p = pf_parts[0];
     const basalt::core::OnDevice on(p.dev);
     const int64_t want = serve_loans::one_card_chunks(tokens, PromptRead::cap_alone(*this, tokens), true, o.prefill_auto_fit).first;
@@ -314,6 +318,12 @@ uint64_t Engine::read_room_wanted(int64_t tokens) {
 // participant's own cache, and marking only that participant's own layers
 // `chunk` > 0: that chunk (a split read's), its first one `head` tokens (0: none)
 bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) {
+    // As at the chunk boundaries: the latch is drained so an error is named where it was first seen, and the
+    // read fails on it.
+    if (!basalt::core::cuda_drain_error("an error was first seen at the prompt read's lend")) {
+        e = "a CUDA error was pending at the prompt read's lend";
+        return false;
+    }
     // whether the slots decode while this part is read: it decides the layout, and read_part() reads the part alone
     // when it is false.  On a layer split the read is always exclusive so the windows wait and the loan sizes as on
     // an idle engine.
@@ -723,7 +733,10 @@ bool PromptRead::finish(const std::vector<uint32_t>& hist, std::string& e, bool 
     if (!rt_.loan_part_complete_ || !rt_.stages.empty() || rt_.pf_parts.size() > 1) {
         for (PfPart& p : rt_.pf_parts) {
             if (p.lent.empty()) continue;
-            const basalt::core::OnDevice on(p.dev >= 0 ? p.dev : 0);   // a -1 part is CUDA0: the thread may sit on a stage's device
+            // a -1 part is CUDA0, whose number startup captured: the thread may sit on a stage's device
+            const basalt::core::OnDevice on(p.dev >= 0 ? p.dev : rt_.home_dev());
+            // an ordinary split read's drain is steady-state traffic and stays quiet; an unfinished read's is
+            // named - the line is the witness that the device was drained before the loan went back
             if (!rt_.loan_part_complete_)
                 basalt::log::info("basalt batch", "draining the device before a stopped or failed read's loan goes back");
             const cudaError_t s = cudaDeviceSynchronize();

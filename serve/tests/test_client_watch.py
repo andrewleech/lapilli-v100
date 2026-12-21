@@ -8,19 +8,14 @@ import time
 import unittest
 from unittest import mock
 
-from serve import ROOT
-from serve import handler as handler_body           # (Lapilli) the watcher lives in serve/handler.py
-from serve.engine.mock import MockEngine
-from serve.frontend import ChatTemplate
-from serve.service import Service
-from serve.util.text import ByteTokenizer
-
-_TOK = ByteTokenizer()
-_BASE = handler_body.make_handler(Service(MockEngine(_TOK, "</think>\n\nok", max_context=4096), _TOK,
-                                          ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")))
+from serve import handler_body
 
 
-class _DummyHandler(_BASE):
+class _FakeShared:
+    max_payload = 1 << 20
+
+
+class _DummyHandler(handler_body.body_reading(_FakeShared())):
     def __init__(self, sock):
         self.connection = sock
         self.cancel = None

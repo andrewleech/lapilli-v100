@@ -1,3 +1,4 @@
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -10,6 +11,9 @@
 #include <thread>
 
 namespace basalt::models::qwen4exp::generate {
+
+// (Lapilli) the smaller --kv the advice names: NVFP4 is not ported to the V100 (flags.cpp), K8V4 is the smallest there
+constexpr const char* kSmallerKv = basalt::core::kCudaCC == 70 ? "k8v4" : "nvfp4";
 
 int cache_fill(Context& context) {
     auto& o = *context.o;
@@ -210,8 +214,10 @@ int cache_fill(Context& context) {
             }
             return out;
         };
-        const uint64_t verify_arena = o.serve ? basalt::core::Verifier::arena_bytes(
-            st.wt, g, st.ss, st.head.loaded() ? &st.head : nullptr, rows) : 0;
+        const basalt::core::NativeHead::Form st_form = st.head.loaded() ? st.head.form() : basalt::core::NativeHead::Form{};
+        const basalt::core::WeightRef* st_wo = st.wt.find("output.weight");   // a stage without the head has no windows' logits
+        const uint64_t verify_arena = o.serve && st_wo != nullptr ? basalt::core::Verifier::arena_bytes(
+            g, st.head.loaded() ? &st_form : nullptr, st_wo->ne1, st.ss.k, st.ss.qsa_states[st.ss.qsa_primary()].max_cells, rows) : 0;
         st.window_arena_planned = verify_arena;
         // what this stage allocates after its cache, from the sizing functions that allocate it
         auto post_cache_bytes = [&]() -> uint64_t {
@@ -220,7 +226,7 @@ int cache_fill(Context& context) {
             spc.verify_arena = verify_arena;
             spc.verify_copies = (*context.pipe_batch_want && si == 0) ? 2 : 1;   // chain B's own verifier
             if (stage_batch_slots > 0)
-                spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(g, st.ss, stage_batch_slots, rows);
+                spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(g, st.ss.k, stage_batch_slots, rows);
             spc.start_runtime = serve::kStartRuntimeBytes;
             if (o.prefill_chunk > 0) spc.prompt_late = serve::kPromptLateBytes;
             if (o.prefill_chunk > 0 && (!pf_borrow || mc.holds_all))
@@ -253,20 +259,6 @@ int cache_fill(Context& context) {
         if (*context.pipe_batch_want && sized.size() < (size_t) (st.le - st.lb) * (size_t) g.n_expert) {
             chain_b_off(context, st.dev);
             plan_cache();
-        }
-
-        constexpr int kSmallReserveMib = 300;
-        if (o.serve && o.prefill_chunk > 0 && pf_borrow && !mc.holds_all &&
-            (int64_t) sized.size() < mc.slots && !o.vram_reserve_given && o.vram_reserve_mib > kSmallReserveMib) {
-            const int64_t fit_mib = ((int64_t) fb - (int64_t) post_b - (int64_t) mc.bytes) >> 20;
-            if (fit_mib >= kSmallReserveMib) {
-                const int r = (int) std::min<int64_t>(fit_mib, o.vram_reserve_mib);
-                basalt::log::warn("basalt generate", "layer split, CUDA%d expert cache: the %d MiB reserve leaves too few "
-                                     "slots (%zu, needs %lld): a %d MiB reserve instead",
-                                  st.dev, o.vram_reserve_mib, sized.size(), (long long) mc.slots, r);
-                o.vram_reserve_mib = r;
-                plan_cache();
-            }
         }
 
         basalt::log::info("basalt generate", "layer split, CUDA%d: %.2f GiB free of %.2f, %d MiB reserved "
@@ -304,9 +296,9 @@ int cache_fill(Context& context) {
             basalt::log::error("basalt generate", "layer split, CUDA%d expert cache: no room (%.2f GiB free, %d MiB "
                                  "reserved, %lld MiB for runtime buffers; needs at least %lld slots / %lld MiB). "
                                  "Set --vram-reserve-mib lower, use fewer slots (--max-running), a shorter context "
-                                 "(--max-context), a smaller chunk (--prefill) or --kv q4_0",
+                                 "(--max-context), a smaller chunk (--prefill) or --kv %s",
                                st.dev, (double) fb / 1073741824.0, o.vram_reserve_mib, (long long) (post_b >> 20),
-                               (long long) mc.slots, (long long) (mc.bytes >> 20));
+                               (long long) mc.slots, (long long) (mc.bytes >> 20), kSmallerKv);
             return 1;
         }
 
@@ -350,9 +342,9 @@ int cache_fill(Context& context) {
                 basalt::log::error("basalt generate", "layer split, CUDA%d expert cache: no room after settling "
                                      "(%lld MiB free, need %lld MiB for %d MiB reserve + %lld MiB runtime buffers). "
                                      "Set --vram-reserve-mib lower, use fewer slots (--max-running), a shorter context "
-                                     "(--max-context), a smaller chunk (--prefill) or --kv q4_0",
+                                     "(--max-context), a smaller chunk (--prefill) or --kv %s",
                                    st.dev, (long long) (fb_after >> 20), (long long) (want_free >> 20),
-                                   o.vram_reserve_mib, (long long) (post_b >> 20));
+                                   o.vram_reserve_mib, (long long) (post_b >> 20), kSmallerKv);
                 return 1;
             }
         }

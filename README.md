@@ -1296,12 +1296,13 @@ need to do the same. Every V100 owner benefits from your work.
 
 1. Download `lapilli-v100-v0.16.0-v100.1-windows-x64.zip` from the
 [releases](https://github.com/chris83-dev/lapilli-v100/releases) and unzip it. It holds `bin\` (`basalt`, `basalt-bench`,
-`basalt-probe`, `basalt-vision`, `sd-server` and `sd-cli` for the Images tab, `speech` for the voice), the server, the page,
-`data\`, `docs\`, `requirements.txt` and the licences, built for the seven model families; like Basalt's archives, no CUDA
-libraries and no Python environment. 2. Install an NVIDIA driver that supports CUDA 12.6 (tested: 561.17), the CUDA 12 runtime libraries on
-the `PATH` (`cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`: the CUDA Toolkit 12.6 to 12.9 installs them) and the
-Microsoft Visual C++ 2015-2022 Redistributable (x64). 3. Create the Python environment at the archive's top directory: `py
--3 -m venv .venv` then `.venv\Scripts\pip install -r requirements.txt`. 4. Download a pack and start the server with its
+`basalt-vision`, `sd-server` and `sd-cli` for the Images tab, `speech` for the voice), the server, the page,
+`data\`, `docs\`, `pyproject.toml` and `uv.lock`, and the licences, built for the seven model families; like Basalt's archives, no CUDA
+libraries and no Python environment. 2. Install an NVIDIA driver that supports CUDA 12.6 (tested: 561.17), cuBLAS 12 on
+the `PATH` (`cublas64_12.dll`, `cublasLt64_12.dll`: the CUDA Toolkit 12.6 to 12.9 installs it; the CUDA runtime is linked into the
+programs) and the Microsoft Visual C++ 2015-2022 Redistributable (x64). 3. Create the Python environment at the archive's top
+directory with [uv](https://docs.astral.sh/uv/getting-started/installation/): `uv sync` (it installs a Python 3.12+ when the
+machine has none), then `bin\basalt doctor` checks the driver, the cards, cuBLAS and the Python packages. 4. Download a pack and start the server with its
 command (see [Recommended models](#recommended-models)), then open `http://127.0.0.1:8080/`. The Images tab is there from
 the start: install a model from it. The voice is in About: turn it on there ([step by step](docs/voice-tutorial.md)).
 
@@ -1313,7 +1314,8 @@ the start: install a model from it. The voice is in About: turn it on there ([st
   PCIe 32 GB with Qwen4-35B-A3B (see [Tested by the community](#tested-by-the-community)).
 - Windows 10 or 11 x64, or Linux (run by users with CUDA 12.6.3 in Docker, on Ubuntu 22.04, on Ubuntu 26.04 with CUDA 12.8
   and on Debian 13 with CUDA 12.9; the build steps below are for Windows).
-- CUDA Toolkit 12.6 to 12.9 (CUDA 13 dropped Volta), the Visual Studio 2022 Build Tools (C++), CMake 3.24+, Python 3.10+.
+- CUDA Toolkit 12.6 to 12.9 (CUDA 13 dropped Volta), the Visual Studio 2022 Build Tools (C++), CMake 3.24+, and
+  [uv](https://docs.astral.sh/uv/getting-started/installation/) for the server's Python environment (it installs Python 3.12+).
 - System RAM and a fast SSD for the experts that do not fit in VRAM. Tested with 96 GB of RAM. The Qwen4, the Flash-Next,
   Tinfield-1, the DeepSeek Coder and Hy4-flash also read a table from the pack at every token (the Qwen4's n-gram table,
   the Flash-Next's per-layer token table, the DeepSeek's and Hy4-flash's engram tables). Under Linux the engine reads it
@@ -1331,18 +1333,17 @@ From an *x64 Native Tools Command Prompt for VS 2022*:
 
 ```bat
 git clone https://github.com/chris83-dev/lapilli-v100 lapilli && cd lapilli
-cmake -S . -B build70 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70 -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared ^
+cmake -S . -B build70 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70 ^
   "-DBASALT_MODELS=qwen4exp;deepseek41;qwen35;qwen35moe;hy4flash;inkling2;gemma4"
 cmake --build build70
-py -3 -m venv .venv
-.venv\Scripts\pip install -r requirements.txt
 ```
 
 The executables land in `bin\`, built for the seven model families of the ten models in [The models](#the-models)
 (DaisyRose-27B and Tinfield-1 are fine-tunes of the 27B and the Flash-Next). `-DBASALT_MODELS` is required since Basalt
 0.6.0: a shorter list such as `qwen4exp;qwen35` builds fewer, and `all` also builds ERNIE-5.5-Flash and GLM-5.3-Flash, not
 tested on V100. A full build of the seven model families, tests included, took 14 minutes on a 24-core i9-14900K with
-8 parallel jobs. `-DCMAKE_CUDA_RUNTIME_LIBRARY=Shared` avoids a duplicate `cudart` at link time on Windows.
+8 parallel jobs. The build also makes the server's Python environment (`.venv`) with uv, taken from the `PATH` or
+downloaded at configure time; `-DBASALT_PYTHON_ENV=OFF` leaves it to you (`uv sync`).
 `-DBUILD_TESTING=ON` adds the parity tests (`ctest --test-dir build70 -L gpu`). On Linux, users built it with the same CMake
 options (see their reports).
 

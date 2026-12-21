@@ -84,6 +84,9 @@ public:
         size_t up_at = 0;
         size_t blob_bytes = 0, stride = 0;        ///< staging by copies: blob i of a group at stage + i stride
         size_t gu_stride = 0, down_off = 0, d_stride = 0;
+        /// (Lapilli) upstream's in-place read of peer-resident blobs (Basalt 0.8.0's PeerShare). Read by nothing here: this
+        /// share stages every group by copies, the path measured on the V100s (v0.16's for every model).
+        bool zero_copy = false;
         /// Second card: a group's blobs into its staged buffer; empty: copies of blob_bytes each.
         std::function<void(const std::vector<std::pair<const uint8_t*, bool>>& blobs, uint8_t* stage, void* stream)> stage;
         /// The step between the MMQ products: gu [rows][2 n_ff] -> h [rows][n_ff].
@@ -102,6 +105,7 @@ public:
         bool on_peer = false;
         const int32_t* tok = nullptr;
         const float* w = nullptr;   ///< with Dims::combine, each row's weight (as tok)
+        const int32_t* pair = nullptr;   ///< (Basalt's reduction, which Lapilli does not take: unread, see Reduce)
         int n = 0;
         bool group = false;
     };
@@ -111,8 +115,19 @@ public:
     /// Starts one layer: x [n_tokens][n_embd] (main card) is ready on `main_stream` (null: it is ready, and `dst` free); the
     /// experts' rows, in order, land in the consecutive rows of `dst` (main card, n_embd floats a row). False only on a bad
     /// argument.
+    /// (Lapilli) Basalt 0.8.0's peer-side FP32 reduction (b67efe736) is not taken: on two V100s the second card's rows go
+    /// back summed in 10 bits by Dims::combine, measured.  Its callers' Reduce stays inactive (`active` false), so they sum
+    /// the rows on the main card as before; can_reduce() is false and release_reduce() has nothing to free.
+    struct Reduce {
+        const float* w_main = nullptr;
+        int64_t w_count = 0;
+        float* acc_dst = nullptr;
+        bool active = false;
+    };
+    bool can_reduce(int tokens) const { (void) tokens; return false; }
+    void release_reduce() {}
     bool run(const Layer& L, const float* x, int n_tokens, const std::vector<Expert>& experts, float* dst, void* main_stream,
-             std::string& err);
+             std::string& err, Reduce* reduce = nullptr);
     /// `stream` (main card) waits for the rows of the last `run`. The host waits only until the second card's calls are
     /// issued (a thread of its own issues them). False when one of them failed.
     bool join(void* stream, std::string& err);
@@ -203,7 +218,10 @@ inline SharePlan peer_plan(const ShareRates& r, const std::vector<int64_t>& ram_
 
 /// The winning `k` of `peer_plan` - the second card's share of the layer's RAM experts, from the front.
 inline int peer_take(const ShareRates& r, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes,
-                     int64_t peer_rows, double blob, double in_row, double out_row, double lead = 0, double peer_blob = -1.0) {
+                     int64_t peer_rows, double blob, double in_row, double out_row, double lead = 0, double peer_blob = -1.0,
+                     double act_bytes = -1.0, double out_cap_bytes = -1.0) {
+    (void) act_bytes;       // (Lapilli) Basalt 0.8.0's accounting of its peer-local activations and reduction (b67efe736),
+    (void) out_cap_bytes;   // which Lapilli does not take: the plan stays as measured on two V100s
     return peer_plan(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, lead, peer_blob).take;
 }
 

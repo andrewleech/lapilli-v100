@@ -710,6 +710,7 @@ class Pool(unittest.TestCase):
                      for e in self.engines]
         self.svcs[0].lora = Adapters([("domain", "lora/a.gguf", 0.0)], {"m-lora": {"domain": 1.0}},
                                      folder=Path(self.dir.name) / "lora")
+        self.svcs[0].gpu_index, self.svcs[1].gpu_index = 0, 1      # as server.py sets them before sharing
         self.svcs[1].share_model_state(self.svcs[0])
         self.httpd = serve(Router([self.svcs[0]], pools={self.svcs[0]: self.svcs}), port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"

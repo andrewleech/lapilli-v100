@@ -45,6 +45,7 @@ class CatalogEngines(unittest.TestCase):
 
     def test_a_pooled_pack_brings_and_takes_its_replicas(self):
         d, d2 = self.service("D"), self.service("D replica", model="D")
+        d.gpu_index, d2.gpu_index = 0, 1                       # as server.py sets them before sharing
         d2.share_model_state(d)
         self.router.add(d, [d, d2])
         self.assertEqual(self.router.pools[d], [d, d2])

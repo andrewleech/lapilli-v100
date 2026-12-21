@@ -652,7 +652,8 @@ void PeerShare::prepare(const Layer& L, const std::vector<Expert>& experts) {
 }
 
 bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vector<Expert>& experts, float* dst,
-                    void* main_stream, std::string& err) {
+                    void* main_stream, std::string& err, Reduce* reduce) {
+    if (reduce != nullptr) reduce->active = false;   // (Lapilli) see Reduce
     Impl& m = *m_;
     const Dims& d = m.d;
     const int prepared = m.prepared;

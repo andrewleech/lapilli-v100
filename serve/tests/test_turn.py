@@ -8,7 +8,7 @@ import unittest
 import urllib.request
 from pathlib import Path
 
-from serve import service as service_module
+from serve import service_raw, service_turn
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
@@ -136,9 +136,9 @@ class OneSlot(unittest.TestCase):
         self.base = f"http://127.0.0.1:{httpd.server_address[1]}"
         self.addCleanup(httpd.server_close)
         self.addCleanup(httpd.shutdown)
-        beat = service_module.QUEUE_BEAT_S
-        service_module.QUEUE_BEAT_S = 0.03
-        self.addCleanup(setattr, service_module, "QUEUE_BEAT_S", beat)
+        for module in (service_turn, service_raw):           # the single turn's waits: the chat and raw routes
+            self.addCleanup(setattr, module, "QUEUE_BEAT_S", module.QUEUE_BEAT_S)
+            module.QUEUE_BEAT_S = 0.03
 
     def ask(self, name, path="/v1/chat/completions", **more):
         body = {"model": "basalt", "max_tokens": 4, **more}
@@ -156,7 +156,8 @@ class OneSlot(unittest.TestCase):
             threads.append(self.ask(name, **more))
             until(lambda: self.svc.status.get("queued") == k + 1)
         time.sleep(0.1)                                                  # each has asked again several times
-        service_module.QUEUE_BEAT_S = 30.0
+        for module in (service_turn, service_raw):
+            module.QUEUE_BEAT_S = 30.0
         time.sleep(0.1)
         until(lambda: len(self.svc.fifo._line) == len(asked))            # and now asks for long: nobody is away when the turn comes
         self.gate.set()

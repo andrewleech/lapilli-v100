@@ -76,6 +76,7 @@ class ProcessTrace(unittest.TestCase):
         e.prompt_q = queue.Queue()
         e.slot_q = []
         e.trace_q = queue.Queue()
+        e.cache_q = queue.Queue()
         e.trace_lock = threading.Lock()
         e.wlock = threading.Lock()
         self.writes = []
@@ -275,6 +276,7 @@ class ProcessStdinLock(unittest.TestCase):
         e.prompt_q = queue.Queue()
         e.slot_q = []
         e.trace_q = queue.Queue()
+        e.cache_q = queue.Queue()
         e.trace_lock = threading.Lock()
         e.prompt_lock = threading.Lock()
         e.wlock = threading.Lock()
@@ -333,13 +335,15 @@ class ProcessStdinLock(unittest.TestCase):
                     if i % 2 == 0:
                         # GENT + soft STOP (stop_soon set after first token)
                         stop_soon = threading.Event()
-                        gen = e.generate(PromptText(tok, gent_body), 4, {}, threading.Event(), stop_soon=stop_soon)
+                        gen = e._generate_once(PromptText(tok, gent_body), 4, {}, threading.Event(),
+                                               None, None, stop_soon, False)
                         self.assertEqual(next(gen), 7)
                         stop_soon.set()
                         self.assertEqual(list(gen), [])
                     else:
                         # GEN + cancel/early-close STOP in finally
-                        gen = e.generate([1, 2, 3], 4, {}, threading.Event())
+                        gen = e._generate_once([1, 2, 3], 4, {}, threading.Event(),
+                                               None, None, None, False)
                         self.assertEqual(next(gen), 7)
                         gen.close()
             except BaseException as exc:
@@ -408,7 +412,8 @@ class ProcessStdinLock(unittest.TestCase):
                             if case == "gen_start_race":
                                 barrier.wait(timeout=5)
                                 try:
-                                    gen = e.generate(PromptText(tok, gent_body), 4, {}, threading.Event())
+                                    gen = e._generate_once(PromptText(tok, gent_body), 4, {}, threading.Event(),
+                                                           None, None, None, False)
                                     for _ in gen:
                                         gen.close()
                                         break
@@ -416,7 +421,8 @@ class ProcessStdinLock(unittest.TestCase):
                                     pass
                             elif case == "gent_soft_stop":
                                 stop_soon = threading.Event()
-                                gen = e.generate(PromptText(tok, gent_body), 4, {}, threading.Event(), stop_soon=stop_soon)
+                                gen = e._generate_once(PromptText(tok, gent_body), 4, {}, threading.Event(),
+                                                       None, None, stop_soon, False)
                                 self.assertEqual(next(gen), 9)
                                 stop_soon.set()
                                 barrier.wait(timeout=5)
@@ -425,7 +431,8 @@ class ProcessStdinLock(unittest.TestCase):
                                 except EngineDied:
                                     pass
                             else:
-                                gen = e.generate([10, 20, 30], 4, {}, threading.Event())
+                                gen = e._generate_once([10, 20, 30], 4, {}, threading.Event(),
+                                                       None, None, None, False)
                                 self.assertEqual(next(gen), 9)
                                 barrier.wait(timeout=5)
                                 gen.close()
@@ -508,7 +515,7 @@ class ProcessStdinLock(unittest.TestCase):
         asker = threading.Thread(target=request, daemon=True)
         asker.start()
         self.assertTrue(writing.wait(timeout=5))
-        with mock.patch("serve.engine.process.WLOCK_S", 0.2):
+        with mock.patch("serve.engine.process_control.WLOCK_S", 0.2):     # where _close_stdin reads it
             closer = threading.Thread(target=e.close, daemon=True)
             closer.start()
             closer.join(timeout=5)
@@ -517,6 +524,7 @@ class ProcessStdinLock(unittest.TestCase):
         self.assertEqual([type(x) for x in errors], [EngineDied])
         self.assertIsNone(e.proc)
 
+
     def test_a_request_on_a_closed_input_says_the_engine_ended(self):
         # (Lapilli) not "I/O operation on closed file", which the API would send as a bad request
         for ids in ([1, 2, 3], PromptText(ByteTokenizer(), "hi")):
@@ -524,6 +532,7 @@ class ProcessStdinLock(unittest.TestCase):
             stdin.close()
             with self.assertRaises(EngineDied):
                 list(e.generate(ids, 4, {}, threading.Event()))
+
 
 
 if __name__ == "__main__":

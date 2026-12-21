@@ -1,12 +1,15 @@
 // src/dense/model.cpp - the dense stack's shared scratch and geometry checks.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
-#include "basalt/kernels/head_index_build.hpp"
+#include "basalt/kernels/head_index_build.hpp"   // (Lapilli, V100)
+#include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/vmm.hpp"
 #include "internal.hpp"
 
 #include "basalt/kernels/gdn_prompt.hpp"
-#include "basalt/kernels/dense_mmvq.hpp"
+#include "basalt/kernels/dense_mmvq.hpp"   // (Lapilli, V100)
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
@@ -184,234 +187,6 @@ size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
 
 }  // namespace
 
-namespace {
-// (Lapilli, V100) A drafter's matrices as ggml NVFP4 blocks, rounded from their Q8_0 once the weights have landed: 36 bytes a
-// 64 values against 68, on dense_mmvq's NVFP4 route (the tensor cores from 5 rows), for the drafts' precision only: the model
-// verifies every draft, so the output does not change.  As upstream makes its drafters' big products NVFP4 planes on a card
-// with FP4 tensor cores.  BASALT_DRAFTER_NVFP4=0 (read once): they stay Q8_0.
-class DrafterFp4 {
-public:
-    explicit DrafterFp4(Model& m) : m_(m) {}
-    static bool on() {
-        static const bool v = [] {
-            const char* e = std::getenv("BASALT_DRAFTER_NVFP4");
-            return !(e != nullptr && e[0] == '0' && e[1] == 0);
-        }();
-        return v;
-    }
-    /// A matrix prompt chunks never read: in its own bytes.
-    bool in_place(Linear& l) {
-        if (!takes(l)) return true;
-        void* sc = scale();
-        if (sc == nullptr) return false;
-        const size_t q8 = q8_bytes(l), at = (q8 + 255) / 256 * 256;
-        m_.drafter_tmp = std::max(m_.drafter_tmp, at + kernels::nvfp4p::bytes(l.rows, l.cols));
-        void* w = const_cast<void*>(l.w);
-        const int64_t rows = l.rows, cols = l.cols;
-        m_.drafter_steps.push_back([=](void* tmp) {   // its Q8_0 and its planes in the scratch
-            if (basalt::core::device_copy(tmp, w, q8, cudaMemcpyDeviceToDevice) != cudaSuccess) return false;
-            void* planes = (uint8_t*) tmp + at;
-            kernels::nvfp4p::from_q8(tmp, rows, cols, planes, (float*) sc, nullptr);
-            kernels::nvfp4p::to_blocks(planes, rows, cols, w, nullptr);
-            return cudaDeviceSynchronize() == cudaSuccess;
-        });
-        l.type = kTypeNvfp4;
-        l.scale = (const float*) sc;
-        return true;
-    }
-    /// One they read as Q8_0: a copy.
-    bool copy(Linear& l) {
-        if (!takes(l)) return true;
-        void *sc = scale(), *blocks = nullptr;
-        if (sc == nullptr || cudaMalloc(&blocks, kernels::nvfp4p::bytes(l.rows, l.cols)) != cudaSuccess) return false;
-        m_.owned.push_back(blocks);
-        m_.drafter_tmp = std::max(m_.drafter_tmp, kernels::nvfp4p::bytes(l.rows, l.cols));
-        const void* w = l.w;
-        const int64_t rows = l.rows, cols = l.cols;
-        m_.drafter_steps.push_back([=](void* tmp) {
-            kernels::nvfp4p::from_q8(w, rows, cols, tmp, (float*) sc, nullptr);
-            kernels::nvfp4p::to_blocks(tmp, rows, cols, blocks, nullptr);
-            return cudaDeviceSynchronize() == cudaSuccess;
-        });
-        l.w = blocks;
-        l.type = kTypeNvfp4;
-        l.scale = (const float*) sc;
-        return true;
-    }
-
-private:
-    static bool takes(const Linear& l) {
-        return l.w != nullptr && l.type == kTypeQ8_0 && l.scale == nullptr && l.cols % 512 == 0 && kernels::nvfp4p::fits(l.rows, l.cols);
-    }
-    static size_t q8_bytes(const Linear& l) { return (size_t) l.rows * (size_t) l.cols / 32 * 34; }
-    void* scale() {
-        void* sc = nullptr;
-        if (cudaMalloc(&sc, 16) != cudaSuccess) return nullptr;
-        m_.owned.push_back(sc);
-        return sc;
-    }
-    Model& m_;
-};
-
-// The block drafter as decode windows run it, on the window gemm: q, o, gate, up and down rounded to NVFP4 planes in place
-// and the convolutions repacked to Q8 planes in place (prompt chunks never read them); k and v (NVFP4) and the feature
-// projection (Q8 planes), which prompt chunks read as blocks, get copies.  Then the window gemm's workspace grows to its
-// calls if they need more.
-bool decode_drafter(Model& m, std::string& err) {
-    m.bd_dec = m.w.dflash;
-    BlockDrafter& bd = m.bd_dec;
-    if (!bd.present || !has_block(m.o.drafter)) return true;
-    // (Lapilli, V100) no FP4 / Q8-plane window gemm on this card: the drafter's big matrices as NVFP4 blocks in place, with
-    // NVFP4 copies of k and v (which prompt chunks read) so that q, k and v stay one launch; the rest keeps its Q8_0
-    if (!fp4_hardware()) {
-        if (!DrafterFp4::on()) return true;
-        DrafterFp4 f(m);
-        for (BlockDrafter::Layer& D : bd.layers) {
-            bool ok = true;
-            for (Linear* l : {&D.gate, &D.up, &D.down, &D.q, &D.o}) ok = ok && f.in_place(*l);
-            for (Linear* l : {&D.k, &D.v}) ok = ok && f.copy(*l);
-            if (!ok) {
-                err = m.o.arch + ": out of device memory for the block drafter's NVFP4 matrices";
-                return false;
-            }
-        }
-        return true;
-    }
-    // the memory and the new forms now (later sizing sees them); the kernels that make them once the weights have landed
-    // (attach_drafter), in this order, through one scratch buffer of the largest matrix
-    std::vector<std::function<bool(void*)>>& steps = m.drafter_steps;
-    size_t& tmp_bytes = m.drafter_tmp;
-    auto q8 = [](const Linear& l) { return l.type == 8 && l.cols % 256 == 0 && l.rows > 0; };
-    auto bytes = [](const Linear& l) { return (size_t) l.rows * (size_t) l.cols / 32 * 34; };
-    auto in_place = [&](Linear& l) -> bool {
-        if (!q8(l)) return true;
-        const size_t n = bytes(l);
-        tmp_bytes = std::max(tmp_bytes, n);
-        void* w = const_cast<void*>(l.w);
-        const int rows = l.rows, cols = l.cols;
-        steps.push_back([=](void* tmp) {
-            if (basalt::core::device_copy(tmp, w, n, cudaMemcpyDeviceToDevice) != cudaSuccess) return false;
-            kernels::wgemm::q8_planes(tmp, rows, cols, w, nullptr);
-            return cudaDeviceSynchronize() == cudaSuccess;
-        });
-        l.type = kTypeQ8P;
-        return true;
-    };
-    auto copy = [&](Linear& l) -> bool {
-        if (!q8(l)) return true;
-        void* p = nullptr;
-        if (cudaMalloc(&p, bytes(l)) != cudaSuccess) return false;
-        m.owned.push_back(p);
-        const void* w = l.w;
-        const int rows = l.rows, cols = l.cols;
-        steps.push_back([=](void*) {
-            kernels::wgemm::q8_planes(w, rows, cols, p, nullptr);
-            return true;
-        });
-        l.w = p;
-        l.type = kTypeQ8P;
-        return true;
-    };
-    // The drafter's big products (gate, up, down, q, o) in NVFP4 planes, rounded from its Q8_0 at load: the drafts' precision
-    // only (every draft is verified exactly, so the output does not change); about half the bytes a pass reads.
-    auto to_fp4 = [&](Linear& l) -> bool {
-        if (!q8(l) || !kernels::nvfp4p::fits(l.rows, l.cols)) return in_place(l);
-        const size_t n = bytes(l);
-        tmp_bytes = std::max(tmp_bytes, n);
-        void* sc = nullptr;
-        if (cudaMalloc(&sc, 16) != cudaSuccess) return false;
-        m.owned.push_back(sc);
-        void* w = const_cast<void*>(l.w);
-        const int rows = l.rows, cols = l.cols;
-        steps.push_back([=](void* tmp) {
-            if (basalt::core::device_copy(tmp, w, n, cudaMemcpyDeviceToDevice) != cudaSuccess) return false;
-            kernels::nvfp4p::from_q8(tmp, rows, cols, w, (float*) sc, nullptr);
-            return cudaDeviceSynchronize() == cudaSuccess;
-        });
-        l.scale = (const float*) sc;
-        l.type = kTypeNvfp4Planes;
-        return true;
-    };
-    bool ok = true;
-    for (BlockDrafter::Layer& D : bd.layers) {
-        for (Linear* l : {&D.gate, &D.up, &D.down, &D.q, &D.o}) ok = ok && to_fp4(*l);
-        for (Linear* l : {&D.conv_a, &D.conv_f}) ok = ok && in_place(*l);
-        if (kernels::nvfp4p::fits(D.k.rows, D.k.cols) && kernels::nvfp4p::fits(D.v.rows, D.v.cols)) {
-            // k and v as NVFP4 copies (prompt chunks read their blocks), so q, k and v stay one call
-            for (Linear* l : {&D.k, &D.v}) {
-                void* p = nullptr;
-                void* sc = nullptr;
-                if (!q8(*l) || cudaMalloc(&p, kernels::nvfp4p::bytes(l->rows, l->cols)) != cudaSuccess ||
-                    cudaMalloc(&sc, 16) != cudaSuccess) {
-                    ok = false;
-                    break;
-                }
-                m.owned.push_back(p);
-                m.owned.push_back(sc);
-                const void* w = l->w;
-                const int rows = l->rows, cols = l->cols;
-                steps.push_back([=](void*) {
-                    kernels::nvfp4p::from_q8(w, rows, cols, p, (float*) sc, nullptr);
-                    return true;
-                });
-                l->w = p;
-                l->scale = (const float*) sc;
-                l->type = kTypeNvfp4Planes;
-            }
-        } else {
-            ok = ok && copy(D.k) && copy(D.v);
-        }
-    }
-    for (Linear& l : bd.fc) ok = ok && copy(l);
-    if (!ok) {
-        err = m.o.arch + ": laying out the block drafter for decode windows failed";
-        return false;
-    }
-    // the workspace for the drafter's calls (each matrix, q + k + v, k + v)
-    namespace wg = kernels::wgemm;
-    size_t need_p = m.ws.w8.partial_floats, need_t = m.ws.w8.tickets_n;
-    auto need = [&](std::initializer_list<const Linear*> ls) {
-        wg::Call c;
-        c.fmt = wg::Format::Q8;
-        c.n = 0;
-        for (const Linear* l : ls) {
-            if (l->type != kTypeQ8P && l->type != kTypeNvfp4Planes) return;
-            c.fmt = l->type == kTypeQ8P ? wg::Format::Q8 : wg::Format::Nvfp4;
-            c.K = l->cols;
-            c.m[c.n++].rows = l->rows;
-        }
-        if (ls.size() == 2 && c.fmt == wg::Format::Nvfp4) c.epi = wg::Epilogue::SwiGLU;   // the FFN pair
-        size_t p, t;
-        wg::workspace_need(c, p, t);
-        need_p = std::max(need_p, p);
-        need_t = std::max(need_t, t);
-    };
-    for (const BlockDrafter::Layer& D : bd.layers) {
-        for (const Linear* l : {&D.q, &D.k, &D.v, &D.o, &D.gate, &D.up, &D.down, &D.conv_a, &D.conv_f}) need({l});
-        need({&D.q, &D.k, &D.v});
-        need({&D.k, &D.v});
-        need({&D.gate, &D.up});
-    }
-    for (const Linear& l : bd.fc) need({&l});
-    if (need_p > m.ws.w8.partial_floats || need_t > m.ws.w8.tickets_n) {
-        void *p = nullptr, *t = nullptr;
-        if (cudaMalloc(&p, std::max<size_t>(need_p, 1) * 4) != cudaSuccess || cudaMalloc(&t, need_t * 4) != cudaSuccess ||
-            cudaMemset(t, 0, need_t * 4) != cudaSuccess) {
-            err = m.o.arch + ": out of device memory for the drafter's workspace";
-            return false;
-        }
-        m.owned.push_back(p);
-        m.owned.push_back(t);
-        m.ws.w8.partial = (float*) p;
-        m.ws.w8.tickets = (int32_t*) t;
-        m.ws.w8.partial_floats = need_p;
-        m.ws.w8.tickets_n = need_t;
-    }
-    return true;
-}
-
-}  // namespace
-
 bool attach_drafter(Model& m, std::string& err) {
     if (m.drafter_steps.empty()) return true;
     void* tmp = nullptr;
@@ -547,271 +322,6 @@ void Model::vision_detach() {
     enc_arena = nullptr;
     enc_bytes = 0;
 }
-
-// A routed-expert model's dense matrices (Q8_0 blocks, which prompt chunks read through MMQ) as Q8 planes on the window gemm for
-// decode windows, which it reads in a fraction of MMQ's time: copies, made once the weights have landed (attach_drafter).  Other
-// models read the weights as they are.
-namespace {
-// (Lapilli, V100) the MTP drafter reads the NVFP4 copy of its head (v100_mtp_head) unless BASALT_MTP_HEAD_NVFP4=0 (read once).
-// Measured on the A3B (the shared bench's eight decode prompts, two alternating rounds): 5.7 to 8.4 % faster on
-// every one of them (JSON 318.9 -> 345.8, conversation 190.9 -> 202.4, Chinese 179.4 -> 190.1, French 177.8 -> 189.4 tok/s),
-// the same texts.
-bool mtp_head_nvfp4_on() {
-    static const bool on = [] {
-        const char* e = std::getenv("BASALT_MTP_HEAD_NVFP4");
-        return !(e != nullptr && e[0] == '0' && e[1] == 0);
-    }();
-    return on;
-}
-// (Lapilli, V100) The MTP drafter's head as ggml NVFP4 blocks, from the Q8_0 head (the pack's F8 head turned at load): 36
-// bytes a 64 values against 68, which each draft step's head reads (a sixth of the A3B's decode on a V100, nvprof), for the
-// drafts' precision only: every draft is verified by the Q8_0 head, so the output does not change. Upstream makes the same
-// rounding as NVFP4 planes on a card with FP4 tensor cores (decode_planes below); here nvfp4p::from_q8 rounds the Q8_0 head
-// (a global scale, UE4M3 scales per 16 values, E2M1 codes) into planes, then nvfp4p::to_blocks lays them out for dense_mmvq's
-// route, once the weights have landed (attach_drafter), the planes in a scratch of their own. No room: the drafter keeps
-// the Q8_0 head (said once).
-// (Lapilli, V100) The MTP drafter's picks from an index of the Q8_0 head (basalt/kernels/head_index.hpp) instead of all its
-// rows: the NVFP4 copy below took two thirds of a draft step on the A3B (389 of about 600 us), an index's pick an eighth of
-// that, with more of the head's best rows (99.4 % against 97.1 %) and 270 MiB less.  Built once the weights have landed; every
-// draft is verified by the head itself, so the output does not change.  BASALT_MTP_INDEX=0 (read once): the NVFP4 copy.
-bool mtp_index_on() {
-    static const bool on = [] {
-        const char* e = std::getenv("BASALT_MTP_INDEX");
-        return !(e != nullptr && e[0] == '0' && e[1] == 0);
-    }();
-    return on;
-}
-bool v100_mtp_index(Model& m) {
-    const Linear& hd = m.w.head;
-    if (!mtp_index_on() || hd.type != kTypeQ8_0 || hd.w == nullptr || mtp_vocab(m) != hd.rows || !kernels::head_index_fits(hd.rows, hd.cols))
-        return false;
-    const size_t bytes = kernels::head_index_bytes(hd.rows, hd.cols);
-    void* mem = nullptr;
-    if (cudaMalloc(&mem, bytes) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    m.owned.push_back(mem);
-    const void* w = hd.w;
-    const int64_t rows = hd.rows, cols = hd.cols;
-    Model* mp = &m;
-    m.drafter_steps.push_back([=](void*) {
-        const auto t0 = std::chrono::steady_clock::now();
-        std::string why;
-        if (!kernels::build_head_index(w, rows, cols, mem, mp->head_ix, why)) {
-            basalt::log::warn("basalt dense", "the MTP drafter's index of the head: %s: the drafter reads the whole head", why.c_str());
-            return true;
-        }
-        basalt::log::info("basalt dense", "the MTP drafter picks from an index of the head (%lld rows in %d blocks of tiles, %.0f MiB, "
-                          "built in %.1f s)", (long long) rows, mp->head_ix.blocks, (double) bytes / 1048576.0,
-                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-        return true;
-    });
-    return true;
-}
-
-void v100_mtp_head(Model& m) {
-    if (!has_mtp(m.o.drafter)) return;
-    if (v100_mtp_index(m) || !mtp_head_nvfp4_on()) return;
-    const Linear& hd = m.w.head;
-    const int64_t nv = mtp_vocab(m);
-    if (hd.type != kTypeQ8_0 || hd.w == nullptr || !kernels::nvfp4p::fits(nv, hd.cols)) return;
-    const size_t bytes = kernels::nvfp4p::bytes(nv, hd.cols);
-    void *blocks = nullptr, *sc = nullptr;
-    if (cudaMalloc(&blocks, bytes) != cudaSuccess || cudaMalloc(&sc, 16) != cudaSuccess) {
-        if (blocks) cudaFree(blocks);
-        (void) cudaGetLastError();
-        basalt::log::warn("basalt dense", "the MTP drafter's NVFP4 head: no room for %.0f MiB: the drafter reads the Q8_0 head",
-                          (double) bytes / 1048576.0);
-        return;
-    }
-    m.owned.push_back(blocks);
-    m.owned.push_back(sc);
-    m.mtp_head = hd;
-    m.mtp_head.w = blocks;
-    m.mtp_head.rows = nv;
-    m.mtp_head.type = kTypeNvfp4;
-    m.mtp_head.scale = (const float*) sc;
-    m.mtp_head.row_scales = nullptr;
-    const void* w = hd.w;
-    const int64_t cols = hd.cols;
-    Model* mp = &m;
-    m.drafter_steps.push_back([=](void*) {
-        void* planes = nullptr;
-        if (cudaMalloc(&planes, bytes) != cudaSuccess) {
-            (void) cudaGetLastError();
-            mp->mtp_head = Linear{};   // the drafter reads the Q8_0 head
-            basalt::log::warn("basalt dense", "the MTP drafter's NVFP4 head: no room for its %.0f MiB of planes: the drafter "
-                              "reads the Q8_0 head", (double) bytes / 1048576.0);
-            return true;
-        }
-        kernels::nvfp4p::from_q8(w, nv, cols, planes, (float*) sc, nullptr);
-        kernels::nvfp4p::to_blocks(planes, nv, cols, blocks, nullptr);
-        const bool ok = cudaDeviceSynchronize() == cudaSuccess;
-        cudaFree(planes);
-        if (ok)
-            basalt::log::info("basalt dense", "the MTP drafter reads an NVFP4 copy of the head (%lld rows, %.0f MiB)", (long long) nv,
-                              (double) bytes / 1048576.0);
-        return ok;
-    });
-}
-
-bool decode_planes(Model& m, std::string& err) {
-    if (m.g.moe_experts > 0) {   // each routed-expert layer's blob addresses, for the decode windows' expert plans
-        const size_t E = (size_t) m.g.moe_experts, blob = kernels::moe::blob_bytes(m.g.n_embd, m.g.moe_ff);
-        auto table = [&](Layer& L) {
-            if (!L.experts) return true;
-            std::vector<unsigned long long> t(E);
-            for (size_t e = 0; e < E; ++e) t[e] = (unsigned long long) (uintptr_t) (L.experts + e * blob);
-            void* p = nullptr;
-            if (cudaMalloc(&p, E * 8) != cudaSuccess || cudaMemcpy(p, t.data(), E * 8, cudaMemcpyHostToDevice) != cudaSuccess) {
-                if (p) cudaFree(p);
-                return false;
-            }
-            m.owned.push_back(p);
-            L.expert_blobs = (const unsigned long long*) p;
-            return true;
-        };
-        bool ok = true;
-        for (Layer& L : m.w.layers) ok = ok && table(L);
-        if (m.w.mtp.present) ok = ok && table(m.w.mtp.layer);
-        if (!ok) {
-            err = m.o.arch + ": out of device memory for the experts' tables";
-            return false;
-        }
-    }
-    m.wd = m.w;
-    // (Lapilli, V100) the window gemm's Q8 planes stop at once on a card without FP4 / FP8 tensor cores (window_gemm_parity
-    // skips there): decode windows read the Q8_0 blocks themselves, on dense_mmvq's dp4a route as the 27B's do; the MTP
-    // drafter's picks may come from an index of the head, or from an NVFP4 copy of it (v100_mtp_head)
-    if (!fp4_hardware()) {
-        v100_mtp_head(m);
-        // a dense model's MTP layer: its big matrices as NVFP4 blocks in place, copies of those prompt chunks read
-        if (has_mtp(m.o.drafter) && m.g.moe_experts <= 0 && DrafterFp4::on()) {
-            DrafterFp4 f(m);
-            Layer& L = m.wd.mtp.layer;
-            bool ok = true;
-            for (Linear* l : {&L.gate, &L.up, &L.down, &L.q, &L.o}) ok = ok && f.in_place(*l);
-            for (Linear* l : {&m.wd.mtp.fc, &L.k, &L.v}) ok = ok && f.copy(*l);
-            if (!ok) {
-                err = m.o.arch + ": out of device memory for the MTP layer's NVFP4 matrices";
-                return false;
-            }
-        }
-        return true;
-    }
-    if (m.g.moe_experts <= 0) return true;
-    namespace wg = kernels::wgemm;
-    std::vector<std::function<bool(void*)>>& steps = m.drafter_steps;
-    bool ok = true;
-    auto conv = [&](Linear& l) {
-        if (!l.w || l.type != 8 || l.cols % 256 != 0 || l.rows <= 0) return;
-        const size_t n = (size_t) l.rows * (size_t) l.cols / 32 * 34;
-        void* p = nullptr;
-        if (cudaMalloc(&p, n) != cudaSuccess) {
-            ok = false;
-            return;
-        }
-        m.owned.push_back(p);
-        const void* w = l.w;
-        const int rows = l.rows, cols = l.cols;
-        steps.push_back([=](void*) {
-            kernels::wgemm::q8_planes(w, rows, cols, p, nullptr);
-            return true;
-        });
-        l.w = p;
-        l.type = kTypeQ8P;
-    };
-    auto layer = [&](Layer& L) {
-        for (Linear* l : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}) conv(*l);
-    };
-    for (Layer& L : m.wd.layers) layer(L);
-    if (has_mtp(m.o.drafter)) {
-        conv(m.wd.mtp.fc);
-        layer(m.wd.mtp.layer);
-        // the drafter's head rows from the F8 head as NVFP4 planes: the drafts' precision only (every draft is verified
-        // exactly, so the output does not change); a bit over half the bytes each draft step's head reads
-        const Linear& hd = m.w.head;
-        const int64_t nv = mtp_vocab(m);
-        if (hd.type == kTypeF8 && hd.row_scales && nv < m.g.n_vocab && kernels::nvfp4p::fits(nv, hd.cols)) {
-            void *p = nullptr, *sc = nullptr;
-            if (cudaMalloc(&p, kernels::nvfp4p::bytes(nv, hd.cols)) != cudaSuccess || cudaMalloc(&sc, 16) != cudaSuccess) {
-                if (p) cudaFree(p);
-                err = m.o.arch + ": out of device memory for the drafter's head";
-                return false;
-            }
-            m.owned.push_back(p);
-            m.owned.push_back(sc);
-            const void* w = hd.w;
-            const float* rs = hd.row_scales;
-            const int64_t cols = hd.cols;
-            steps.push_back([=](void*) {
-                kernels::nvfp4p::from_f8(w, rs, nv, cols, p, (float*) sc, nullptr);
-                return true;
-            });
-            m.mtp_head = hd;
-            m.mtp_head.w = p;
-            m.mtp_head.rows = nv;
-            m.mtp_head.type = kTypeNvfp4Planes;
-            m.mtp_head.scale = (const float*) sc;
-            m.mtp_head.row_scales = nullptr;
-        }
-    }
-    // the window gemm's workspace for these calls (each matrix alone and the groups a layer runs together)
-    size_t need_p = m.ws.w8.partial_floats, need_t = m.ws.w8.tickets_n;
-    auto need = [&](std::initializer_list<const Linear*> ls) {
-        wg::Call c;
-        c.fmt = wg::Format::Q8;
-        c.n = 0;
-        for (const Linear* l : ls) {
-            if (l->type != kTypeQ8P) return;
-            c.K = l->cols;
-            c.m[c.n++].rows = l->rows;
-        }
-        size_t p, t;
-        wg::workspace_need(c, p, t);
-        need_p = std::max(need_p, p);
-        need_t = std::max(need_t, t);
-    };
-    auto needs = [&](const Layer& L) {
-        for (const Linear* l : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}) need({l});
-        need({&L.qkv, &L.z});
-        need({&L.q, &L.k, &L.v});
-        need({&L.gate, &L.up});
-    };
-    for (const Layer& L : m.wd.layers) needs(L);
-    if (has_mtp(m.o.drafter)) {
-        need({&m.wd.mtp.fc});
-        needs(m.wd.mtp.layer);
-    }
-    if (m.mtp_head.w) {
-        wg::Call c;
-        c.fmt = wg::Format::Nvfp4;
-        c.K = m.mtp_head.cols;
-        c.m[0].rows = m.mtp_head.rows;
-        size_t p, t;
-        wg::workspace_need(c, p, t);
-        need_p = std::max(need_p, p);
-        need_t = std::max(need_t, t);
-    }
-    if (need_p > m.ws.w8.partial_floats || need_t > m.ws.w8.tickets_n) {
-        void *p = nullptr, *t = nullptr;
-        if (cudaMalloc(&p, std::max<size_t>(need_p, 1) * 4) != cudaSuccess || cudaMalloc(&t, need_t * 4) != cudaSuccess ||
-            cudaMemset(t, 0, need_t * 4) != cudaSuccess) {
-            err = m.o.arch + ": out of device memory for the decode windows' workspace";
-            return false;
-        }
-        m.owned.push_back(p);
-        m.owned.push_back(t);
-        m.ws.w8.partial = (float*) p;
-        m.ws.w8.tickets = (int32_t*) t;
-        m.ws.w8.partial_floats = need_p;
-        m.ws.w8.tickets_n = need_t;
-    }
-    if (!ok) err = m.o.arch + ": out of device memory for the decode windows' Q8 planes";
-    return ok;
-}
-}  // namespace
 
 bool Model::ready_products(std::string& err) {
     mmq = std::make_unique<prefill::mmq::Context>();
@@ -953,21 +463,32 @@ namespace {
 // scratch: the router's outputs, the rows rounded to INT8 and the per-pair products' rows, and the units of a window's pairs by
 // expert (moe::quantize_units; a call of more pairs keeps the per-pair kernels).  `grouped` (a prompt chunk's): also the pairs
 // by expert through the FP16 tensor cores (moe_hgemm's tiles, their FP32 rows in gu) or, where MMQ has a tile for them, MMQ's
-// activation rows and an identity row map.
+// activation rows and an identity row map.  The bytes (moe_scratch_bytes on such a card), then the scratch.
+struct MoeV100Sizes {
+    bool grouped_mmq = false;
+    size_t mx = 0, units = 0, tiles = 0, bytes = 0;
+};
+MoeV100Sizes moe_v100_sizes(const Geometry& g, size_t R, bool grouped) {
+    const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
+    const size_t F = (size_t) g.moe_ff, P = R * K;
+    MoeV100Sizes s;
+    s.grouped_mmq = grouped && prefill::mmq::built() && prefill::mmq::supported(kTypeNvfp4Blocks) &&
+                    prefill::mmq::fits(kTypeNvfp4Blocks, 2 * (int64_t) F) && prefill::mmq::fits(kTypeNvfp4Blocks, (int64_t) H);
+    s.mx = s.grouped_mmq ? std::max(prefill::mmq::q8_bytes((int64_t) P, (int64_t) H), prefill::mmq::q8_bytes((int64_t) P, (int64_t) F)) : 0;
+    const int unit_pairs = std::min((int) (std::min(R, (size_t) moe_unit_rows()) * K), kernels::moe::unit_pairs((int) E));
+    s.units = kernels::moe::unit_words(unit_pairs);
+    s.tiles = grouped ? (size_t) kernels::moe_hgemm::max_tiles((int64_t) P, (int) E) : 0;
+    const size_t floats = R * (E + 1) + P + P * F + P * H + (grouped ? P * 2 * F : 0);
+    s.bytes = floats * 4 + 5 * P * 4 + (E + 1) * 4 + R * H + R * H / 4 + s.mx + s.units * 4 +
+              s.tiles * sizeof(kernels::moe_hgemm::Tile) + 17 * 256;
+    return s;
+}
 bool moe_scratch_v100(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool grouped) {
     const Geometry& g = m.g;
     const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
     const size_t F = (size_t) g.moe_ff, P = R * K;
-    const bool grouped_mmq = grouped && prefill::mmq::built() && prefill::mmq::supported(kTypeNvfp4Blocks) &&
-                             prefill::mmq::fits(kTypeNvfp4Blocks, 2 * (int64_t) F) && prefill::mmq::fits(kTypeNvfp4Blocks, (int64_t) H);
-    const size_t mx = grouped_mmq ? std::max(prefill::mmq::q8_bytes((int64_t) P, (int64_t) H), prefill::mmq::q8_bytes((int64_t) P, (int64_t) F)) : 0;
-    const int unit_pairs = std::min((int) (std::min(R, (size_t) moe_unit_rows()) * K), kernels::moe::unit_pairs((int) E));
-    const size_t units = kernels::moe::unit_words(unit_pairs);
-    const size_t tiles = grouped ? (size_t) kernels::moe_hgemm::max_tiles((int64_t) P, (int) E) : 0;
-    const size_t floats = R * (E + 1) + P + P * F + P * H + (grouped ? P * 2 * F : 0);
-    if (!arena.reserve(floats * 4 + 5 * P * 4 + (E + 1) * 4 + R * H + R * H / 4 + mx + units * 4 +
-                       tiles * sizeof(kernels::moe_hgemm::Tile) + 17 * 256))
-        return false;
+    const MoeV100Sizes s = moe_v100_sizes(g, R, grouped);
+    if (!arena.reserve(s.bytes)) return false;
     ms.logits = arena.take<float>(R * (E + 1));
     ms.xq = arena.take<int8_t>(R * H);
     ms.xs = arena.take<float>(R * H / 16);
@@ -977,14 +498,14 @@ bool moe_scratch_v100(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bo
     ms.y = arena.take<float>(P * H);
     if (grouped) ms.gu = arena.take<float>(P * 2 * F);
     ms.bounds = arena.take<int32_t>(E + 1);
-    if (tiles > 0) ms.tiles = arena.take<kernels::moe_hgemm::Tile>(tiles);
+    if (s.tiles > 0) ms.tiles = arena.take<kernels::moe_hgemm::Tile>(s.tiles);
     ms.tok = arena.take<int32_t>(P);
     ms.dst = arena.take<int32_t>(P);
     ms.exp = arena.take<int32_t>(P);
-    ms.units = arena.take<int32_t>(units);
-    ms.grouped_mmq = grouped_mmq;
-    if (grouped_mmq) {
-        ms.mx = arena.take_bytes(mx);
+    ms.units = arena.take<int32_t>(s.units);
+    ms.grouped_mmq = s.grouped_mmq;
+    if (s.grouped_mmq) {
+        ms.mx = arena.take_bytes(s.mx);
         ms.ident = arena.take<int32_t>(P);
         if (ms.ident == nullptr) return false;
         prefill::mmq::iota(ms.ident, (int64_t) P, nullptr);
@@ -992,13 +513,10 @@ bool moe_scratch_v100(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bo
     }
     return ms.units != nullptr && (!grouped || ms.gu != nullptr);
 }
-}  // namespace
 
-namespace {
-// A routed-expert layer's scratch for R rows at a time; `grouped`: also the grouped FP4 products' buffers (a prompt chunk's).
-bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool grouped) {
-    const Geometry& g = m.g;
-    if (!fp4_hardware()) return moe_scratch_v100(m, arena, ms, R, grouped);   // (Lapilli, V100)
+// The bytes moe_scratch reserves for R rows.
+size_t moe_scratch_bytes(const Geometry& g, size_t R, bool grouped) {
+    if (!fp4_hardware()) return moe_v100_sizes(g, R, grouped).bytes;   // (Lapilli, V100)
     const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
     const size_t F = (size_t) g.moe_ff, P = R * K;
     const size_t floats = R * (E + 1) + P + P * H + (grouped ? P * 2 * F : 0);
@@ -1006,8 +524,19 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
     const size_t a4h = grouped ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
     const size_t gsx = grouped ? R : 0, gsh = grouped ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
     const size_t tile = R * H * 2 + P * F * 2 + P * 8 + (P + 3) * 4;
-    if (!arena.reserve(floats * 4 + 4 * P * 4 + 3 * (E + 1) * 4 + a4x + a4h + (gsx + gsh) * 4 + tile + 22 * 256))
-        return false;
+    return floats * 4 + 4 * P * 4 + 3 * (E + 1) * 4 + a4x + a4h + (gsx + gsh) * 4 + tile + 22 * 256;
+}
+
+// A routed-expert layer's scratch for R rows at a time; `grouped`: also the grouped FP4 products' buffers (a prompt chunk's).
+bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool grouped) {
+    const Geometry& g = m.g;
+    if (!fp4_hardware()) return moe_scratch_v100(m, arena, ms, R, grouped);   // (Lapilli, V100)
+    const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
+    const size_t F = (size_t) g.moe_ff, P = R * K;
+    const size_t a4x = grouped ? prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H) : 0;
+    const size_t a4h = grouped ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
+    const size_t gsx = grouped ? R : 0, gsh = grouped ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
+    if (!arena.reserve(moe_scratch_bytes(g, R, grouped))) return false;
     ms.logits = arena.take<float>(R * (E + 1));
     ms.idx = arena.take<int32_t>(R * K);
     ms.wgt = arena.take<float>(R * K);
@@ -1034,25 +563,106 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
 }
 }  // namespace
 
+uint64_t position_bytes(const Geometry& g, const Options& o) {
+    int n_attn = 0;
+    for (int il = o.layer_begin; il < (o.layer_end > 0 ? o.layer_end : g.n_layers); ++il)
+        n_attn += g.kinds[(size_t) il] == Mixer::Attention;
+    return (uint64_t) n_attn * cell_bytes(g, o.kv_format()) + (has_mtp(o.drafter) ? cell_bytes(g, 0) : 0);
+}
+
+uint64_t pool_spare_bytes(const Options& o) { return o.vision ? (3ull << 29) : (1ull << 30); }
+
+uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDrafter& bd) {
+    const int rows = window_rows(o.sessions);
+    // one allocation each (the arenas and the cell buffers), as the start makes them
+    const auto one = [](uint64_t bytes) { return core::cuda_malloc_bytes(bytes); };
+    uint64_t b = one(window_bytes(g, has_block(o.drafter) ? bd : BlockDrafter{}, o.max_context, rows)) + one(chunk_bytes(g));
+    if (g.moe_experts > 0) b += one(moe_scratch_bytes(g, kMoeTile, true)) + one(moe_scratch_bytes(g, (size_t) rows, false));
+    if (const int64_t kept = resident_cells(o.max_context, o.kv_resident); kept < o.max_context && g.attn_layers() > 0)
+        b += one((uint64_t) (o.max_context - kept) * cell_bytes(g, o.kv_format()));
+    if (o.kv_fp4 && g.attn_layers() > 0) b += one((uint64_t) o.max_context * cell_bytes(g, 1));
+    return b;
+}
+
+uint64_t q8_planes_bytes(int type, int64_t rows, int64_t cols) {
+    return type == 8 && cols % 256 == 0 && rows > 0 ? (uint64_t) rows * (uint64_t) cols / 32 * 34 : 0;
+}
+
+int64_t mtp_head_rows(int head_type, int64_t head_rows, int64_t n_vocab) {
+    // (Lapilli, V100) a card without FP4 tensor cores turns the pack's F8 head to Q8_0 at load: asked with the pack's type
+    // (the memory plan), its rows are that Q8_0 head's
+    if (head_type == kTypeF8 && !fp4_hardware()) head_type = kTypeQ8_0;
+    if ((head_type == kTypeF8 || head_type == kTypeNvfp4Planes) && head_rows > kMtpVocab) return kMtpVocab;
+    if (head_type == kTypeQ8_0 && !fp4_hardware()) {   // (Lapilli, V100) the drafter scores the first BASALT_MTP_VOCAB rows
+        static const int64_t rows = [] {   // read once; a multiple of 128; unset or 0: all of them, as before
+            const char* e = std::getenv("BASALT_MTP_VOCAB");
+            if (e == nullptr || *e == 0) return (int64_t) 0;
+            char* end = nullptr;
+            const long long n = std::strtoll(e, &end, 10);
+            return end != nullptr && *end == 0 && n > 0 ? (int64_t) ((n + 127) / 128 * 128) : (int64_t) 0;
+        }();
+        if (rows > 0 && head_rows > rows) return rows;
+    }
+    return n_vocab;
+}
+
 namespace {
 // with the KV pool: one position's cells across the session's caches, and the device memory the pool may take now (what is
 // left past the reserve, the prompt workspaces still to be placed, and a spare for what the engine allocates later: the
 // batch windows' graphs, the image encoder's per-request buffers)
-uint64_t pool_position_bytes(const Model& m) {
-    return (uint64_t) m.n_attn * cell_bytes(m.g, m.o.kv_format()) + (has_mtp(m.o.drafter) ? cell_bytes(m.g, 0) : 0);
-}
+uint64_t pool_position_bytes(const Model& m) { return position_bytes(m.g, m.o); }
 uint64_t pool_room(const Model& m, uint64_t reserve) {
     size_t free_b = 0, total_b = 0;
     core::gpu_mem_info(&free_b, &total_b);
-    const uint64_t spare = reserve + (m.o.vision ? (3ull << 29) : (1ull << 30)) + (m.chunk_ready ? 0 : chunk_bytes(m.g));
+    const uint64_t spare = reserve + pool_spare_bytes(m.o) + (m.chunk_ready ? 0 : chunk_bytes(m.g));
     return free_b > spare ? free_b - spare : 0;
+}
+}  // namespace
+
+std::vector<uint64_t> pool_cells(const Geometry& g, const Options& o) {
+    const uint64_t kv_row = (uint64_t) g.n_kv * g.head_dim;   // one cell's values
+    std::vector<uint64_t> per;
+    for (int il = o.layer_begin; il < (o.layer_end > 0 ? o.layer_end : g.n_layers); ++il) {
+        if (g.kinds[(size_t) il] != Mixer::Attention) continue;
+        if (o.kv_k8v5) per.insert(per.end(), {kernels::kv8_key_bytes(kv_row), kernels::kv8_value_bytes(kv_row)});
+        else if (o.kv_quantized())
+            per.insert(per.end(), {kernels::kv_code_bytes(kv_row, o.kv_fp4), kernels::kv_code_bytes(kv_row, o.kv_fp4),
+                                   kernels::kv_scale_bytes(kv_row, o.kv_fp4), kernels::kv_scale_bytes(kv_row, o.kv_fp4)});
+        else per.insert(per.end(), {kv_row * 2, kv_row * 2});
+    }
+    if (o.layer_begin == 0 && has_mtp(o.drafter)) per.insert(per.end(), {kv_row * 2, kv_row * 2});
+    return per;
+}
+
+core::KvFloorShape kv_floor_shape(const Geometry& g, const Options& o, const BlockDrafter& bd, uint64_t gran) {
+    const bool head = o.layer_begin == 0, mtp = head && has_mtp(o.drafter);
+    // the first session's own region (make_session: with the pool its arena is a fixed region of it) and a position's cells
+    // side by side, each cache at a 16-byte offset
+    const uint64_t own = session_bytes(g, 0, mtp, o.kv_format(), o.kv_resident, o.layer_begin, o.layer_end) +
+                         (head && has_block(o.drafter) ? block_session_bytes(g, bd) : 0);
+    uint64_t stride = 0;
+    for (const uint64_t c : pool_cells(g, o)) stride += (c + 15) & ~(uint64_t) 15;
+    const int64_t ctx = o.max_context;
+    core::KvFloorShape s;
+    s.plan.slots = std::max(o.sessions, 1);
+    s.plan.context = ctx;
+    s.plan.conv = [own, stride, ctx, gran](int64_t p) {
+        return core::kv_pages(own, gran) + core::kv_pages((uint64_t) std::min(p, ctx) * stride, gran);
+    };
+    return s;
+}
+
+namespace {
+// with the KV pool: what one conversation of p positions takes from the pool, its pages and its window graphs
+uint64_t pool_conv_bytes(const Model& m, int64_t p) {
+    return kv_floor_shape(m.g, m.o, m.w.dflash, core::vmm::supported() ? core::vmm::granularity() : 0).plan.conv(p) + kSessionGraphs;
 }
 }  // namespace
 
 bool room_for_session(Model& m, uint64_t reserve) {
     if (!m.o.kv_pool) return true;
     const core::OnDevice on(m.dev);
-    return pool_room(m, reserve) >= m.last_fixed + pool_position_bytes(m) * (uint64_t) m.o.max_context;
+    return pool_room(m, reserve) >= pool_conv_bytes(m, m.o.max_context);
 }
 
 bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
@@ -1061,15 +671,19 @@ bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
     if (!m.ensure_chunk(err)) return false;   // the prompt workspaces before the pool takes what is left
     const uint64_t budget = pool_room(m, reserve);
     const uint64_t pos_bytes = pool_position_bytes(m);
-    const uint64_t full = m.last_fixed + pos_bytes * (uint64_t) m.o.max_context;
-    if (budget < full) {
-        err = m.o.arch + ": the KV pool's " + std::to_string(budget >> 20) + " MiB do not hold one conversation of the whole context (" +
-              std::to_string(full >> 20) + " MiB); lower --max-context or --max-running";
-        return false;
-    }
+    const core::KvFloorPlan one{1, m.o.max_context, [&](int64_t p) { return pool_conv_bytes(m, p); }};
+    if (err = core::kv_pool_context_refusal("", one, budget); !err.empty()) return false;
     m.kv_pool.pool.set_budget(budget);
+    // the floor, sized for the slots asked (a full floor of fewer slots would run with less than asked), beside each running
+    // slot's window graphs, which the pool counts beside its pages
+    if (m.o.kv_floor != 0) {
+        const core::KvFloorShape shape = kv_floor_shape(m.g, m.o, m.w.dflash, core::vmm::supported() ? core::vmm::granularity() : 0);
+        if (!core::hold_kv_floor(m.kv_pool, m.o.kv_floor, shape, budget, err, true) ||
+            !core::check_kv_floors({{&m.kv_pool, (uint64_t) shape.plan.slots * kSessionGraphs}}, err))
+            return false;
+    }
     basalt::log::info("basalt dense", "KV pool: %.2f GiB for the running slots' own buffers (%.0f MiB each at least) and cells, %lld positions in all (%.1f KiB each)",
-                      (double) budget / 1073741824.0, (double) m.last_fixed / 1048576.0,
+                      (double) budget / 1073741824.0, (double) pool_conv_bytes(m, 1) / 1048576.0,
                       (long long) (budget / std::max<uint64_t>(pos_bytes, 1)), (double) pos_bytes / 1024.0);
     return true;
 }
@@ -1277,22 +891,6 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         return nullptr;
     }
     return m;
-}
-
-int64_t mtp_vocab(const Model& m) {
-    const Linear& hd = m.w.head;
-    if ((hd.type == kTypeF8 || hd.type == kTypeNvfp4Planes) && hd.rows > kMtpVocab) return kMtpVocab;
-    if (hd.type == kTypeQ8_0 && !fp4_hardware()) {   // (Lapilli, V100) the pack's F8 head turned to Q8_0 at load
-        static const int64_t rows = [] {
-            const char* e = std::getenv("BASALT_MTP_VOCAB");
-            if (e == nullptr || *e == 0) return (int64_t) 0;
-            char* end = nullptr;
-            const long long n = std::strtoll(e, &end, 10);
-            return end != nullptr && *end == 0 && n > 0 ? (int64_t) ((n + 127) / 128 * 128) : (int64_t) 0;
-        }();
-        if (rows > 0 && hd.rows > rows) return rows;
-    }
-    return m.g.n_vocab;
 }
 
 bool fp4_hardware() {

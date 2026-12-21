@@ -169,15 +169,15 @@ class AMixture(base.Applied):
         self.assertEqual(page.load(self.svc.page_settings["path"]), {"steady": "off"})
 
     def test_the_table_only_when_the_ram_holds_it(self):
-        with mock.patch("serve.service._ram_free_gib", return_value=25.0):
+        with mock.patch("serve.service_turn._ram_free_gib", return_value=25.0):
             code, out = self.request("/api/engine-settings", {"table": "ram"})
         self.assertEqual((code, self.engine.starts), (400, []))
         self.assertIn("up to 23 GB of RAM, and 25 GB are free", json.dumps(out))
-        with mock.patch("serve.service._ram_free_gib", return_value=60.0):
+        with mock.patch("serve.service_turn._ram_free_gib", return_value=60.0):
             self.request("/api/engine-settings", {"table": "ram"})
             self.assertEqual(self.wait_state("ok", "failed")["status"], "ok")
         self.assertEqual(self.engine.starts[-1][-2:], ["--ple-io", "ram"])
-        with mock.patch("serve.service._ram_free_gib", return_value=1.0):                 # back costs none
+        with mock.patch("serve.service_turn._ram_free_gib", return_value=1.0):                 # back costs none
             self.request("/api/engine-settings", {"table": "direct"})
             self.assertEqual(self.wait_state("ok", "failed")["status"], "ok")
 

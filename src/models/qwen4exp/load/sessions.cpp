@@ -2,11 +2,14 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/vmm.hpp"
+#include "basalt/models/vram_reserve.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "context.hpp"
-#include "basalt/core/vmm.hpp"
 #include "split_budget.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+
+#include <cstdio>
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -219,6 +222,7 @@ int sessions(Context& context) {
     // whole context beside one conversation's whole K/V, no slots are made and the requests run on the solo session
     // (the elastic KV's sizes are whole here: the flag is 0 until qsa_set_kv_elastic below).  A long prompt is then
     // not copied into slot 0.
+    std::string slot_limit;
     if (multi_gpu && o.batch > 0 && elastic_kv_floor(context) > 0) {
         basalt::core::qsa_set_kv_elastic(0);   // qsa_state_bytes drops the K/V pools from an elastic state's size
         for (size_t k = 0; k <= stages.size() && o.batch > 0; ++k) {
@@ -234,6 +238,7 @@ int sessions(Context& context) {
                 basalt::log::warn("basalt generate", "split: a slot of the whole context does not fit beside one "
                                      "conversation on CUDA%d (%lld > %lld MiB): serving one conversation, no batch slots",
                              dev, (long long) ((solo_b + slot_b) >> 20), (long long) (fb >> 20));
+                slot_limit = slot_limit_info("whole_context_slot_does_not_fit", dev, solo_b + slot_b, fb);
                 o.batch = 0;
             }
         }
@@ -253,6 +258,29 @@ int sessions(Context& context) {
         void reset() { if (active) { basalt::core::qsa_set_kv_elastic(0); active = false; } }
         ~KvElasticGuard() { reset(); }
     } kv_elastic_guard;
+    // ---- THE KV FLOOR (--kv-pool full|N).  The sessions of a card take their K/V pages from one reservoir
+    // (core::KvReservoir), opened here before any of them backs a cell; the floor itself is held once the start has
+    // placed everything else (serve: Engine::hold_pool_floor), the cells backed by then counting toward it.  Without
+    // the elastic KV every session's K/V is allocated whole at start and never given back: any floor is held already.
+    struct KvReservoirGuard {
+        std::vector<int> devs;
+        ~KvReservoirGuard() { for (const int d : devs) basalt::core::KvArena::set_card_reservoir(d, nullptr); }
+    } kv_reservoir_guard;
+    if (o.kv_floor != 0 && (kv_floor <= 0 || !basalt::core::vmm::supported())) {
+        basalt::log::info("basalt kv", "qwen4exp: --kv-pool %s: every session's KV is allocated whole at start and held, so "
+                             "the floor is held already", basalt::core::kv_floor_text(o.kv_floor).c_str());
+    } else if (o.kv_floor != 0) {
+        for (size_t k = 0; k <= stages.size(); ++k) {
+            const int dev = k == 0 ? 0 : stages[k - 1]->dev;
+            const basalt::core::OnDevice on_k(dev);
+            auto pool = std::make_unique<basalt::core::SharedKvPool>();
+            if (std::string why; !pool->open_reservoir(why))
+                return fatal_start_error("--kv-pool " + basalt::core::kv_floor_text(o.kv_floor) + ", CUDA" + std::to_string(dev) + ": " + why);
+            basalt::core::KvArena::set_card_reservoir(dev, &pool->reservoir);
+            kv_reservoir_guard.devs.push_back(dev);
+            context.kv_pools.push_back(std::move(pool));
+        }
+    }
     // ---- CUDA0's session, and the stages' sessions: sized to each device's own layer range (the carve).  A
     // stage that runs [lb, le) carves only those layers' GDN rows and QSA pools - before the carve every stage
     // held all 48 layers' state whatever layers it ran, which is the same disease the chunked-QSA-prefill PR
@@ -363,6 +391,9 @@ int sessions(Context& context) {
             const basalt::core::SessionState& stage_ss = k == 0 ? ss : stages[k - 1]->ss;
             const basalt::core::NativeHead* stage_head =
                 k == 0 ? nullptr : (stages[k - 1]->head.loaded() ? &stages[k - 1]->head : nullptr);
+            const basalt::core::NativeHead::Form stage_form = stage_head != nullptr ? stage_head->form() : basalt::core::NativeHead::Form{};
+            const basalt::core::WeightRef* stage_wo = stage_wt.find("output.weight");   // a stage without the head has no windows' logits
+            const int64_t stage_vocab = stage_wo != nullptr ? stage_wo->ne1 : 0;
             const bool last_stage = k + 1 == bslot_ss.size();
             std::vector<int64_t> stage_blobs;
             if (!g.dense() && !stage_prof.empty()) {
@@ -396,7 +427,7 @@ int sessions(Context& context) {
                 }
             }
             auto keep_for_slots = [&](int n_slots) -> uint64_t {
-                constexpr int kSmallReserveMib = 300;
+                constexpr int kSmallReserveMib = basalt::models::kQwen4expSmallCardReserveMib;
                 const int res_mib = (n_slots <= 1 && !o.vram_reserve_given)
                     ? std::min(o.vram_reserve_mib, kSmallReserveMib) : o.vram_reserve_mib;
                 const uint64_t reserve_b = (uint64_t) std::max(res_mib, 0) << 20;
@@ -404,10 +435,12 @@ int sessions(Context& context) {
                 const int rows = std::min(want, std::max({o.spec, std::min(n_slots, basalt::kernels::kVerifyHostMaxT), 2}));
                 StagePostCache spc;
                 if (o.serve) {
-                    spc.verify_arena = basalt::core::Verifier::arena_bytes(stage_wt, g, stage_ss, stage_head, rows);
+                    spc.verify_arena = stage_vocab > 0 ? basalt::core::Verifier::arena_bytes(
+                        g, stage_head != nullptr ? &stage_form : nullptr, stage_vocab, stage_ss.k,
+                        stage_ss.qsa_states[stage_ss.qsa_primary()].max_cells, rows) : 0;
                     spc.verify_copies = (*context.pipe_batch_want && k == 1) ? 2 : 1;
                     if (slot_windows)
-                        spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(g, stage_ss, n_slots, rows);
+                        spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(g, stage_ss.k, n_slots, rows);
                     spc.start_runtime = serve::kStartRuntimeBytes;
                     if (o.prefill_chunk > 0) spc.prompt_late = serve::kPromptLateBytes;
                     spc.prompt_own = own_pf_b;
@@ -467,6 +500,7 @@ int sessions(Context& context) {
                                                  "and minimum expert cache); %d slot%s",
                                               o.batch, b, dev, (double) bytes / 1073741824.0, (double) fb / 1073741824.0,
                                               (double) keep_b / 1073741824.0, b, b == 1 ? "" : "s");
+                            slot_limit = slot_limit_info("slot_budget", dev, bytes, fb, keep_b);
                             fit = b;
                             break;
                         }
@@ -483,10 +517,12 @@ int sessions(Context& context) {
                     if (lazy != nullptr) delete lazy;
                     else if (buf != nullptr) cudaFree(buf);
                     size_t fb = 0, tb = 0;
-                    basalt::core::gpu_mem_info(&fb, &tb);
+                    const bool measured = basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess;
                     basalt::log::warn("basalt generate", "%d slots: slot %d's session does not fit on CUDA%d "
                                          "(%.2f GiB, %.2f GiB free); %d slot%s", o.batch, b, dev,
                                  (double) bytes / 1073741824.0, (double) fb / 1073741824.0, b, b == 1 ? "" : "s");
+                    slot_limit = slot_limit_info("slot_allocation_failed", dev, bytes,
+                                                 measured ? std::optional<uint64_t>(fb) : std::nullopt);
                     fit = b;
                     break;
                 }
@@ -547,6 +583,8 @@ int sessions(Context& context) {
                          (double) kept / 1073741824.0);
         }
     }
+
+    if (o.serve && !slot_limit.empty()) std::printf("INFO %s\n", slot_limit.c_str());
 
     // the drafter's K/V is elastic like the sessions' (MtpDrafter::load keeps it whole with a K/V per batch slot)
     basalt::core::qsa_set_kv_elastic(kv_floor);
@@ -662,7 +700,7 @@ int sessions(Context& context) {
             return native_head.finish(e);
         });
         basalt::log::info("basalt generate", "native head: %s, %llu bytes, in %.1f s",
-                     native_head.i8() != nullptr ? "int8 rows" : basalt::ggml_type_name((uint32_t) native_head.type()),
+                     native_head.i8p() != nullptr ? "int8 rows (bit planes)" : basalt::ggml_type_name((uint32_t) native_head.type()),
                      (unsigned long long) native_head.weight_bytes(),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - head_t0).count());
     }

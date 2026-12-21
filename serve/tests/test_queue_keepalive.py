@@ -5,13 +5,14 @@ import json
 import shutil
 import threading
 import unittest
-import urllib.request
 from unittest.mock import Mock, patch
+import urllib.request
 from pathlib import Path
 
 from serve import handler as handler_module
 from serve import prompt as prompt_module
 from serve import service as service_module
+from serve import service_raw, service_turn
 from serve.engine.errors import EngineError
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
@@ -38,11 +39,11 @@ def run(svc, tok, cancel=None, tools=None):
 
 class QueueKeepAlive(unittest.TestCase):
     def setUp(self):
-        self.beat = service_module.QUEUE_BEAT_S
-        service_module.QUEUE_BEAT_S = 0.02
+        self.beat = service_turn.QUEUE_BEAT_S
+        service_turn.QUEUE_BEAT_S = 0.02
 
     def tearDown(self):
-        service_module.QUEUE_BEAT_S = self.beat
+        service_turn.QUEUE_BEAT_S = self.beat
 
     def test_a_waiting_request_pings_then_runs(self):
         svc, tok = service("</think>\n\nok")
@@ -148,7 +149,9 @@ class WaitingStream(unittest.TestCase):
             "/v1/responses": {"input": "hi"}, "/v1/completions": {"prompt": "hi"}}
 
     def setUp(self):
-        for where, beat in ((service_module, "QUEUE_BEAT_S"), (handler_module, "QUEUE_BEAT_S"), (prompt_module, "PRIMED_HOLD_S")):
+        # the single turn's waits (the chat and raw routes) read their beat where they are, since the service's split
+        for where, beat in ((service_turn, "QUEUE_BEAT_S"), (service_raw, "QUEUE_BEAT_S"), (handler_module, "QUEUE_BEAT_S"),
+                            (prompt_module, "PRIMED_HOLD_S")):
             p = patch.object(where, beat, 0.02)
             p.start()
             self.addCleanup(p.stop)

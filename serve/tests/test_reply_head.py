@@ -145,7 +145,7 @@ class TheService(unittest.TestCase):
 
     def test_measured_once_per_setting(self):
         s = self.svc(QWEN36, "qwen35moe", TextEngine)
-        with mock.patch("serve.service.reply_head", wraps=reply_head) as measured:
+        with mock.patch("serve.service_prompt.reply_head", wraps=reply_head) as measured:
             for _ in range(3):
                 s.prepare(self.CHAT, None, {}, 16)
                 s.prepare(self.CHAT, None, {"enable_thinking": False}, 16)
@@ -153,7 +153,7 @@ class TheService(unittest.TestCase):
 
     def test_a_template_that_refuses_the_short_chat_has_none(self):
         s = self.svc(QWEN38, "qwen35", TextEngine)
-        with mock.patch("serve.service.reply_head", side_effect=ValueError("no")):
+        with mock.patch("serve.service_prompt.reply_head", side_effect=ValueError("no")):
             self.assertEqual(s.prepare(self.CHAT, None, {}, 16)[0].head, 0)
 
     def test_the_next_turn_starts_with_all_but_those_tokens(self):

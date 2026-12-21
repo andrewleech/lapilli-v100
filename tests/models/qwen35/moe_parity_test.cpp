@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
     moe::down(ex, dh, didx, N, K, dy_old, nullptr);
     CK(cudaDeviceSynchronize());
 
-    // the grouped MMQ path (as forward.cpp's moe_apply runs it on a card without FP4 tensor cores, and as Basalt ran it
+    // the grouped MMQ path (as forward_ops.hpp's moe_apply runs it on a card without FP4 tensor cores, and as Basalt ran it
     // before bafb83b9), for the first n tokens: y by pair index
     mmq::load(kType, 2 * F);
     mmq::load(kType, H);
@@ -144,7 +144,7 @@ int main(int argc, char** argv) {
     const double rel = std::sqrt(yn / yd);
     std::printf("y   : mmq vs per-pair: relative RMS difference = %.5f, max abs = %.4f (rms of y %.4f)\n", rel, ymax, std::sqrt(yd / y_old.size()));
 
-    // the FP4 block-scaled path, as forward.cpp's moe_apply runs it, for the first n tokens: y by pair index, H16 by entry
+    // the FP4 block-scaled path, as forward_ops.hpp's moe_apply runs it, for the first n tokens: y by pair index, H16 by entry
     void *da4x, *da4h;
     float *dgsx, *dgsh, *dy_fp4;
     int32_t *dtile, *dblk;

@@ -263,14 +263,6 @@ Flow Runtime::dispatch() {
         enc_command(line);
         return Flow::next;
     }
-    if (line.rfind("PROBE", 0) == 0) {   // between requests, not a request (basalt-probe's commands)
-        std::string perr;
-        if (batch_on()) perr = "PROBE: not while batch slots are decoding";
-        else probe_command(line, perr);
-        if (!perr.empty()) std::printf("ERR %s\n", perr.c_str());
-        std::fflush(stdout);
-        return Flow::next;
-    }
     if (line.rfind("VRAM", 0) == 0) {   // between requests, not a request
         std::string verr;
         if (batch_on()) verr = "VRAM: not while batch slots are decoding";
@@ -296,6 +288,10 @@ Flow Runtime::dispatch() {
         if (!lerr.empty()) std::printf("ERR %s\n", lerr.c_str());
         else std::printf("%s\n", reply.c_str());
         std::fflush(stdout);
+        return Flow::next;
+    }
+    if (line == "CACHE CLEAR") {   // between requests and windows: nothing in flight holds a parked conversation
+        clear_conversation_cache();
         return Flow::next;
     }
     if (line == "TRACE") {   // a flight-recorder dump on request, at any time (the reader thread set the state)

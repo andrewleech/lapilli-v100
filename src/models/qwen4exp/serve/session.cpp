@@ -478,9 +478,11 @@ int Session::own_window(const float* chance, int n) const {
     if (solo_now() && e_.solo_rule_on_ && !e_.df_on && !e_.dm_on) return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);
     int T = 1;
     const basalt::core::DraftCumAdapt& cum = solo_now() ? e_.solo_cum_ : cum_;
-    // DMTP has already paid for both T1 and the parallel block. Keep more of
-    // that block when the extra verification rows cost less than another round.
-    const float threshold = e_.dm_on ? 0.65f * cum.th() : cum.th();
+    // DMTP has already paid for both T1 and the parallel block. Keep more of that block when the extra verification
+    // rows cost less than another round. The 0.7 on every block drafter is the factor a sweep of 0.5-1.4 on a RTX 5090
+    // put at the best conversation and prose rates (+2% and +3.5%) with structured output level.
+    constexpr float kBlockKeep = 0.7f;
+    const float threshold = (e_.dm_on ? 0.65f : 1.0f) * ((e_.df_on || e_.dm_on) ? kBlockKeep : 1.0f) * cum.th();
     while (T < cap && T - 1 < n && basalt::core::draft_keep(cum.table, chance, T - 1, threshold)) ++T;
     return T;
 }
@@ -535,7 +537,9 @@ void Session::kv_trim(int64_t positions) {
 
 std::string Session::kv_pool_line() const { return e_.kv_line(b_); }
 
-int64_t Session::kv_bytes() const { return e_.slot_kv_bytes(b_); }
+std::vector<Session::CardKv> Session::kv_by_card() const { return e_.slot_kv_by_card(b_); }
+
+std::vector<Session::CardKv> Session::kv_unmapped_by_card() const { return e_.kv_unmapped_by_card(); }
 
 uint64_t Session::kv_room_wanted(int64_t positions) { return e_.slot_room_wanted(b_, positions); }
 
@@ -696,9 +700,10 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
     }
     if (stopped == 2) return {Status::Refused, err};
     if (r.stop && r.stop()) {   // the engine ends a cancelled read
-        // never drop the read's own message: it may be the first witness of a device error
+        // cancels are ordinary traffic, so the level is info; the message stays because it may be the first
+        // witness of a device error
         if (err != "cancelled")   // (Lapilli) the stop alone has nothing to add
-            basalt::log::warn("basalt serve", "a prompt read stopped (code %lld, pos %lld): %s", (long long) stopped,
+            basalt::log::info("basalt serve", "a prompt read stopped (code %lld, pos %lld): %s", (long long) stopped,
                               (long long) r.pos, err.empty() ? "no message" : err.c_str());
         return {};
     }
@@ -746,8 +751,6 @@ basalt::core::DecodeHostTiming::AdaptStats Session::decode_adapt_stats() const {
 }
 
 // ---- the engine's facts
-
-Result Session::probe_env(basalt::program::ProbeEnv& env) { return e_.probe_env(env); }
 
 Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     std::string err;
