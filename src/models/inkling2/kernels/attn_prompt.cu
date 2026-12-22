@@ -1074,7 +1074,7 @@ __device__ __forceinline__ void dec_store(const DecPre<NT>& pre, __half (*tk)[kL
 // A block takes the kvh-th key/value head, slice s of segment `seg` (the whole window: segment 0) and up to NG groups of the
 // segment's rows, from group chunk * NG. Block x = chunk * kKvHeads + kvh: a chunk's eight heads side by side.
 template <int NG>
-__global__ void __launch_bounds__(kSmThreads * NG, NG == 1 ? 2 : 1) attn_decode_v70_kernel(const AttnArgs d, const int rows, const int z,
+__global__ void __launch_bounds__(kSmThreads * NG, NG == 1 ? 2 : 1) attn_decode_v70_kernel(const AttnArgs d, const int rows, const int z, const int min_keys,
                                                                                            const int* slices_device, float* __restrict__ part_ml, float* __restrict__ part_acc) {
     using namespace nvcuda;
     constexpr int kThreads = kSmThreads * NG;
@@ -1098,6 +1098,7 @@ __global__ void __launch_bounds__(kSmThreads * NG, NG == 1 ? 2 : 1) attn_decode_
     int64_t ulo = INT64_MAX, uhi = -1, pmin = INT64_MAX;
     for (int i = 0; i < nb; ++i) {
         const int p = d.pos[bfirst + i], n = p + 1, span = dec_span_of(n, slices);
+        if (n < min_keys) continue;   // a shallower row is the scalar kernel's
         pmin = min(pmin, (int64_t) p);
         if ((int64_t) s * span < n) {
             const int64_t slo = (int64_t) s * span, shi = min((int64_t) p, slo + span - 1);
@@ -1122,7 +1123,7 @@ __global__ void __launch_bounds__(kSmThreads * NG, NG == 1 ? 2 : 1) attn_decode_
         int64_t lo = 0, hi = -1;
         if (tid < nb) {
             const int p = d.pos[bfirst + tid], n = p + 1, span = dec_span_of(n, slices);
-            if ((int64_t) s * span < n) {
+            if (n >= min_keys && (int64_t) s * span < n) {
                 lo = (int64_t) s * span;
                 hi = min((int64_t) p, lo + span - 1);
             }
@@ -1135,7 +1136,7 @@ __global__ void __launch_bounds__(kSmThreads * NG, NG == 1 ? 2 : 1) attn_decode_
 #pragma unroll
     for (int x = 0; x < 2; ++x) {
         const int i = (r0 + 2 * x) / 3;
-        if (i < nr) {
+        if (i < nr && d.pos[gfirst + i] + 1 >= min_keys) {
             const int p = d.pos[gfirst + i], n = p + 1, span = dec_span_of(n, slices);
             pos_[x] = p;
             if ((int64_t) s * span < n) {
@@ -1349,8 +1350,19 @@ bool attention_decode_v70_applies(const AttnArgs& a, int rows) {
     return rows <= (a.seg.at.n > 0 || a.seg.at_d != nullptr ? kBatchRows : kDecodeRows) && max_rows <= kDecodeRows;
 }
 
-bool attention_decode_partials_v70(const AttnArgs& a, int rows, int z, float* part_ml, float* part_acc, void* stream) {
-    if (!attention_decode_v70_applies(a, rows)) return false;
+int64_t decode_v70_min_keys() {
+    static const int64_t keys = [] {
+        const char* e = std::getenv("BASALT_INK_DECODE_V70_MIN_KEYS");
+        if (e == nullptr || e[0] == 0) return kDecodeV70MinKeys;
+        char* end = nullptr;
+        const long long v = std::strtoll(e, &end, 10);
+        if (*end != 0 || v < 0) throw std::invalid_argument("BASALT_INK_DECODE_V70_MIN_KEYS must be a key count of 0 or more");
+        return (int64_t) v;
+    }();
+    return keys;
+}
+
+void attention_decode_partials_v70(const AttnArgs& a, int rows, int z, int64_t min_keys, float* part_ml, float* part_acc, void* stream) {
     static bool sized[kOptInDevices] = {};
     if (bool& done = sized[opt_in_device()]; !done) {
         cudaFuncSetAttribute(attn_decode_v70_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(SmemDec<1>));
@@ -1362,16 +1374,16 @@ bool attention_decode_partials_v70(const AttnArgs& a, int rows, int z, float* pa
     int nseg, max_rows;
     decode_shape(a, rows, nseg, max_rows);
     const int* slices = attention_decode_int8_slices_device();
+    const int mk = (int) std::min<int64_t>(min_keys, INT32_MAX);
     const int groups = (max_rows + kGrp - 1) / kGrp;
     cudaStream_t s = (cudaStream_t) stream;
     if (groups == 1)
-        bk::launch_pdl(attn_decode_v70_kernel<1>, dim3(kKvHeads, (unsigned) z, (unsigned) nseg), dim3(kSmThreads), sizeof(SmemDec<1>), s, a, rows, z,
+        bk::launch_pdl(attn_decode_v70_kernel<1>, dim3(kKvHeads, (unsigned) z, (unsigned) nseg), dim3(kSmThreads), sizeof(SmemDec<1>), s, a, rows, z, mk,
                        slices, part_ml, part_acc);
     else
         bk::launch_pdl(attn_decode_v70_kernel<2>, dim3((unsigned) (kKvHeads * ((groups + 1) / 2)), (unsigned) z, (unsigned) nseg), dim3(2 * kSmThreads),
-                       sizeof(SmemDec<2>), s, a, rows, z, slices, part_ml, part_acc);
+                       sizeof(SmemDec<2>), s, a, rows, z, mk, slices, part_ml, part_acc);
     check("attention_decode (V100 tensor cores)");
-    return true;
 }
 
 }  // namespace basalt::models::inkling2

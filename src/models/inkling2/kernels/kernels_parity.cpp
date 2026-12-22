@@ -937,7 +937,7 @@ void test_decode_invariance() {
         }
     }
     // solo windows: the rows of one conversation at depths from short to past 64K keys, across slice-size steps (8192 keys)
-    for (const int p0 : {0, 40, 2995, 8185, 16380, 65520, 65530, 70000}) {
+    for (const int p0 : {0, 40, 2995, 4090, 8185, 16380, 65520, 65530, 70000}) {
         const int64_t cap = p0 + kDecodeRows, max_keys = p0 + kDecodeRows;
         const int z = (int) std::min<int64_t>(kDecodeMaxSplits, std::max<int64_t>(1, (max_keys + kDecodeSpanUnit - 1) / kDecodeSpanUnit));
         std::vector<int> pos(kDecodeRows);
