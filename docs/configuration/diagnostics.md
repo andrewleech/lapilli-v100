@@ -125,6 +125,8 @@ other slots' work and must not be summed across slots.
 Environment variables read once by the Inkling 2 engine.
 
 - `BASALT_INK_PROMPT_INT8_V70=0`: on a V100, return the INT8 KV prompt (`--kv int8`) to the emulated attention kernel. By default it runs on the same WMMA tensor-core kernel as the fp16 and fp8 caches, dequantising each tile to fp16.
+- `BASALT_INK_DECODE_V70=0`: on a V100, disable tensor-core decode for full-attention INT8 visits. By default, a decode window's rows of at least 4,096 keys (the row's position plus one) run on WMMA tensor cores, one block per key slice and key/value head, with the scalar kernels' slices and combine kernel; shallower rows stay on the scalar kernels. The rows of a conversation go in groups of five: the three heads of each row of a group are the 16 rows of one product. A row takes its path from its own depth and its result does not depend on the window's row count, its place in the window, or the other conversations' rows of a batch window (each segment reads its own cache). With the variable set to 0 the scalar kernels run for every row.
+- `BASALT_INK_DECODE_V70_MIN_KEYS=N`: the depth from which a row takes the tensor-core decode (default 4,096; 0: every row). A lone shallow row is slower on the tensor cores than on the scalar kernels, a window of several rows is faster from about 2,000 keys.
 
 ## Flash-Next and Qwen4 environment flags (Lapilli, V100)
 
