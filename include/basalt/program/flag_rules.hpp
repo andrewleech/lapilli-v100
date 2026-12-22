@@ -9,7 +9,9 @@
 namespace basalt::program {
 
 /// The batch slots a start runs from `--max-running`. 1 given is the same as unset: a pooled served start runs one slot
-/// over the KV pool, any other start runs its solo session (0). 2 or more are that many slots.
+/// over the KV pool, any other start runs its solo session (0). 2 or more are that many slots. (Lapilli) Without the
+/// driver's virtual memory (a V100 under Windows) select_gpus (cli/gpu.cpp) sends an unset served start back to the solo
+/// session, and 1 given keeps its one slot, as in v0.16.
 inline int resolve_batch_slots(int max_running, bool serve, bool pooled) {
     if (max_running > 1) return max_running;
     return serve && pooled ? 1 : 0;
