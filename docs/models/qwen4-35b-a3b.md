@@ -121,8 +121,9 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
 - **Several cards:** the engine is Flash-Next's, so `gpu-mode peer` (experts and prompt layers over up to 4 cards) and `split`
   (up to 8) take the same flags as there. A peer also takes the experts the elastic KV pushes off the
   main card: its room past the experts the main card lacks holds copies of the main card's coldest experts, so a long context's KV does not
-  move those experts to the CPU ([GPUs](../configuration/gpus.md#peer-mode)). The DFlash 2 drafter runs beside a peer and
-  with a layer split as on one card (on a split it sits on the main card and reads the tapped layers over mapped host memory). The server's
+  move those experts to the CPU ([GPUs](../configuration/gpus.md#peer-mode)). The DFlash 2 drafter runs beside a peer as it
+  does on one card, but not with a layer split, where the MTP drafts (in Lapilli its taps would come from a prefill that Lapilli does not
+  keep). The server's
   `gpu-mode pool` runs one single-card engine per card, each needing room for the model and its KV cache, with `--max-running`
   per card ([GPUs](../configuration/gpus.md#request-pooling)).
 
@@ -143,8 +144,9 @@ releases it. Set the limit to zero to skip caching.
 
 ## Drafting
 
-On by default (`--spec` default 8; `--spec 0` turns it off): with the pack's DFlash 2 block drafter when it has
-one (below; on a V100 the MTP), else with its MTP drafter. Greedy output is bitwise the same
+On by default (`--spec` default 8; `--spec 0` turns it off). On a V100 the pack's MTP drafts, with a layer split too; its
+DFlash 2 block drafter, when it has one, drafts with `--drafter dflash2` on one card or beside a peer (below), and by default only
+in a pack without an MTP. Greedy output is bitwise the same
 with drafting on or off. The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the
 `mtp/draft_vocab` section): its draft steps score those tokens' head rows, plus the conversation's own tokens that the list
 lacks, instead of the whole 248,320-row head: an int8 head (`head_i8`, the published pack) or a Q6_K one is read in place
@@ -181,8 +183,8 @@ On one GPU with every target expert resident, eligible slots share a draft pass 
 several slot rows. Other placements continue drafting slot by slot.
 
 RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
-0.8 GB of BF16 as released, stored rounded in the pack) joins a pack as its `dflash2` section and is then the default drafter (`--drafter mtp` takes
-the MTP instead):
+0.8 GB of BF16 as released, stored rounded in the pack) joins a pack as its `dflash2` section. On a V100 the MTP stays the default, and `--drafter dflash2` takes the block drafter
+(below):
 
 ```sh
 python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 --into Qwen4-35B-A3B.basalt --undo-dir UNDO
@@ -217,7 +219,7 @@ wide window and on the CPU alone ([continuous batching](../architecture/continuo
 RTX 5090 at 400 W, `--kv int8`, `--ple-io ram`, `--max-context 262144`, one request at a time (`bench.sh`, the second of two runs).
 Decode, tok/s:
 
-| Test | Drafter off (`--spec 0`) | MTP (`--drafter mtp`) | DFlash 2 (the default on one card and beside a peer) |
+| Test | Drafter off (`--spec 0`) | MTP (`--drafter mtp`) | DFlash 2 (`--drafter dflash2`) |
 | --- | ---: | ---: | ---: |
 | Conversation | 313 | 392 | 445 |
 | Structured output | 313 | 529 | 1,080 |
