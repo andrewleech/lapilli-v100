@@ -13,6 +13,7 @@
 #include "basalt/kernels/packed_byte.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/volta_card.hpp"
 #include "basalt/kernels/weight_load.cuh"
 #include "basalt/core/diag.hpp"
 
@@ -505,7 +506,13 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     const bool mxfp4_cpasync = stream_card() && cap_groups >= 2 && cap_entries >= 8 &&
                               (cap_groups >= 4 || cap_entries >= 4 * cap_groups);
     int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
-    if (chain && grid_groups <= 0 && g_dec_gy > 0 && gy > g_dec_gy) gy = g_dec_gy;
+    // (Lapilli, V100) the decode cap on the block rows stays on a V100, as in v0.16: upstream 23d750572 ties it to the
+    // sm_90 dependents, and without it a window of R tokens launches a block row for each possible group (8 R for the
+    // Qwen4) where v0.16 strode over g_dec_gy (24): twice the blocks at 6 tokens, 2.7 times at 8, a group or none
+    // each instead of several. Each group's rows are the same warp code either way (iq_kernels_multi.cuh), so the
+    // same bits; the test is v0.16's chain (no PDL on a V100 to gate)
+    const bool v100_cap = g_gu2 >= 2 && !v1 && !g_old_kernels && basalt::volta::card();
+    if ((chain || v100_cap) && grid_groups <= 0 && g_dec_gy > 0 && gy > g_dec_gy) gy = g_dec_gy;
     // a gateless expert's up rows run through the gate/up kernels as two halves: rows [0, n_ff / 2) as the "gate", the
     // rest as the "up"
     NativeExpertLayout Lh = L;
