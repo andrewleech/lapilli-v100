@@ -28,6 +28,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
     bk::pdl_launch_dependents();
     int p, lo, n;
     row_keys(a, r, p, lo, n);
+    if (a.tensor_min_keys > 0 && n >= a.tensor_min_keys) return;   // (Lapilli, V100) this row's slices are the tensor-core kernel's
     if constexpr (SkipDeep) {
         if (n >= kMmaMinKeys) return;
     }
