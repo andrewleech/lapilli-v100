@@ -148,6 +148,7 @@ struct AttnArgs {
     void* q8 = nullptr;                ///< set: the (gated) output also as q8_1 blocks, [rows][kHeads * kHeadDim / 32]
     Segments seg;                      ///< a batch window's: each segment's caches
     int64_t min_full_keys = 0;          ///< proven lower bound for all rows, or zero; skips the shallow split launch
+    int64_t tensor_min_keys = 0;        ///< (Lapilli, V100) > 0: a row of at least this many keys is taken by the tensor-core decode kernel, and the split kernel skips it
 };
 /// Decode slices cover whole passes of kDecodeSpanUnit keys, with at most kDecodeMaxSplits slices. Their span depends on
 /// the row's key count and, for INT8 caches, the current device's slice count; other cache formats use kDecodeMaxSplits.
@@ -160,8 +161,15 @@ constexpr int kDecodeGroupRows = 5;
 /// tensor cores (attn_prompt.cu), a batch window too (a segment's rows over its own cache). A row's bits are the same alone,
 /// in any window, at any place in it, and beside any other conversations' rows. BASALT_INK_DECODE_V70=0 disables this path.
 bool attention_decode_v70_applies(const AttnArgs& a, int rows);
-/// Writes the slices' (m, l) and acc as attn_split_kernel does (for attn_combine_kernel); false (nothing written) unless applies.
-bool attention_decode_partials_v70(const AttnArgs& a, int rows, int z, float* part_ml, float* part_acc, void* stream);
+/// (Lapilli, V100) The tensor-core decode takes a row by its own depth: a row of at least decode_v70_min_keys() keys (its position
+/// plus one) goes to it, a shallower row to the scalar split kernel, so a row's bits never depend on the rest of the window. A lone
+/// shallow row is the tensor-core path's weak case (it was 2 to 4 % slower than the scalar kernels there). BASALT_INK_DECODE_V70_MIN_KEYS=N
+/// (read once; 0: every row on the tensor cores) overrides kDecodeV70MinKeys.
+constexpr int64_t kDecodeV70MinKeys = 4096;   // [INFERENCE] not measured end to end; attention-only: five rows win from about 2K keys, a lone row is level only near 32K
+int64_t decode_v70_min_keys();
+/// Writes the (m, l) and acc of the slices of the rows of at least min_keys keys as attn_split_kernel does (for
+/// attn_combine_kernel); the other rows' slots are left to the split kernel. Call only if applies.
+void attention_decode_partials_v70(const AttnArgs& a, int rows, int z, int64_t min_keys, float* part_ml, float* part_acc, void* stream);
 /// The kernels' shared-memory opt-ins are per device (a layer split runs them on two cards): the current device's index
 /// into their flags, below kOptInDevices.
 constexpr int kOptInDevices = 64;
