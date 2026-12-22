@@ -87,6 +87,11 @@ int main() {
                                           std::max(p_rows * (in_row + out_row) / r.link1, p_rows / r.rows1));
         const SharePlan p_free = peer_plan(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, 0, 0.0);
         CHECK(p_free.none_seconds == hand_free);
+
+        // (Lapilli) the plan stays as measured on two V100s: Basalt's accounting of the activations, of a reduction on
+        // the second card and of its staging lead (act_bytes, out_cap_bytes, peer_lead) changes none of its choices
+        CHECK(peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, 0, -1.0, 25.0 * in_row,
+                        25.0 * out_row, 0.5 * (double) ram_rows.size() * blob / r.link1) == p.take);
     }
 
     if (g_fail == 0) std::printf("share_rates_test: ok\n");

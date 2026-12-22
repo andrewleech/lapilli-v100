@@ -1356,7 +1356,7 @@ Basalt, ni bibliothèques CUDA ni environnement Python. 2. Installer un pilote N
 561.17), cuBLAS 12 dans le `PATH` (`cublas64_12.dll`, `cublasLt64_12.dll` : le CUDA Toolkit 12.6 à 12.9 l'installe ; la
 bibliothèque d'exécution de CUDA est dans les programmes) et le Microsoft Visual C++ 2015-2022 Redistributable (x64). 3. Créer
 l'environnement Python à la racine de l'archive avec [uv](https://docs.astral.sh/uv/getting-started/installation/) : `uv sync`
-(il installe un Python 3.12+ quand la machine n'en a pas), puis `bin\basalt doctor` vérifie le pilote, les cartes, cuBLAS et
+(il installe un Python 3.12 à 3.14 quand la machine n'en a pas), puis `bin\basalt doctor` vérifie le pilote, les cartes, cuBLAS et
 les paquets Python. 4. Télécharger un paquet et lancer le serveur avec sa commande (voir [Modèles
 recommandés](#modèles-recommandés)), puis ouvrir `http://127.0.0.1:8080/`. L'onglet Images est là dès le départ :
 installez-y un modèle. La voix s'allume dans À propos ([pas à pas](docs/voice-tutorial.fr.md)).
@@ -1371,7 +1371,7 @@ installez-y un modèle. La voix s'allume dans À propos ([pas à pas](docs/voice
 - Windows 10 ou 11 x64, ou Linux (lancé par des utilisateurs avec CUDA 12.6.3 sous Docker, sous Ubuntu 22.04, sous Ubuntu
   26.04 avec CUDA 12.8 et sous Debian 13 avec CUDA 12.9 ; les étapes de compilation ci-dessous sont pour Windows).
 - CUDA Toolkit 12.6 à 12.9 (CUDA 13 a abandonné Volta), Visual Studio 2022 Build Tools (C++), CMake 3.24+, et
-  [uv](https://docs.astral.sh/uv/getting-started/installation/) pour l'environnement Python du serveur (il installe Python 3.12+).
+  [uv](https://docs.astral.sh/uv/getting-started/installation/) pour l'environnement Python du serveur (il installe Python 3.12 à 3.14).
 - De la mémoire vive et un SSD rapide pour les experts qui ne tiennent pas dans les cartes. Essayé avec 96 Go de mémoire.
   Le Qwen4, le Flash-Next, Tinfield-1, le DeepSeek Coder et Hy4-flash lisent aussi une table dans le paquet à chaque jeton
   (la table n-gram du Qwen4, la table de jetons par couche du Flash-Next, les tables engram du DeepSeek et de Hy4-flash).

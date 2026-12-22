@@ -433,7 +433,12 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
             # the engine's own choice and its own flag rules, printed once here; the engine then sees only these cards,
             # main first
             if isinstance(plan, ValueError):
-                raise ModelError(f"{a.model}: {plan}")
+                # (Lapilli) engine_groups from the module's imports: imported here, it would be local to the whole
+                # function, and engine_from below would read it unbound
+                groups = engine_groups(file_engine + cli_engine)
+                kv = next((v for k, *v in reversed(groups) if k == "--kv"), [])
+                hint = f" (requested --kv {kv[0]})" if kv else ""
+                raise ModelError(f"{a.model}: {plan}{hint}")
             if isinstance(plan, list):
                 cfg["pool_plans"], plan = plan, plan[0]
             # a per-card slot list ("max-running": "16,8") is a pool setting: one count per replica, in gpu order
@@ -618,6 +623,10 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             drop_sidecar_vision(cfg)
         shown = [x for x in cfg["items"] if x not in cfg.get("shared_items", ())]
         shown += sampling_items(sampling_defaults) + [x for x in [vision_item(cfg.get("vision"), cfg)] if x]
+        from serve.config import unfiltered_penalty
+        if unfiltered_penalty(sampling_defaults):
+            print(tagged("warning", f"{cfg['model_name']} repetition penalty without a tail filter can degrade "
+                         "sampled text. Try --top-p 0.95 or --top-k 40."), flush=True)
         print(model_line(cfg["model_name"], cfg.get("name_width", 0), shown), flush=True)
         for line in cfg["start_lines"]:
             print(line, flush=True)
@@ -1146,7 +1155,8 @@ def main() -> int:
                 if not a.mock_engine:
                     warn_tight_ram(engine.info.get("arena_mib"))
                 if getattr(engine, "batch", 0):
-                    print(tagged("slots", slots_text(engine.batch, engine.max_context, m.kv_pool) + ", others queue"),
+                    requested = None if m.max_running_cards else m.max_running
+                    print(tagged("slots", slots_text(engine.batch, engine.max_context, m.kv_pool, requested) + ", others queue"),
                           flush=True)
             print(tagged("weights", f"loaded{f' {s.model}' if multi else ''}, ctx={engine.max_context} "
                                     f"images={'on' if s.vision else 'off'}"), flush=True)
@@ -1191,7 +1201,7 @@ def main() -> int:
                 refuse(i, str(e))
         ok = [i for i, c in enumerate(cfgs) if c is not None]
         if not ok:
-            return give_up("no model passed its checks")
+            return no_models()
         # (Lapilli) the packs of the models catalog the model folder holds, checked once the listed models are and served
         # after them; counted with them, as before the server listened first: several models (their totals files, their
         # names in the lines) and the engine line of what they share
@@ -1298,7 +1308,7 @@ def main() -> int:
         folder.starting = False
         services = list(router.services)
         if not services:
-            return give_up("no model passed its checks")
+            return no_models()
         refusal = co_resident_refusal(a.max_loaded_models, {s.model: router.cards(s) for s in services})
         if refusal:
             return give_up(refusal)
@@ -1330,6 +1340,10 @@ def main() -> int:
         name = registry.slots[index].name
         print(f"[server] error: model '{name}': {why}", file=sys.stderr, flush=True)
         registry.failed(index, why)
+
+    def no_models() -> None:
+        reasons = " | ".join(slot.error for slot in registry.slots if slot.error)
+        give_up(f"no model passed its checks: {reasons}")
 
     def give_up(why) -> None:
         if why:

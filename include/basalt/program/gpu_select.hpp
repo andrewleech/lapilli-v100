@@ -91,6 +91,7 @@ struct GpuModes {
     int peer = 0, split = 0, tensor = 0;
     bool peer_ada = false;          ///< its peers' kernels are among those -DPEER_ADA=ON / -DPEER_AMPERE=ON compile for an older card
     bool peer_default = false;      ///< (Lapilli) its peer cards hold its experts: two or more cards without gpu-mode run peer
+    bool split_main_first = false;  ///< its split fills the main card first (GpuCards::main_first)
 };
 
 /// (Lapilli, as v0.7, whose two V100s held such a model's experts on the second card) The mode `named` cards take when

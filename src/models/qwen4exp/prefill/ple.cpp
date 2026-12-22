@@ -41,18 +41,21 @@ bool Prefill::Run::Chunk::ple_land() {
         err = ple_next_err;
         return false;
     }
-    if (cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, m.cs) !=
-            cudaSuccess ||
-        cudaEventRecord(m.ple_copied[ple_buf], m.cs) != cudaSuccess) {
-        err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
+    // (Lapilli) Basalt 0.10.0's naming of the failing step (f21521cca), on our one stream (no side upload); the latch
+    // is drained with it, as cudaGetLastError did here, so the next read does not fail on this error
+    const size_t bytes = (size_t) T * N * sizeof(float);
+    const auto check = [&](cudaError_t status, const char* step) {
+        if (status == cudaSuccess) return true;
+        (void) cudaGetLastError();
+        err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(status) +
+              " (" + step + ", chunk at " + std::to_string(c0) + ", " + std::to_string(bytes) + " bytes)";
         return false;
-    }
+    };
+    if (!check(cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], bytes, cudaMemcpyHostToDevice, m.cs), "copy") ||
+        !check(cudaEventRecord(m.ple_copied[ple_buf], m.cs), "record completion")) return false;
     if (c0 + T < n) {
         // the other buffer's upload (a chunk ago) is done before the SSD thread refills it
-        if (cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]) != cudaSuccess) {
-            err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
-        }
+        if (!check(cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]), "wait for previous buffer")) return false;
         ple_next = std::async(std::launch::async, [&run = run, c1 = c0 + T, b = ple_buf ^ 1] {
             return run.ple_gather(c1, b, run.ple_next_err);
         });

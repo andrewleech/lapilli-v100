@@ -1301,7 +1301,7 @@ need to do the same. Every V100 owner benefits from your work.
 libraries and no Python environment. 2. Install an NVIDIA driver that supports CUDA 12.6 (tested: 561.17), cuBLAS 12 on
 the `PATH` (`cublas64_12.dll`, `cublasLt64_12.dll`: the CUDA Toolkit 12.6 to 12.9 installs it; the CUDA runtime is linked into the
 programs) and the Microsoft Visual C++ 2015-2022 Redistributable (x64). 3. Create the Python environment at the archive's top
-directory with [uv](https://docs.astral.sh/uv/getting-started/installation/): `uv sync` (it installs a Python 3.12+ when the
+directory with [uv](https://docs.astral.sh/uv/getting-started/installation/): `uv sync` (it installs a Python 3.12-3.14 when the
 machine has none), then `bin\basalt doctor` checks the driver, the cards, cuBLAS and the Python packages. 4. Download a pack and start the server with its
 command (see [Recommended models](#recommended-models)), then open `http://127.0.0.1:8080/`. The Images tab is there from
 the start: install a model from it. The voice is in About: turn it on there ([step by step](docs/voice-tutorial.md)).
@@ -1315,7 +1315,7 @@ the start: install a model from it. The voice is in About: turn it on there ([st
 - Windows 10 or 11 x64, or Linux (run by users with CUDA 12.6.3 in Docker, on Ubuntu 22.04, on Ubuntu 26.04 with CUDA 12.8
   and on Debian 13 with CUDA 12.9; the build steps below are for Windows).
 - CUDA Toolkit 12.6 to 12.9 (CUDA 13 dropped Volta), the Visual Studio 2022 Build Tools (C++), CMake 3.24+, and
-  [uv](https://docs.astral.sh/uv/getting-started/installation/) for the server's Python environment (it installs Python 3.12+).
+  [uv](https://docs.astral.sh/uv/getting-started/installation/) for the server's Python environment (it installs Python 3.12-3.14).
 - System RAM and a fast SSD for the experts that do not fit in VRAM. Tested with 96 GB of RAM. The Qwen4, the Flash-Next,
   Tinfield-1, the DeepSeek Coder and Hy4-flash also read a table from the pack at every token (the Qwen4's n-gram table,
   the Flash-Next's per-layer token table, the DeepSeek's and Hy4-flash's engram tables). Under Linux the engine reads it

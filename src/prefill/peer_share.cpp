@@ -661,7 +661,7 @@ void PeerShare::prepare(const Layer& L, const std::vector<Expert>& experts) {
 }
 
 bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vector<Expert>& experts, float* dst,
-                    void* main_stream, std::string& err, Reduce* reduce) {
+                    void* main_stream, std::string& err, Reduce* reduce, void* input_ready_event) {
     if (reduce != nullptr) reduce->active = false;   // (Lapilli) see Reduce
     Impl& m = *m_;
     const Dims& d = m.d;
@@ -757,6 +757,11 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
         const core::OnDevice od(m.main);
         cudaError_t me = cudaSuccess;
         auto take = [&](cudaError_t e) { if (e != cudaSuccess && me == cudaSuccess) me = e; };
+        // (Lapilli) `input_ready_event` (Basalt 0.10.0, 0923c35cc) is not read. DeepSeek, its caller, records it on this same
+        // `main_stream` once x and the routing are made (prefill_ffn.cpp, prepare_routed); `ev_x`, recorded here at the call,
+        // comes later on that stream, so x is ready either way. That is v0.16's timing: the same bits and speed. Reading the
+        // event would let x leave beside the shared experts queued after it, a speed change to measure before it is taken.
+        (void) input_ready_event;
         if (main_stream != nullptr) {
             take(cudaEventRecord(m.ev_x, (cudaStream_t) main_stream));
             take(cudaStreamWaitEvent(m.s_main, m.ev_x, 0));

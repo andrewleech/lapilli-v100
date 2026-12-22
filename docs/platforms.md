@@ -16,11 +16,11 @@ compute capability. For a Blackwell card, or the Arm64 machines of [arm64](arm64
 | Cards, driver | V100, a driver that supports CUDA 12.6 (tested: 561.17) | V100, a driver that supports CUDA 12.6 |
 | CUDA | 12.6 to 12.9 (CUDA 13 dropped the V100) | 12.6 to 12.9 |
 | Compiler, build | MSVC 19.44 (VS 2022), CMake 3.24+, Ninja | GCC 13 (the newest CUDA 12.6 takes), CMake 3.24+ |
-| Python | 3.12+ (uv installs it) | 3.12+ (uv installs it) |
+| Python | 3.12-3.14 (uv installs it) | 3.12-3.14 (uv installs it) |
 
 CMake 3.30 is what `CMakePresets.json` needs; a configure by hand takes 3.24. The configure checks the CUDA version, the
 compiler and the generator before anything compiles ([building](building.md#what-a-build-needs)). uv makes the Python
-environment and installs a Python 3.12+ where there is none.
+environment and installs a Python 3.12-3.14 where there is none.
 
 ## Release archives
 
@@ -36,7 +36,7 @@ families of the [README](../README.md#build), and holds no CUDA libraries and no
 - The Microsoft Visual C++ 2015-2022 Redistributable (x64).
 - The server's Python environment in a `.venv` at the archive's top directory, which `bin\basalt serve` uses when it is there.
   [uv](https://docs.astral.sh/uv/getting-started/installation/) makes it with the versions `uv.lock` pins, and installs a
-  Python 3.12+ when the machine has none:
+  Python 3.12-3.14 when the machine has none:
 
 ```bat
 uv sync
@@ -125,6 +125,11 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
 
 - WSL2 reports every disk as rotational (`lsblk -d -o NAME,ROTA` shows 1 for SSDs too), so the start-up warning that the n-gram
   table is on a rotational disk appears there whatever the drive is.
+- WSL2 [limits page-locked host memory](https://docs.nvidia.com/cuda/wsl-user-guide/index.html#known-limitations-for-linux-cuda-applications).
+  CUDA can fail to pin memory even with free RAM in the guest. If Qwen4 reports `cannot pin the encoder weights` with
+  dynamic vision, try `--vision cpu`. The CPU encoder is slower but does not need to pin the weights.
+  If `verify: mapped staging allocation failed` follows a failed `cudaHostRegister`, try reducing `--checkpoint-pool-mib`
+  to leave more page-locked memory for staging. The pool must still fit at least two checkpoints.
 
 ## Windows limitations
 

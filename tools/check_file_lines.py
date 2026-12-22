@@ -19,9 +19,10 @@ LIMIT = 1000
 
 SOURCE = frozenset({".c", ".h", ".cpp", ".hpp", ".cu", ".cuh", ".inc", ".in", ".py", ".js", ".cjs", ".css", ".html",
                     ".sh", ".cmake", ".yml", ".toml", ".jinja", ".manifest"})
-SOURCE_NAMES = frozenset({"CMakeLists.txt", "Dockerfile"})
+SOURCE_NAMES = frozenset({"CMakeLists.txt", "Dockerfile", "pytest.ini"})
 DATA = frozenset({".json", ".md", ".txt", ".ids", ".prof", ".tsv", ".allow", ".lock",  # documents, fixtures, lists
-                  ".svg", ".png", ".webp", ".gif", ".woff2", ".mp4"})                  # images, fonts, video
+                  ".svg", ".png", ".webp", ".gif", ".woff2", ".mp4",                   # images, fonts, video
+                  ".jsonl", ".avi"})   # (Lapilli) the bench fixtures (data/bench/serve) and the video test fixtures
 DATA_NAMES = frozenset({"LICENSE", "THIRD_PARTY_LICENSES", ".gitignore", ".gitattributes", ".dockerignore"})
 
 # Third-party code kept as its upstream wrote it. A path ending in "/" is a directory.

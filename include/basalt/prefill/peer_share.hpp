@@ -21,6 +21,9 @@ namespace basalt::prefill {
 class PeerShare {
 public:
     static constexpr int kMaxBufs = 3;       ///< the most buffer sets
+    /// (Lapilli) the staging buffers stay among the buffer sets: Basalt 0.10.0's ring of up to 32 staging buffers
+    /// (0923c35cc) is not taken, and `open` refuses more than this. DeepSeek's split shares size their ring up to it.
+    static constexpr int kMaxStageBufs = kMaxBufs;
 
     struct Dims {
         int64_t n_embd = 0, n_ff = 0;   ///< a routed expert's [2 n_ff, n_embd] gate/up and [n_embd, n_ff] down
@@ -119,6 +122,8 @@ public:
     /// Starts one layer: x [n_tokens][n_embd] (main card) is ready on `main_stream` (null: it is ready, and `dst` free); the
     /// experts' rows, in order, land in the consecutive rows of `dst` (main card, n_embd floats a row). False only on a bad
     /// argument.
+    /// (Lapilli) `input_ready_event` (Basalt 0.10.0, 0923c35cc) is not read: x leaves once `main_stream` has reached the
+    /// run, as in v0.16 (why: PeerShare::run). send_activations sends it sooner, before the routing.
     /// (Lapilli) Basalt 0.8.0's peer-side FP32 reduction (b67efe736) is not taken: on two V100s the second card's rows go
     /// back summed in 10 bits by Dims::combine, measured.  Its callers' Reduce stays inactive (`active` false), so they sum
     /// the rows on the main card as before; can_reduce() is false and release_reduce() has nothing to free.
@@ -130,8 +135,14 @@ public:
     };
     bool can_reduce(int tokens) const { (void) tokens; return false; }
     void release_reduce() {}
+    /// (Lapilli) 0: Basalt 0.10.0 plans from the staging ring's depth (0923c35cc: the second card's `peer_lead` in
+    /// ExpertTier::peer_take; e7d52eb15: a longer lead of RAM experts in DeepSeek's order), which Lapilli does not take.
+    /// With 0 the expert tier keeps v0.16's share plan (peer_take, measured on two V100s) and DeepSeek the order of the
+    /// 0.8.0 and 0.9.0 steps (twelve RAM experts in front; v0.16 staged in id order); `prepare` still stages up to
+    /// Dims::stage_bufs groups.
+    int stage_capacity() const { return 0; }
     bool run(const Layer& L, const float* x, int n_tokens, const std::vector<Expert>& experts, float* dst, void* main_stream,
-             std::string& err, Reduce* reduce = nullptr);
+             std::string& err, Reduce* reduce = nullptr, void* input_ready_event = nullptr);
     /// `stream` (main card) waits for the rows of the last `run`. The host waits only until the second card's calls are
     /// issued (a thread of its own issues them). False when one of them failed.
     bool join(void* stream, std::string& err);
@@ -223,9 +234,10 @@ inline SharePlan peer_plan(const ShareRates& r, const std::vector<int64_t>& ram_
 /// The winning `k` of `peer_plan` - the second card's share of the layer's RAM experts, from the front.
 inline int peer_take(const ShareRates& r, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes,
                      int64_t peer_rows, double blob, double in_row, double out_row, double lead = 0, double peer_blob = -1.0,
-                     double act_bytes = -1.0, double out_cap_bytes = -1.0) {
+                     double act_bytes = -1.0, double out_cap_bytes = -1.0, double peer_lead = 0.0) {
     (void) act_bytes;       // (Lapilli) Basalt 0.8.0's accounting of its peer-local activations and reduction (b67efe736),
-    (void) out_cap_bytes;   // which Lapilli does not take: the plan stays as measured on two V100s
+    (void) out_cap_bytes;   // and 0.10.0's of the second card's staging lead (0923c35cc), which Lapilli does not take:
+    (void) peer_lead;       // the plan stays as measured on two V100s
     return peer_plan(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, lead, peer_blob).take;
 }
 

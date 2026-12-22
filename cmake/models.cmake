@@ -3,7 +3,7 @@
 # `if(BASALT_MODEL_<ARCH>)`. A model left out is not compiled, not linked and not registered.
 
 # Every model that ships: the architecture ids, as `general.architecture` names them.
-set(BASALT_BUILTIN_MODELS qwen4exp deepseek41 qwen35 qwen35moe hy4flash inkling2 ernie55 gemma4 glm5next mistral5)
+set(BASALT_BUILTIN_MODELS qwen4exp deepseek41 qwen35 qwen35moe hy4flash inkling2 ernie55 gemma4 glm5next mistral5 museglimmer)
 
 # BASALT_MODELS defaults to "all", which follows BASALT_BUILTIN_MODELS, so a build folder picks up a model added later. The
 # cache keeps the word, not the list: a list would stay in the folder and leave every newer model out. A folder that
@@ -18,10 +18,11 @@ endif()
 # The resolved list, as a normal variable over the cache entry for the rest of the configure.
 if(BASALT_MODELS STREQUAL "all")
   set(BASALT_MODELS ${BASALT_BUILTIN_MODELS})
-  # (Lapilli) mistral5's kernels are Blackwell's (sdsa.cu, ops.cu, streams.cu: instructions a V100 does not have, not ported
-  # yet): `all` leaves it out of a V100 build. Naming it in the list still builds it.
+  # (Lapilli) mistral5's and museglimmer's kernels are Blackwell's (mistral5: sdsa.cu, ops.cu, streams.cu; museglimmer:
+  # attn_mma.cu, attn_prompt.cu, vision/kernels.cu: instructions a V100 does not have, not ported yet): `all` leaves them out
+  # of a V100 build. Naming one in the list still builds it.
   if(BASALT_CUDA_CC EQUAL 70)
-    list(REMOVE_ITEM BASALT_MODELS mistral5)
+    list(REMOVE_ITEM BASALT_MODELS mistral5 museglimmer)
   endif()
 endif()
 

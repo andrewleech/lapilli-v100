@@ -10,14 +10,10 @@ namespace {
 // The shape of a round's cost by window size, relative to one token, used only below the smallest measured size or
 // while a single size is measured (two measured sizes give the cost of a row; measured round times replace both).
 // `kShape` sits on the CPU-spilled MoE curve; `kResidentRow` is the flatter Tensor Core slope when all weights stay on card.
-// (Lapilli) Both shapes run to kMaxT: it went from 16 to 32 with upstream while they stopped at 16, so a window of 17 to 32
-// tokens cost nothing under them (only with a --spec above 16 and a shape in use: no model's default reaches it). Past 16
-// each keeps its last step (0.35 and 0.16 a token); the static_asserts keep the next kMaxT from leaving sizes at zero.
-constexpr double kShape[] = {0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6,
-                             3.95, 4.3, 4.65, 5.0, 5.35, 5.7, 6.05, 6.4,
-                             6.75, 7.1, 7.45, 7.8, 8.15, 8.5, 8.85, 9.2,
-                             9.55, 9.9, 10.25, 10.6, 10.95, 11.3, 11.65, 12.0};
-static_assert(std::size(kShape) == DraftPolicy::kMaxT + 1, "a cost for every window size");
+constexpr double kShape[] = {0.0,  1.0,  1.35, 1.7,  2.05, 2.45, 2.85, 3.25, 3.6,  3.95, 4.3,
+                             4.65, 5.0,  5.35, 5.7,  6.05, 6.4,  6.75, 7.1,  7.45, 7.8,  8.15,
+                             8.5,  8.85, 9.2,  9.55, 9.9,  10.25, 10.6, 10.95, 11.3, 11.65, 12.0};
+static_assert(sizeof(kShape) / sizeof(kShape[0]) == DraftPolicy::kMaxT + 1, "kShape must cover 0..kMaxT");
 constexpr double kResidentRow = 0.14;
 // (Lapilli) the shape with a V100 as the main card, measured on one (a 512-expert UD-Q4_K_XL pack over two V100s,
 // basalt-bench's conv and prose fixtures, verify ms by window size): a window of t tokens costs about 1 + 0.16 (t - 1)

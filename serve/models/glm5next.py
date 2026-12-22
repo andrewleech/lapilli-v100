@@ -85,12 +85,12 @@ class GlmParser:
         self.first = False
 
     def _commit(self, out: list) -> None:
-        """Close the current argument: a string stays as written, anything else the schema's type reads it as. (Lapilli) As
-        every reader decides it (frontend._decode_param): the text where the grammar lets the model write text, and a
-        schema of `true`, which JSON Schema allows, says as little as none."""
-        value = "".join(self._raw_parts).strip("\n")
-        if self.schema and isinstance(self.schema, dict):
-            value = frontend._decode_param(value, self.schema)
+        """Close the current argument: a string stays as written, anything else the schema's type reads it as."""
+        text = "".join(self._raw_parts).strip("\n")
+        if isinstance(self.schema, dict) and self.schema:
+            value = frontend._decode_param(text, self.schema)
+        else:
+            value = text
         self.args[self.key] = value
         self._frag(out, self.key, value)
         self.key, self.schema, self._raw_parts = "", None, []
@@ -260,7 +260,10 @@ class GlmParser:
         while self.state == "call" and self._call(out):
             pass
         if self.state == "call":
-            self.call, self.args, self.key, self._raw_parts = None, {}, "", []
+            if self.stream_tools and self.call is not None and not self.first:
+                out.append(Event("tool_args", "}", call=self.call))
+            self.call, self.args, self.key, self.schema, self._raw_parts, self.first = None, {}, "", None, [], True
+            self.buf = ""
             self.state = "content"
         if self.buf:
             self._emit(out, len(self.buf))

@@ -475,7 +475,6 @@ class EngineControl:
     def encode_video(self, video, out, words: str = "", timeout: float | None = None) -> str:
         """ENCV: the engine's in-process encoder reads the video file and writes one record per group to `out`; its
         `OK <groups> <nx> <ny> <ms> <time,...>` line. As encode_images otherwise."""
-        # (Lapilli) the paths quoted as ENC's are: a video in a folder with a space reached the engine as two words
         return self._encode(f"ENCV {_enc_path(video)} {_enc_path(out)} {words}".rstrip(), 1, "video", timeout)[0]
 
     def _retire(self, why: str) -> None:
