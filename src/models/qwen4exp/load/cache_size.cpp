@@ -22,6 +22,10 @@ void chain_b_off(Context& context, int dev) {
     auto& o = *context.o;
     *context.pipe_batch_want = false;
     o.vram_reserve_mib -= *context.kPairMib0;
+    if (o.serial_window_rows > 0) {   // the windows widened for the pipeline go back to the ordinary rows
+        o.window_rows = o.serial_window_rows;
+        o.serial_window_rows = 0;
+    }
     basalt::log::info("basalt generate", "pipe batch: off: experts would leave VRAM (CUDA%d)", dev);
 }
 
@@ -186,18 +190,31 @@ int cache_size(Context& context) {
         }
         // the batch windows' rows: every slot's whole draft window when every expert still fits beside them, else the
         // most rows that leave them all resident, else up to the device-planned MoE tail's cap on partial-resident cards
+        int64_t pipe_wide_b = 0;   // of late_b, the pipeline's wider windows beyond the ordinary rows on chain B (see below)
         {
             const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
             const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b + first_b;
-            const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu,
-                                              (int64_t) free_b - fixed, (int64_t) expert_total_bytes, window_b);
+            int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu,
+                                        (int64_t) free_b - fixed, (int64_t) expert_total_bytes, window_b);
+            // the layer split's pipeline runs two microbatches, each in a window of up to kPipeWindowRows rows: both chains'
+            // verifiers and the slots' buffers take that width, and the ordinary rounds keep the rows above
+            const int pipe_rows = *context.pipe_batch_want ? pipe_window_rows(o.batch, o.spec) : 0;
+            const int serial_rows = rows;
+            if (pipe_rows > serial_rows) {
+                o.serial_window_rows = serial_rows;
+                rows = pipe_rows;
+                // chain A's windows are counted below, as for any rows; chain B's own verifier and slot buffers come out of the
+                // pair reserve (kPairMib0) at the ordinary rows, and only their growth is counted here
+                pipe_wide_b = window_b(rows) - window_b(serial_rows);
+                late_b += pipe_wide_b;
+            }
             o.window_rows = rows;
             context.window_arena_planned = (uint64_t) arena_b(rows);
             late_b += window_b(rows);
             // the start's graphs of the batch windows' bucketed row counts (1..32, step 8 to 64, step 16 past 64): what
             // is left beside every expert, up to ~22 MiB a count; never a slot of the expert cache
             constexpr int64_t kGraphBytesPerCount = 22ll << 20;
-            const int64_t counts = basalt::core::Verifier::batch_graph_count(rows);
+            const int64_t counts = basalt::core::Verifier::batch_graph_count(serial_rows);
             const int64_t left = (int64_t) free_b - fixed - window_b(rows) - (int64_t) expert_total_bytes;
             o.window_graph_bytes = batch_windows ? std::max<int64_t>(0, std::min<int64_t>(left, counts * kGraphBytesPerCount)) : 0;
             late_b += o.window_graph_bytes;
@@ -216,8 +233,11 @@ int cache_size(Context& context) {
                     first_b += (int64_t) ((context.dflash2->ring_set_bytes() + gran - 1) / gran * gran) * (o.batch - 1);
                 }
             }
-            if (rows < want)
-                basalt::log::info("basalt generate", "batch windows: %d rows (%d would leave experts out of VRAM)", rows, want);
+            if (serial_rows < want)
+                basalt::log::info("basalt generate", "batch windows: %d rows (%d would leave experts out of VRAM)", serial_rows, want);
+            if (pipe_rows > serial_rows)
+                basalt::log::info("basalt generate", "pipe batch: windows of %d rows for the two microbatches (+%lld MiB for both chains)",
+                                  pipe_rows, (long long) ((2 * pipe_wide_b) >> 20));
         }
         const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b + first_b;
         // page-locked host memory takes device memory per GiB mapped: a 1 GiB probe gives the rate, applied to what a
@@ -290,6 +310,10 @@ int cache_size(Context& context) {
         if (multi_gpu && *context.pipe_batch_want && slots < (int64_t) (*context.split_at)[0] * g.n_expert) {
             chain_b_off(context, 0);
             reserve -= (int64_t) *context.kPairMib0 << 20;
+            if (o.serial_window_rows == 0 && pipe_wide_b > 0) {   // chain_b_off put the windows back to the ordinary rows
+                reserve -= 2 * pipe_wide_b;   // both chains' growth
+                context.window_arena_planned = (uint64_t) arena_b(o.window_rows);
+            }
             slots = ((int64_t) free_b - reserve) / blob;
         }
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
