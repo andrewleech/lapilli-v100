@@ -285,11 +285,13 @@ model's experts or caches.
 - **Flash-Next:** the experts no card holds are read from one pinned RAM copy that all stages share, and each card's adaptive swaps stay
   within its own layers.
 - **Flash-Next and Qwen4-35B-A3B:** with a layer split on two cards and two or more chats decoding, the engine runs two chains of windows. One
-  chat's window can run beside the other chain's. A single chat runs as before. The pipeline is on by rule, with no flag. It
-  starts only when every expert of both cards fits in VRAM with its reserve. If they do not fit, the start log says
-  `pipe batch: off: experts would leave VRAM`, and the split runs as before. `BASALT_PIPE_PARTIAL=1` lets the pipeline run with some experts outside VRAM, using device-planned misses and CPU expert computation; both chains reserve graph space, and a card unable to plan misses disables the pipeline. A new chat's prompt read drains the pipeline first.
-  With `--vision cpu`, text batches can use the pipeline; it pauses while any slot holds pictures. With the in-engine image encoder or in reproducible mode the second chain is not built. The batch line reports it: `pipelined N (chain A a, chain B b)` counts the windows run
-  through the pipeline, and `drains D (K for upkeep)` counts the drains, K of them from upkeep, which runs every 256 jobs.
+  chat's window can run beside the other chain's. A single chat runs as before. The pipeline starts when every expert fits
+  in VRAM with its reserve. `BASALT_PIPE_PARTIAL=1` also allows experts outside VRAM; Q6_K gate, up and down weights throughout
+  enable that mode by default, and `BASALT_PIPE_PARTIAL=0` disables it. Each card plans misses on the device and the CPU computes
+  them; both chains reserve graph space. A card unable to plan misses disables the pipeline. A new prompt read drains it first.
+  With `--vision cpu`, text batches use the pipeline, pausing while any slot holds pictures. With the in-engine image encoder or
+  reproducible mode the second chain is not built. The batch line reports `pipelined N (chain A a, chain B b)` windows and
+  `drains D (K for upkeep)`, including upkeep every 256 jobs (every 8 with partial adaptive experts, and every 2 while a swap is pending).
   With the MTP drafter and 3 or more slots, the windows of the two chains hold 16 rows (an ordinary round's hold 8 at 8 slots, which leaves no
   room for drafts beside each slot's own row), so a pipelined round takes up to 32 rows between its two microbatches; the start log says
   `pipe batch: windows of 16 rows for the two microbatches`. Rounds that do not pipeline keep the ordinary rows. If the wide windows' graphs do not
