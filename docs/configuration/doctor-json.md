@@ -17,13 +17,15 @@ exists. With a model file in the settings, its own folder is the one reported; `
 {
   "schema": 1,
   "ok": true,
-  "python": {"version": "3.12.4", "executable": "/path/to/python"},
-  "driver": {"name": "610.57.04", "cuda": "13.3"},
-  "gpus": [{"index": 0, "name": "RTX 5090", "arch": "12.0", "vram_mib": 32607}],
-  "cuda": {"cublas": {"found": true, "path": "/usr/local/cuda/lib64/libcublas.so.13", "version": "13.6.0"}},
-  "ram": {"total_mib": 124113, "available_mib": 89553},
-  "disk": {"path": "/data/models", "free_bytes": 227761209344, "total_bytes": 488420507648},
-  "checks": [{"id": "driver", "status": "ok", "message": "the NVIDIA driver 610.57.04 (CUDA 13.3)"}]
+  "python": {"version": "3.12.16", "executable": "C:\\lapilli\\.venv\\Scripts\\python.exe"},
+  "driver": {"name": "561.17", "cuda": "12.6"},
+  "gpus": [{"index": 0, "name": "Tesla V100-SXM2-32GB", "arch": "7.0", "vram_mib": 32768},
+           {"index": 1, "name": "Tesla V100-SXM2-32GB", "arch": "7.0", "vram_mib": 32768}],
+  "cuda": {"cublas": {"found": true, "path": "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.6\\bin\\cublas64_12.dll",
+                      "version": "12.6.4"}},
+  "ram": {"total_mib": 97998, "available_mib": 64743},
+  "disk": {"path": "C:\\lapilli\\models", "free_bytes": 210792882176, "total_bytes": 1000186310656},
+  "checks": [{"id": "driver", "status": "ok", "message": "the NVIDIA driver 561.17 (CUDA 12.6)"}]
 }
 ```
 
