@@ -1,7 +1,14 @@
 # cmake/tests_runs_kernels.cmake - tests (BUILD_TESTING): real-engine runs on a model pack, and the GPU kernel parity programs.
 # Included from the top-level CMakeLists.txt at its place in the order.
 
-find_package(Python3 3.10 COMPONENTS Interpreter QUIET)   # (Lapilli) the server runs on Python 3.10+
+# (Lapilli) 3.11: the oldest Python the test scripts below run on. flag_table_test reads data/flags.toml with tomllib,
+# new in 3.11; grammar_engine_test, split_vision_test and tokenizer_parity also need the regex package (the last one
+# skips without it); sleep_wake_test imports the server's serve/engine/suspend.py, the standard library alone. The
+# server itself asks for 3.12 (pyproject.toml). Without such a Python the Python tests are left out, and this says so.
+find_package(Python3 3.11 COMPONENTS Interpreter QUIET)
+if(NOT Python3_Interpreter_FOUND)
+  message(STATUS "basalt: no Python 3.11 or newer found: the tests that run a Python script are not registered")
+endif()
 
 # closing the engine's stdin mid-request stops it (runs the real engine on a model pack:
 # -DBASALT_STDIN_STOP_MODEL=<pack>, with python3)

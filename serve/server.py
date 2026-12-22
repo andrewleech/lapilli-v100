@@ -24,8 +24,8 @@ import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
-if sys.version_info < (3, 10):    # (Lapilli) 3.10 and newer, as Lapilli has always run (Ubuntu 22.04's)
-    print("[server] error: Python 3.10 or newer is required", file=sys.stderr)
+if sys.version_info < (3, 12):
+    print("[server] error: Python 3.12 or newer is required", file=sys.stderr)
     raise SystemExit(2)
 
 faulthandler.enable()   # a segfault leaves a Python traceback on stderr, before the serve imports can crash too

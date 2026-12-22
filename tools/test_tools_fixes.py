@@ -548,13 +548,18 @@ class TestCMakeInvariants(unittest.TestCase):
         cmake = cmake_text(ROOT / "CMakeLists.txt")
         self.assertLess(cmake.index("add_subdirectory(tools/vision)"),
                         cmake.index("basalt_gpu_test(NAME hy4_encoder_parity COMMAND hy4_encoder_parity)"))
-        # (Lapilli) the oldest Python is the one the server accepts, the same in all the places that name it (upstream asks for 3.12)
+        # (Lapilli) the server's oldest Python is pyproject.toml's, and the READMEs' install steps name its range; the
+        # tests' interpreter (CMake) may be older, never newer, and is found before any test reads it
         oldest = re.search(r"sys\.version_info < \((\d+), (\d+)\)", (ROOT / "serve" / "server.py").read_text(encoding="utf-8"))
-        python = ".".join(oldest.groups())
-        self.assertLess(cmake.index(f"find_package(Python3 {python} COMPONENTS Interpreter QUIET)"),
-                        cmake.index("if(BASALT_STDIN_STOP_MODEL AND Python3_Interpreter_FOUND)"))
-        for readme in ("README.md", "README.fr.md"):
-            self.assertIn(f"Python {python}+", (ROOT / readme).read_text(encoding="utf-8"), readme)
+        server = (int(oldest[1]), int(oldest[2]))
+        req = re.search(r'requires-python = ">=(\d+)\.(\d+), <(\d+)\.(\d+)"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(server, (int(req[1]), int(req[2])))
+        span = (f"{req[1]}.{req[2]}", f"{req[3]}.{int(req[4]) - 1}")   # <3.15: 3.14 the newest
+        self.assertIn("Python %s-%s" % span, (ROOT / "README.md").read_text(encoding="utf-8"))
+        self.assertIn("Python %s \u00e0 %s" % span, (ROOT / "README.fr.md").read_text(encoding="utf-8"))
+        tests = re.search(r"find_package\(Python3 (\d+)\.(\d+) COMPONENTS Interpreter QUIET\)", cmake)
+        self.assertLessEqual((int(tests[1]), int(tests[2])), server)
+        self.assertLess(tests.start(), cmake.index("Python3_"))
         self.assertIn(".venv/Scripts/python.exe", cmake)
         self.assertIn('BASALT_BENCH_BUILD_TYPE="$<CONFIG>"', cmake)
         # Every standalone add_test outside _basalt_labelled_test must carry a cpu/gpu label.
