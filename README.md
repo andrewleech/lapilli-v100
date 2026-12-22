@@ -54,7 +54,7 @@ the model and hear it answer ([The voice](#the-voice)).
 tabs), with the conversations and the images kept on the server; the Flash-Next's Engine settings. Screenshots of this build. The
 page is in English or in French (About, <b>Page settings</b>).</sub></p>
 
-> Based on Basalt 0.7.3 (`fc721dec`, December 10, 2026) and 57 of its later commits (up to `aaec0942`, December 14, 2026).
+> Based on Basalt 0.10.0 (`a4cfc94f`, December 19, 2026).
 > Provided as is, without support (see [Support](#support)).
 
 ## The models

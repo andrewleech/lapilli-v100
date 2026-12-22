@@ -54,8 +54,7 @@ l'onglet Experts (aux trois hexagones), les 24 576 experts du Flash-Next, pend
 bouton ⓘ au bout des onglets), avec les conversations et les images gardées par le serveur ; la rubrique Réglages du moteur du
 Flash-Next. Captures de cette version. La page s'ouvre en anglais, et passe en français dans About, <b>Page settings</b>.</sub></p>
 
-> Fondé sur Basalt 0.7.3 (`fc721dec`, 10 décembre 2026) et 57 de ses commits suivants (jusqu'à `aaec0942`,
-> 14 décembre 2026). Fourni tel quel, sans assistance (voir [Assistance](#assistance)).
+> Fondé sur Basalt 0.10.0 (`a4cfc94f`, 19 décembre 2026). Fourni tel quel, sans assistance (voir [Assistance](#assistance)).
 
 ## Les modèles
 
