@@ -244,6 +244,9 @@ int cache_fill(Context& context) {
             }
             if (o.batch >= 2 && stage_batch_slots > 0 && kv_floor <= 0)
                 spc.batch_graphs = (uint64_t) (basalt::core::Verifier::batch_graph_count(rows) * kBatchGraphReservePerCount);
+            // with experts out of VRAM both chains capture every row count's graphs on this card (partial_pipe)
+            if (*context.pipe_batch_want && si == 0 && serve::partial_pipe())
+                spc.batch_graphs += (uint64_t) serve::partial_graph_mib(rows) << 20;
             spc.pin_map = context.pin_map_bytes > 0
                 ? context.pin_map_bytes
                 : (o.resident_cpu_experts && o.resident_pin ? basalt::core::pin_mapping_bytes(expert_total_bytes) : 0);
@@ -259,8 +262,9 @@ int cache_fill(Context& context) {
             sized = fill_for(room);
         };
         plan_cache();
-        // chain B needs every expert of this stage's layers to have a slot; without them it goes off and its reserve goes back
-        if (*context.pipe_batch_want && sized.size() < (size_t) (st.le - st.lb) * (size_t) g.n_expert) {
+        // chain B needs every expert of this stage's layers to have a slot, unless the windows plan the misses on the device
+        // (partial_pipe, whose graphs post_cache_bytes charged); without them it goes off and its reserve goes back
+        if (*context.pipe_batch_want && !serve::partial_pipe() && sized.size() < (size_t) (st.le - st.lb) * (size_t) g.n_expert) {
             chain_b_off(context, st.dev);
             plan_window();   // the pipeline's wider windows went with it
             plan_cache();

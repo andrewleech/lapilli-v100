@@ -163,7 +163,12 @@ model's experts or caches.
 - **Flash-Next and Qwen4-35B-A3B:** with a layer split on two cards and two or more chats decoding, the engine runs two chains of windows. One
   chat's window can run beside the other chain's. A single chat runs as before. The pipeline is on by rule, with no flag. It
   starts only when every expert of both cards fits in VRAM with its reserve. If they do not fit, the start log says
-  `pipe batch: off: experts would leave VRAM`, and the split runs as before. A new chat's prompt read drains the pipeline first.
+  `pipe batch: off: experts would leave VRAM`, and the split runs as before. `BASALT_PIPE_PARTIAL=1` in the environment lets it start
+  with some experts out of VRAM: each card's windows plan the experts it lacks on the device (the device-planned MoE tail) and the CPU
+  computes them, both chains keep their graphs beside the smaller cache (the start log says `pipe batch: experts may stay out of VRAM`,
+  with the MiB the first card reserves), and a KV move that leaves the cache above its floor no longer ends the pipeline. A card whose windows
+  cannot plan on the device runs without it (`pipe batch: off: verifier N of A0 A1 B0 B1 cannot plan its experts' misses on the
+  device`). A new chat's prompt read drains the pipeline first.
   In reproducible mode the second chain is not built, and the pipeline is off. The batch line reports it: `pipelined N (chain A a, chain B b)` counts the windows run
   through the pipeline, and `drains D (K for upkeep)` counts the drains, K of them from upkeep, which runs every 256 jobs.
   With the MTP drafter and 3 or more slots, the windows of the two chains hold 16 rows (an ordinary round's hold 8 at 8 slots, which leaves no

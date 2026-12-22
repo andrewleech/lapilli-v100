@@ -11,6 +11,7 @@
 #include "basalt/program/expert_spill.hpp"
 #include "basalt/program/grammar/guard.hpp"
 #include "basalt/platform/system.hpp"
+#include "pipe_partial.hpp"
 
 #include <functional>
 #include <optional>

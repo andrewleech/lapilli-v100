@@ -310,6 +310,9 @@ private:
     bool pipe_wide_{};
     basalt::core::PoolMultiFn win_pool_fn{};
     void* win_pool_user{};
+    /// The two chains' stages run on two threads over one CPU expert pool and its work tables: a pipelined window's calls
+    /// into it take this lock (the device plan, ring and completion flags are each stage's own).
+    std::mutex pipe_pool_mu{};
     std::vector<basalt::core::SessionState> rviews{};
     std::vector<std::vector<basalt::core::SessionState>> sviews{};   ///< a layer split's later stages' views of a slot's state, per stage and slot
     basalt::core::SessionState* rsp{};
@@ -662,6 +665,8 @@ private:
     int64_t cache_floor_slots_side(const KvSide& sd);
     /// the side's own version: its cache holds every expert of its layers and its verifier runs the zero-doorbell windows
     bool side_all_resident(const KvSide& sd);
+    /// every expert of side k's layers is in a slot of its cache
+    bool side_experts_home(int side);
     /// every expert of every side's layers is in a slot of its cache (the pipeline's gate, see batch.cpp round_begin)
     bool pipe_experts_home();
     int resident_peers_side(const KvSide& sd, const basalt::core::SessionState& self);
