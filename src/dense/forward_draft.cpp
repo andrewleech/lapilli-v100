@@ -1,6 +1,7 @@
 // src/dense/forward_draft.cpp - the dense stack's drafter passes: the block drafter's drafts and the MTP drafter's chunk,
 // window, step and batch.
 #include "forward_ops.hpp"
+#include "basalt/kernels/volta_card.hpp"
 
 namespace basalt::dense {
 
@@ -115,7 +116,9 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
             kernels::row_logprobs(b.hl + h0 * (size_t) nv, B - 1, nv, b.tok + q0 + 1, bd.top_k, b.blp, b.lp_scratch, s);
             kernels::candidate_tree(b.blp, kernels::kLogprobStride, bd.top_k, b.bsel + h0 * (size_t) bd.rank, bd.pred,
                                     bd.succ, bd.rank, sts[k]->win_tok, B - 1, std::clamp(m.o.spec, 2, kWindow), sts[k]->dtree, s, bd.sel_u_scale,
-                                    bd.sel_c_scale, b.bpairs);
+                                    // (Lapilli, V100) the one-kernel tree, as in v0.16: on a V100 the tree built from the pairs
+                                    // (0.10.0, 5d272a8b3) is not the same tree (dense_ops_parity, candidate_tree pairs)
+                                    bd.sel_c_scale, basalt::volta::card() ? nullptr : b.bpairs);
         } else {
             kernels::CandidateDraw draw;
             draw.temperature = sts[k]->dtemp;
