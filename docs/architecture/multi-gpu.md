@@ -49,6 +49,9 @@ gpu-mode split: GPU 1 (RTX 5060 Ti) would hold nothing: its share ...
 gpu 1,0: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be sm_120
 ```
 
+(Lapilli) Basalt's rules and messages, on Blackwell: in Lapilli every card must be a V100 (sm_70), and CMake refuses
+`-DPEER_ADA` and `-DPEER_AMPERE` ([GPUs](../configuration/gpus.md)).
+
 - The main card must be sm_120. Split and tensor need every card sm_120. Peer also takes an sm_89 card in a `-DPEER_ADA=ON` build,
   or an sm_86 or sm_80 card in a `-DPEER_AMPERE=ON` build, and only for a model whose `GpuModes::peer_ada` is true (its peer
   kernels are among those that build compiles for the older card).
