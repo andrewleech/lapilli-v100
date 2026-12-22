@@ -11,16 +11,45 @@ namespace basalt::models::qwen4exp::serve {
 
 namespace {
 // A pipelined window's calls into the CPU expert pool. The two chains' stages run on two threads over one pool and its work
-// tables, so only the CPU dispatch is serialised: each stage has its own device plan, ring and completion flags.
+// tables, so only the CPU dispatch is serialised: each stage has its own device plan, ring and completion flags. A layer whose
+// routed experts the device planned all as hits has nothing for the pool: it counts its usage and waits for no lock, so it
+// does not queue behind the other card's CPU misses. Its hits are added to the pool's counters once, when the window ends.
 struct PipePool {
     std::mutex& mutex;
     void* split;
     std::string& error;
+    int64_t hits = 0, calls = 0;
+
+    ~PipePool() {
+        if (hits == 0) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        auto& drive = *static_cast<SplitDrive*>(split)->base;
+        drive.d.cache_hits += hits;
+        drive.d.experts += hits;
+        drive.calls += calls;
+    }
 
     static void run(void* user, const float* x, const int32_t* ids, int64_t n, int64_t k, float* out, int64_t layer) {
         auto& p = *static_cast<PipePool*>(user);
+        auto& split = *static_cast<SplitDrive*>(p.split);
+        auto& d = split.base->d;
+        // the stages own disjoint layers, so their usage rows are disjoint too
+        const auto* plan = split.plan[layer >= split.end[0]];
+        const int64_t entries = n * k;
+        if (!d.map && !split.base->routing && plan != nullptr && plan->ext_kind != nullptr) {
+            int64_t i = 0;
+            while (i < entries && plan->ext_kind[i] == 0 && ids[i] >= 0 && ids[i] < d.n_expert) ++i;
+            if (i == entries) {
+                if (!d.usage.empty()) {
+                    float* usage = d.usage.data() + layer * d.n_expert;
+                    for (i = 0; i < entries; ++i) usage[ids[i]] += 1.0f;
+                }
+                p.hits += entries;
+                ++p.calls;
+                return;
+            }
+        }
         std::lock_guard<std::mutex> lock(p.mutex);
-        auto& d = static_cast<SplitDrive*>(p.split)->base->d;
         d.failed = false;
         drive_pool_split(p.split, x, ids, n, k, out, layer);
         if (d.failed && p.error.empty()) p.error = d.fail ? d.fail : "pipeline: CPU expert dispatch failed";

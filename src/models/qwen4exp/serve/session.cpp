@@ -122,8 +122,14 @@ void Session::batch_take(const basalt::model::BatchView& v, int i) {
 bool Session::batch_stage0_capable() const {
     if (!e_.pipe_batch_on || e_.n_stages != 2 || !e_.mtp_on || e_.df_on || e_.dm_on || e_.turns) return false;
     if (e_.o.diag_batch_check) return e_.ver.zero_doorbell() && e_.stage_ver(1).zero_doorbell();   // the batch check's staged passes
+    // A partial pipeline (partial_pipe) with the adaptive tier on swaps experts at each upkeep, and a swap's copies are
+    // published at the one after it: it drains after the next pair of windows while a swap is pending, and every few rounds
+    // otherwise, where a fully resident pipeline waits kPipeUpkeepJobs jobs.
+    const bool adapting = partial_pipe() && e_.o.adapt_every > 0 && !e_.drive.d.usage.empty() &&
+                          (e_.ver.dm_rows() > 0 || e_.stage_ver(1).dm_rows() > 0);
+    const int upkeep = adapting ? (e_.pending.empty() ? 8 : 2) : Engine::kPipeUpkeepJobs;
     // (the held flag first: while a prompt chunk reads beside the rounds, its thread writes reading_claims)
-    return e_.pipe_batch_on && e_.pipe_ok_ && e_.pipe_since_upkeep_ < Engine::kPipeUpkeepJobs && !e_.o.reproducible &&
+    return e_.pipe_batch_on && e_.pipe_ok_ && e_.pipe_since_upkeep_ < upkeep && !e_.o.reproducible &&
            !basalt::model::batch_capture_held().load() && e_.reading_claims.empty();
 }
 // the batch check's overlapped pass needs the two chains in turn (one call's stage 0 beside the other chain's stage 1)
