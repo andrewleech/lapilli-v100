@@ -101,7 +101,8 @@ struct Harness {
         sess = s.get();
         started.sessions.push_back(std::move(s));
         rt = std::make_unique<SessionRuntime>(opts, model_file, err, started);
-        rt->policy.emplace(1, 0.03, false, false);
+        // (Lapilli) the share as a number: Lapilli's DraftPolicy refuses a bool in off_card_share's place (draft_policy.hpp)
+        rt->policy.emplace(1, 0.03, false, 0.0);
         rt->conversations = basalt::core::ConversationCache(1 << 20, 4);
     }
 
