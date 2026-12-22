@@ -1368,8 +1368,8 @@ options (see their reports).
   Flash-Next, Qwen4-35B-A3B, Hy4-flash and the DeepSeek Coder) runs `peer` on a `gpu` list without `gpu-mode`, as Lapilli v0.7
   did ([docs/configuration/gpus.md](docs/configuration/gpus.md)).
 - **What a V100 cannot run is refused at start**, with a sentence that says so: Basalt's Qwen4-35B-A3B packs that hold
-  their dense matrices as int8 or FP8 rows (its MXFP8 pack among them) or an int8 head (its newest revision), the DeepSeek
-  Coder's MXFP8 pack, the `nvfp4` KV of the Flash-Next and the Qwen4, and `k8v5`.
+  int8 dense rows, FP8 hyper-connections or an int8 head (its newest revision, and its 8-bit MXFP8 pack for its int8 head),
+  Basalt's native DeepSeek V4.1 Flash pack (its projections in MXFP8), the `nvfp4` KV of the Flash-Next and the Qwen4, and `k8v5`.
 - **Drafting**: the Qwen4-35B-A3B's MTP stays the default beside its DFlash 2 drafter, as in v0.16, and the DFlash 2 drafter
   does not run with a layer split (Lapilli's prefill does not keep the taps it reads there).
 - **Without the driver's virtual memory** (a V100 under Windows): each slot holds its whole context from the start, one

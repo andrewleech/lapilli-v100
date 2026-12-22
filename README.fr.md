@@ -1426,8 +1426,9 @@ gpu`). Sous Linux, des utilisateurs l'ont compilé avec les mêmes options CMake
   les experts (le Flash-Next, Qwen4-35B-A3B, Hy4-flash et le DeepSeek Coder) tourne en `peer` sur une liste `gpu` sans
   `gpu-mode`, comme la v0.7 de Lapilli ([docs/configuration/gpus.md](docs/configuration/gpus.md), en anglais).
 - **Ce qu'une V100 ne sait pas faire est refusé au départ**, avec une phrase qui le dit : les paquets de
-  Qwen4-35B-A3B de Basalt dont les matrices denses sont en lignes int8 ou FP8 (son paquet MXFP8 compris) ou la tête en int8
-  (sa révision la plus récente), le paquet MXFP8 du DeepSeek Coder, le KV `nvfp4` du Flash-Next et du Qwen4, et `k8v5`.
+  Qwen4-35B-A3B de Basalt qui ont des lignes denses en int8, des hyper-connexions en FP8 ou une tête en int8 (sa révision la
+  plus récente, et son paquet MXFP8 de 8 bits, à cause de sa tête en int8), le paquet natif de DeepSeek V4.1 Flash de Basalt
+  (ses projections en MXFP8), le KV `nvfp4` du Flash-Next et du Qwen4, et `k8v5`.
 - **Les brouillons** : le MTP de Qwen4-35B-A3B reste le brouillon par défaut à côté de son brouillon DFlash 2, comme en
   v0.16, et le brouillon DFlash 2 ne tourne pas sur une coupe en couches (la lecture du message de Lapilli ne garde pas les
   prises qu'il y lit).
