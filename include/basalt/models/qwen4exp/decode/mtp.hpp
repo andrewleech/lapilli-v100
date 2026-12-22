@@ -98,6 +98,7 @@ public:
     void words_ahead();
     /// At most this many drafts per round (below max_t - 1): a window longer than the MTP's comes from elsewhere.
     void set_max_drafts(int k) { max_drafts_ = k; }
+    int max_drafts() const { return max_drafts_; }
     /// With one draft a round, its forward also copies the draft row's pre-head hidden (the row that proposed T1)
     /// into the buffer `draft_hidden` reads; set before `prewarm`, so the copy is in the captured graphs.
     void set_capture_hidden(bool on) { capture_h_ = on; }

@@ -265,7 +265,7 @@ Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
 // The next windows' drafts of the slots that go on, one slot at a time on its own draft K/V, beside the last window's
 // commit.  When not every slot can verify drafts (the window holds as many rows as slots), the slots likeliest to use
 // them draft and the others only advance their draft K/V.
-Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int*, int count) {
+Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* want, int count) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
     Engine& rt = e_;
     if (count < 1 || count > MR) return {Status::Error, "qwen4exp: drafts for more slots than a window holds"};
@@ -430,8 +430,12 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         if (ci < nfull) {
             rt.mtp.set_cum_th(s.cum_.th());
             int nd = 0;
-            if (!rt.mtp.draft_seq(s.b_, rows, s.rows_, picks, s.pos0_, s.kept_ - 1, s.dr_, err, s.dp_, &nd))
-                return {Status::Error, err};
+            // a pipelined microbatch's slot drafts what its share of the windows can verify, no further
+            const int max_drafts = rt.mtp.max_drafts();
+            if (s.pipe_drafting_) rt.mtp.set_max_drafts(std::min(want[ord[ci]], max_drafts));
+            const bool drafted = rt.mtp.draft_seq(s.b_, rows, s.rows_, picks, s.pos0_, s.kept_ - 1, s.dr_, err, s.dp_, &nd);
+            if (s.pipe_drafting_) rt.mtp.set_max_drafts(max_drafts);
+            if (!drafted) return {Status::Error, err};
             s.n_dr_ = nd;
             s.since_draft_ = 0;
         } else {
