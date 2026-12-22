@@ -1352,7 +1352,8 @@ options (see their reports).
 - **Build**: compute capability 7.0 only, the default (any other is refused, with a pointer to Basalt), with CUDA 12.6
   to 12.9 (CUDA 13 dropped the V100).
 - **A compatibility layer** (`include/basalt/kernels/volta_compat.cuh`): the newer PTX instructions the engine uses
-  (`cp.async`, `ldmatrix`, the `mma` shapes of Turing and Ampere, tf32 and bf16 conversions) get a correct sm_70 equivalent,
+  (`cp.async`, `ldmatrix`, the `mma` shapes of Turing and Ampere, tf32 and bf16 conversions, Ampere's warp reductions) get a
+  correct sm_70 equivalent,
   and `griddepcontrol` and the L2 prefetch become no-ops, so the kernels compile and run right on a V100. The kernels that
   need thread-block clusters get V100 versions without them. A kernel written for a newer card, which a V100 cannot run,
   stops with a device error if it is ever launched there, instead of computing something wrong.
@@ -1363,6 +1364,16 @@ options (see their reports).
   reads, the router, the decode experts and the GDN recurrence rewritten for Volta; Inkling's two drafters
   on V100; the DeepSeek indexer without clusters; the expert exchange between two cards tuned for V100. What replaces what,
   why and what each part brought: [How Lapilli runs on a V100](docs/v100.md).
+- **Cards**: every card is a V100, the main card and the others alike. A model whose other cards hold its experts (the
+  Flash-Next, Qwen4-35B-A3B, Hy4-flash and the DeepSeek Coder) runs `peer` on a `gpu` list without `gpu-mode`, as Lapilli v0.7
+  did ([docs/configuration/gpus.md](docs/configuration/gpus.md)).
+- **What a V100 cannot run is refused at start**, with a sentence that says so: Basalt's Qwen4-35B-A3B packs that hold
+  their dense matrices as int8 or FP8 rows (its MXFP8 pack among them) or an int8 head (its newest revision), the DeepSeek
+  Coder's MXFP8 pack, the `nvfp4` KV of the Flash-Next and the Qwen4, and `k8v5`.
+- **Drafting**: the Qwen4-35B-A3B's MTP stays the default beside its DFlash 2 drafter, as in v0.16, and the DFlash 2 drafter
+  does not run with a layer split (Lapilli's prefill does not keep the taps it reads there).
+- **Without the driver's virtual memory** (a V100 under Windows): each slot holds its whole context from the start, one
+  request at a time unless `--max-running` asks for more, and Inkling 2 Mini runs there, where Basalt refuses to load it.
 - **Peer-to-peer access is off by default on Volta**: on the test machine, direct copies between the two V100s returned wrong
   data. The copies go through the host instead. `BASALT_PEER_NO_P2P=0` turns peer access back on, at your own risk. Two users
   run it on with PCIe pairs after a byte-exact test passed on their boards (see koldfrontier's and nkhaooat's reports): run

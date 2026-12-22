@@ -1408,7 +1408,8 @@ gpu`). Sous Linux, des utilisateurs l'ont compilé avec les mêmes options CMake
 - **Compilation** : la compute capability 7.0 seulement, par défaut (toute autre est refusée, avec un renvoi vers
   Basalt), avec CUDA 12.6 à 12.9 (CUDA 13 a laissé tomber la V100).
 - **Une couche de compatibilité** (`include/basalt/kernels/volta_compat.cuh`) : les instructions PTX récentes utilisées par le
-  moteur (`cp.async`, `ldmatrix`, les formes `mma` de Turing et d'Ampere, conversions tf32 et bf16) ont un équivalent juste en
+  moteur (`cp.async`, `ldmatrix`, les formes `mma` de Turing et d'Ampere, conversions tf32 et bf16, réductions de warp d'Ampere)
+  ont un équivalent juste en
   sm_70, et `griddepcontrol` et la lecture à l'avance dans le L2 ne font rien, donc les noyaux compilent et tournent juste sur
   une V100. Les noyaux qui ont besoin de groupes de blocs ont des versions V100 sans eux. Un noyau écrit pour une carte plus
   récente, qu'une V100 ne sait pas faire tourner, s'arrête sur une erreur de la carte s'il y est un jour lancé, au lieu de
@@ -1421,6 +1422,17 @@ gpu`). Sous Linux, des utilisateurs l'ont compilé avec les mêmes options CMake
   les experts du décodage et la récurrence GDN réécrits pour Volta ; les deux brouillons d'Inkling sur V100 ; l'indexeur du
   DeepSeek sans groupes de blocs ; l'échange d'experts entre deux cartes réglé pour la V100. Ce qui remplace quoi, pourquoi
   et ce que chaque partie a apporté : [How Lapilli runs on a V100](docs/v100.md) (en anglais).
+- **Les cartes** : toutes sont des V100, la carte principale comme les autres. Un modèle dont les autres cartes tiennent
+  les experts (le Flash-Next, Qwen4-35B-A3B, Hy4-flash et le DeepSeek Coder) tourne en `peer` sur une liste `gpu` sans
+  `gpu-mode`, comme la v0.7 de Lapilli ([docs/configuration/gpus.md](docs/configuration/gpus.md), en anglais).
+- **Ce qu'une V100 ne sait pas faire est refusé au départ**, avec une phrase qui le dit : les paquets de
+  Qwen4-35B-A3B de Basalt dont les matrices denses sont en lignes int8 ou FP8 (son paquet MXFP8 compris) ou la tête en int8
+  (sa révision la plus récente), le paquet MXFP8 du DeepSeek Coder, le KV `nvfp4` du Flash-Next et du Qwen4, et `k8v5`.
+- **Les brouillons** : le MTP de Qwen4-35B-A3B reste le brouillon par défaut à côté de son brouillon DFlash 2, comme en
+  v0.16, et le brouillon DFlash 2 ne tourne pas sur une coupe en couches (la lecture du message de Lapilli ne garde pas les
+  prises qu'il y lit).
+- **Sans la mémoire virtuelle du pilote** (une V100 sous Windows) : chaque place tient tout son contexte dès le départ,
+  une demande à la fois sauf si `--max-running` en demande plus, et Inkling 2 Mini y tourne, là où Basalt refuse de le charger.
 - **L'accès pair à pair est coupé par défaut sur Volta** : sur la machine d'essai, les copies directes entre les deux V100
   rendaient des données fausses. Les copies passent par l'hôte. `BASALT_PEER_NO_P2P=0` rallume l'accès pair à pair, à vos
   risques. Deux utilisateurs l'allument sur des paires PCIe, après un essai exact à l'octet réussi sur leurs cartes mères (voir
