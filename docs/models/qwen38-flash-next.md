@@ -53,6 +53,11 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
   `context.elastic_kv_ceiling` (null without elastic KV), so a client can compact a conversation first. `--kv-pool N` or
   `full` holds the KV of N tokens (or of every slot's whole context) from the end of the start: those cells take no VRAM
   when a request backs them and give none back, and the ceiling counts them ([running](../running.md#concurrent-requests)).
+  A cold prompt of more than 32,768 tokens (nothing cached, parked or running beside it) is checked against every card at its start
+  for the whole prompt and its first window, then backs its cells 32,768 positions at a time as it reads, so its read keeps the
+  larger expert cache and its wider chunks until the KV needs the room; the read's loan goes back before each step takes the
+  cache's tail. A prompt that does not fit is refused before it reads. A restore, a read beside running slots and `--reproducible`
+  back the whole request at once.
 
 ## Long prompts
 

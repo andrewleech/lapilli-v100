@@ -4,18 +4,26 @@
 
 namespace basalt::program::serve {
 
-// A request's prompt and first window backed from the KV pool before anything moves for it. A batch admission the pool
-// cannot back, or one while running slots wait for room, answers BWAIT: the server keeps the request queued until a slot
-// ends.
+// Check room for a request's prompt and first window before anything moves for it; a cold exclusive prompt may back its KV as it
+// reads (kv_admit). A batch admission the pool cannot fit, or one while running slots wait for room, answers BWAIT: the server
+// keeps the request queued until a slot ends.
 Flow SessionRequest::admit_room() {
     const int b = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot >= 0 ? runtime_.admit_slot : 0;
     const int cap = ppl != nullptr ? max_verify_window() : max_window();
     const int64_t want = std::min<int64_t>(n + cap, runtime_.o.max_context);
     const bool batch = runtime_.admit_slot >= 0;
+    // A restore and work beside the read need the whole request backed before any state moves: only a request with nothing
+    // cached, checkpointed, parked or running beside it is cold.
+    bool cold = !geni && ppl == nullptr && !rt_.batch_running() && !runtime_.live_ok && runtime_.checks.empty() &&
+                runtime_.conversations->size() == 0 && (!runtime_.disk.enabled() || runtime_.disk.stats().files == 0);
+    for (size_t i = 0; cold && i < runtime_.bs.size(); ++i) {
+        const auto& sl = runtime_.bs[i];
+        cold = !sl.cached && !sl.partial && sl.checks.empty() && !runtime_.pipeline_slot_inflight((int) i);
+    }
     basalt::model::Result r;
     mark_first_phase(FirstTokenTiming::Other);
     if (batch && rt_.pool_waiting() > 0) r = {basalt::model::Status::Refused, "running slots wait for room"};
-    else r = rt_.pool_back(b, want, b != 0);
+    else r = rt_.pool_back(b, want, b != 0, cold);
     if (batch && r.status == basalt::model::Status::Refused && rt_.pool_waiting() == 0) r = rt_.preempt_for(b, want, r);
     mark_first_phase(FirstTokenTiming::Kv);
     if (r.ok()) {
