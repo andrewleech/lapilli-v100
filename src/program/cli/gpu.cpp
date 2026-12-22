@@ -113,10 +113,11 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     // (Lapilli, V100) A KV pool maps a slot's cells as its conversation grows, through the driver's virtual memory management.
     // Without it on the main card (a V100 under Windows) each slot's cells are held whole from its start (core::ElasticArray's
     // plain arrays), as v0.16's --kv-pool off held them, and a model that can sizes its sessions so (qwen35's Loaded::attach).
-    // As in v0.16, one request at a time then runs in the solo session unless --max-running asks for more slots: decided
-    // here, once the cards are chosen (the slots' count of arguments.cpp comes before any CUDA call).
+    // As in v0.16, one request at a time then runs in the solo session unless --max-running is given: decided here, once
+    // the cards are chosen (the slots' count of arguments.cpp comes before any CUDA call). --max-running 1 given keeps its one
+    // batch slot, as v0.16 kept it (batch_spec_identity_test's reference engine sends BGEN to it).
     if (o.serve && !basalt::core::vmm::supported()) {
-        const bool solo = o.max_running <= 1 && o.batch > 0;
+        const bool solo = o.max_running <= 0 && o.batch > 0;
         basalt::log::info("basalt", "no virtual memory management on this card: each slot holds its whole context's cells from its "
                           "start%s", solo ? "; one request at a time in the solo session (--max-running sets slots)" : "");
         if (solo) o.batch = 0;
