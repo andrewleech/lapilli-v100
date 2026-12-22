@@ -57,8 +57,9 @@ bool Verifier::dm_sync(std::string& err) {
     unsigned long long* const pin_ptab0 = (unsigned long long*) (pin + (pin ? (size_t) LE * 4 : 0));
     int32_t* const pin_res1 = (int32_t*) (pin + (pin ? (size_t) LE * 12 : 0));
     unsigned long long* const pin_ptab1 = (unsigned long long*) (pin + (pin ? (size_t) LE * 16 : 0));
+    // a split stage's table also holds the other card's slot numbers, which may pass this cache's offsets
     auto slot_addr0 = [&](int32_t slot) {
-        return slot >= 0 ? (unsigned long long) (hits_.cache_base + (hits_.slot_off ? (size_t) hits_.slot_off[slot]
+        return slot >= 0 && (hits_.slot_off == nullptr || slot < hits_.n_slots) ? (unsigned long long) (hits_.cache_base + (hits_.slot_off ? (size_t) hits_.slot_off[slot]
                                                                                     : (size_t) slot * hits_.blob))
                          : 0ull;
     };
