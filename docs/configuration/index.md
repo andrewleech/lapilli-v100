@@ -3,6 +3,9 @@
 Every setting: server options, engine flags, and the sampling fields. Effects on speed and precision: [running](../running.md),
 [precision](../precision/index.md).
 
+(Lapilli) Mistral 5 Nano and Muse Glimmer 1.5 are left out of a V100 build (their kernels are not ported to it): what these
+tables say of them is Basalt's.
+
 - [How settings are given](#how-settings-are-given) · [Automatic settings](#automatic-settings) · [Server](#server) · [Model and GPUs](#model-and-gpus)
 - [Context and KV](#context-and-kv-cache) · [Expert cache](#expert-cache-and-memory) · [Prompt](#prompt-processing) · [Drafting](#drafting)
 - [Slots](#slots) · [Conversation cache](#conversation-cache) · [Vision](#vision) · [Control vectors](#control-vectors) · [Adapters](#adapters)
