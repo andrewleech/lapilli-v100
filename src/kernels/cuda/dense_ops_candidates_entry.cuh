@@ -222,7 +222,15 @@ constexpr int kTreeWarps = 8;
 // as fma(cs, dot, us * logprob), every later one as fma(logprob, us, cs * dot) (the compiler's contractions in the two
 // copies of its expansion), so the two trees agree bit for bit.
 __device__ __forceinline__ float tree_edge(int p, float us, float lp, float cs, float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    // (Lapilli, V100) CUDA 12's compilers contract both copies of candidate_tree_kernel's expansion the same way,
+    // fma(cs, dot, us * logprob), at every depth (nvcc 12.6.85 and 12.9 for sm_70, in its PTX and SASS): the later
+    // rows' form above, the one upstream's build measured, made 34 of dense_ops_parity's 289 trees differ on a V100
+    (void) p;
+    return __fmaf_rn(cs, v, __fmul_rn(us, lp));
+#else
     return p == 0 ? __fmaf_rn(cs, v, __fmul_rn(us, lp)) : __fmaf_rn(lp, us, __fmul_rn(cs, v));
+#endif
 }
 __global__ void __launch_bounds__(kTreeWarps * 32) candidate_tree_pairs_kernel(
     const float* __restrict__ lp_rows, int stride, int top, const int32_t* __restrict__ anchor, int max_depth, int n_nodes,
