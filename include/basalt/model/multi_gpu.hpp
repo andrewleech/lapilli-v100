@@ -20,7 +20,7 @@ struct GpuCards {
         int device = 0;                 ///< the CUDA ordinal; the view is narrowed to the chosen cards, so the main card is 0
         program::GpuCard info;          ///< name, compute capability, memory bandwidth
         int index = 0;                  ///< the number the user types for it in gpu
-        std::string label;              ///< "GPU 1 (RTX 5060 Ti)", that number and the name
+        std::string label;              ///< "GPU 1 (Tesla V100-SXM2-32GB)", that number and the name
         uint64_t free = 0;              ///< bytes free at start, before any load
     };
     program::GpuMode mode = program::GpuMode::One;
@@ -97,11 +97,12 @@ std::vector<int> stage_cuts(const GpuCards& c, int n_layers, int lo);
 
 // ---- the start lines
 
-/// Before the load: "gpus: peer; RTX 5090 (nvidia-smi 0) main, share 0.80; RTX 5060 Ti (nvidia-smi 1) peer, share 0.20
-/// (bandwidth)"; one card: "gpus: RTX 5090 (nvidia-smi 0)". Peer shows the Stages shares, split the Split shares.
+/// Before the load: "gpus: peer; Tesla V100-SXM2-32GB (nvidia-smi 0) main, share 0.50; Tesla V100-SXM2-32GB (nvidia-smi 1)
+/// peer, share 0.50 (bandwidth)"; one card: "gpus: Tesla V100-SXM2-32GB (nvidia-smi 0)". Peer shows the Stages shares, split
+/// the Split shares.
 std::string gpu_start_line(const GpuCards& c);
 
-/// After the load, from each card's part as its model reports it: "gpus: RTX 5090 dense, KV, ...; RTX 5060 Ti ...".
+/// After the load, from each card's part as its model reports it: "gpus: Tesla V100-SXM2-32GB dense, KV, ...; Tesla V100-SXM2-32GB ...".
 /// Empty when no card reports a part.
 std::string gpu_parts_line(const GpuCards& c, const std::vector<std::string>& parts);
 
