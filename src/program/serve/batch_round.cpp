@@ -678,6 +678,7 @@ struct DraftPlan {
     std::vector<int32_t> anchors;
     std::vector<int64_t> dpos;
     std::vector<int> dn;
+    std::vector<int> kept;   // the rows each of the job's slots kept (decode_kept's)
 };
 
 // The drafts of a finished job's slots: a wide job's stop at the count each slot was given (set_split_pipeline_drafting).
@@ -878,7 +879,7 @@ bool Runtime::batch_round() {
     // Phase A of completing a finished stage-1 job (runs while card 1 is idle, so grammar/logprobs/decode_kept are race-free).
     const auto accept_job = [&](SplitPipeJob& job, DraftPlan& dp) -> bool {
         if (!job.res.ok()) return failed(job.res.message);
-        std::vector<int> kept;
+        std::vector<int>& kept = dp.kept;
         kept.reserve(job.slots.size());
         for (size_t k = 0; k < job.slots.size(); ++k) {
             const int b = job.slots[k];
@@ -898,13 +899,18 @@ bool Runtime::batch_round() {
                 dp.dn.push_back(job.wins[k].want);
             }
         }
-        if (const basalt::model::Result r = job.ss[0]->decode_kept(job.ss.data(), kept.data(), (int) job.ss.size()); !r.ok())
-            return failed(r.message);
+        // (a model that can run it beside the next job's stage 1 leaves it to phase B)
+        if (!job.ss[0]->split_pipeline_defer_kept())
+            if (const basalt::model::Result r = job.ss[0]->decode_kept(job.ss.data(), kept.data(), (int) job.ss.size()); !r.ok())
+                return failed(r.message);
         stats_lookups_end();
         return true;
     };
     // Phase B of completing a finished stage-1 job (runs on card 0 concurrently with the next microbatch's card-1 stage 1).
     const auto draft_and_end_job = [&](SplitPipeJob& job, DraftPlan& dp, bool card1_busy) -> bool {
+        if (job.ss[0]->split_pipeline_defer_kept())
+            if (const basalt::model::Result r = job.ss[0]->decode_kept(job.ss.data(), dp.kept.data(), (int) job.ss.size()); !r.ok())
+                return failed(r.message);
         if (!dp.ds.empty()) {
             for (basalt::model::ModelSession* s : dp.ds) s->set_split_pipeline_overlap(card1_busy);
             const basalt::model::Result r = draft_planned(job, dp);
