@@ -317,7 +317,7 @@ bool Engine::pipe_give_back(std::string& e) {
     stages[0]->ver_b.give_back();
     cudaDeviceSynchronize();
     const double after0 = free_mib(home_dev()), after1 = free_mib(dev1);
-    pipe_batch_on = stage_alt_ = pipe_ok_ = false;
+    pipe_batch_on = stage_alt_ = pipe_ok_ = pipe_wide_ = false;
     chains_[1] = Chain{};
     o.vram_reserve_mib -= kPipeReserveMib;
     regrow_due_ = true;
@@ -517,6 +517,48 @@ bool Engine::peer_due_apply(std::string& e) {
     return true;
 }
 
+// What a read admitted beside slots that hold cells needs of the cache to keep the layer split: it needs a long prompt's cells at
+// once (a window's grow needs a few more than its slot holds), and the cache goes down only as far as the smallest chunk the split
+// reads across needs, not to the floor of a 256-token chunk, which reads on CUDA0 alone in chunks of that size while the other
+// slots starve behind it.  Short of that it waits for room as for any refused fit (the slots beside it end and give their
+// cells back); with no slot beside it, or no split, the cache goes down to its floor so any prompt can be read.
+int64_t Engine::kv_admission_floor(const KvSide& sd, const basalt::core::SessionState& s, int64_t new_cells) {
+    const int64_t split_floor = sd.idx == 0 && o.batch > 1 ? split_floor_slots() : 0;
+    const int peers = sd.idx == 0 && o.batch > 1 ? peers_with_cells(sd, s) : 0;
+    return admission_floor_slots(cache_floor_slots_side(sd), split_floor, new_cells, kReadCells, peers);
+}
+
+// Whether the cells slot b needs for `positions` positions fit on every side as the room is now: the free VRAM above the reserve,
+// the window graphs' room and what the read's kernels load later, then the expert cache's elastic tail down to the floor a read
+// keeps.  The cells are backed one step at a time as the prompt reads (Session::kv_admit); this is the check of the last
+// step, which needs the most.  False keeps the whole backing up front, as does a reproducible start (its KV budget is planned
+// for whole requests).
+bool Engine::kv_can_back(int b, int64_t positions) {
+    if (kv_floor <= 0 || o.reproducible) return false;
+    const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
+    for (int k = 0; k <= (int) stages.size(); ++k) {
+        const KvSide sd = kv_side(k);
+        basalt::core::SessionState& s = stage_state((size_t) k, b);
+        if (positions > s.max_cells) return false;
+        const int64_t need = cells_needed(s, positions);
+        const int64_t held = basalt::core::session_kv_cells(s);
+        if (need <= held) continue;
+        const int64_t cells = std::min<int64_t>(o.batch > 0 ? need : std::max<int64_t>(need, kv_floor), s.max_cells);
+        const int64_t add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
+        if (add <= 0) continue;
+        const int64_t room = read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom() +
+                                                           (kLazyKernelsMib << 20));
+        if (add <= room) continue;
+        const basalt::core::ExpertCache& cache = *sd.cache;
+        if (!cache.segmented() || cache.elastic_bytes() <= 0) return false;
+        const int64_t keep = std::max<int64_t>(0, (cache.mapped_bytes() - (add - room)) / gran * gran);
+        const int64_t full = (cache.full_bytes() + gran - 1) / gran * gran;
+        if (keep < full - cache.elastic_bytes() || cache.slots_after_shrink(keep) < kv_admission_floor(sd, s, cells - held))
+            return false;
+    }
+    return true;
+}
+
 // `shrink` false: only VRAM that is free now (a prompt read is running beside the windows, its loan in the
 // cache's last slots) - false with `e` empty when that is not enough
 // `min_cells`: when `cells` would take the cache below its floor, as many as leave it, down to these
@@ -582,14 +624,7 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
 
     bool drained = false;
     bool driver_oom = false;
-    // A read admitted beside slots that hold cells keeps the layer split: it needs a long prompt's cells at once (a window's
-    // grow needs a few more than its slot holds), and the cache goes down only as far as the smallest chunk the split reads
-    // across needs, not to the floor of a 256-token chunk, which reads on CUDA0 alone in chunks of that size while the other
-    // slots starve behind it.  Short of that it waits for room as for any refused fit (the slots beside it end and give their
-    // cells back); with no slot beside it, or no split, the cache goes down to its floor so any prompt can be read.
-    const int64_t split_floor = sd.idx == 0 && o.batch > 1 ? split_floor_slots() : 0;
     const int64_t read_new = (min_cells > 0 ? min_cells : cells) - had;
-    const int peers = sd.idx == 0 && o.batch > 1 ? peers_with_cells(sd, s) : 0;
     for (int shrink_pass = 0;; ++shrink_pass) {
         add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
         if (add <= 0) break;
@@ -621,22 +656,27 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
         }
         if (!shrink || !xc.segmented() || shrink_pass >= 16) return fail_room();
         // new cells map beside the work in flight; only a cache that gives its tail waits for it (the exchanges write the tail)
+        const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
+        auto keep_for = [&](int64_t a) {
+            return std::max<int64_t>(0, (xc.mapped_bytes() - (a - room)) / gran * gran);
+        };
+        const int64_t floor = kv_admission_floor(sd, s, read_new);
         if (!drained) {
             if (!kv_drain(e)) return false;
             drained = true;
+            // a side whose windows plan the misses on the device (partial_pipe) runs them with fewer experts: its shrink leaves
+            // the pipeline on while the cache keeps its floor
+            const basalt::core::Verifier& sv = stage_ver(sd.idx);
+            const bool keep_pipe = pipe_batch_on && partial_pipe() && sv.dm_rows() >= sv.max_t() &&
+                                   xc.slots_after_shrink(keep_for(add)) >= floor;
             std::string ge;
-            if (pipe_give_back(ge)) {   // chain B's memory is the KV's now: the room is read again
+            if (!keep_pipe && pipe_give_back(ge)) {   // chain B's memory is the KV's now: the room is read again
                 driver_oom = false;
                 reserve_b = ((int64_t) o.vram_reserve_mib << 20) + headroom;
                 room = read_kv_vram_room(sd.idx, reserve_b);
                 continue;
             }
         }
-        const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
-        auto keep_for = [&](int64_t a) {
-            return std::max<int64_t>(0, (xc.mapped_bytes() - (a - room)) / gran * gran);
-        };
-        const int64_t floor = admission_floor_slots(cache_floor_slots_side(sd), split_floor, read_new, kReadCells, peers);
         auto leaves_floor = [&](int64_t c) {
             const int64_t a = (int64_t) basalt::core::session_kv_grow_bytes(s, c);
             return a <= room && !driver_oom ? true : xc.slots_after_shrink(keep_for(a)) >= floor;
@@ -726,12 +766,16 @@ bool Engine::side_all_resident(const KvSide& sd) {
     return v.zero_doorbell() && sd.cache->segmented() && sd.cache->slots() >= (sd.le - sd.lb) * g.n_expert;
 }
 
+// every expert of the side's layers has a slot
+bool Engine::side_experts_home(int side) {
+    const KvSide sd = kv_side(side);
+    return experts_home(host_res, sd.lb * g.n_expert, sd.le * g.n_expert);
+}
+
 // every expert of every side's layers has a slot: the pipeline's gate waits for the sides to hold their experts again
 bool Engine::pipe_experts_home() {
-    for (int k = 0; k <= (int) stages.size(); ++k) {
-        const KvSide sd = kv_side(k);
-        if (!experts_home(host_res, sd.lb * g.n_expert, sd.le * g.n_expert)) return false;
-    }
+    for (int k = 0; k <= (int) stages.size(); ++k)
+        if (!side_experts_home(k)) return false;
     return true;
 }
 

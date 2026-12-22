@@ -288,6 +288,13 @@ public:
     /// Marks whether another microbatch's card-1 stage 1 is concurrently in flight, so card-0 drafting skips
     /// card-1 work that stage 1 owns.
     virtual void set_split_pipeline_overlap(bool) {}
+    /// The rows one microbatch of the split pipeline may take when its verifiers hold wider windows than an ordinary round
+    /// packs (batch_rows): a pipelined round then holds up to twice this, split between its two microbatches. 0: the
+    /// pipeline takes batch_rows(), as does every round that does not pipeline.
+    virtual int split_pipeline_rows() const { return 0; }
+    /// Marks the drafts of a pipelined microbatch of split_pipeline_rows() rows: each slot then drafts no more than the
+    /// count draft_batch is given for it, where an ordinary round lets the drafter go on to its own rule.
+    virtual void set_split_pipeline_drafting(bool) {}
     /// Before each batch round, with the `running` slots about to run (this one among them, the first): the model's upkeep
     /// between rounds (an expert tier that follows what the slots route); a failure ends the round.
     virtual Result round_begin(int running) {
@@ -506,6 +513,9 @@ public:
     /// grows reaches the whole context while the pool has room. Backs the cells of `positions` positions: Refused, with
     /// nothing changed, when the pool is short. A session whose caches are its own, sized at start, has them already.
     virtual Result kv_back(int64_t positions) { (void) positions; return {}; }
+    /// Admits a cold prompt read in one piece and its first window: as kv_back, but a model may check that all `positions` fit and
+    /// back them as its prompt reads on (prefill_chunk), so a long prompt does not take its whole KV before the first chunk.
+    virtual Result kv_admit(int64_t positions) { return kv_back(positions); }
     /// Gives the pool back the cells past `positions` (0: the conversation left the card).
     virtual void kv_trim(int64_t positions) { (void) positions; }
     /// The pool's figures for the log, empty without a pool: its bytes, what is free and what this session backs.

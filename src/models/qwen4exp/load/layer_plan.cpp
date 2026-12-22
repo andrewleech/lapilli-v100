@@ -1,6 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "window_rows.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -39,6 +40,11 @@ int layer_plan(Context& context) {
     const int64_t kWindowMib = 96;       // initial cut estimate for verify windows
     const int64_t kDrafterMib = 1000;    // the MTP drafter and its copy of the head, on the first stage
     const int64_t kHeadMib = 600;        // the head, on the last stage
+    // the pipeline's two microbatches take windows wider than the ordinary rows (cache_size): both chains' verifiers on each
+    // card grow with the rows, which the cut counts at an allowance of 6 MiB a row (the exact buffers are priced later)
+    constexpr int64_t kWindowRowMib = 6;
+    const int64_t pipe_wide_mib = pipe_batch_want
+        ? 2 * std::max(0, pipe_window_rows(o.batch, o.spec) - floor_window_rows(o.batch, o.spec)) * kWindowRowMib : 0;
     auto stage_room = [&](int dev, bool later, int64_t extra_mib) -> int64_t {
         const basalt::core::OnDevice on(dev);
         size_t fb = 0, tb = 0;
@@ -46,7 +52,7 @@ int layer_plan(Context& context) {
             basalt::log::warn("basalt generate", "layer split: CUDA%d free memory: %s", dev < 0 ? 0 : dev,
                          cudaGetErrorString(e));
         const int64_t reserve = ((int64_t) o.vram_reserve_mib + split_pf_mib + (later ? kWindowMib + (pipe_batch_want ? kPairMibLater : 0) : 0) +
-                                 extra_mib) << 20;
+                                 pipe_wide_mib + extra_mib) << 20;
         return std::max<int64_t>((int64_t) fb - reserve, 0);
     };
     if (multi_gpu || *context.split_same) {

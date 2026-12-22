@@ -54,9 +54,12 @@ public:
     bool window_parts(basalt::core::WindowParts& p) const override { return e_.window_parts(p); }
     bool slot_logit_bias() const override { return e_.turns; }
     bool split_pipeline_overlap_check() const override;
+    int split_pipeline_rows() const override { return e_.pipe_wide_ ? e_.ver.max_t() : 0; }
+    void set_split_pipeline_drafting(bool on) override { pipe_drafting_ = on; }
 
     // the cells and the running state
     basalt::model::Result kv_back(int64_t positions) override;
+    basalt::model::Result kv_admit(int64_t positions) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
     int64_t kv_bytes() const override;
@@ -167,6 +170,9 @@ private:
     bool solo_now() const { return e_.solo() || solo_win_; }
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)
+    int64_t prefill_target_ = 0;   ///< the positions a deferred cold read (kv_admit) backs by its end; 0: the KV is backed whole
+    int64_t prefill_backed_ = 0;   ///< the positions it has backed so far
+    bool pipe_drafting_ = false;   ///< the drafts in hand are a pipelined microbatch's (set_split_pipeline_drafting)
 };
 
 }  // namespace basalt::models::qwen4exp::serve

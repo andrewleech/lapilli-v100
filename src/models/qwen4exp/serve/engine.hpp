@@ -305,8 +305,14 @@ private:
     float* hb_host{};
     int n_stages{};
     bool pipe_batch_on{};   ///< chain B for batch windows: ver_b and stages[0]->ver_b, no pair (the batch excludes the solo pipe)
+    /// The pipeline's microbatches take windows of ver.max_t() rows, wider than an ordinary round's serial_rows() (Options::
+    /// serial_window_rows): every row count of them has its graphs on the four verifiers. Off for good once one fails to.
+    bool pipe_wide_{};
     basalt::core::PoolMultiFn win_pool_fn{};
     void* win_pool_user{};
+    /// The two chains' stages run on two threads over one CPU expert pool and its work tables: a pipelined window's calls
+    /// into it take this lock (the device plan, ring and completion flags are each stage's own).
+    std::mutex pipe_pool_mu{};
     std::vector<basalt::core::SessionState> rviews{};
     std::vector<std::vector<basalt::core::SessionState>> sviews{};   ///< a layer split's later stages' views of a slot's state, per stage and slot
     basalt::core::SessionState* rsp{};
@@ -429,6 +435,10 @@ private:
     int64_t chunk_full{};
     int64_t kKvGrowCells{};
     static constexpr int64_t kKvWindowCells = 2* basalt::kernels::kVerifySegMaxT + 64;   // a decoding session's next window
+    /// The cells slot state `u` needs for `positions`: the positions and the next window.
+    static int64_t cells_needed(const basalt::core::SessionState& u, int64_t positions) {
+        return positions >= u.max_cells - kKvWindowCells ? u.max_cells : positions + kKvWindowCells;
+    }
     static constexpr int64_t kReadCells = 32768;   // a fit backing this many new cells is a prompt read's, not a window's growth
     int64_t kv_moves{};
     std::optional<int64_t> repro_kv_budget_;
@@ -600,6 +610,10 @@ private:
     /// The batch's second chain gives its device memory and its reserve back, so the elastic KV takes it (one-way: the
     /// pipeline stays off until a restart). False, changing nothing, when there is no chain B to give or the KV cannot drain.
     bool pipe_give_back(std::string& e);
+    /// The rows of an ordinary batch round: the verifiers' windows less what the pipeline's wider ones add (pipe_wide_).
+    int serial_rows() const { return std::min(ver.max_t(), basalt::models::qwen4exp::serial_window_rows(o)); }
+    /// The pipeline goes back to windows of serial_rows(): the wide graphs of the four verifiers are dropped. `why`: what failed.
+    void pipe_drop_wide(const std::string& why);
     /// The device the batch windows of a card with host-planned experts take at the start (see warm_host_planned_graphs).
     static constexpr uint64_t kHostPlannedWarmBytes = 64ull << 20;
     void warm_host_planned_graphs();
@@ -655,10 +669,14 @@ private:
     int64_t cache_floor_slots_side(const KvSide& sd);
     /// the side's own version: its cache holds every expert of its layers and its verifier runs the zero-doorbell windows
     bool side_all_resident(const KvSide& sd);
+    /// every expert of side k's layers is in a slot of its cache
+    bool side_experts_home(int side);
     /// every expert of every side's layers is in a slot of its cache (the pipeline's gate, see batch.cpp round_begin)
     bool pipe_experts_home();
     int resident_peers_side(const KvSide& sd, const basalt::core::SessionState& self);
     int peers_with_cells(const KvSide& sd, const basalt::core::SessionState& self);
+    /// the slots side sd's cache keeps for a fit of s backing `new_cells` more cells
+    int64_t kv_admission_floor(const KvSide& sd, const basalt::core::SessionState& s, int64_t new_cells);
     bool kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
     bool kv_release_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow = true, bool to_zero = false);
     bool cache_regrow_side(const KvSide& sd, std::string& e);
@@ -732,6 +750,9 @@ private:
     bool cards_idle(const char* what, std::string& e);
     bool zero_slot(int b, std::string& e);
     basalt::model::Result slot_kv_back(int b, int64_t positions);
+    /// Whether slot b's cells can all be backed for `positions` positions on every side, with the cache above its floors after
+    /// the shrinks, while the room is read now: what a cold read checks before it backs its KV in steps (Session::kv_admit).
+    bool kv_can_back(int b, int64_t positions);
     void slot_kv_trim(int b, int64_t positions);
     void room_take();
     uint64_t slot_room_wanted(int b, int64_t positions);

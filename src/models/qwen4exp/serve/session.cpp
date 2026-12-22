@@ -5,6 +5,8 @@
 #include "basalt/models/qwen4exp/draft_shape.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
+#include "admission.hpp"
+#include "prompt_read.hpp"
 #include <utility>
 
 namespace basalt::models::qwen4exp::serve {
@@ -62,10 +64,11 @@ std::pair<int, int> Session::routed_experts() const {
     return e_.g.dense() ? std::pair<int, int>{0, 0} : std::pair<int, int>{(int) e_.g.n_expert, (int) e_.g.n_expert_used};
 }
 
-// a round packs a window whose experts the host plans to at most kVerifyHostMaxT rows
+// a round packs a window whose experts the host plans to at most kVerifyHostMaxT rows; the pipeline's wider windows
+// (split_pipeline_rows) are for its two microbatches alone
 int Session::batch_rows() const {
     if (e_.solo() || e_.turns) return 0;
-    return std::min(e_.ver.zero_doorbell() ? basalt::kernels::kVerifyMaxT : basalt::kernels::kVerifyHostMaxT, e_.ver.max_t());
+    return std::min(e_.ver.zero_doorbell() ? basalt::kernels::kVerifyMaxT : basalt::kernels::kVerifyHostMaxT, e_.serial_rows());
 }
 // a window holds up to the verifier's rows in either mode: experts leaving VRAM between a window's packing and its run turn
 // it into a host-planned one, whose tables hold as many rows (expert_dispatch.cpp's kMaxWindowRows)
@@ -121,8 +124,14 @@ void Session::batch_take(const basalt::model::BatchView& v, int i) {
 bool Session::batch_stage0_capable() const {
     if (!e_.pipe_batch_on || e_.n_stages != 2 || !e_.mtp_on || e_.df_on || e_.dm_on || e_.turns) return false;
     if (e_.o.diag_batch_check) return e_.ver.zero_doorbell() && e_.stage_ver(1).zero_doorbell();   // the batch check's staged passes
+    // A partial pipeline (partial_pipe) with the adaptive tier on swaps experts at each upkeep, and a swap's copies are
+    // published at the one after it: it drains after the next pair of windows while a swap is pending, and every few rounds
+    // otherwise, where a fully resident pipeline waits kPipeUpkeepJobs jobs.
+    const bool adapting = partial_pipe() && e_.o.adapt_every > 0 && !e_.drive.d.usage.empty() &&
+                          (e_.ver.dm_rows() > 0 || e_.stage_ver(1).dm_rows() > 0);
+    const int upkeep = adapting ? (e_.pending.empty() ? 8 : 2) : Engine::kPipeUpkeepJobs;
     // (the held flag first: while a prompt chunk reads beside the rounds, its thread writes reading_claims)
-    return e_.pipe_batch_on && e_.pipe_ok_ && e_.pipe_since_upkeep_ < Engine::kPipeUpkeepJobs && !e_.o.reproducible &&
+    return e_.pipe_batch_on && e_.pipe_ok_ && e_.pipe_since_upkeep_ < upkeep && !e_.o.reproducible &&
            !basalt::model::batch_capture_held().load() && e_.reading_claims.empty();
 }
 // the batch check's overlapped pass needs the two chains in turn (one call's stage 0 beside the other chain's stage 1)
@@ -264,7 +273,7 @@ Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
 // The next windows' drafts of the slots that go on, one slot at a time on its own draft K/V, beside the last window's
 // commit.  When not every slot can verify drafts (the window holds as many rows as slots), the slots likeliest to use
 // them draft and the others only advance their draft K/V.
-Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int*, int count) {
+Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* want, int count) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
     Engine& rt = e_;
     if (count < 1 || count > MR) return {Status::Error, "qwen4exp: drafts for more slots than a window holds"};
@@ -429,8 +438,12 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         if (ci < nfull) {
             rt.mtp.set_cum_th(s.cum_.th());
             int nd = 0;
-            if (!rt.mtp.draft_seq(s.b_, rows, s.rows_, picks, s.pos0_, s.kept_ - 1, s.dr_, err, s.dp_, &nd))
-                return {Status::Error, err};
+            // a pipelined microbatch's slot drafts what its share of the windows can verify, no further
+            const int max_drafts = rt.mtp.max_drafts();
+            if (s.pipe_drafting_) rt.mtp.set_max_drafts(std::min(want[ord[ci]], max_drafts));
+            const bool drafted = rt.mtp.draft_seq(s.b_, rows, s.rows_, picks, s.pos0_, s.kept_ - 1, s.dr_, err, s.dp_, &nd);
+            if (s.pipe_drafting_) rt.mtp.set_max_drafts(max_drafts);
+            if (!drafted) return {Status::Error, err};
             s.n_dr_ = nd;
             s.since_draft_ = 0;
         } else {
@@ -523,9 +536,28 @@ Result Session::set_logit_bias(const float* bias) {
 
 // ---- the cells and the running state
 
-Result Session::kv_back(int64_t positions) { return e_.slot_kv_back(b_, positions); }
+Result Session::kv_back(int64_t positions) {
+    prefill_target_ = prefill_backed_ = 0;
+    return e_.slot_kv_back(b_, positions);
+}
+
+// A cold read's admission: with every card able to back the whole prompt and its first window (kv_can_back), only the first
+// step's cells are backed now and prefill_chunk backs the rest as the read reaches them, so a long prompt reads with the larger
+// expert cache until the KV needs the room. Otherwise the whole is backed at once.
+Result Session::kv_admit(int64_t positions) {
+    if (positions <= kPrefillGrowth || !e_.kv_can_back(b_, positions)) return kv_back(positions);
+    prefill_target_ = prefill_backed_ = 0;
+    const int64_t initial = prefill_limit(0, positions);
+    Result result = e_.slot_kv_back(b_, initial);
+    if (result.ok()) {
+        prefill_target_ = positions;
+        prefill_backed_ = initial;
+    }
+    return result;
+}
 
 void Session::kv_trim(int64_t positions) {
+    if (prefill_target_ != 0) prefill_backed_ = std::min(prefill_backed_, std::max<int64_t>(0, positions));
     if (positions == 0) {
         clear_drawn();
         if (e_.solo_b_ == b_ || (b_ == 0 && e_.solo_b_ < 0)) e_.clear_solo_proposal();
@@ -678,7 +710,9 @@ int Session::prefill_window_rows() const {
 }
 
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are
-// lent from the expert cache for the part and stay lent until end_prompt, while the read goes on in more parts.
+// lent from the expert cache for the part and stay lent until end_prompt, while the read goes on in more parts. A read
+// admitted by kv_admit backs its cells here, a step at a time as it reaches them: it goes on in parts up to the end of the
+// backed positions, and the loan goes back before the next step takes the cache's tail.
 Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
     clear_drawn();
     std::string err;
@@ -688,24 +722,68 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
     reading_ = true;
-    const int64_t stopped = e_.slot_read(b_, r, err, this);
-    if (stopped == 0) {
-        // windows run before the next chunk on the whole expert cache: the loan goes back
-        if (r.between && r.rows_after > 0 && !e_.read_pause(err)) return {Status::Error, err};
-        return {};
+    int64_t stopped = 0;   // slot_read's code for the last part: 0 read
+    const auto read = [&](const basalt::model::PrefillRequest& part) -> Result {
+        stopped = e_.slot_read(b_, part, err, this);
+        if (stopped == 0) return {};
+        if (stopped == 2) return {Status::Refused, err};
+        if (r.stop && r.stop()) {   // the engine ends a cancelled read
+            // never drop the read's own message: it may be the first witness of a device error
+            if (err != "cancelled")   // (Lapilli) the stop alone has nothing to add
+                basalt::log::warn("basalt serve", "a prompt read stopped (code %lld, pos %lld): %s", (long long) stopped,
+                                  (long long) part.pos, err.empty() ? "no message" : err.c_str());
+            return {};
+        }
+        return {Status::Error, err};
+    };
+    // windows run before the next chunk on the whole expert cache: the loan goes back
+    const auto between = [&] { return r.between && r.rows_after > 0 && !e_.read_pause(err); };
+    if (prefill_target_ == 0) {
+        const Result result = read(r);
+        if (stopped == 0 && between()) return {Status::Error, err};
+        return result;
     }
-    if (stopped == 2) return {Status::Refused, err};
-    if (r.stop && r.stop()) {   // the engine ends a cancelled read
-        // never drop the read's own message: it may be the first witness of a device error
-        if (err != "cancelled")   // (Lapilli) the stop alone has nothing to add
-            basalt::log::warn("basalt serve", "a prompt read stopped (code %lld, pos %lld): %s", (long long) stopped,
-                              (long long) r.pos, err.empty() ? "no message" : err.c_str());
-        return {};
-    }
-    return {Status::Error, err};
+    // back the cells up to `positions`: the read's loan goes back first, as the cache's tail is what the KV takes
+    const auto grow = [&](int64_t positions) -> Result {
+        if (positions <= prefill_backed_) return {};
+        PromptRead loan(e_, nullptr, nullptr, 0, b_);
+        if (!loan.finish(e_.loan_order(), err)) return {Status::Error, err};
+        Result result = e_.slot_kv_back(b_, positions);
+        if (result.ok()) prefill_backed_ = positions;
+        return result;
+    };
+    int done = 0;
+    do {
+        if (r.stop && r.stop()) return {};
+        const int64_t at = r.pos + done;
+        if (at >= prefill_backed_) {
+            const Result result = grow(prefill_limit(at, prefill_target_));
+            if (!result.ok()) return result;
+        }
+        const int n = (int) std::min<int64_t>(r.n_tokens - done, prefill_backed_ - at);
+        basalt::model::PrefillRequest part = r;
+        part.tokens = r.tokens + done;
+        part.pos = at;
+        part.n_tokens = n;
+        part.total_tokens = r.total_tokens - done;
+        part.more = r.more || done + n < r.n_tokens;
+        part.rows_after = r.rows_after < 0 ? -1 : r.rows_after + (r.n_tokens - done - n);
+        part.next_tokens = done + n < r.n_tokens ? nullptr : r.next_tokens;
+        part.next_n = done + n < r.n_tokens ? 0 : r.next_n;
+        if (r.progress) part.progress = [&r, done](int count) { r.progress(done + count); };
+        if (r.live) part.live = [&r, done](int count) { r.live(done + count); };
+        const Result result = read(part);
+        if (stopped != 0) return result;
+        done += n;
+    } while (done < r.n_tokens);
+    // decode may start at the end of the read, so the whole admission is backed before its last part returns
+    if (!r.more) return grow(prefill_target_);
+    if (between()) return {Status::Error, err};
+    return {};
 }
 
 void Session::end_prompt() {
+    prefill_target_ = prefill_backed_ = 0;
     if (!reading_) return;
     reading_ = false;
     std::string err;

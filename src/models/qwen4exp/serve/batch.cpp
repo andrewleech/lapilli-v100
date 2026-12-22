@@ -9,6 +9,54 @@
 
 namespace basalt::models::qwen4exp::serve {
 
+namespace {
+// A pipelined window's calls into the CPU expert pool. The two chains' stages run on two threads over one pool and its work
+// tables, so only the CPU dispatch is serialised: each stage has its own device plan, ring and completion flags. A layer whose
+// routed experts the device planned all as hits has nothing for the pool: it counts its usage and waits for no lock, so it
+// does not queue behind the other card's CPU misses. Its hits are added to the pool's counters once, when the window ends.
+struct PipePool {
+    std::mutex& mutex;
+    void* split;
+    std::string& error;
+    int64_t hits = 0, calls = 0;
+
+    ~PipePool() {
+        if (hits == 0) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        auto& drive = *static_cast<SplitDrive*>(split)->base;
+        drive.d.cache_hits += hits;
+        drive.d.experts += hits;
+        drive.calls += calls;
+    }
+
+    static void run(void* user, const float* x, const int32_t* ids, int64_t n, int64_t k, float* out, int64_t layer) {
+        auto& p = *static_cast<PipePool*>(user);
+        auto& split = *static_cast<SplitDrive*>(p.split);
+        auto& d = split.base->d;
+        // the stages own disjoint layers, so their usage rows are disjoint too
+        const auto* plan = split.plan[layer >= split.end[0]];
+        const int64_t entries = n * k;
+        if (!d.map && !split.base->routing && plan != nullptr && plan->ext_kind != nullptr) {
+            int64_t i = 0;
+            while (i < entries && plan->ext_kind[i] == 0 && ids[i] >= 0 && ids[i] < d.n_expert) ++i;
+            if (i == entries) {
+                if (!d.usage.empty()) {
+                    float* usage = d.usage.data() + layer * d.n_expert;
+                    for (i = 0; i < entries; ++i) usage[ids[i]] += 1.0f;
+                }
+                p.hits += entries;
+                ++p.calls;
+                return;
+            }
+        }
+        std::lock_guard<std::mutex> lock(p.mutex);
+        d.failed = false;
+        drive_pool_split(p.split, x, ids, n, k, out, layer);
+        if (d.failed && p.error.empty()) p.error = d.fail ? d.fail : "pipeline: CPU expert dispatch failed";
+    }
+};
+}  // namespace
+
 uint64_t Engine::row_hash(int c, int t) {
     lh_buf.resize((size_t) n_vocab);
     if (!chain(c).v0->copy_logits(t, lh_buf.data())) return 0;
@@ -175,23 +223,35 @@ bool Engine::round_begin(int running, std::string& e) {
         int why = 0, why_v = -1, why_r = 0;
         if (!pipe_batch_on || n_stages != 2) why = 1;
         else if (!mrope_host.empty()) why = 2;
-        else if (xq_stage != 0 || ba_job || !pending.empty()) why = 3;
-        else if (!pipe_experts_home()) why = 7;
+        // a partial pipeline runs through the split swaps: one unpublishes its victim before launch and publishes the
+        // replacement only after both copies land
+        else if (xq_stage != 0 || ba_job || (!pending.empty() && !partial_pipe())) why = 3;
+        else if (!partial_pipe() && !pipe_experts_home()) why = 7;
         else {
             basalt::core::Verifier* const vs[4] = {chains_[0].v0, chains_[0].v1, chains_[1].v0, chains_[1].v1};
+            const int narrow = serial_rows();   // every row count of the ordinary windows; the wide ones are the pipeline's alone
             for (int k = 0; k < 4 && why == 0; ++k) {
-                if (!vs[k]->zero_doorbell()) why = 4;
-                else if (vs[k]->batch_streamed()) why = 5;
-                else
-                    for (int R = 1; R <= ver.max_t() && why == 0; ++R)
-                        if (!vs[k]->batch_rows_held(R)) { why = 6; why_r = R; }
+                // every window of a verifier plans its experts on the device: with every expert of its side in a slot (the
+                // zero-doorbell graph) or, in a partial pipeline, with the misses planned by the device-planned tail
+                if (vs[k]->zero_doorbell()) {
+                    if (partial_pipe() && !side_experts_home(k & 1)) why = 7;
+                } else if (!partial_pipe() || vs[k]->dm_rows() < vs[k]->max_t()) {
+                    why = 4;
+                }
+                if (why == 0 && vs[k]->batch_streamed()) why = 5;
+                for (int R = 1; R <= narrow && why == 0; ++R)
+                    if (!vs[k]->batch_rows_held(R)) { why = 6; why_r = R; }
                 if (why != 0) why_v = k;
             }
+            // the wider windows need theirs too: with one gone (evicted for room) the pipeline goes on with the ordinary rows
+            for (int k = 0; k < 4 && why == 0 && pipe_wide_; ++k)
+                for (int R = narrow + 1; R <= ver.max_t() && pipe_wide_; ++R)
+                    if (!vs[k]->batch_rows_held(R)) pipe_drop_wide("a wide window's graphs were evicted");
         }
         pipe_ok_ = why == 0;
         if (pipe_batch_on && !o.diag_batch_check && why != pipe_why_) {   // once per change
             static const char* const text[8] = {"on", "off: no second chain", "off: pictures are loaded (the image positions reach one chain)",
-                                                "off: an expert swap is in flight", "off: a verifier's windows ring the host (not zero-doorbell)",
+                                                "off: an expert swap is in flight", "off: a verifier's windows ring the host (neither zero-doorbell nor device-planned)",
                                                 "off: a slot's K/V is streamed", "off: a row count's graphs are not captured",
                                                 "off: experts are out of VRAM"};
             basalt::log::info("basalt batch", "pipe batch: %s (verifier %d of A0 A1 B0 B1, rows %d)", text[why], why_v, why_r);
@@ -305,8 +365,11 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
     w.n = n;
     w.R = R;
     w.w0 = Clock::now();
-    if (!ch.v0->run_slot_segs_one(slots, lens, n, tok, pos, win_pool_fn, w.chain != 0 ? (void*) &split_drive_b : win_pool_user, ch.out, e)) {
-        if ((!w.piped || !ch.v0->zero_doorbell()) && drive.d.failed && drive.d.fail) e = drive.d.fail;
+    void* const user = w.chain != 0 ? (void*) &split_drive_b : win_pool_user;
+    PipePool pool{pipe_pool_mu, user, e};
+    if (!ch.v0->run_slot_segs_one(slots, lens, n, tok, pos, w.piped ? PipePool::run : win_pool_fn, w.piped ? (void*) &pool : user,
+                                  ch.out, e) || (w.piped && !e.empty())) {
+        if (!w.piped && drive.d.failed && drive.d.fail) e = drive.d.fail;
         return false;
     }
     return true;
@@ -318,12 +381,13 @@ bool Engine::slot_windows_s1(WinArgs& w, std::string& e) {
     Chain& ch = chain(w.chain);
     for (basalt::core::Verifier* v = ch.v0; ok && v->continues();) {
         basalt::core::Verifier* nx = v->next_stage();
-        ok = nx->run_slot_segs_one(w.slots, w.lens, w.n, w.tok, w.pos, win_pool_fn, v->next_user(), ch.out, e);
+        PipePool pool{pipe_pool_mu, v->next_user(), e};
+        ok = nx->run_slot_segs_one(w.slots, w.lens, w.n, w.tok, w.pos, w.piped ? PipePool::run : win_pool_fn,
+                                   w.piped ? (void*) &pool : v->next_user(), ch.out, e) && (!w.piped || e.empty());
         v = nx;
     }
-    const bool rang = !w.piped || !(ch.v0->zero_doorbell() && ch.v1->zero_doorbell());   // a piped window that rang the host
-    if (!ok || (rang && drive.d.failed)) {
-        if (rang && drive.d.failed && drive.d.fail) e = drive.d.fail;
+    if (!ok || (!w.piped && drive.d.failed)) {
+        if (!w.piped && drive.d.failed && drive.d.fail) e = drive.d.fail;
         return false;
     }
     if (loan_return_.active()) note_loan_window();
