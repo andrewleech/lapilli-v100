@@ -6,7 +6,8 @@ reads, rounded for its decode windows as NInfer's Qwen4 recipe rounds them: fc, 
 NVFP4 planes where their dimensions fit (the matrix's FP32 scale in its record), a layer's q, k and v, and its gate and
 up, only together since the engine runs one product's matrices in one format, else Q8_0 (one FP16 scale per 32 values);
 the convolutions' kernel projections, the selector's projection and the rest BF16 as stored.  The drafter only shapes
-drafts (each is verified exactly), so its rounding changes speed, never output.
+drafts (each is verified exactly), so its rounding changes speed, never output.  (Lapilli) The NVFP4 planes only with
+planes=True: by default the projections stay Q8_0 tensor by tensor, as v0.16 stored them (see PLANES).
 meta.dflash2 records each tensor's type, where it lies (offsets from the start of the section), and the settings the engine runs it by: the
 block width, the mask token, the target layers whose completed outputs it reads, the sliding window, the attention's
 causality and the selector's rank and candidates.  The embedding and the head are the target's.  No other section moves,
@@ -92,7 +93,13 @@ def nvfp4_fits(shape: list[int]) -> bool:
     return len(shape) == 2 and min(shape) > 0 and shape[0] % 128 == 0 and shape[1] % 64 == 0
 
 
-def section_types(tensors: dict) -> dict[str, str]:
+# (Lapilli, V100) the drafter's projections stay Q8_0, tensor by tensor, as v0.16 stored them: a V100 reads no NVFP4 in the
+# drafter (dflash2_load.cpp refuses it; --exp df2_cols=0 reads it slowly), and the packs of About > Models were measured and
+# proven so. Basalt 0.10.0 (a42fba1c9, #2981) stores the projections that fit as NVFP4 planes: planes=True asks for that form.
+PLANES = False
+
+
+def section_types(tensors: dict, planes: bool | None = None) -> dict[str, str]:
     """Each tensor's stored type: the NVFP4 planes where a projection fits, else stored_type's Q8_0 or BF16.  A group
     ({q, k, v} and {gate, up}) takes the planes only when every member fits and falls back as a whole otherwise; fc, o
     and down are decided on their own."""
@@ -100,6 +107,8 @@ def section_types(tensors: dict) -> dict[str, str]:
         kind = stored_type(name, shape)
         return "NVFP4_PLANES" if kind == "Q8_0" and nvfp4_fits(shape) else kind
 
+    if not (PLANES if planes is None else planes):   # (Lapilli) v0.16's types, tensor by tensor
+        return {name: stored_type(name, t["shape"]) for name, t in tensors.items()}
     types = {name: one(name, t["shape"]) for name, t in tensors.items()}
     groups = {}
     for name in tensors:
@@ -132,11 +141,11 @@ def round_tensor(name: str, raw: np.ndarray, shape: list[int], kind: str | None 
     return S.q8_0(S._bf16_to_f32(raw).reshape(shape)), kind, None
 
 
-def write_section(path: Path, tensors: dict, out) -> None:
+def write_section(path: Path, tensors: dict, out, planes: bool | None = None) -> None:
     """The section's bytes into `out` (a binary file), each tensor rounded (round_tensor, at the type section_types
     decided) at a 256-byte boundary; fills in each record's type, offset, bytes and scale."""
     data = np.memmap(path, dtype=np.uint8, mode="r")
-    types = section_types(tensors)
+    types = section_types(tensors, planes)
     at = 0
     for name, t in tensors.items():
         raw = np.asarray(data[t["offset"]:t["offset"] + t["bytes"]]).view(np.uint16)

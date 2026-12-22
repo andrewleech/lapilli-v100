@@ -57,7 +57,7 @@ class SectionTypes(unittest.TestCase):
                    "layers.2.self_attn.v_proj.weight": {"shape": [128, 128]},
                    "layers.2.mlp.gate_proj.weight": {"shape": [384, 256]},
                    "layers.2.mlp.up_proj.weight": {"shape": [384, 256]}}
-        self.assertEqual(set(D.section_types(tensors).values()), {"NVFP4_PLANES"})
+        self.assertEqual(set(D.section_types(tensors, planes=True).values()), {"NVFP4_PLANES"})
 
     def test_group_falls_back_as_a_whole(self):
         tensors = {"layers.0.self_attn.q_proj.weight": {"shape": [128, 2048]},
@@ -65,7 +65,7 @@ class SectionTypes(unittest.TestCase):
                    "layers.0.self_attn.v_proj.weight": {"shape": [128, 2048]},
                    "layers.0.mlp.gate_proj.weight": {"shape": [6144, 2048]},
                    "layers.0.mlp.up_proj.weight": {"shape": [6144, 96]}}         # K in 32s, not in 64s
-        types = D.section_types(tensors)
+        types = D.section_types(tensors, planes=True)
         self.assertEqual([types["layers.0.self_attn." + n + "_proj.weight"] for n in "qkv"], ["Q8_0"] * 3)
         self.assertEqual([types["layers.0.mlp." + n + "_proj.weight"] for n in ("gate", "up")], ["Q8_0"] * 2)
 
@@ -76,7 +76,7 @@ class SectionTypes(unittest.TestCase):
                    "layers.0.self_attn.v_proj.weight": {"shape": [512, 2048]},
                    "layers.0.self_attn.o_proj.weight": {"shape": [2048, 96]},    # K not in 64s
                    "layers.0.mlp.down_proj.weight": {"shape": [2048, 6240]}}    # K not in 64s
-        types = D.section_types(tensors)
+        types = D.section_types(tensors, planes=True)
         self.assertEqual(types["fc.weight"], "NVFP4_PLANES")
         self.assertEqual([types["layers.0.self_attn." + n + "_proj.weight"] for n in "qkv"], ["NVFP4_PLANES"] * 3)
         self.assertEqual(types["layers.0.self_attn.o_proj.weight"], "Q8_0")
@@ -88,20 +88,20 @@ class SectionTypes(unittest.TestCase):
                    "candidate_selector.hidden_projection.weight": {"shape": [256, 2048]},
                    "layers.0.input_layernorm.weight": {"shape": [2048]},
                    "candidate_selector.predecessor_codebook": {"shape": [1024, 256]}}
-        self.assertEqual(set(D.section_types(tensors).values()), {"BF16"})
+        self.assertEqual(set(D.section_types(tensors, planes=True).values()), {"BF16"})
 
     def test_plane_shape_and_uniform_fallback(self):
         for shape in ([0, 64], [128, 0], [-128, 64], [128, -64]):
             self.assertFalse(D.nvfp4_fits(shape))
         tensors = {"layers.1.mlp.gate_proj.weight": {"shape": [128, 64]},
                    "layers.1.mlp.up_proj.weight": {"shape": [128, 48]}}
-        self.assertEqual(set(D.section_types(tensors).values()), {"BF16"})
+        self.assertEqual(set(D.section_types(tensors, planes=True).values()), {"BF16"})
 
     def test_fallback_chain(self):
         tensors = {"fc.weight": {"shape": [256, 48]},                            # K in neither 64s nor 32s
                    "layers.0.mlp.gate_proj.weight": {"shape": [256, 32]},        # K in 32s, not in 64s
                    "layers.0.mlp.up_proj.weight": {"shape": [256, 32]}}
-        types = D.section_types(tensors)
+        types = D.section_types(tensors, planes=True)
         self.assertEqual(types["fc.weight"], "BF16")
         self.assertEqual([types["layers.0.mlp." + n + "_proj.weight"] for n in ("gate", "up")], ["Q8_0"] * 2)
 
@@ -156,7 +156,7 @@ class SectionRecords(unittest.TestCase):
                 data += raw.tobytes()
             src.write_bytes(data)
             out = io.BytesIO()
-            D.write_section(src, tensors, out)
+            D.write_section(src, tensors, out, planes=True)
             fc = tensors["fc.weight"]
             self.assertEqual((fc["type"], fc["bytes"]), ("NVFP4_PLANES", 128 * 64 // 64 * 36))
             self.assertIsInstance(fc["scale"], float)
@@ -185,6 +185,48 @@ class SectionRecords(unittest.TestCase):
         self.assertEqual(blob2, S.q8_0(S._bf16_to_f32(raw2)))
         norm = bf16_rows(1, 64, 7)
         self.assertEqual(D.round_tensor("layers.0.input_layernorm.weight", norm, [64]), (norm.tobytes(), "BF16", None))
+
+
+class LapilliDefault(unittest.TestCase):
+    """(Lapilli, V100) without planes=True the projections stay as v0.16 stored them, tensor by tensor: a V100 reads no
+    NVFP4 in the drafter."""
+    def test_default_types_are_v016s(self):
+        tensors = {"fc.weight": {"shape": [2048, 10240]},
+                   "layers.2.self_attn.q_proj.weight": {"shape": [256, 128]},
+                   "layers.2.self_attn.k_proj.weight": {"shape": [128, 128]},
+                   "layers.2.self_attn.v_proj.weight": {"shape": [128, 128]},
+                   "layers.2.mlp.gate_proj.weight": {"shape": [128, 64]},
+                   "layers.2.mlp.up_proj.weight": {"shape": [128, 48]},           # K not in 32s: BF16 on its own
+                   "layers.1.mlp_conv.kernel_projection.weight": {"shape": [512, 2048]}}
+        self.assertFalse(D.PLANES)
+        types = D.section_types(tensors)
+        self.assertEqual(types, {n: D.stored_type(n, t["shape"]) for n, t in tensors.items()})
+        self.assertEqual(types["fc.weight"], "Q8_0")
+        self.assertEqual([types["layers.2.self_attn." + n + "_proj.weight"] for n in "qkv"], ["Q8_0"] * 3)
+        self.assertEqual((types["layers.2.mlp.gate_proj.weight"], types["layers.2.mlp.up_proj.weight"]), ("Q8_0", "BF16"))
+
+    def test_default_section_is_q8_0(self):
+        specs = [("fc.weight", 128, 64), ("layers.0.self_attn.q_proj.weight", 128, 128),
+                 ("layers.0.mlp_conv.kernel_projection.weight", 128, 128)]
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "drafter.bin"
+            data, tensors, raws = b"", {}, {}
+            for i, (name, rows, K) in enumerate(specs):
+                raw = bf16_rows(rows, K, i + 1)
+                raws[name] = raw
+                tensors[name] = {"shape": [rows, K], "offset": len(data), "bytes": raw.nbytes}
+                data += raw.tobytes()
+            src.write_bytes(data)
+            out = io.BytesIO()
+            D.write_section(src, tensors, out)
+            blob = out.getvalue()
+            for name in ("fc.weight", "layers.0.self_attn.q_proj.weight"):
+                t = tensors[name]
+                self.assertEqual(t["type"], "Q8_0")
+                self.assertNotIn("scale", t)
+                want = S.q8_0(S._bf16_to_f32(raws[name]).reshape(t["shape"]))
+                self.assertEqual(blob[t["offset"]:t["offset"] + t["bytes"]], want)
+            self.assertEqual(tensors["layers.0.mlp_conv.kernel_projection.weight"]["type"], "BF16")
 
 
 class Rope(unittest.TestCase):
