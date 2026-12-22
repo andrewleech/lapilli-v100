@@ -1300,7 +1300,7 @@ need to do the same. Every V100 owner benefits from your work.
 `data\`, `docs\`, `pyproject.toml` and `uv.lock`, and the licences, built for the seven model families; like Basalt's archives, no CUDA
 libraries and no Python environment. 2. Install an NVIDIA driver that supports CUDA 12.6 (tested: 561.17), cuBLAS 12 on
 the `PATH` (`cublas64_12.dll`, `cublasLt64_12.dll`: the CUDA Toolkit 12.6 to 12.9 installs it; the CUDA runtime is linked into the
-programs) and the Microsoft Visual C++ 2015-2022 Redistributable (x64). 3. Create the Python environment at the archive's top
+programs) and the Microsoft Visual C++ 2015-2022 Redistributable (x64) for the Images tab and the voice. 3. Create the Python environment at the archive's top
 directory with [uv](https://docs.astral.sh/uv/getting-started/installation/): `uv sync` (it installs a Python 3.12-3.14 when the
 machine has none), then `bin\basalt doctor` checks the driver, the cards, cuBLAS and the Python packages. 4. Download a pack and start the server with its
 command (see [Recommended models](#recommended-models)), then open `http://127.0.0.1:8080/`. The Images tab is there from

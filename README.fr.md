@@ -1353,7 +1353,7 @@ propriétaire de V100 profite de votre travail.
 serveur, la page, `data\`, `docs\`, `pyproject.toml` et `uv.lock`, et les licences, compilés pour les sept familles de modèles ; comme les archives de
 Basalt, ni bibliothèques CUDA ni environnement Python. 2. Installer un pilote NVIDIA qui prend en charge CUDA 12.6 (essayé :
 561.17), cuBLAS 12 dans le `PATH` (`cublas64_12.dll`, `cublasLt64_12.dll` : le CUDA Toolkit 12.6 à 12.9 l'installe ; la
-bibliothèque d'exécution de CUDA est dans les programmes) et le Microsoft Visual C++ 2015-2022 Redistributable (x64). 3. Créer
+bibliothèque d'exécution de CUDA est dans les programmes) et le Microsoft Visual C++ 2015-2022 Redistributable (x64) pour l'onglet Images et la voix. 3. Créer
 l'environnement Python à la racine de l'archive avec [uv](https://docs.astral.sh/uv/getting-started/installation/) : `uv sync`
 (il installe un Python 3.12 à 3.14 quand la machine n'en a pas), puis `bin\basalt doctor` vérifie le pilote, les cartes, cuBLAS et
 les paquets Python. 4. Télécharger un paquet et lancer le serveur avec sa commande (voir [Modèles

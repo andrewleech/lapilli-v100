@@ -33,7 +33,8 @@ families of the [README](../README.md#build), and holds no CUDA libraries and no
 - cuBLAS 12 on the `PATH` (`cublas64_12.dll`, `cublasLt64_12.dll`): the CUDA Toolkit 12.6 to 12.9 installs it. The CUDA runtime is
   linked into the programs. Without cuBLAS the programs still start; `bin\basalt doctor` and `bin\basalt serve` say that it is
   missing and how to install it.
-- The Microsoft Visual C++ 2015-2022 Redistributable (x64).
+- The Microsoft Visual C++ 2015-2022 Redistributable (x64), for `sd-server`, `sd-cli` and `speech`: the engine's programs and
+  cuBLAS 12 do not import it.
 - The server's Python environment in a `.venv` at the archive's top directory, which `bin\basalt serve` uses when it is there.
   [uv](https://docs.astral.sh/uv/getting-started/installation/) makes it with the versions `uv.lock` pins, and installs a
   Python 3.12-3.14 when the machine has none:
