@@ -34,7 +34,7 @@
 </p>
 
 Basalt ne vise que Blackwell (sm_120). Lapilli est pour les cartes V100 seulement (sm_70) : pour une carte Blackwell, prenez
-Basalt. Un seul `basalt.exe` fait tourner sept des neuf familles de modèles de Basalt sur des cartes V100, et leurs versions
+Basalt. Un seul `basalt.exe` fait tourner sept des onze familles de modèles de Basalt sur des cartes V100, et leurs versions
 réentraînées passées par le convertisseur de Basalt ; le serveur garde les API OpenAI et Anthropic de Basalt et sert la page
 de Lapilli à `/` (le tableau de bord de Basalt passe à `/dashboard`). L'onglet **Images** (au paysage encadré) de la page
 dessine, retouche et filme, avec le son, par le `sd-server` de [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp), sur les

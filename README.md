@@ -34,7 +34,7 @@
 </p>
 
 Upstream Basalt targets Blackwell (sm_120) only. Lapilli is for V100 cards only (sm_70): for a Blackwell card, use Basalt. One
-`basalt.exe` runs seven of Basalt's nine model families on V100 cards, and fine-tunes of them made with Basalt's own converter;
+`basalt.exe` runs seven of Basalt's eleven model families on V100 cards, and fine-tunes of them made with Basalt's own converter;
 the server keeps Basalt's OpenAI and Anthropic APIs and serves the Lapilli page at `/` (Basalt's dashboard moves to
 `/dashboard`). The page's **Images** tab (a framed landscape) draws, edits and films, with sound, through
 [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)'s `sd-server`, on the same cards. And you can talk to
