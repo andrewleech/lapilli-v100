@@ -294,8 +294,12 @@ class TestBatchIdentity(unittest.TestCase):
         for scored in (False, True):
             with self.subTest(scored=scored):
                 engine = mock.Mock()
+                engine.drafts = {}   # (Lapilli) each slot's drafts kept and offered, as Engine keeps them
                 reply = ["BADM 0 2", "BP 0 1 -0.1", "BT 0 1", "BDONE 0 1 stop 1.0"]
-                engine.read.side_effect = reply * 5 + ["BADM 0 2", "BADM 1 2", "BP 0 1 -0.1", "BT 0 1",
+                # (Lapilli) each prompt runs alone in its own slot before they all run together (batch_identity.py,
+                # as in v0.16): the three references and slot 0 alone answer on slot 0, then slot 1 alone on slot 1
+                reply1 = ["BADM 1 2", "BP 1 1 -0.1", "BT 1 1", "BDONE 1 1 stop 1.0"]
+                engine.read.side_effect = reply * 4 + reply1 + ["BADM 0 2", "BADM 1 2", "BP 0 1 -0.1", "BT 0 1",
                     "BP 1 1 -0.2", "BT 1 1", "BDONE 0 1 stop 1.0", "BDONE 1 1 stop 1.0"]
                 argv = ["batch_identity", "engine", "--model", "model", "--slots", "2"]
                 if scored:
@@ -304,6 +308,8 @@ class TestBatchIdentity(unittest.TestCase):
                         mock.patch.object(bi, "ram_experts", return_value=0), contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(bi.main(), 1 if scored else 0)
                 self.assertEqual("logprobs=0" in engine.send.call_args.args[0], scored)
+                self.assertEqual([call.args[0].split()[1] for call in engine.send.call_args_list],
+                                 ["0", "0", "0", "0", "1", "0", "1"])
 
 
 class TestGreedyIdentity(unittest.TestCase):
