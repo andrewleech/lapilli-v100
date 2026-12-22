@@ -671,15 +671,15 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
         }
         if (!shrink || !xc.segmented() || shrink_pass >= 16) return fail_room();
         // new cells map beside the work in flight; only a cache that gives its tail waits for it (the exchanges write the tail)
-        if (!drained) {
-            if (!kv_drain(e)) return false;
-            drained = true;
-        }
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         auto keep_for = [&](int64_t a) {
             return std::max<int64_t>(0, (xc.mapped_bytes() - (a - room)) / gran * gran);
         };
         const int64_t floor = admission_floor_slots(cache_floor_slots_side(sd), split_floor, read_new, kReadCells, peers);
+        if (!drained) {
+            if (!kv_drain(e)) return false;
+            drained = true;
+        }
         auto leaves_floor = [&](int64_t c) {
             const int64_t a = fresh(c);
             return in_room(a) && !driver_oom ? true : xc.slots_after_shrink(keep_for(a)) >= floor;
@@ -776,12 +776,16 @@ bool Engine::side_all_resident(const KvSide& sd) {
     return v.zero_doorbell() && sd.cache->segmented() && sd.cache->slots() >= (sd.le - sd.lb) * g.n_expert;
 }
 
+// every expert of the side's layers has a slot
+bool Engine::side_experts_home(int side) {
+    const KvSide sd = kv_side(side);
+    return experts_home(host_res, sd.lb * g.n_expert, sd.le * g.n_expert);
+}
+
 // every expert of every side's layers has a slot: the pipeline's gate waits for the sides to hold their experts again
 bool Engine::pipe_experts_home() {
-    for (int k = 0; k <= (int) stages.size(); ++k) {
-        const KvSide sd = kv_side(k);
-        if (!experts_home(host_res, sd.lb * g.n_expert, sd.le * g.n_expert)) return false;
-    }
+    for (int k = 0; k <= (int) stages.size(); ++k)
+        if (!side_experts_home(k)) return false;
     return true;
 }
 
