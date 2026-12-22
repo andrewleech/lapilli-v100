@@ -20,7 +20,7 @@ in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode poo
 - A number past the visible cards or a card listed twice stops the start with an error.
 - **Idle cards:** with `gpu` unset and more cards visible, every model warns once at start (`GPU 1 (Tesla V100-PCIE-32GB) unused; to use
   more cards set gpu (0,1 or all) and gpu-mode`), in the CLI, the server and the bench. It is a warning, not an error. Naming a
-  card (`gpu 0`) is a choice and prints nothing.
+  card (`gpu 0`) is a choice and prints nothing. (Lapilli) For a model with Lapilli's default mode (below), `gpu` alone is enough.
 - **Refused values:** `gpu: auto`, a `gpu` list without a `gpu-mode` (for a model that has no default mode), and per-card
   tuning flags are errors, with the valid forms in the message ([upgrading](../changelog/0.5.7.md#upgrading)).
 - **Lapilli's default mode:** for a model whose peer cards hold its experts (Qwen3.8-Flash-Next and its fine-tunes, Qwen4-35B-A3B, Hy4-flash,
@@ -51,7 +51,8 @@ To plan the dynamic image reader, add the bare engine switch `--vision`. The ser
 basalt --model pack.basalt --serve --kv int8 --max-context 262144 --gpu 1 --gpu-plan
 ```
 
-The memory section of that answer on a 16 GB card, two of its five `largest_context` entries kept (bytes throughout):
+(Lapilli) Basalt's output, on Blackwell. The memory section of that answer on a 16 GB card, two of its five `largest_context`
+entries kept (bytes throughout):
 
 ```json
 "memory": {
@@ -235,7 +236,9 @@ main card that holds every expert a peer holds copies only.
   the adaptive rounds or the KV move to the peer. When the KV gives its cells back, the main card takes experts a peer holds into
   its slots again, at a lower weight than ones nothing holds. The start line says how many there are (`peer GPU 1: N experts, ...
   M of them copies`). Copies come from the RAM copy, so there are none with `peer-exclusive`. A peer shared with another service
-  needs a larger `peer-reserve-mib`, since the start fills the card to it.
+  needs a larger `peer-reserve-mib`, since the start fills the card to it. (Lapilli) The elastic KV needs the driver's virtual
+  memory, which a V100 does not have under Windows ([platforms](../platforms.md#windows-limitations)): there each slot holds its
+  whole context from the start.
 - **Tuning:** `peer-reserve-mib` (default 600) is the VRAM each peer keeps free beside its experts and prompt buffers: one value
   for every peer, or a comma-separated list (a JSON array in a config file) with one value per peer in `gpu` order. `peer-exclusive`
   keeps the peer's experts out of RAM when RAM is short. For Qwen4-35B-A3B, `no-prompt-split` reads long prompts entirely on the
@@ -283,7 +286,7 @@ model's experts or caches.
 - **Inkling 2 Mini:** a split holds every expert of its layers on its card; it is slower than one card at the contexts where
   one card holds or copies back its experts ([Inkling](../models/inkling2.md#two-cards)).
 - A split costs a fixed part of a window per crossing: use it for a model or context that does not fit one card (or for Hy4-flash on
-  two symmetric 16 GB cards), and a peer where one card is much larger or faster.
+  two symmetric 16 GB cards: (Lapilli) Basalt's measurement, on Blackwell), and a peer where one card is much larger or faster.
 
 ## Two 16 GB cards
 
