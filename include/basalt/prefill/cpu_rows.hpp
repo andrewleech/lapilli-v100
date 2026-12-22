@@ -41,13 +41,14 @@ inline cudaError_t copy_cpu_inputs(float* host, const float* x, size_t width, co
         src[runs] = x + (size_t) tokens[first] * width;
         bytes[runs++] = (i - first) * width * sizeof(float);
     }
-#if CUDART_VERSION >= 12080
+#if CUDART_VERSION >= 13000
     cudaMemcpyAttributes attr{};
     attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
     size_t first = 0;
     return cudaMemcpyBatchAsync(dst.data(), src.data(), bytes.data(), runs, &attr, &first, 1, stream);
 #else
-    // (Lapilli) CUDA 12.6, the V100 build, has no cudaMemcpyBatchAsync (12.8 and later): the same runs, one cudaMemcpyAsync each
+    // (Lapilli) the call above has CUDA 13's signature, which core/memcpy_batch.hpp also guards on 13000; an older toolkit
+    // (the V100 build's 12.6 among them) copies the same runs, one cudaMemcpyAsync each
     for (size_t r = 0; r < runs; ++r) {
         const cudaError_t e = cudaMemcpyAsync(dst[r], src[r], bytes[r], cudaMemcpyDefault, stream);
         if (e != cudaSuccess) return e;

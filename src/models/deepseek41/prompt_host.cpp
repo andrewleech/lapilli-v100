@@ -44,14 +44,15 @@ bool PromptHost::read_cpu_inputs(const float* x, size_t n, const std::vector<int
         src[i] = x + (size_t) tokens[i] * n;
     }
     const auto st = (cudaStream_t) stream;
-#if CUDART_VERSION >= 12080
+#if CUDART_VERSION >= 13000
     cudaMemcpyAttributes attr{};
     attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
     size_t first = 0;
     const cudaError_t submitted = cudaMemcpyBatchAsync(dst.data(), src.data(), bytes.data(), count, &attr, &first, 1, st);
 #else
-    // (Lapilli) CUDA 12.6, the V100 build, has no cudaMemcpyBatchAsync (12.8 and later): one cudaMemcpyAsync a run of consecutive
-    // tokens, the same bytes to the same places in the same stream order
+    // (Lapilli) the call above has CUDA 13's signature, which core/memcpy_batch.hpp also guards on 13000; an older toolkit
+    // (the V100 build's 12.6 among them) issues one cudaMemcpyAsync per run of consecutive tokens: the same bytes to the
+    // same places, in stream order
     cudaError_t submitted = cudaSuccess;
     for (size_t i = 0; i < count && submitted == cudaSuccess;) {
         const size_t first = i++;
