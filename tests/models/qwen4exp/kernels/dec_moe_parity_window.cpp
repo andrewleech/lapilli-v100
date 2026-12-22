@@ -89,7 +89,10 @@ void window_checks(LayerCase& c, int T) {
     auto& xq_stride = c.xq_stride;
 
     constexpr int NX = 48;
-    if (a3b && L.gu_type == 40 && L.d_type == 40) tile_destinations(c, T, NX);
+    // (Lapilli) moe::gate_up_tile and down_tile are TMA kernels (compute capability 9.0 and up), as tma_vram's: on a V100 the
+    // engine never launches them (the dense MoE takes v0.11's products, forward_ops.hpp, !fp4_hardware()); here they would be
+    // launched directly and stop the process ("unspecified launch failure")
+    if (a3b && L.gu_type == 40 && L.d_type == 40 && tma_vram) tile_destinations(c, T, NX);
             const int n = T * (int) KK;
             std::vector<int32_t> ids(n);
             for (int t = 0; t < T; ++t) {

@@ -2,6 +2,7 @@
 #include "models/deepseek41/pack.hpp"
 
 #include "basalt/model/pack_json.hpp"
+#include "basalt/core/cuda_cc.hpp"   // (Lapilli) kCudaCC
 #include "models/deepseek41/engram_rows.hpp"
 
 #include <climits>
@@ -21,6 +22,12 @@ const Json* member(const Json& o, const char* k) { return o.get(k); }
 }  // namespace
 
 bool open_pack(const std::string& path, Pack& p, std::string& err) {
+    // (Lapilli, V100) MXFP8 (ggml type 46: the shared and routed experts and the attention output of Basalt's MXFP8 packs,
+    // 0.9.0) runs on kernels of compute capability 8.0 and up: a V100 build refuses such a pack at its start, not mid-reply
+    const auto mxfp8_refused = [&](const std::string& what) {
+        err = path + ": " + what + " is MXFP8, which a V100 does not compute (Lapilli's DeepSeek pack, in GGUF types, runs there)";
+        return false;
+    };
     p.geo = {};
     p.tensors.clear();
     p.experts.clear();
@@ -153,6 +160,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         r.name = name;
         r.type = (int) num_or(t.get("type_id"), 0);
         if (!validate_tensor_type(name, r.type)) return false;
+        if (basalt::core::kCudaCC == 70 && r.type == 46) return mxfp8_refused("tensor " + name);
         if (const Json* sh = t.get("shape"); sh && sh->is_array())
             for (const Json& d : sh->items) r.shape.push_back(d.u64());
         const Json* bytes_j = t.get("bytes");
@@ -238,6 +246,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
                 return false;
             }
             has[(size_t) l] = 1;
+            if (basalt::core::kCudaCC == 70 && (gu == 46 || d == 46)) return mxfp8_refused("layer " + std::to_string(l) + "'s experts");
             p.experts[(size_t) l] = {(int) gu, (int) d, off, by, {}, {}, {}, {}};
             ++seen;
         }
@@ -274,6 +283,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
                     return false;
                 }
                 seen_e[(size_t) x.expert] = 1;
+                if (basalt::core::kCudaCC == 70 && (x.gu == 46 || x.d == 46))
+                    return mxfp8_refused("layer " + std::to_string(l) + " expert " + std::to_string(x.expert));
                 el.expert_gu_type[(size_t) x.expert] = x.gu;
                 el.expert_d_type[(size_t) x.expert] = x.d;
                 el.expert_bytes[(size_t) x.expert] = x.blob;

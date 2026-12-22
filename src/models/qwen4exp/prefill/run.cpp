@@ -182,6 +182,8 @@ bool Prefill::Run::Chunk::execute() {
             err = "prefill: a CUDA error was pending between layers";
             return false;
         }
+        // (Lapilli) as upstream (7dc598c64) and as the pairs' steps do: a lone chunk stops between its layers
+        if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
         if (!layer(l)) return false;
     }
     return true;

@@ -172,7 +172,9 @@ static int a3b_parity() {
     CK(cudaGetDevice(&dev));
     CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
     int bad = 0, runs = 0, stamped = 0, cpu_checked = 0;
-    {   // the int8-row form keeps its output projection in the chain at n_in 4096 on any grid; at n_in 2048 dense_sk adds
+    // (Lapilli) a V100 runs no fused middle ("device not covered: the unfused kernels run") and no dense_sk (compute capability
+    // 9.0 and up): the output projection's place in the chain is not a V100's decision, and the chain is skipped below
+    if (!basalt::volta::card()) {   // the int8-row form keeps its output projection in the chain at n_in 4096 on any grid; at n_in 2048 dense_sk adds
         // in the pair kernel's order, which the out phase does not, so there the layout rule alone decides
         const L3& l8 = ls.back();
         uint8_t* w2 = upload(rand_weights_host(K::kNativeI8Row, NO, 2048, rng));

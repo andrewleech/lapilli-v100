@@ -3,6 +3,7 @@
 // Also the token's independence of the call's width. Prints a microbench line.
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/volta_card.hpp"   // (Lapilli)
 #include "basalt/models/deepseek41/attn.hpp"
 #include "attn_out_grouped.hpp"
 #include "test_util.hpp"
@@ -127,9 +128,15 @@ int run(int type, int T, bool bench, dstest::Verdict& v) {
 int main() {
     dstest::check(cudaStreamCreate(&g_stream), "stream");
     dstest::Verdict v;
-    for (int type : {14, 13, 8, 46})
+    // (Lapilli) MXFP8 (46) runs on kernels of compute capability 8.0 and up: a V100 does not run it (its packs are refused at
+    // their start, pack.cpp), so this test leaves it out there
+    const bool mxfp8 = !basalt::volta::card();
+    if (!mxfp8) std::printf("mxfp8: not run on a V100: skipped\n");
+    for (int type : {14, 13, 8, 46}) {
+        if (type == 46 && !mxfp8) continue;
         for (int T : {1, 2, 3, 4, 6, 8}) run(type, T, true, v);
-    run(46, 16, true, v);
+    }
+    if (mxfp8) run(46, 16, true, v);
     std::printf(v.failures ? "FAILED\n" : "PASS\n");
     return v.failures ? 1 : 0;
 }
