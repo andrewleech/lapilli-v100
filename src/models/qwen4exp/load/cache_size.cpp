@@ -299,8 +299,14 @@ int cache_size(Context& context) {
         int64_t reserve = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b - inside;
         const int64_t blob = (int64_t) cache_slot_bytes;
         int64_t slots = ((int64_t) free_b - reserve) / blob;
-        // chain B needs every expert of the card's layers to have a slot; without them it goes off and its reserve goes back
-        if (multi_gpu && *context.pipe_batch_want && slots < (int64_t) (*context.split_at)[0] * g.n_expert) {
+        // chain B needs every expert of the card's layers to have a slot, unless the windows plan the misses on the device
+        // (partial_pipe): then both chains keep their graphs beside the smaller cache. Else it goes off and its reserve goes back
+        if (multi_gpu && *context.pipe_batch_want && serve::partial_pipe()) {
+            const int64_t graphs_mib = serve::partial_graph_mib(basalt::models::qwen4exp::window_rows(o));
+            reserve += graphs_mib << 20;
+            slots = ((int64_t) free_b - reserve) / blob;
+            basalt::log::info("basalt generate", "pipe batch: experts may stay out of VRAM, +%lld MiB of graphs reserved on CUDA0", (long long) graphs_mib);
+        } else if (multi_gpu && *context.pipe_batch_want && slots < (int64_t) (*context.split_at)[0] * g.n_expert) {
             chain_b_off(context, 0);
             reserve -= (int64_t) *context.kPairMib0 << 20;
             if (o.serial_window_rows == 0 && pipe_wide_b > 0) {   // chain_b_off put the windows back to the ordinary rows
@@ -400,11 +406,15 @@ int cache_size(Context& context) {
         if (basalt::core::gpu_mem_info_after_reserve((size_t) o.vram_reserve_mib << 20, &avail_b, nullptr) != cudaSuccess)
             return fatal_start_error("cannot read free VRAM for the split cache");
         const int64_t prefill_mib = (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
+        int64_t beside_b = prefill_mib << 20;   // what the fit leaves beside the reserve
         const auto slots_that_fit = [&] {
-            return std::max<int64_t>(((int64_t) avail_b - (prefill_mib << 20)) / (int64_t) cache_slot_bytes, 0);
+            return std::max<int64_t>(((int64_t) avail_b - beside_b) / (int64_t) cache_slot_bytes, 0);
         };
         int64_t fit = slots_that_fit();
-        if (*context.pipe_batch_want && std::min<int64_t>(o.expert_cache, fit) < (int64_t) (*context.split_at)[0] * g.n_expert) {
+        if (*context.pipe_batch_want && serve::partial_pipe()) {
+            beside_b += serve::partial_graph_mib(basalt::models::qwen4exp::window_rows(o)) << 20;
+            fit = slots_that_fit();
+        } else if (*context.pipe_batch_want && std::min<int64_t>(o.expert_cache, fit) < (int64_t) (*context.split_at)[0] * g.n_expert) {
             chain_b_off(context, 0);   // o.vram_reserve_mib has just lost kPairMib0: the reserve and the fit follow it
             if (basalt::core::gpu_mem_info_after_reserve((size_t) o.vram_reserve_mib << 20, &avail_b, nullptr) != cudaSuccess)
                 return fatal_start_error("cannot read free VRAM after releasing the pipe reserve");
