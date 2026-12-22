@@ -103,7 +103,7 @@ Given on the command line or in a config file ([configuration](../configuration/
 | `--ple-io direct` or `ram` | `direct` (the default) reads the n-gram table's rows from the SSD, so it takes no RAM of its own; `ram` locks the table in RAM at start and reads its rows faster. A rotational disk needs `ram`. |
 | `--kv` | `fp16` (default), `int8` (recommended) or `k8v4` (accepted as on Flash-Next, not measured on this model). (Lapilli) `nvfp4` and `k8v5` are not ported to the V100: the start stops with a sentence naming the three that run. |
 | `--max-context` | Default 8,192, up to 1,048,576. |
-| `--drafter`, `--spec` | `dflash2` (the default; on a V100 the MTP stays the default) or `mtp`; `--spec` default 8, `0` turns drafting off ([drafting](#drafting)). |
+| `--drafter`, `--spec` | `mtp` (on a V100 the default when the pack has one), `dflash2` (the default for a pack without an MTP) or `dmtp` (the default on one card or beside a peer when the pack has its section); neither block drafter runs with a layer split; `--spec` default 8, `0` turns drafting off ([drafting](#drafting)). |
 | `--max-running` | The most requests that run at once, 1 to 64, default 1 (continuous batching: every slot's cells and state come from the KV pool; the batch windows are sized for N). |
 | `gpu`, `gpu-mode`, `gpu-share` | Cards and what they do together: `peer` and `split` as on Flash-Next, and the server's `pool` (one engine per card). One card by default. |
 | `--vision`, `--video-max-tokens` | Images and video ([images and video](#images-and-video)). |
@@ -124,10 +124,13 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
 - **Slots:** one request runs at a time unless `--max-running N` asks for up to 64, each slot's cells and recurrent state
   from the KV pool ([running](../running.md#concurrent-requests)). Requests beyond the slots queue
   and are admitted as the pool has room. `--kv-pool N` or `full` holds that much of the pool's KV from the end of the start.
+  (Lapilli) Without the driver's virtual memory (a V100 under Windows) each slot holds its whole context from the start, so
+  `--kv-pool` adds nothing there ([platforms](../platforms.md#windows-limitations)).
 - **Several cards:** the engine is Flash-Next's, so `gpu-mode peer` (experts and prompt layers over up to 4 cards) and `split`
   (up to 8) take the same flags as there. A peer also takes the experts the elastic KV pushes off the
   main card: its room past the experts the main card lacks holds copies of the main card's coldest experts, so a long context's KV does not
-  move those experts to the CPU ([GPUs](../configuration/gpus.md#peer-mode)). The DFlash 2 drafter runs beside a peer as it
+  move those experts to the CPU ([GPUs](../configuration/gpus.md#peer-mode)); (Lapilli) the elastic KV needs the driver's virtual
+  memory, which a V100 does not have under Windows ([platforms](../platforms.md#windows-limitations)). The DFlash 2 drafter runs beside a peer as it
   does on one card, but not with a layer split, where the MTP drafts (in Lapilli its taps would come from a prefill that Lapilli does not
   keep). The server's
   `gpu-mode pool` runs one single-card engine per card, each needing room for the model and its KV cache, with `--max-running`
@@ -156,7 +159,7 @@ DFlash 2 block drafter, when it has one, drafts with `--drafter dflash2` on one 
 in a pack without an MTP. Greedy output is bitwise the same
 with drafting on or off. The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the
 `mtp/draft_vocab` section): its draft steps score those tokens' head rows, plus the conversation's own tokens that the list
-lacks, instead of the whole 248,320-row head: an int8 head (`head_i8`, the published pack) or a Q6_K one is read in place
+lacks, instead of the whole 248,320-row head: an int8 head (`head_i8`, Basalt's newest revision; (Lapilli) not the one a V100 reads) or a Q6_K one is read in place
 through the list, other heads from a copy of those rows. A pack converted without it drafts over the whole head and is
 slower.
 `--draft-vocab FILE` replaces the pack's list at load, without converting again. FILE holds int32 token ids in the
@@ -216,6 +219,7 @@ with the drafter added) and starts it with `--drafter dflash2`; Qwen4-35B-A3B st
 
 ## Speed
 
+(Lapilli) Basalt's description, on Blackwell: a V100 has no FP4 or int8 tensor cores and runs these products on its own kernels.
 Decode windows run the experts on the card with 16-bit activations on the tensor-core tiles, with or without experts spilled,
 and a peer card runs its experts on the same tiles. The experts the CPU computes, and the main card's share beside a peer or
 a layer split while experts spill, read 8-bit activations (q8_1, one scale per 32 values), which measures the same on quality
