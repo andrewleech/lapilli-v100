@@ -361,7 +361,13 @@ public:
                 const double lead_s = rates[c].sm_hz0 > 0 ? (double) max_t_c[c] * pre_cyc / rates[c].sm_hz0 : 0.0;
                 const int lead_g = (d1.group_bytes > 0 && rates[c].link1 > 0)
                                        ? (int) std::ceil(lead_s * rates[c].link1 / (double) d1.group_bytes) + 2 : min_sb;
-                const int max_sb = std::max(min_sb, std::min(prefill::PeerShare::kMaxStageBufs, (g_.n_expert + lexp - 1) / lexp));
+                // (Lapilli, V100) on a V100 the split share keeps two staging buffers, as the 0.8.0 and 0.9.0 steps did
+                // (Basalt 0.8.0's min(bufs, 2), 5dfd29020), the two that the order of RAM experts goes with (stage_capacity()
+                // is 0: twelve in front, 2 x 6); 0.10.0's ring sized from the lead and the room (e7d52eb15) is not measured
+                // there, and its buffers take the second card's memory. v0.16 staged one group per launch buffer (three at
+                // 2,048 rows), in id order
+                const int deep_sb = std::min(prefill::PeerShare::kMaxStageBufs, (g_.n_expert + lexp - 1) / lexp);
+                const int max_sb = basalt::volta::card() ? min_sb : std::max(min_sb, deep_sb);
                 const int room_g = (int) std::min<uint64_t>((free_p - fixed_p - acc_keep) / per_sb, (uint64_t) max_sb);
                 sb = std::clamp(std::min(lead_g, room_g), min_sb, max_sb);
             }
