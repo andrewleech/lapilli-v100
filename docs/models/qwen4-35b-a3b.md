@@ -115,14 +115,14 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
   (up to 8) take the same flags as there; neither is measured on this model. A peer also takes the experts the elastic KV pushes off the
   main card: its room past the experts the main card lacks holds copies of the main card's coldest experts, so a long context's KV does not
   move those experts to the CPU ([GPUs](../configuration/gpus.md#peer-mode)). The DFlash 2 drafter runs beside a peer as on one card
-  (the main card runs the whole stack); with a layer split the MTP drafts, as the block drafter does not run there. The server's
+  (the main card runs the whole stack); with a layer split the MTP drafts unless `--drafter dflash2` asks for the block drafter ([drafting](#drafting)). The server's
   `gpu-mode pool` runs one single-card engine per card, each needing room for the model and its KV cache, with `--max-running`
   per card ([GPUs](../configuration/gpus.md#request-pooling)).
 
 ## Drafting
 
 On by default (`--spec` default 8; `--spec 0` turns it off): on one card or beside a peer with the pack's DFlash 2 block drafter when it has
-one (below; on a V100 the MTP), else, and with a layer split, with its MTP drafter. Greedy output is bitwise the same
+one (below; on a V100 the MTP), else, and with a layer split, with its MTP drafter (`--drafter dflash2` takes the block drafter on a layer split too). Greedy output is bitwise the same
 with drafting on or off. The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the
 `mtp/draft_vocab` section): its draft steps score those tokens' head rows, plus the conversation's own tokens that the list
 lacks, instead of the whole 248,320-row head, from a copy of those rows. A pack converted without it drafts over the whole
@@ -139,7 +139,7 @@ startup line beginning with `load: kv draft` reports the draft bytes backed at l
 
 RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
 0.8 GB of BF16 as released, stored rounded in the pack) joins a pack as its `dflash2` section and is then the default drafter on one card (`--drafter mtp` takes
-the MTP instead; with a layer split the MTP is the default, as the block drafter runs without one):
+the MTP instead; with a layer split the MTP is the default and `--drafter dflash2` takes the block drafter):
 
 ```sh
 python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 --into Qwen4-35B-A3B.basalt --undo-dir UNDO
@@ -151,7 +151,10 @@ the pack's draft vocabulary its head scores the list's base tokens and 1,024 con
 that the conversations used: each draft's anchor, a prompt's latest 768) instead of every row, and its selector holds the
 listed tokens' rows on the card: the whole codebooks stay in pinned host memory, read for the other tokens (the same
 values, so the same drafts). It is
-much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose. It runs on one card (no layer split).
+much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose. On a layer split it runs on the first card, with a copy
+of the output head beside the stages' own; the stages hand it their target-layer features through pinned host memory, so the cards
+need no peer access. A prompt read there takes each chunk's features before the next chunk starts (a prompt read in a peer's prompt
+split likewise), which can make that read slower. With two or more chats decoding, the two chains of windows of a layer split run with the block drafter too: each chain hands the drafter its own relay of window features, and the drafter's work stays in order on one stream. Its windows keep the ordinary rows: only the MTP gets the wider windows. Rounds with a picture in a slot, a prompt read or `--reproducible` run without the pipeline.
 
 On a V100 (Lapilli) the MTP stays the default when the pack has both, and `--drafter dflash2` takes the block drafter: there it
 writes structured output 59 to 61% faster than the MTP and prose 5% slower, and reads a prompt of 4K, 16K and 32K tokens at 4,815,

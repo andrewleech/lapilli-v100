@@ -122,7 +122,7 @@ void Session::batch_take(const basalt::model::BatchView& v, int i) {
 // (the two last terms) starts from a command, which drains the pipeline first. On a split, a prompt read is one part on
 // the serving thread.
 bool Session::batch_stage0_capable() const {
-    if (!e_.pipe_batch_on || e_.n_stages != 2 || !e_.mtp_on || e_.df_on || e_.dm_on || e_.turns) return false;
+    if (!e_.pipe_batch_on || e_.n_stages != 2 || (!e_.mtp_on && !e_.df_on) || e_.dm_on || e_.turns) return false;
     if (e_.o.diag_batch_check) return e_.ver.zero_doorbell() && e_.stage_ver(1).zero_doorbell();   // the batch check's staged passes
     // A partial pipeline (partial_pipe) with the adaptive tier on swaps experts at each upkeep, and a swap's copies are
     // published at the one after it: it drains after the next pair of windows while a swap is pending, and every few rounds
@@ -242,7 +242,18 @@ Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const 
             const Session& s = *static_cast<Session*>(sessions[i]);
             sb[i] = s.b_; r0[i] = s.r0_; nn[i] = s.kept_; p0[i] = s.pos0_;
         }
-        if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, ch.v0->stream(), err)) return {Status::Error, err};
+        if (rt.n_stages > 1) {   // the stages wrote the window's taps to host memory, in the window's chain's relay
+            int rows = 0;
+            for (int i = 0; i < n; ++i) rows = std::max(rows, r0[i] + nn[i]);
+            if (!rt.dflash2.upload_window_host(rt.df_host_[kc == 0 ? 0 : 2], rows, rt.df_stream(), err)) return {Status::Error, err};
+        }
+        // Both chains share lane 0's taps and the drafter's workspace: all of its work stays on one stream, whichever chain
+        // made these taps
+        if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, rt.df_stream(), err)) return {Status::Error, err};
+        if (kc != 0) {   // chain B's verifier commit runs on another stream: the drafter's context is done before it can settle
+            const basalt::core::OnDevice on(rt.home_dev());
+            if (cudaStreamSynchronize(rt.df_stream()) != cudaSuccess) return {Status::Error, "dflash2: committing the window's context failed"};
+        }
     }
     if (rt.dm_on) {   // the DMTP drafter's context: the same rows, all slots in one pass
         int sb[basalt::kernels::kVerifyMaxT], r0[basalt::kernels::kVerifyMaxT], nn[basalt::kernels::kVerifyMaxT];
@@ -336,7 +347,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         // Order the selected drafting slots canonically by slot id so the batch draft CUDA graph key depends
         // only on the active slot set, not their fluctuating acceptance-rate sort order.
         sort_small(ord, nfull, [&](int x1, int x2) { return ss[x1]->b_ < ss[x2]->b_; });
-        const cudaStream_t st = ch.v0->stream();
+        const cudaStream_t st = rt.df_stream();   // (the drafter's one stream: see decode_kept)
         // every drafting slot's block in one call of the drafter (its passes)
         int sb[MR];
         int32_t an[MR];
@@ -467,7 +478,7 @@ Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const Dr
         const bool pending = std::exchange(drawn_pending_, false);
         std::string err;
         if (gen == e_.df_settle_failed_gen_ ||
-            !e_.dflash2.take_batch(gen, idx, e_.chain(chain_).v0->stream(), dr_, dp_, basalt::kernels::kVerifyMaxT, n_dr_, err) ||
+            !e_.dflash2.take_batch(gen, idx, e_.df_stream(), dr_, dp_, basalt::kernels::kVerifyMaxT, n_dr_, err) ||
             !e_.commit_settle(err)) {
             clear_drawn();
             n = n_dr_ = 0;

@@ -269,6 +269,10 @@ public:
     /// True when the drafter lives on card 1 (head card) rather than card 0,
     /// so draft_batch runs while card 1 is idle before launching the next microbatch's stage 1.
     virtual bool split_pipeline_draft_on_stage1() const { return false; }
+    /// True when decode_kept can run beside a disjoint microbatch's stage 1, so a pipelined round runs it after that stage 1
+    /// has been launched, not before. For a drafter that uploads the window's taps and commits its own context there: work
+    /// that card 1 need not wait for.
+    virtual bool split_pipeline_defer_kept() const { return false; }
     /// True when the batch check may run its overlapped pass on these sessions: decode_batch_stage0 of one call on the
     /// calling thread while decode_batch_stage1 of the call before it (other sessions) runs on a second thread.
     virtual bool split_pipeline_overlap_check() const { return false; }

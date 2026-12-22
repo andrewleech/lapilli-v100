@@ -234,6 +234,8 @@ Result Engine::solo_kept(int keep) {
         if (ver.row_logprobs(0, 1, solo_out, 1, lp, true)) solo_rule_.top1 = expf(lp[3]);
     }
     // the block drafter's context takes every window's kept rows, drafted after or not
+    if (df_on && !solo_early_ && n_stages > 1 && !dflash2.upload_window_host(df_host_[0], keep, ver.stream(), e))
+        return {Status::Error, e};   // (a layer split's stages wrote the window's taps to host memory)
     if (df_on && !solo_early_ && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e))
         return {Status::Error, e};
     if (dm_on && !solo_early_ && !dmtp.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};

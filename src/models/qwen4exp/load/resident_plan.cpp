@@ -172,6 +172,17 @@ int resident_plan(Context& context) {
                 for (int b = 0; ok && b < 2; ++b)
                     ok = basalt::core::host_plan((size_t) chunk_max * (size_t) (g.hc * g.n_embd) * sizeof(float));
         }
+        // the block drafter's taps, relayed through pinned host memory on a layer split and in a prompt split (the stages
+        // write them there; the drafter's card reads them): one buffer a lane (the prompt's, the windows')
+        if (ok && o.serve && *context.df_on) {
+            const size_t ld = (size_t) context.dflash2->tap_ld();
+            const bool layer_split = !context.split_devs->empty();
+            if (layer_split || *context.split_want)
+                ok = basalt::core::host_plan((size_t) basalt::core::Dflash2Drafter::kTapRows * ld * sizeof(float));
+            if (ok && layer_split)   // (chain A's windows', and chain B's when the pipeline is wanted)
+                for (int c = 0; ok && c < (*context.pipe_batch_want ? 2 : 1); ++c)
+                    ok = basalt::core::host_plan((size_t) context.dflash2->tap_rows(0) * ld * sizeof(float));
+        }
         if (ok && o.serve && o.prompt_cache > 0) {
             uint64_t bytes = 0;   // a checkpoint: every stage's part
             std::vector<uint64_t> parts;

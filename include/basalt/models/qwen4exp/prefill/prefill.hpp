@@ -84,11 +84,13 @@ public:
     void set_run_chunk(int64_t tokens) { run_chunk_ = tokens; }
     /// The block drafter's taps: when a chunk completes layer l (one of `layers`, slot k), the mean of the streams of its
     /// last min(T, rows) rows goes to taps + r * ld + k * n_embd (r from 0); on_chunk reads them.  Null: none.
-    void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
+    /// `host`: `taps` is pinned host memory (a layer split's stages write the taps there).
+    void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers, bool host = false) {
         df_taps_ = taps;
         df_ld_ = ld;
         df_rows_ = rows;
         df_layers_ = std::move(layers);
+        df_taps_host_ = host;
     }
     /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
     void set_dmtp_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
@@ -259,6 +261,7 @@ private:
     int64_t run_chunk_ = 0;
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0, df_rows_ = 0;
+    bool df_taps_host_ = false;   ///< df_taps_ is pinned host memory
     TapRows df_now_;
     std::vector<int> df_layers_;
     Prefill* next_ = nullptr;

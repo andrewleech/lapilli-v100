@@ -54,6 +54,7 @@ public:
     bool window_parts(basalt::core::WindowParts& p) const override { return e_.window_parts(p); }
     bool slot_logit_bias() const override { return e_.turns; }
     bool split_pipeline_overlap_check() const override;
+    bool split_pipeline_defer_kept() const override { return e_.df_on && !e_.logit_hash; }
     int split_pipeline_rows() const override { return e_.pipe_wide_ ? e_.ver.max_t() : 0; }
     void set_split_pipeline_drafting(bool on) override { pipe_drafting_ = on; }
 

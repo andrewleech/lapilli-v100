@@ -38,12 +38,25 @@ int layer_plan(Context& context) {
     // Initial free-VRAM estimate per card used only to choose the layer-split cut before weights and sessions exist.
     // Once sessions and heads are allocated, cache_fill prices each stage's post-cache buffers from their exact shapes.
     const int64_t kWindowMib = 96;       // initial cut estimate for verify windows
-    const int64_t kDrafterMib = 1000;    // the MTP drafter and its copy of the head, on the first stage
+    int64_t drafter_mib = 1000;          // the MTP drafter and its copy of the head, on the first stage
+    if ((multi_gpu || *context.split_same) && !o.dflash2.empty() && o.spec >= 2) {
+        // the block drafter instead: its section, rings, taps and scratch, and its copy of the head
+        const auto& srcs = *context.srcs;
+        basalt::core::Dflash2Config dc;
+        uint64_t head_bytes = 0;
+        if (!basalt::core::Dflash2Config::from_meta(context.model_file->meta(), g, srcs.dflash2.bytes, dc, err) ||
+            !basalt::core::NativeHead::plan_bytes(o.native_shards, *context.model_file, head_bytes, err))
+            return fatal_start_error(err);
+        const uint64_t df_bytes = basalt::core::Dflash2Drafter::plan_bytes(dc, g, std::max(o.batch, 1),
+                                                                           basalt::models::qwen4exp::window_rows(o),
+                                                                           srcs.dflash2.bytes, head_bytes);
+        drafter_mib = (int64_t) ((df_bytes + head_bytes + (1ull << 20) - 1) >> 20);
+    }
     const int64_t kHeadMib = 600;        // the head, on the last stage
     // the pipeline's two microbatches take windows wider than the ordinary rows (cache_size): both chains' verifiers on each
     // card grow with the rows, which the cut counts at an allowance of 6 MiB a row (the exact buffers are priced later)
     constexpr int64_t kWindowRowMib = 6;
-    const int64_t pipe_wide_mib = pipe_batch_want
+    const int64_t pipe_wide_mib = pipe_batch_want && o.dflash2.empty()
         ? 2 * std::max(0, pipe_window_rows(o.batch, o.spec) - floor_window_rows(o.batch, o.spec)) * kWindowRowMib : 0;
     auto stage_room = [&](int dev, bool later, int64_t extra_mib) -> int64_t {
         const basalt::core::OnDevice on(dev);
@@ -71,7 +84,7 @@ int layer_plan(Context& context) {
         const int64_t kv_cells = elastic_kv_floor(context);
         in.max_context = kv_cells > 0 ? kv_cells : o.max_context;
         in.room = [&, ns](size_t i) -> uint64_t {
-            return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0, i == 0 ? kDrafterMib : i + 1 == ns ? kHeadMib : 0);
+            return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0, i == 0 ? drafter_mib : i + 1 == ns ? kHeadMib : 0);
         };
         in.split_at = &split_at;
         in.split_devs = &split_devs;

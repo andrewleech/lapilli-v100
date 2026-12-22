@@ -403,7 +403,7 @@ int sessions(Context& context) {
                 const uint64_t reserve_b = (uint64_t) std::max(res_mib, 0) << 20;
                 // (the pipeline's two microbatches take wider windows, as cache_size decides them)
                 const int rows = std::max(floor_window_rows(n_slots, o.spec),
-                                          *context.pipe_batch_want ? pipe_window_rows(n_slots, o.spec) : 0);
+                                          *context.pipe_batch_want && o.dflash2.empty() ? pipe_window_rows(n_slots, o.spec) : 0);
                 StagePostCache spc;
                 if (o.serve) {
                     spc.verify_arena = basalt::core::Verifier::arena_bytes(stage_wt, g, stage_ss, stage_head, rows);
@@ -642,9 +642,9 @@ int sessions(Context& context) {
         grammar_vocab = std::move(pv);
     }
     basalt::core::NativeHead native_head;
-    basalt::core::NativeHead mtp_head;   // a layer split: the drafter's copy of the head on CUDA0
-    if (multi_gpu && mtp_on) {
-        if (!mtp_head.load(o.native_shards, *context.model_file, g.n_embd, n_vocab, *context.reads, err, true)) {
+    basalt::core::NativeHead mtp_head;   // a layer split: the drafter's (MTP or block) copy of the head on CUDA0
+    if (multi_gpu && (mtp_on || df_on)) {
+        if (!mtp_head.load(o.native_shards, *context.model_file, g.n_embd, n_vocab, *context.reads, err, mtp_on)) {
             basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;
         }
