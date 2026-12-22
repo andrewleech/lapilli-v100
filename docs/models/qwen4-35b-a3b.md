@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B
 
 Qwen's first Qwen4 release, on the Qwen4-Exp architecture (`qwen4exp`, the one [Flash-Next](qwen38-flash-next.md) runs) at its own
-widths. Runs on one Blackwell GPU with the same command as any model: `basalt serve PACK`. What it supports next to the others:
+widths. Runs on one V100 with the same command as any model: `basalt serve PACK`. What it supports next to the others:
 [models](index.md). Rounding and quality: [precision](../precision/qwen4-35b-a3b.md).
 
 ## Pack
@@ -9,8 +9,10 @@ widths. Runs on one Blackwell GPU with the same command as any model: `basalt se
 One `.basalt` file, built from the official BF16 checkpoint ([Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B))
 and RadixArk's DFlash 2 drafter:
 
-- Download: [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) (`hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models`).
+- Download: [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) (`hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --revision 48ac27498ea36dbcc56db55fe96eba6b4b05626a --local-dir models`;
+  (Lapilli) the revision a V100 reads, as the [README](../../README.md#qwen4-35b-a3b-on-one-v100) gives it).
 - For cards with room for it (a 96 GB card holds every expert): `Qwen4-35B-A3B-MXFP8.basalt` in the same repository, MXFP8 experts and Q8_0 dense projections, closer to BF16 (KLD 0.0390 against 0.0711) and slower ([precision](../precision/qwen4-35b-a3b.md#8-bit-packs-on-one-ruler)).
+  (Lapilli) A V100 refuses it at start ([README](../../README.md#upgrading-from-v014)).
 - Build it: [model file](../model-file/qwen4-35b-a3b.md).
 
 Routed experts are NVFP4, rounded against statistics of the inputs each expert sees (weighted scales with error feedback); the
@@ -18,6 +20,10 @@ dense projections are int8 rows with one FP32 scale each, and the decode windows
 hyper-connections are read as FP8 rows (E4M3, one BF16 scale each); the n-gram table is IQ4_NL, which is most of the file and is read from the
 SSD (or from RAM with `--ple-io ram`); the vision tower, the MTP drafter with its draft vocabulary and the DFlash 2 drafter are
 inside. Every stage and its quality cost: [precision](../precision/qwen4-35b-a3b.md).
+
+(Lapilli) That is Basalt's newest revision, which a V100 refuses at start: its int8 dense rows, int8 head and FP8
+hyper-connections need newer tensor cores. Revision `48ac2749`, the download above, has none of them, nor the DFlash 2
+drafter, which About > Models adds ([README](../../README.md#qwen4-35b-a3b-on-one-v100)).
 
 Other sources convert with `convert.py --checkpoint`: RadixArk's NVFP4 checkpoint
 ([RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), calibrated expert scales) keeps its expert codes
@@ -95,7 +101,7 @@ Given on the command line or in a config file ([configuration](../configuration/
 | Setting | What it does here |
 | --- | --- |
 | `--ple-io direct` or `ram` | `direct` (the default) reads the n-gram table's rows from the SSD, so it takes no RAM of its own; `ram` locks the table in RAM at start and reads its rows faster. A rotational disk needs `ram`. |
-| `--kv` | `fp16` (default), `int8` (recommended) or `nvfp4` (7.0 KB a token against int8's 11.8; opt-in, [KV cache](#kv-cache-formats)). `k8v4` and `k8v5` are accepted as on Flash-Next and are not measured on this model. |
+| `--kv` | `fp16` (default), `int8` (recommended) or `k8v4` (accepted as on Flash-Next, not measured on this model). (Lapilli) `nvfp4` and `k8v5` are not ported to the V100: the start stops with a sentence naming the three that run. |
 | `--max-context` | Default 8,192, up to 1,048,576. |
 | `--drafter`, `--spec` | `dflash2` (the default; on a V100 the MTP stays the default) or `mtp`; `--spec` default 8, `0` turns drafting off ([drafting](#drafting)). |
 | `--max-running` | The most requests that run at once, 1 to 64, default 1 (continuous batching: every slot's cells and state come from the KV pool; the batch windows are sized for N). |
@@ -111,9 +117,9 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
 - **One card:** on a 32 GB card every expert is resident, and the n-gram table's rows are read from the SSD as they
   are needed (`--ple-io ram` locks the table in RAM instead, which reads its rows faster and takes the RAM).
 - **16 GB cards:** the experts that do not fit stay in RAM in the shared expert tier, with the adaptive swaps placing the
-  ones a conversation uses. On an RTX 5060 Ti alone (`"gpu": "1"`) drafting, images, video, tools and parallel slots all
+  ones a conversation uses. (Lapilli) Basalt's measurements, on Blackwell. On an RTX 5060 Ti alone (`"gpu": "1"`) drafting, images, video, tools and parallel slots all
   run. The shipped profile (`data/profiles/qwen4exp-40x256.prof`) was learned on that card.
-- **Context:** `--max-context`, default 8,192, up to 1,048,576. `--kv` default `fp16`; `int8` (recommended) or `nvfp4`. At 1,048,576 cells every expert stays in VRAM with `--kv nvfp4` (RTX 5090, NVFP4 pack).
+- **Context:** `--max-context`, default 8,192, up to 1,048,576. `--kv` default `fp16`; `int8` (recommended) or `k8v4` ((Lapilli) `nvfp4` is not ported to the V100).
   `--kv-resident N` keeps N cells in VRAM and the rest in pinned RAM ([KV cache formats](#kv-cache-formats)).
 - **Slots:** one request runs at a time unless `--max-running N` asks for up to 64, each slot's cells and recurrent state
   from the KV pool ([running](../running.md#concurrent-requests)). Requests beyond the slots queue
@@ -127,6 +133,7 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
   `gpu-mode pool` runs one single-card engine per card, each needing room for the model and its KV cache, with `--max-running`
   per card ([GPUs](../configuration/gpus.md#request-pooling)).
 
+(Lapilli) Basalt's measurements, on Blackwell.
 On two 16 GiB RTX 5070 Ti cards at 250 W each, the stock NVFP4 pack on v0.7.2 read a 519,647-token cold prompt at
 13,389 tok/s when the worker logged `do not fit CUDA1's slots; read on CUDA0`. With more expert slots on the peer,
 the worker assigned it layers 20–39 and read the same prompt at 24,067 tok/s. Median time to first content fell
@@ -195,7 +202,7 @@ causal block of 7 tokens in one pass, its selector picking the path through the 
 the pack's draft vocabulary its head scores the list's base tokens and 1,024 context rows (the tokens the list lacks
 that the conversations used: each draft's anchor, a prompt's latest 768) instead of every row, and its selector holds the
 listed tokens' rows on the card: the whole codebooks stay in pinned host memory, read for the other tokens (the same
-values, so the same drafts). It is
+values, so the same drafts). (Lapilli) Basalt's measurements, on Blackwell. It is
 much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose.
 
 On a V100 (Lapilli) the MTP stays the default when the pack has both, and `--drafter dflash2` takes the block drafter: there it
@@ -216,6 +223,7 @@ suite v2 ([precision](../precision/qwen4-35b-a3b.md#activations)). Prompt reads 
 FP4 products. With experts spilled, batched output is not bitwise the solo output: a row's expert can run on the card in a
 wide window and on the CPU alone ([continuous batching](../architecture/continuous.md)).
 
+(Lapilli) Basalt's measurements, on Blackwell.
 RTX 5090 at 400 W, `--kv int8`, `--ple-io ram`, `--max-context 262144`, one request at a time (`bench.sh`, the second of two runs).
 Decode, tok/s:
 
@@ -240,6 +248,7 @@ Concurrent structured-output requests of 4096 tokens each (DFlash 2, `--max-cont
 
 ### KV cache formats
 
+(Lapilli) Basalt's measurements, on Blackwell; a V100 does not take `nvfp4` (not ported).
 `--kv nvfp4` (E2M1 codes, an E4M3 scale per 16 values, Hadamard-rotated) runs on the tensor-core attention for verify and batch windows, so it takes batch windows and all 64 slots (`tools/batch_identity.py` holds at 2, 16 and 64 slots). It is opt-in: about +0.004 to +0.008 KLD against int8 on quality suite v2 ([precision](../precision/qwen4-35b-a3b.md#kv-cache)). RTX 5090, Qwen4-35B-A3B NVFP4 pack, tok/s as int8 then NVFP4:
 
 | Test | int8 | nvfp4 |

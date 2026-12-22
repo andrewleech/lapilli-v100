@@ -1,7 +1,8 @@
 # GPUs
 
-Three settings say how a run uses its cards. The engine never picks a mode or a cut for you: `gpu-mode` decides, `gpu-share` sets
-the proportions, and a mode the model cannot run, or a card that would hold nothing, is refused with the reason before the load.
+Three settings say how a run uses its cards. The engine never picks a cut for you, and a mode only in Lapilli's default
+(below): `gpu-mode` decides, `gpu-share` sets the proportions, and a mode the model cannot run, or a card that would hold
+nothing, is refused with the reason before the load.
 
 They mean the same in the server (`"gpu"`, `"gpu-mode"` and `"gpu-share"` in a model entry, or `--gpu`, `--gpu-mode`, `--gpu-share`),
 in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode pool`.
@@ -17,19 +18,19 @@ in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode poo
 - Every card must be a V100 (sm_70), the main card and the others alike; another card is refused at the start. Lapilli is
   built and measured for V100 cards only.
 - A number past the visible cards or a card listed twice stops the start with an error.
-- **Idle cards:** with `gpu` unset and more cards visible, every model warns once at start (`GPU 1 (RTX 5060 Ti) unused; to use
+- **Idle cards:** with `gpu` unset and more cards visible, every model warns once at start (`GPU 1 (Tesla V100-PCIE-32GB) unused; to use
   more cards set gpu (0,1 or all) and gpu-mode`), in the CLI, the server and the bench. It is a warning, not an error. Naming a
   card (`gpu 0`) is a choice and prints nothing.
 - **Refused values:** `gpu: auto`, a `gpu` list without a `gpu-mode` (for a model that has no default mode), and per-card
   tuning flags are errors, with the valid forms in the message ([upgrading](../changelog/0.5.7.md#upgrading)).
-- **Lapilli's default mode:** for a model whose peer cards hold its experts (Qwen3.8-Flash-Next and its fine-tunes, Hy4-flash,
+- **Lapilli's default mode:** for a model whose peer cards hold its experts (Qwen3.8-Flash-Next and its fine-tunes, Qwen4-35B-A3B, Hy4-flash,
   DeepSeek V4.1 Flash, ERNIE-5.5-Flash), a `gpu` list without `gpu-mode` runs `peer`, as Lapilli v0.7 did with two V100s, and
   the start says so (`gpu-mode peer: the default with 2 cards for ...; gpu-mode sets it`). On two cards alike (bandwidth and
   memory within 10 %), Flash-Next also takes v0.7's prompt share and hot pairs without `gpu-share`: the peer computes its
   experts' rows of every routed-only prompt chunk, and 0.45 of the hottest pairs go to it.
 
 ```
-gpus: peer; RTX 5090 (nvidia-smi 0) main, share 0.80; RTX 5060 Ti (nvidia-smi 1) peer, share 0.20 (bandwidth)
+gpus: peer; Tesla V100-SXM2-32GB (nvidia-smi 0) main, share 0.50; Tesla V100-SXM2-32GB (nvidia-smi 1) peer, share 0.50 (bandwidth)
 ```
 
 The start prints this line before the load and each card's part after it. The direct engine's `--gpu-plan` checks the model's modes,
@@ -146,11 +147,11 @@ A card the plan does not use is left out; the flag is refused without `--gpu-pla
 | [Qwen3.8-27B](../models/qwen38-27b.md#cards) | 2 cards: the last layers of long prompts | up to 8 cards | refused |
 | [Inkling 2 Mini](../models/inkling2.md#two-cards) | 2 cards: the experts that spill from the main card | 2 cards | refused |
 | [ERNIE-5.5-Flash](../models/ernie55.md#cards) | up to 6 cards: experts, a block of layers each | 2 cards | refused |
-| [Mistral 5 Nano](../models/mistral5.md#two-cards) | up to 6 cards: experts, a block of layers each; an sm_86 peer with `-DPEER_AMPERE=ON` | refused | refused |
-| [GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards) | 2 cards: experts, a block of layers sized to the peer's room; an sm_89 peer with `-DPEER_ADA=ON` | refused | refused |
+| [Mistral 5 Nano](../models/mistral5.md#two-cards) | up to 6 cards: experts, a block of layers each | refused | refused |
+| [GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards) | 2 cards: experts, a block of layers sized to the peer's room | refused | refused |
 
-A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: DeepSeek-V4.1-Flash does not run it; it runs
-peer`. More cards than a mode takes is refused with the most it takes. One mode per run.
+A mode a model refuses is an error that names the modes it runs, for example `gpu-mode tensor: DeepSeek-V4.1-Flash does not run it (not built); it runs
+peer or split`. More cards than a mode takes is refused with the most it takes. One mode per run.
 
 ## Request pooling
 
@@ -247,7 +248,7 @@ What a peer does and does not change:
 - **Inkling 2 Mini:** a peer helps only when experts spill beyond what the main card's elastic copies cover. At default settings one
   card is fastest, and a peer is refused when the main card holds every expert
   ([Inkling](../models/inkling2.md#two-cards)).
-- **GLM-5.3-Flash:** over the perplexity gate's real text a GeForce RTX 4070 Ti SUPER peer took 51.6% of the main tier's expert lookups
+- **GLM-5.3-Flash:** (Lapilli) Basalt's measurements, on Blackwell. Over the perplexity gate's real text a GeForce RTX 4070 Ti SUPER peer took 51.6% of the main tier's expert lookups
   and ran the gate 28% faster (422.4 against 586.5 s), with perplexity inside the tier's own run-to-run band - 5.5328 against 5.5217,
   where two one-card runs of the same rows agree on 92.55% of the picks. Nothing pinned, which is what a user runs,
   `basalt-bench` over two 1,200-token fixtures in alternating arms reads 15.2 against **20.1** tok/s over `conv` and
@@ -272,9 +273,9 @@ model's experts or caches.
   `pipe batch: off: experts would leave VRAM`, and the split runs as before. A new chat's prompt read drains the pipeline first.
   In reproducible mode the second chain is not built, and the pipeline is off. The batch line reports it: `pipelined N (chain A a, chain B b)` counts the windows run
   through the pipeline, and `drains D (K for upkeep)` counts the drains, K of them from upkeep, which runs every 256 jobs.
-  Measured on Qwen4-35B-A3B only, on two 16 GB cards: the batch identity check gave identical tokens at 2 and 4 slots. When the KV needs room for an expert slot, the second chain gives its VRAM back, and the pipeline stays off until a restart (the log line `pipe batch: off: chain B gave its VRAM to the KV` reports it).
+  (Lapilli) Basalt's measurements, on Blackwell. Measured on Qwen4-35B-A3B only, on two 16 GB cards: the batch identity check gave identical tokens at 2 and 4 slots. When the KV needs room for an expert slot, the second chain gives its VRAM back, and the pipeline stays off until a restart (the log line `pipe batch: off: chain B gave its VRAM to the KV` reports it).
 - **Hy4-flash:** two cards divide the layers (dense weights, KV caches, and one expert tier per card) over one shared CPU expert pool,
-  including with several slots. On two equal-sized, equal-speed smaller cards (such as two 16 GB Blackwell cards), splitting raises
+  including with several slots. (Lapilli) Basalt's measurements, on Blackwell. On two equal-sized, equal-speed smaller cards (such as two 16 GB Blackwell cards), splitting raises
   per-layer expert VRAM residency and can beat `peer` on decode; on strongly asymmetric pairs (such as a 32 GB main card with a 16 GB
   second card) or where one card already holds most experts, `peer` (or one card) stays faster because the slower card paces the
   split ([Hy4-flash](../models/hy4-flash.md#cards)).
@@ -286,12 +287,12 @@ model's experts or caches.
 
 ## Two 16 GB cards
 
-`gpu "0,1"` with `gpu-mode "peer"` on two cards of 16 GB (two RTX 5080s, say) has each card hold experts in what its VRAM has left. The
+`gpu "0,1"` with `gpu-mode "peer"` on two cards of 16 GB (two 16 GB V100s, say) has each card hold experts in what its VRAM has left. The
 engine sizes the second card to leave room for its prompt buffers (about 200 MiB, computed) and `peer-reserve-mib` more (default
 600 MiB, at least 128). If the start prints `prefill peer: the peer's buffers do not fit`, raise `peer-reserve-mib` (a display or
 another program may be using the card) and its experts shrink by the same amount. `peer GPU 1: N experts` says how many it holds, and on
 Flash-Next and Qwen4-35B-A3B how many of them are copies of the main card's experts.
-For Hy4-flash on two equal 16 GB Blackwell cards, `gpu-mode "split"` is an alternative that splits both the layers' dense/KV footprint
+(Lapilli) Basalt's measurements, on Blackwell. For Hy4-flash on two equal 16 GB Blackwell cards, `gpu-mode "split"` is an alternative that splits both the layers' dense/KV footprint
 and the expert tiers across both cards.
 
 ## An older peer card
