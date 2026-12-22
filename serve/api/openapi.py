@@ -379,7 +379,7 @@ def spec(version: str | None = None) -> dict:
     return {
         "openapi": OPENAPI,
         "info": {"title": "Basalt", "version": version or "0",
-                 "summary": "a local inference engine for NVIDIA Blackwell: one OpenAI-shaped server, three APIs",
+                 "summary": "a local inference engine for NVIDIA V100 cards: one OpenAI-shaped server, three APIs",
                  "license": {"name": "MIT"}},
         "servers": [{"url": "./"}],   # the document's own place: a proxy prefix keeps every API call under it
         "security": [{"bearerAuth": []}, {"apiKey": []}],

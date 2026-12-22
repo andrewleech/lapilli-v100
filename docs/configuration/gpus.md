@@ -14,8 +14,8 @@ in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode poo
 
 - Cards are numbered as `nvidia-smi` numbers them. The first card listed is the main card; `all` is every visible card in order, so
   GPU 0 is the main card. When `CUDA_VISIBLE_DEVICES` is set, the numbers count within its list.
-- The main card must be Blackwell (sm_120). A later card must be sm_120 too, except a peer card of sm_89 (Ada) in a build with
-  `-DPEER_ADA=ON`, or of sm_86 (Ampere) in one with `-DPEER_AMPERE=ON` ([older peer card](#an-older-peer-card)).
+- Every card must be a V100 (sm_70), the main card and the others alike; another card is refused at the start. Lapilli is
+  built and measured for V100 cards only.
 - A number past the visible cards or a card listed twice stops the start with an error.
 - **Idle cards:** with `gpu` unset and more cards visible, every model warns once at start (`GPU 1 (RTX 5060 Ti) unused; to use
   more cards set gpu (0,1 or all) and gpu-mode`), in the CLI, the server and the bench. It is a warning, not an error. Naming a
@@ -295,6 +295,9 @@ For Hy4-flash on two equal 16 GB Blackwell cards, `gpu-mode "split"` is an alter
 and the expert tiers across both cards.
 
 ## An older peer card
+
+(Lapilli) This section describes upstream Basalt, with a Blackwell main card. Lapilli is built for V100 cards only, and its
+build refuses `-DPEER_ADA=ON` and `-DPEER_AMPERE=ON`.
 
 Two older architectures can be built for the peer's kernels, each beside an sm_120 main card: sm_89 (Ada) with the
 `-DPEER_ADA=ON` build flag and sm_86 or sm_80 (Ampere) with `-DPEER_AMPERE=ON` (both off by default to keep build times down). Without it, or for any other pre-Blackwell card, the card is refused at the start.

@@ -40,8 +40,8 @@ exists. With a model file in the settings, its own folder is the one reported; `
 
 | id | What it looks at | `warn` |
 | --- | --- | --- |
-| `driver` | the NVIDIA driver is present and of a CUDA 13 release | never |
-| `gpu` | a Blackwell card of this build's compute capability is visible | never |
+| `driver` | the NVIDIA driver is present and supports CUDA 12 or newer (its fix names CUDA 12.6 or newer; tested: 561.17) | never |
+| `gpu` | a V100 (compute capability 7.0, this build's) is visible | never |
 | `cublas` | the cuBLAS library loads | never |
 | `ram` | the RAM the process can get | less than 8 GiB available |
 | `python` | the interpreter and the packages `uv.lock` pins | never |
