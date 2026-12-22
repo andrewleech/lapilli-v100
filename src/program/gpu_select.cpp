@@ -312,6 +312,12 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
     for (size_t idx = 1; known && idx < count; ++idx) {
         const GpuCard& g = visible[(size_t) c.cards[idx]];
         const std::string who = gpu_label(visible, c.cards[idx]);
+        // (Lapilli) a V100 build names no build flag: CMake refuses -DPEER_ADA and -DPEER_AMPERE (CMakeLists.txt)
+        if (core::kCudaCC == 70) {
+            if (mode == GpuMode::Peer ? !gpu_peer_supported(g) : !gpu_main_supported(g))
+                return refuse("gpu-mode " + mode_text + ": " + who + " is " + arch_name(g) + "; Lapilli runs on V100 cards only");
+            continue;
+        }
         // the build flag that would cover this card as a peer, if one would
         const std::string flag = (g.cc_major == 8 && g.cc_minor == 9) ? "-DPEER_ADA=ON"
                                : (g.cc_major == 8 && (g.cc_minor == 6 || g.cc_minor == 0)) ? "-DPEER_AMPERE=ON"

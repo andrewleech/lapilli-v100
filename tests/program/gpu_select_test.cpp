@@ -16,6 +16,9 @@ using namespace basalt::program;
 static const int kOursMajor = basalt::core::kCudaCCMajor;
 static const int kOursMinor = basalt::core::kCudaCCMinor;
 static const std::string kOurs = basalt::core::cuda_cc_name();
+// (Lapilli) what choose_gpus says of a later card that is not a V100: it names no build flag, since CMake refuses
+// -DPEER_ADA and -DPEER_AMPERE
+static const std::string kV100Only = "; Lapilli runs on V100 cards only";
 
 static int g_fail = 0;
 #define CHECK(c)                                                              \
@@ -268,14 +271,14 @@ int main() {
 #if defined(BASALT_PEER_AMPERE)
         CHECK_STR(pick("all", v, "peer").error, "");
 #else
-        CHECK_STR(pick("all", v, "peer").error, "gpu-mode peer: GPU 1 (RTX 3090) is sm_86; peer takes sm_86 in a -DPEER_AMPERE=ON build");
+        CHECK_STR(pick("all", v, "peer").error, "gpu-mode peer: GPU 1 (RTX 3090) is sm_86" + kV100Only);
 #endif
         CHECK_STR(pick("0,2,3", v, "peer").error, "");
         CHECK_STR(cards(pick("3,2,0", v, "split")), "3,2,0");
         CHECK_STR(pick("0,1", v, "split").error,
-                  "gpu-mode split: GPU 1 (RTX 3090) is sm_86; split and tensor run on " + kOurs + " cards (peer takes sm_86 in a -DPEER_AMPERE=ON build)");
+                  "gpu-mode split: GPU 1 (RTX 3090) is sm_86" + kV100Only);
         CHECK_STR(pick("0,1", v, "tensor").error,
-                  "gpu-mode tensor: GPU 1 (RTX 3090) is sm_86; split and tensor run on " + kOurs + " cards (peer takes sm_86 in a -DPEER_AMPERE=ON build)");
+                  "gpu-mode tensor: GPU 1 (RTX 3090) is sm_86" + kV100Only);
         GpuChoice c = pick("", v);
         CHECK_STR(cards(c), "0");
 #if defined(BASALT_PEER_AMPERE)
@@ -293,15 +296,15 @@ int main() {
         CHECK_STR(pick("1,0", v, "split").error, "gpu 1,0: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be " + kOurs);
         CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be " + kOurs);
         CHECK_STR(pick("0,1", v, "split").error,
-                  "gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on " + kOurs + " cards (peer takes sm_89 in a -DPEER_ADA=ON build)");
+                  "gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89" + kV100Only);
         CHECK_STR(pick("all", v, "tensor").error,
-                  "gpu-mode tensor: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on " + kOurs + " cards (peer takes sm_89 in a -DPEER_ADA=ON build)");
+                  "gpu-mode tensor: GPU 1 (RTX 4060 Ti) is sm_89" + kV100Only);
 #if defined(BASALT_PEER_ADA)
         CHECK_STR(cards(pick("0,1", v, "peer")), "0,1");
         CHECK_STR(cards(pick("all", v, "peer")), "0,1");
 #else
-        CHECK_STR(pick("0,1", v, "peer").error, "gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; peer takes sm_89 in a -DPEER_ADA=ON build");
-        CHECK_STR(pick("all", v, "peer").error, "gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; peer takes sm_89 in a -DPEER_ADA=ON build");
+        CHECK_STR(pick("0,1", v, "peer").error, "gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89" + kV100Only);
+        CHECK_STR(pick("all", v, "peer").error, "gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89" + kV100Only);
 #endif
     }
     // A data-centre Ampere card (sm_80): the Ampere option covers the line, not only sm_86
@@ -310,16 +313,15 @@ int main() {
         CHECK_STR(pick("1,0", v, "peer").error, "gpu 1,0: GPU 1 (A100-PCIE-40GB) is sm_80; the main card must be " + kOurs);
         CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (A100-PCIE-40GB) is sm_80; the main card must be " + kOurs);
         CHECK_STR(pick("0,1", v, "split").error,
-                  "gpu-mode split: GPU 1 (A100-PCIE-40GB) is sm_80; split and tensor run on " + kOurs +
-                      " cards (peer takes sm_80 in a -DPEER_AMPERE=ON build)");
+                  "gpu-mode split: GPU 1 (A100-PCIE-40GB) is sm_80" + kV100Only);
 #if defined(BASALT_PEER_AMPERE)
         CHECK_STR(cards(pick("0,1", v, "peer")), "0,1");
         CHECK_STR(cards(pick("all", v, "peer")), "0,1");
 #else
         CHECK_STR(pick("0,1", v, "peer").error,
-                  "gpu-mode peer: GPU 1 (A100-PCIE-40GB) is sm_80; peer takes sm_80 in a -DPEER_AMPERE=ON build");
+                  "gpu-mode peer: GPU 1 (A100-PCIE-40GB) is sm_80" + kV100Only);
         CHECK_STR(pick("all", v, "peer").error,
-                  "gpu-mode peer: GPU 1 (A100-PCIE-40GB) is sm_80; peer takes sm_80 in a -DPEER_AMPERE=ON build");
+                  "gpu-mode peer: GPU 1 (A100-PCIE-40GB) is sm_80" + kV100Only);
 #endif
     }
     // A laptop's own card beside a desktop card in an enclosure: the order is the user's, and unset is GPU 0 alone.
