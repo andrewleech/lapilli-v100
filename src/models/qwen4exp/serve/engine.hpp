@@ -428,7 +428,7 @@ private:
     int home_dev_ = -1;
     void* rows_host_ = nullptr;      // a layer split: pinned host bounce of the last stage's rows to the MTP drafter on CUDA0
     size_t rows_host_bytes_ = 0;
-    float* df_host_[2] = {};        // the block drafter's taps in pinned host memory, a layer split's and a prompt split's: [0] the windows', [1] the prompt's
+    float* df_host_[3] = {};        // the block drafter's taps in pinned host memory, a layer split's and a prompt split's: [0] chain A's windows', [1] the prompt's, [2] chain B's windows'
     bool df_prompt_host_ = false;   // the prompt's taps are in df_host_[1] (a layer split; a prompt split while it reads)
     int home_dev() { if (home_dev_ < 0 && cudaGetDevice(&home_dev_) != cudaSuccess) home_dev_ = -1; return home_dev_; }
     int64_t chunk_full{};
@@ -605,6 +605,9 @@ private:
     /// The batch's second chain gives its device memory and its reserve back, so the elastic KV takes it (one-way: the
     /// pipeline stays off until a restart). False, changing nothing, when there is no chain B to give or the KV cannot drain.
     bool pipe_give_back(std::string& e);
+    /// The stream of all the block drafter's work on a layer split (its tap upload, commit and drafts): both chains share its
+    /// lane-0 taps and workspace, so one stream orders them, whichever chain made the window.
+    cudaStream_t df_stream() { return ver.stream(); }
     /// The rows of an ordinary batch round: the verifiers' windows less what the pipeline's wider ones add (pipe_wide_).
     int serial_rows() const { return std::min(ver.max_t(), basalt::models::qwen4exp::serial_window_rows(o)); }
     /// The pipeline goes back to windows of serial_rows(): the wide graphs of the four verifiers are dropped. `why`: what failed.

@@ -198,7 +198,7 @@ int cache_size(Context& context) {
                                         (int64_t) free_b - fixed, (int64_t) expert_total_bytes, window_b);
             // the layer split's pipeline runs two microbatches, each in a window of up to kPipeWindowRows rows: both chains'
             // verifiers and the slots' buffers take that width, and the ordinary rounds keep the rows above
-            const int pipe_rows = *context.pipe_batch_want ? pipe_window_rows(o.batch, o.spec) : 0;
+            const int pipe_rows = *context.pipe_batch_want && o.dflash2.empty() ? pipe_window_rows(o.batch, o.spec) : 0;   // (the block drafter's taps hold the ordinary rows)
             const int serial_rows = rows;
             if (pipe_rows > serial_rows) {
                 o.serial_window_rows = serial_rows;

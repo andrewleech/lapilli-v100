@@ -200,7 +200,9 @@ int Engine::init_verify() {
             if (basalt::core::host_alloc((void**) &df_host_[1], (size_t) basalt::core::Dflash2Drafter::kTapRows * (size_t) ld * sizeof(float),
                                          cudaHostAllocPortable) != cudaSuccess ||
                 (n_stages > 1 && basalt::core::host_alloc((void**) &df_host_[0], (size_t) dflash2.tap_rows(0) * (size_t) ld * sizeof(float),
-                                                          cudaHostAllocPortable) != cudaSuccess)) {
+                                                          cudaHostAllocPortable) != cudaSuccess) ||
+                (pipe_batch_on && basalt::core::host_alloc((void**) &df_host_[2], (size_t) dflash2.tap_rows(0) * (size_t) ld * sizeof(float),
+                                                           cudaHostAllocPortable) != cudaSuccess)) {
                 basalt::log::error("basalt serve", "dflash2: the pinned tap buffers of a split could not be allocated");
                 return 1;
             }
@@ -226,6 +228,11 @@ int Engine::init_verify() {
     if (pipe_batch_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o), err)) {
         basalt::log::error("basalt serve", "pipelined windows: %s", err.c_str());
         return 1;
+    }
+    if (df_on && pipe_batch_on) {   // chain B's windows write their own relay: chain A's next window is not done with the first when they start
+        const auto& targets = dflash2.config().targets;
+        const int64_t ld = dflash2.tap_ld();
+        for (int st = 0; st < 2; ++st) stage_verb(st).set_dflash2_taps(df_host_[2], ld, targets, true);
     }
     // the window chains: chain A is ver with its stage partner; chain B is ver_b with stages[0]->ver_b (pipe_batch_on only)
     chains_[0] = Chain{&ver, n_stages > 1 ? &stage_ver(1) : nullptr};

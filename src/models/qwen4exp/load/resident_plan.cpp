@@ -179,8 +179,9 @@ int resident_plan(Context& context) {
             const bool layer_split = !context.split_devs->empty();
             if (layer_split || *context.split_want)
                 ok = basalt::core::host_plan((size_t) basalt::core::Dflash2Drafter::kTapRows * ld * sizeof(float));
-            if (ok && layer_split)
-                ok = basalt::core::host_plan((size_t) context.dflash2->tap_rows(0) * ld * sizeof(float));
+            if (ok && layer_split)   // (chain A's windows', and chain B's when the pipeline is wanted)
+                for (int c = 0; ok && c < (*context.pipe_batch_want ? 2 : 1); ++c)
+                    ok = basalt::core::host_plan((size_t) context.dflash2->tap_rows(0) * ld * sizeof(float));
         }
         if (ok && o.serve && o.prompt_cache > 0) {
             uint64_t bytes = 0;   // a checkpoint: every stage's part

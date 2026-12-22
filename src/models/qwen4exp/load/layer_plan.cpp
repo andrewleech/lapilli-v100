@@ -56,7 +56,7 @@ int layer_plan(Context& context) {
     // the pipeline's two microbatches take windows wider than the ordinary rows (cache_size): both chains' verifiers on each
     // card grow with the rows, which the cut counts at an allowance of 6 MiB a row (the exact buffers are priced later)
     constexpr int64_t kWindowRowMib = 6;
-    const int64_t pipe_wide_mib = pipe_batch_want
+    const int64_t pipe_wide_mib = pipe_batch_want && o.dflash2.empty()
         ? 2 * std::max(0, pipe_window_rows(o.batch, o.spec) - floor_window_rows(o.batch, o.spec)) * kWindowRowMib : 0;
     auto stage_room = [&](int dev, bool later, int64_t extra_mib) -> int64_t {
         const basalt::core::OnDevice on(dev);

@@ -403,7 +403,7 @@ int sessions(Context& context) {
                 const uint64_t reserve_b = (uint64_t) std::max(res_mib, 0) << 20;
                 // (the pipeline's two microbatches take wider windows, as cache_size decides them)
                 const int rows = std::max(floor_window_rows(n_slots, o.spec),
-                                          *context.pipe_batch_want ? pipe_window_rows(n_slots, o.spec) : 0);
+                                          *context.pipe_batch_want && o.dflash2.empty() ? pipe_window_rows(n_slots, o.spec) : 0);
                 StagePostCache spc;
                 if (o.serve) {
                     spc.verify_arena = basalt::core::Verifier::arena_bytes(stage_wt, g, stage_ss, stage_head, rows);

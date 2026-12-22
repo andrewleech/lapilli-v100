@@ -154,7 +154,7 @@ values, so the same drafts). It is
 much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose. On a layer split it runs on the first card, with a copy
 of the output head beside the stages' own; the stages hand it their target-layer features through pinned host memory, so the cards
 need no peer access. A prompt read there takes each chunk's features before the next chunk starts (a prompt read in a peer's prompt
-split likewise), which can make that read slower. The two-chain window pipeline of a layer split is off with the block drafter.
+split likewise), which can make that read slower. With two or more chats decoding, the two chains of windows of a layer split run with the block drafter too: each chain hands the drafter its own relay of window features, and the drafter's work stays in order on one stream. Its windows keep the ordinary rows: only the MTP gets the wider windows. Rounds with a picture in a slot, a prompt read or `--reproducible` run without the pipeline.
 
 On a V100 (Lapilli) the MTP stays the default when the pack has both, and `--drafter dflash2` takes the block drafter: there it
 writes structured output 59 to 61% faster than the MTP and prose 5% slower, and reads a prompt of 4K, 16K and 32K tokens at 4,815,
