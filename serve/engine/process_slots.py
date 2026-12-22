@@ -227,7 +227,10 @@ class EngineSlots:
                     # engine gone and not restarting: end now rather than wait for lines nobody will answer
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
-                    # after_epoch: once the lines were taken since, or no waiter that goes first (shorter()) is left
+                    # after_epoch: once the lines were taken since, or no waiter that goes first (shorter()) is left.
+                    # (Lapilli) v0.16 let every waiter that may go pass a read that gave way (_can_go, c31b66efd: only
+                    # those, so that two waiters never wait for each other); since Basalt 0.9.0 (288ec6380) only the ones
+                    # that go first do, and the longer ones wait for it (gave_way). _can_go keeps v0.16's guard
                     turn = after_epoch is None or self.ctl_epoch > after_epoch or not shorter()
                     if turn and priority is not None and self._outranked(prio):
                         turn = False
