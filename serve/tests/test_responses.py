@@ -547,16 +547,27 @@ class OverHttp(Server):
         self.assertEqual(code, 200, r)
         self.assertEqual(self.tok.decode(self.engine.last_prompt).count("Read it."), 1)
 
-    def test_a_response_shown_in_the_middle_holds_the_summary_so_far(self):
-        # the keep-alive event and a stopped stream carry the response as it stands; what has gone out does not change
-        asm = Assembler({"input": "hi"}, "basalt", 4, {}, False)
-        evs = asm.feed(Event("reasoning", "step "))
-        asm.feed(Event("reasoning", "1"))
-        self.assertEqual(next(e for e in evs if e["type"] == "response.reasoning_summary_part.added")["part"],
-                         {"type": "summary_text", "text": ""})
-        item = asm.in_progress()["response"]["output"][0]
-        self.assertEqual((item["content"][0]["text"], item["summary"][0]["text"]), ("step 1", "step 1"))
-        self.assertEqual(asm.failed("stopped")["response"]["output"][0]["summary"][0]["text"], "step 1")
+    def test_a_response_shown_in_the_middle_holds_the_thinking_so_far(self):
+        # (Lapilli) the keep-alive event and a stopped stream carry the response as it stands, the thinking on the one channel
+        # the request chose (upstream 8399c2687): reasoning_text without reasoning.summary, the summary with it
+        for req, channel in (({"input": "hi"}, "content"), ({"input": "hi", "reasoning": {"summary": "auto"}}, "summary")):
+            with self.subTest(channel=channel):
+                asm = Assembler(req, "basalt", 4, {}, False)
+                evs = asm.feed(Event("reasoning", "step ")) + asm.feed(Event("reasoning", "1"))
+                summary_events = [e for e in evs if e["type"].startswith("response.reasoning_summary")]
+                if channel == "summary":
+                    self.assertEqual(next(e for e in summary_events if e["type"] == "response.reasoning_summary_part.added")
+                                     ["part"], {"type": "summary_text", "text": ""})
+                    self.assertFalse([e for e in evs if e["type"].startswith("response.reasoning_text")])
+                else:
+                    self.assertFalse(summary_events)
+                item = asm.in_progress()["response"]["output"][0]
+                self.assertEqual(item[channel][0]["text"], "step 1")
+                if channel == "summary":
+                    self.assertNotIn("content", item)
+                else:
+                    self.assertEqual(item["summary"], [])
+                self.assertEqual(asm.failed("stopped")["response"]["output"][0][channel][0]["text"], "step 1")
 
 
     def test_max_output_tokens_ends_incomplete(self):
