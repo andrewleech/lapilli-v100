@@ -222,11 +222,10 @@ bool Engine::round_begin(int running, std::string& e) {
         // held captures nothing)
         int why = 0, why_v = -1, why_r = 0;
         if (!pipe_batch_on || n_stages != 2) why = 1;
-        else if (!mrope_host.empty()) why = 2;
         // a partial pipeline runs through the split swaps: one unpublishes its victim before launch and publishes the
         // replacement only after both copies land
-        else if (xq_stage != 0 || ba_job || (!pending.empty() && !partial_pipe())) why = 3;
-        else if (!partial_pipe() && !pipe_experts_home()) why = 7;
+        else if (xq_stage != 0 || ba_job || (!pending.empty() && !partial_pipe())) why = 2;
+        else if (!partial_pipe() && !pipe_experts_home()) why = 6;
         else {
             basalt::core::Verifier* const vs[4] = {chains_[0].v0, chains_[0].v1, chains_[1].v0, chains_[1].v1};
             const int narrow = serial_rows();   // every row count of the ordinary windows; the wide ones are the pipeline's alone
@@ -234,13 +233,13 @@ bool Engine::round_begin(int running, std::string& e) {
                 // every window of a verifier plans its experts on the device: with every expert of its side in a slot (the
                 // zero-doorbell graph) or, in a partial pipeline, with the misses planned by the device-planned tail
                 if (vs[k]->zero_doorbell()) {
-                    if (partial_pipe() && !side_experts_home(k & 1)) why = 7;
+                    if (partial_pipe() && !side_experts_home(k & 1)) why = 6;
                 } else if (!partial_pipe() || vs[k]->dm_rows() < vs[k]->max_t()) {
-                    why = 4;
+                    why = 3;
                 }
-                if (why == 0 && vs[k]->batch_streamed()) why = 5;
+                if (why == 0 && vs[k]->batch_streamed()) why = 4;
                 for (int R = 1; R <= narrow && why == 0; ++R)
-                    if (!vs[k]->batch_rows_held(R)) { why = 6; why_r = R; }
+                    if (!vs[k]->batch_rows_held(R)) { why = 5; why_r = R; }
                 if (why != 0) why_v = k;
             }
             // the wider windows need theirs too: with one gone (evicted for room) the pipeline goes on with the ordinary rows
@@ -250,8 +249,7 @@ bool Engine::round_begin(int running, std::string& e) {
         }
         pipe_ok_ = why == 0;
         if (pipe_batch_on && !o.diag_batch_check && why != pipe_why_) {   // once per change
-            static const char* const text[8] = {"on", "off: no second chain", "off: pictures are loaded (the image positions reach one chain)",
-                                                "off: an expert swap is in flight", "off: a verifier's windows ring the host (neither zero-doorbell nor device-planned)",
+            static const char* const text[7] = {"on", "off: no second chain", "off: an expert swap is in flight", "off: a verifier's windows ring the host (neither zero-doorbell nor device-planned)",
                                                 "off: a slot's K/V is streamed", "off: a row count's graphs are not captured",
                                                 "off: experts are out of VRAM"};
             basalt::log::info("basalt batch", "pipe batch: %s (verifier %d of A0 A1 B0 B1, rows %d)", text[why], why_v, why_r);
