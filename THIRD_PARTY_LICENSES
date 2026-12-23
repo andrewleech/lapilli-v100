@@ -524,6 +524,8 @@ src/models/qwen4exp/prefill/kernels_body_hc.inc) follow ninfer's fused prefill m
 fused_prefill.cuh, shapes/fused_h2048.cu): the BF16 four-stream residual, one block per token that combines, norms,
 takes the four injection dots and encodes the down product's 8-bit rows, and the up product with the stream mix in its
 epilogue. Licensed under the Apache License, Version 2.0, reproduced above.
+(Lapilli) The two kernels and the file named above are not in this tree: its prompt path keeps the earlier
+hyper-connection kernels of src/models/qwen4exp/prefill/kernels_body.inc.
 
 The batch rounds' draft cost model (DraftCost in src/program/serve/batch_plan.hpp) adapts ninfer's speculative cost
 model (src/models/common/speculative/cost_model.cpp, controller.cpp): a round's cost from its rows and the experts they
