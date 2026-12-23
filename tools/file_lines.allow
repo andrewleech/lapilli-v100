@@ -1,0 +1,38 @@
+# (Lapilli) The files over tools/check_file_lines.py's limit that this tree keeps for now: <lines> <path>. A count only goes
+# down: a longer file fails, a shorter one fails until its count is lowered here, and a file back within the limit leaves the
+# list. New code stays under the limit. Listed at Lapilli v0.17, when the check came with Basalt 0.8.0.
+#
+# Lapilli's own files: the page and its tests, the V100's dense products
+3914 serve/web/lapilli.js
+1688 serve/web/lapilli.css
+1614 serve/web/lapilli-images.js
+1232 serve/web/lapilli-monitor.js
+1005 serve/web/lapilli.html
+1230 serve/tests/test_models_install.py
+1114 serve/tests/test_lora.py
+1621 src/kernels/cuda/dense_mmvq.cu
+#
+# Basalt's files that Basalt has since cut under the limit, kept longer here with their V100 paths (to follow Basalt's cut at a
+# later merge)
+1465 serve/handler.py
+1136 serve/tests/test_parallel.py
+1130 src/models/qwen4exp/prefill/kernels_body.inc
+1069 src/models/qwen4exp/prefill/moe_fused_iq.cu
+1055 tools/convert/test_convert.py
+1006 tools/convert/convert.py
+#
+# Basalt's files that the V100's paths lengthened past the limit
+1803 src/kernels/cuda/gqa_decode_mma.cuh
+1416 serve/server.py
+1414 src/dense/forward_ops.hpp
+1209 src/models/hy4flash/kernels/mla.cu
+1204 src/prefill/peer_share.cpp
+1190 src/models/qwen4exp/kernels/q80_vhead.cu
+1122 src/kernels/cuda/gdn_window.cu
+1081 src/models/inkling2/kernels/dflash2.cu
+1042 src/models/qwen4exp/prefill/gemm.cu
+1022 serve/router.py
+1020 include/basalt/core/conversation_cache.hpp
+1009 src/models/inkling2/kernels/attn_prompt.cu
+1003 src/prefill/q8_gemm.cu
+1001 src/models/deepseek41/prefill.cpp

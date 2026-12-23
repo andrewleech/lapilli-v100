@@ -84,6 +84,34 @@ class Limit(unittest.TestCase):
         self.assertEqual(found, [f"{gone}: listed as vendored but no tracked file is there"])
 
 
+class Allowed(Limit):
+    """(Lapilli) tools/file_lines.allow: a long file kept at its count, which only goes down."""
+
+    def kept(self, path: str, lines: int, count: int) -> list[str]:
+        return cfl.problems(self.root, [self.write(path, lines)] + PRESENT, LICENSES, {path: count})
+
+    def test_a_listed_file_at_its_count_passes(self):
+        self.assertEqual(self.kept("src/a.cpp", cfl.LIMIT + 20, cfl.LIMIT + 20), [])
+
+    def test_a_listed_file_that_grows_fails(self):
+        self.assertEqual(self.kept("src/a.cpp", cfl.LIMIT + 21, cfl.LIMIT + 20),
+                         [f"src/a.cpp: {cfl.LIMIT + 21} lines, more than the {cfl.LIMIT + 20} of {cfl.ALLOW} (the limit is {cfl.LIMIT})"])
+
+    def test_a_listed_file_that_shrinks_fails_until_its_count_is_lowered(self):
+        self.assertEqual(self.kept("src/a.cpp", cfl.LIMIT + 5, cfl.LIMIT + 20),
+                         [f"src/a.cpp: {cfl.LIMIT + 5} lines: lower its count in {cfl.ALLOW} to match"])
+
+    def test_a_listed_file_back_within_the_limit_or_gone_fails(self):
+        self.assertEqual(self.kept("src/a.cpp", cfl.LIMIT, cfl.LIMIT + 20),
+                         [f"src/a.cpp: {cfl.LIMIT} lines, within the limit: take it out of {cfl.ALLOW}"])
+        gone = cfl.problems(self.root, PRESENT, LICENSES, {"src/gone.cpp": cfl.LIMIT + 1})
+        self.assertEqual(gone, [f"src/gone.cpp: listed in {cfl.ALLOW} but not a tracked source file"])
+
+    def test_the_list_is_read_as_the_other_allowlists(self):
+        self.assertEqual(cfl.allowed_lines("# a comment\n1203 src/a.cpp\n\n1001 serve/b.py   # why\n"),
+                         {"src/a.cpp": 1203, "serve/b.py": 1001})
+
+
 class Tree(unittest.TestCase):
     """The lists against this checkout; the line counts themselves are the CI step's job."""
 
