@@ -37,7 +37,8 @@ width from the pack; the GDN and attention kernels are shared with Flash-Next.
   [precision](../precision/qwen38-27b.md)). On a 32 GB card one slot holds about 190K positions in fp16 and the
   full 262,144 in int8. `--kv nvfp4` adds one int8 copy of a layer's positions that prompt chunks read (2 KiB per position
   of `--max-context`); it and `--kv k8v5` run on one card (a second card in either `gpu-mode` is refused with the reason) and
-  not with `--kv-resident`.
+  not with `--kv-resident`. (Lapilli) On a V100, `k8v5` is not ported: the start stops and names `fp16`, `int8` and
+  `nvfp4` (`nvfp4` is accepted there but not measured on our V100s).
 - On one card or with a peer, the default **elastic KV pool** maps pages as conversations grow. A split allocates each
   slot's KV at startup. The engine sizes the pool after allocating the prompt workspace, keeping `--vram-reserve-mib`
   and a separate 1,024 MiB (1,536 MiB with vision enabled) outside the pool for later allocations. If the pool budget

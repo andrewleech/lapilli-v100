@@ -1371,7 +1371,7 @@ options (see their reports).
   did ([docs/configuration/gpus.md](docs/configuration/gpus.md)).
 - **What a V100 cannot run is refused at start**, with a sentence that says so: Basalt's Qwen4-35B-A3B packs that hold
   int8 dense rows, FP8 hyper-connections or an int8 head (its newest revision, and its 8-bit MXFP8 pack for its int8 head),
-  Basalt's native DeepSeek V4.1 Flash pack (its projections in MXFP8), the `nvfp4` KV of the Flash-Next and the Qwen4, and `k8v5`.
+  Basalt's native DeepSeek V4.1 Flash pack (its projections in MXFP8), the `nvfp4` KV of the Flash-Next, the Qwen4 and Inkling 2 Mini, and `k8v5`.
 - **Drafting**: the Qwen4-35B-A3B's MTP stays the default beside its DFlash 2 drafter, as in v0.16, and the DFlash 2 drafter
   does not run with a layer split (Lapilli's prefill does not keep the taps it reads there).
 - **The converter keeps the DFlash 2 drafter in Q8_0**, as v0.16 wrote it: Basalt 0.10.0 stores its projections as NVFP4,

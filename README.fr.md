@@ -1430,7 +1430,7 @@ gpu`). Sous Linux, des utilisateurs l'ont compilé avec les mêmes options CMake
 - **Ce qu'une V100 ne sait pas faire est refusé au départ**, avec une phrase qui le dit : les paquets de
   Qwen4-35B-A3B de Basalt qui ont des lignes denses en int8, des hyper-connexions en FP8 ou une tête en int8 (sa révision la
   plus récente, et son paquet MXFP8 de 8 bits, à cause de sa tête en int8), le paquet natif de DeepSeek V4.1 Flash de Basalt
-  (ses projections en MXFP8), le KV `nvfp4` du Flash-Next et du Qwen4, et `k8v5`.
+  (ses projections en MXFP8), le KV `nvfp4` du Flash-Next, du Qwen4 et d'Inkling 2 Mini, et `k8v5`.
 - **Les brouillons** : le MTP de Qwen4-35B-A3B reste le brouillon par défaut à côté de son brouillon DFlash 2, comme en
   v0.16, et le brouillon DFlash 2 ne tourne pas sur une coupe en couches (la lecture du message de Lapilli ne garde pas les
   prises qu'il y lit).

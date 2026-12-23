@@ -67,7 +67,9 @@ where the template has that level. `reasoning.default_effort` is the level a req
 (`--reasoning-effort` when set, else the template's own default), `none` when thinking is off by default and `null` for a model with
 no effort levels, whose only tier is `none`. The KV cache formats the model takes for `kv` are the row's `kv` object: `supported` lists them
 with the default first, `default` names the default and `experimental` lists the supported ones that are experimental (empty for none), as in
-`"kv": {"supported": ["fp16", "int8", "k8v5"], "default": "fp16", "experimental": ["k8v5"]}`. A model that takes no `kv` has no such
+`"kv": {"supported": ["fp16", "int8", "k8v5"], "default": "fp16", "experimental": ["k8v5"]}`. (Lapilli) On a V100 no model takes
+`k8v5`, so no row lists it, and Inkling 2 Mini's row still lists `nvfp4`, which a V100 refuses when the model loads. A model that
+takes no `kv` has no such
 field. Each model declares its list once in the engine, and the `kv` row of [the settings table](index.md#context-and-kv-cache) matches
 it. A row of a model not checked yet carries the config's context alone.
 

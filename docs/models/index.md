@@ -27,6 +27,11 @@ file and picks the chat format, tool syntax and thinking switch. Several models 
 | Guide | [guide](qwen38-flash-next.md) | [guide](deepseek41.md) | [guide](qwen38-27b.md) | [guide](qwen4-35b-a3b.md) | [guide](qwen36-35b-a3b.md) | [guide](hy4-flash.md) | [guide](inkling2.md) | [guide](ernie55.md) | [guide](gemma4.md) | [guide](glm-5-3-flash.md) | [guide](mistral5.md) | [guide](museglimmer.md) |
 | Precision | [precision](../precision/qwen38-flash-next.md) | [precision](../precision/deepseek41.md) | [precision](../precision/qwen38-27b.md) | [precision](../precision/qwen4-35b-a3b.md) | [precision](../precision/qwen36-35b-a3b.md) | [precision](../precision/hy4-flash.md) | [precision](../precision/inkling2.md) | [precision](../precision/ernie55.md) | [precision](../precision/gemma4.md) | [parity](../models/glm-5-3-flash.md#parity) | not measured | [precision](../precision/museglimmer.md) |
 
+(Lapilli) The `--kv` row is Basalt's. On a V100 the engine accepts: the Flash-Next and Qwen4-35B-A3B `fp16`, `int8` and `k8v4`;
+Inkling 2 Mini `fp16`, `fp8` and `int8`; the 27B and Qwen3.6-35B-A3B `fp16`, `int8` and `nvfp4`; no model `k8v5`. A format it does
+not accept stops the start with a sentence that says so. Of these formats, our V100s have measured `fp16` and `int8` (and the
+DeepSeek Coder's default `fp8`); the others are accepted there but not measured.
+
 GLM-5.3-Flash (`glm5next`) is KDA blocks with sparse-MLA between them and an expert tier of its own; what it
 answers and what it does not is on its [page](glm-5-3-flash.md), in
 [Not measured](glm-5-3-flash.md#not-measured) - including its number in the [BF16 gate](../precision/quality.md) next to
