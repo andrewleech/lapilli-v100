@@ -757,7 +757,7 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
         const core::OnDevice od(m.main);
         cudaError_t me = cudaSuccess;
         auto take = [&](cudaError_t e) { if (e != cudaSuccess && me == cudaSuccess) me = e; };
-        // (Lapilli) `input_ready_event` (Basalt 0.10.0, 0923c35cc) is not read. DeepSeek, its caller, records it on this same
+        // (Lapilli) `input_ready_event` (Basalt 0.10.0, 0923c35cc) is not read. The model that calls this records it on this same
         // `main_stream` once x and the routing are made (prefill_ffn.cpp, prepare_routed); `ev_x`, recorded here at the call,
         // comes later on that stream, so x is ready either way. That is v0.16's timing: the same bits and speed. Reading the
         // event would let x leave beside the shared experts queued after it, a speed change to measure before it is taken.

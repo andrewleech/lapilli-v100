@@ -22,7 +22,7 @@ class PeerShare {
 public:
     static constexpr int kMaxBufs = 3;       ///< the most buffer sets
     /// (Lapilli) the staging buffers stay among the buffer sets: Basalt 0.10.0's ring of up to 32 staging buffers
-    /// (0923c35cc) is not taken, and `open` refuses more than this. DeepSeek's split shares size their ring up to it.
+    /// (0923c35cc) is not taken, and `open` refuses more than this. A model's split shares size their ring up to it.
     static constexpr int kMaxStageBufs = kMaxBufs;
 
     struct Dims {
@@ -136,8 +136,8 @@ public:
     bool can_reduce(int tokens) const { (void) tokens; return false; }
     void release_reduce() {}
     /// (Lapilli) 0: Basalt 0.10.0 plans from the staging ring's depth (0923c35cc: the second card's `peer_lead` in
-    /// ExpertTier::peer_take; e7d52eb15: a longer lead of RAM experts in DeepSeek's order), which Lapilli does not take.
-    /// With 0 the expert tier keeps v0.16's share plan (peer_take, measured on two V100s) and DeepSeek the order of the
+    /// ExpertTier::peer_take; e7d52eb15: a longer lead of RAM experts in a model's staging order), which Lapilli does not take.
+    /// With 0 the expert tier keeps v0.16's share plan (peer_take, measured on two V100s) and that model the order of the
     /// 0.8.0 and 0.9.0 steps (twelve RAM experts in front; v0.16 staged in id order); `prepare` still stages up to
     /// Dims::stage_bufs groups.
     int stage_capacity() const { return 0; }

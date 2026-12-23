@@ -238,7 +238,7 @@ public:
     /// `fetch_scratch` of the largest aligned layer blob (0 without a fetch scratch). A model whose prompt needs that room kept
     /// beside its slots counts it in its Reserve.
     uint64_t fetch_scratch_bytes() const;
-    /// The same from a spec, before the tier exists (a model's Reserve, DeepSeek's tier_reserve).
+    /// The same from a spec, before the tier exists (a model's Reserve, or the tier_reserve a model plans).
     static uint64_t fetch_scratch_bytes(const ExpertTierSpec& s);
 
     /// The tier's size is planned once, at the start (`attach`); nothing reads the free VRAM afterwards. A prompt
