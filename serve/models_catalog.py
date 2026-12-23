@@ -883,7 +883,7 @@ LICENSES = {
 
 # the converter the built packs' SHA-256 were proven with (serve/tests/test_models_install.py: converter_fingerprint)
 CONVERTER = {
-    "sha256": "a0ec1374512ca4ba690efcd58ea98788c2e1cb365ae8b086be0300cbbec9d1f5",
+    "sha256": "f1138393a5ce3f3b05320110d85b5767969cb0800bbbee5abd70049802d508f2",
     "files": 66,
     "proven": "DaisyRose, Tinfield, the DeepSeek Coder, Inkling 2 Mini with DFlash 2, Qwen4-35B-A3B GPTQ and Qwen4-35B-A3B with DFlash 2 built by About > Models, byte for byte"
 }
