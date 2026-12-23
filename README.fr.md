@@ -1349,7 +1349,7 @@ propriétaire de V100 profite de votre travail.
 
 1. Télécharger `lapilli-v100-v0.16.0-v100.1-windows-x64.zip` depuis les
 [versions](https://github.com/chris83-dev/lapilli-v100/releases) et le décompresser. Il contient `bin\` (`basalt`,
-`basalt-bench`, `basalt-vision`, `sd-server` et `sd-cli` pour l'onglet Images, `speech` pour la voix), le
+`basalt-bench`, `basalt-device`, `basalt-vision`, `sd-server` et `sd-cli` pour l'onglet Images, `speech` pour la voix), le
 serveur, la page, `data\`, `docs\`, `pyproject.toml` et `uv.lock`, et les licences, compilés pour les sept familles de modèles ; comme les archives de
 Basalt, ni bibliothèques CUDA ni environnement Python. 2. Installer un pilote NVIDIA qui prend en charge CUDA 12.6 (essayé :
 561.17), cuBLAS 12 dans le `PATH` (`cublas64_12.dll`, `cublasLt64_12.dll` : le CUDA Toolkit 12.6 à 12.9 l'installe ; la
