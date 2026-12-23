@@ -1398,7 +1398,9 @@ cmake --build build70
 Les exécutables arrivent dans `bin\`, compilés pour les sept familles des dix modèles de [Les modèles](#les-modèles)
 (DaisyRose-27B et Tinfield-1 sont le 27B et le Flash-Next réentraînés). `-DBASALT_MODELS` est obligatoire depuis Basalt
 0.6.0 : une liste plus courte comme `qwen4exp;qwen35` en compile moins, et `all` compile en plus ERNIE-5.5-Flash et
-GLM-5.3-Flash, pas essayés sur V100. Une compilation complète des sept familles de modèles, essais compris, a pris 14 min
+GLM-5.3-Flash, pas essayés sur V100. `all` laisse de côté Mistral 5 Nano et Muse Glimmer 1.5 : leurs noyaux utilisent des
+instructions qu'une V100 n'a pas. Leurs pages restent dans `docs\`, avec celles d'ERNIE-5.5-Flash et de GLM-5.3-Flash, comme
+dans les archives de Basalt. Une compilation complète des sept familles de modèles, essais compris, a pris 14 min
 sur un i9-14900K de 24 cœurs avec 8 travaux en parallèle. La compilation fait aussi l'environnement Python du serveur
 (`.venv`) avec uv, pris dans le `PATH` ou téléchargé à la configuration ; `-DBASALT_PYTHON_ENV=OFF` vous le laisse (`uv sync`). `-DBUILD_TESTING=ON` ajoute les essais de parité (`ctest --test-dir build70 -L
 gpu`). Sous Linux, des utilisateurs l'ont compilé avec les mêmes options CMake (voir leurs rapports).
