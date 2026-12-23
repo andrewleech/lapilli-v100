@@ -456,7 +456,9 @@ Basalt refuses settings that would leave the machine without memory, and never s
   path's lend region) at 45% of the machine's total RAM. When the cap holds the whole expert set and the places, the
   lend region stays in what the cap leaves, on a single card only (with `--gpu-mode peer` or another card's experts the
   complement and the places are pinned alone under the cap, no lend region; (Lapilli) on V100s a peer start keeps the
-  region, as in v0.16, so a read's lent experts come back from RAM beside the first windows); otherwise the hottest
+  region, as in v0.16, so a read's lent experts come back from RAM beside the first windows, and Basalt 0.9.0's victim
+  quota, which leaves part of the region without a RAM copy, runs only with `BASALT_VICTIM_QUOTA=1`: see
+  [diagnostics](configuration/diagnostics.md#flash-next-and-qwen4-environment-flags-lapilli-v100)); otherwise the hottest
   experts are kept up to the cap, the rest are read
   from the mapped files and there is no lend region. The start log names the bound (`page-locked complement bounded
   to ... GiB`). An explicit `--resident-budget-gib` is not lowered by that roof; it is still bounded by the free RAM

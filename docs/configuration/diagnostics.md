@@ -205,6 +205,10 @@ the replies are of the same quality with any of them.
 - `BASALT_PEER_SUMS10=0`: the second card's sums cross the link as FP16 rows instead of 10 bits a value.
 - `BASALT_PEER_PARTS=1`: the second card's activations and its sums cross whole, instead of in up to eight parts.
 - `BASALT_LOAN_RETURN=0`: the experts a prompt's read moved out of the cache are all back before the first window.
+- `BASALT_VICTIM_QUOTA=1`: on two cards with adaptive swaps, Basalt 0.9.0's victim quota: in each layer, up to a quarter as
+  many experts as `--adapt-swaps` stay in the prompt's lend region without a RAM copy, as experts the swaps may move out.
+  Off by default: a read took those experts back from the file before its first window (`basalt-bench`, the Flash-Next at
+  4K: 25.5% slower than v0.16 with the quota, 0.7% without).
 - `BASALT_PLE_VIEW=0` or `1`: the n-gram table's rows of a prompt through reads in flight, or through a view of the file (the default
   on Windows).
 - `--exp prefill_q8_direct=0`: every Q8_0 matrix is turned into fp16 before its product, also for a few hundred tokens.

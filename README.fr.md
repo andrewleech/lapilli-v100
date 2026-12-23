@@ -1432,8 +1432,19 @@ gpu`). Sous Linux, des utilisateurs l'ont compilé avec les mêmes options CMake
 - **Les brouillons** : le MTP de Qwen4-35B-A3B reste le brouillon par défaut à côté de son brouillon DFlash 2, comme en
   v0.16, et le brouillon DFlash 2 ne tourne pas sur une coupe en couches (la lecture du message de Lapilli ne garde pas les
   prises qu'il y lit).
+- **Le convertisseur garde le brouillon DFlash 2 en Q8_0**, comme l'écrivait la v0.16 : Basalt 0.10.0 range ses
+  projections en NVFP4, que le brouillon refuse sur une V100.
 - **Sans la mémoire virtuelle du pilote** (une V100 sous Windows) : chaque place tient tout son contexte dès le départ,
   une demande à la fois sauf si `--max-running` en demande plus, et Inkling 2 Mini y tourne, là où Basalt refuse de le charger.
+- **Un départ sur deux cartes garde la zone de prêt du message**, comme la v0.16 : Basalt 0.8.0 retire cette copie en RAM
+  des experts qu'emprunte la lecture d'un message quand les experts tournent sur plus d'une carte, et chaque lecture les
+  reprenait alors dans le fichier du paquet avant le premier mot (le Flash-Next et Tinfield-1 lisaient un message
+  d'environ 4 200 jetons 10 % moins vite par le serveur). La zone rendue, ils le lisent à la vitesse de la v0.16 (le
+  Flash-Next 0,7 % plus vite, Tinfield-1 0,7 % moins vite). Basalt 0.9.0 laisse aussi une partie de la zone sans copie en
+  RAM, pour que les échanges adaptatifs aient toujours des experts à sortir (son quota de victimes) : ceux-là revenaient
+  aussi du fichier, et `basalt-bench` mesurait encore le Flash-Next 25,5 % moins vite sur un message de 4K. Lapilli ne
+  fait tourner ce quota qu'avec `BASALT_VICTIM_QUOTA=1`. Sous Windows, la zone reste sous le même plafond de 45 % de la
+  RAM : une machine qui n'a pas la place pour toute la zone en garde ce qui tient, et le moteur le dit au départ.
 - **L'accès pair à pair est coupé par défaut sur Volta** : sur la machine d'essai, les copies directes entre les deux V100
   rendaient des données fausses. Les copies passent par l'hôte. `BASALT_PEER_NO_P2P=0` rallume l'accès pair à pair, à vos
   risques. Deux utilisateurs l'allument sur des paires PCIe, après un essai exact à l'octet réussi sur leurs cartes mères (voir

@@ -1372,8 +1372,18 @@ options (see their reports).
   Basalt's native DeepSeek V4.1 Flash pack (its projections in MXFP8), the `nvfp4` KV of the Flash-Next and the Qwen4, and `k8v5`.
 - **Drafting**: the Qwen4-35B-A3B's MTP stays the default beside its DFlash 2 drafter, as in v0.16, and the DFlash 2 drafter
   does not run with a layer split (Lapilli's prefill does not keep the taps it reads there).
+- **The converter keeps the DFlash 2 drafter in Q8_0**, as v0.16 wrote it: Basalt 0.10.0 stores its projections as NVFP4,
+  which the drafter refuses on a V100.
 - **Without the driver's virtual memory** (a V100 under Windows): each slot holds its whole context from the start, one
   request at a time unless `--max-running` asks for more, and Inkling 2 Mini runs there, where Basalt refuses to load it.
+- **A start on two cards keeps the prompt's lend region**, as v0.16 did: Basalt 0.8.0 drops this RAM copy of the experts a
+  prompt read borrows when the experts run on more than one card, and each read then took them back from the pack file
+  before the first word (the Flash-Next and Tinfield-1 read a prompt of about 4,200 tokens 10% slower through the server).
+  With the region back, they read it at v0.16's speed (the Flash-Next 0.7% faster, Tinfield-1 0.7% slower). Basalt 0.9.0
+  also leaves part of the region without a RAM copy, so that the adaptive swaps always have experts to move out (its victim
+  quota): those came back from the file too, and `basalt-bench` still measured the Flash-Next 25.5% slower on a 4K prompt.
+  Lapilli runs that quota only with `BASALT_VICTIM_QUOTA=1`. Under Windows the region stays within the same roof of 45% of
+  the RAM: a machine without room for all of it keeps what fits, and the engine says how much at start.
 - **Peer-to-peer access is off by default on Volta**: on the test machine, direct copies between the two V100s returned wrong
   data. The copies go through the host instead. `BASALT_PEER_NO_P2P=0` turns peer access back on, at your own risk. Two users
   run it on with PCIe pairs after a byte-exact test passed on their boards (see koldfrontier's and nkhaooat's reports): run
