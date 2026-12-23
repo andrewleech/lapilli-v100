@@ -142,9 +142,14 @@ int resident_load(Context& context) {
             // incoming expert, so the reserve validity is unproven there; stay quota-free.
             if (uniform_capacity) victim_quota_ptr = &victim_quota;
         }
+        // (Lapilli) A peer start keeps the prompt path's lend region in the page-locked copy, as v0.16 did: Basalt 0.8.0
+        // (#2350) drops it under the derived 45% roof when the experts run on two cards. Without it no lent expert has a
+        // pinned RAM copy, so Engine::begin_loan_return cannot bring the loan back beside the first windows and every
+        // read takes its lent experts back from the file before the first window. The roof still bounds the whole arena,
+        // the region included, and an explicit --resident-budget-gib keeps the region as before.
         bool resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, lend_from,
                                                      resident_headroom, o.resident_budget, &rank,
-                                                     false, o.gpus.mode != basalt::program::GpuMode::One,
+                                                     false, /*peer_start=*/false,
                                                      victim_quota_ptr, prompt_lend_from, prompt_lend_hi);
         std::string whole_err;
         if (!resident_ok && o.resident_soft) {
