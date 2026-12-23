@@ -2,6 +2,8 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "context.hpp"
 
+#include <cstdlib>   // (Lapilli) getenv, atoi
+
 namespace basalt::models::qwen4exp::generate {
 
 int resident_load(Context& context) {
@@ -109,7 +111,12 @@ int resident_load(Context& context) {
         std::vector<int64_t> victim_quota;
         const std::vector<int64_t>* victim_quota_ptr = nullptr;
         int64_t prompt_lend_from = -1, prompt_lend_hi = -1;
-        if (o.peer_exclusive && adapt_fast_on && stages.empty() && o.prefill_auto_fit && lend_from >= 0) {
+        // (Lapilli) The quota leaves lend experts without a RAM copy, which a read then takes back from the file before
+        // the first window (v0.16 left none): on only with BASALT_VICTIM_QUOTA=1.
+        const char* vq = std::getenv("BASALT_VICTIM_QUOTA");
+        const bool victim_quota_on = vq != nullptr && std::atoi(vq) > 0;
+        if (victim_quota_on && o.peer_exclusive && adapt_fast_on && stages.empty() && o.prefill_auto_fit &&
+            lend_from >= 0) {
             prompt_lend_from = lend_from;
             // Live elastic-KV reclaim unmaps whole tail segments and can overshoot the planned tail;
             // keep quota candidates a margin below the planned boundary.
