@@ -1397,8 +1397,10 @@ cmake --build build70
 
 Les exécutables arrivent dans `bin\`, compilés pour les sept familles des dix modèles de [Les modèles](#les-modèles)
 (DaisyRose-27B et Tinfield-1 sont le 27B et le Flash-Next réentraînés). `-DBASALT_MODELS` est obligatoire depuis Basalt
-0.6.0 : une liste plus courte comme `qwen4exp;qwen35` en compile moins, et `all` compile en plus ERNIE-5.5-Flash et
-GLM-5.3-Flash, pas essayés sur V100. `all` laisse de côté Mistral 5 Nano et Muse Glimmer 1.5 : leurs noyaux utilisent des
+0.6.0 : une liste plus courte comme `qwen4exp;qwen35` en compile moins, et `all` essaie en plus ERNIE-5.5-Flash et
+GLM-5.3-Flash, pas essayés sur V100 : sur une V100, ERNIE-5.5-Flash ne compile pas (un défaut de Basalt, voir le
+[fil 47](https://github.com/chris83-dev/lapilli-v100/issues/47)), donc nommez les sept familles.
+`all` laisse de côté Mistral 5 Nano et Muse Glimmer 1.5 : leurs noyaux utilisent des
 instructions qu'une V100 n'a pas. Leurs pages restent dans `docs\`, avec celles d'ERNIE-5.5-Flash et de GLM-5.3-Flash, comme
 dans les archives de Basalt. Une compilation complète des sept familles de modèles, essais compris, a pris 14 min
 sur un i9-14900K de 24 cœurs avec 8 travaux en parallèle. La compilation fait aussi l'environnement Python du serveur
