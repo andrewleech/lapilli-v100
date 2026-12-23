@@ -714,7 +714,8 @@ template <class In, int HK, int HV, int DV> void launch_chunk(float* state, cons
 }  // namespace
 
 bool gdn_prompt_supported(int state, int k_heads, int v_heads, int conv_taps) {
-    return state == S && ((k_heads == 16 && (v_heads == 48 || v_heads == 32)) || (k_heads == 8 && v_heads == 16)) && conv_taps == 4;
+    return state == S && ((k_heads == 16 && (v_heads == 48 || v_heads == 32 || (v_heads == 16 && volta()))) ||
+                          (k_heads == 8 && v_heads == 16 && !volta())) && conv_taps == 4;
 }
 
 template <int HV> void gates_impl(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream) {
@@ -729,7 +730,7 @@ void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate
 
 uint64_t gdn_work_bytes(int64_t T, int v_heads) {
     const int64_t chunks = (T + CK - 1) / CK;
-    const uint64_t kh = (v_heads == 16) ? 8u : 16u;
+    const uint64_t kh = (v_heads == 16 && !volta()) ? 8u : 16u;
     return (uint64_t) chunks * (kh * sizeof(QkChunk) + (uint64_t) v_heads * sizeof(Control));
 }
 
@@ -801,7 +802,7 @@ void gdn_recurrence(float* state, float* history, const float* qkv, const float*
                     int64_t T, void* stream, GdnGate act, float* yn, uint8_t* y8, float* y8_scale, int v_heads, int8_t* yq,
                     float* yq_scale) {
     if (volta()) {
-        if (y8 || yq || v_heads == 16) refuse("gdn_recurrence");   // (Lapilli) 16 value heads: a card's half of two (peer sharing)
+        if (y8 || yq) refuse("gdn_recurrence");
         gdn_recurrence_v70(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, static_cast<float*>(y), y16, T, stream, act, yn, v_heads);
         return;
     }

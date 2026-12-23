@@ -962,7 +962,7 @@ static int mapped_heads(const DecRecArgs& a) {
     return a.nk * (a.h_v / a.h_k);
 }
 
-bool dec_gdn_rec_supported(int n_embd) { return n_embd == 2048 || n_embd == 2560 || n_embd == 5120; }
+bool dec_gdn_rec_supported(int n_embd) { return n_embd == 1024 || n_embd == 2048 || n_embd == 2560 || n_embd == 5120; }
 
 bool dec_gdn_clusters() {
     static int known[64] = {};   // per card: 0 not read yet, 1 yes, -1 no
@@ -986,6 +986,7 @@ template<template<int, int> class K, class L>
 static void by_width(int n_embd, int max_t, L launch) {
     if (n_embd == 5120) by_rows<K, 20>(max_t, launch);
     else if (n_embd == 2048) by_rows<K, 8>(max_t, launch);
+    else if (n_embd == 1024) by_rows<K, 4>(max_t, launch);
     else by_rows<K, 10>(max_t, launch);
 }
 static void check_gdn(cudaError_t status, const char* op) {
@@ -1084,6 +1085,7 @@ void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
     const cudaStream_t s = (cudaStream_t) stream;
     if (a.n_embd == 5120) launch_pdl(gates_kernel<20>, grid, dim3(128), 0, s, a, n_tok, gates);
     else if (a.n_embd == 2048) launch_pdl(gates_kernel<8>, grid, dim3(128), 0, s, a, n_tok, gates);
+    else if (a.n_embd == 1024) launch_pdl(gates_kernel<4>, grid, dim3(128), 0, s, a, n_tok, gates);
     else launch_pdl(gates_kernel<10>, grid, dim3(128), 0, s, a, n_tok, gates);
     check_gdn(cudaGetLastError(), "dec_gdn_gates");
 }
