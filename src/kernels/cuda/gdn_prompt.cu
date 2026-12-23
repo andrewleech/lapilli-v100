@@ -696,7 +696,8 @@ template <class In, int HV, int DV> void launch_chunk(float* state, const float*
 }  // namespace
 
 bool gdn_prompt_supported(int state, int k_heads, int v_heads, int conv_taps) {
-    return state == S && k_heads == HK && (v_heads == 48 || v_heads == 32) && conv_taps == 4;
+    // 16 value heads (Qwen3.5-0.8B): the V100's recurrence only
+    return state == S && k_heads == HK && (v_heads == 48 || v_heads == 32 || (v_heads == 16 && volta())) && conv_taps == 4;
 }
 
 template <int HV> void gates_impl(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream) {
@@ -704,7 +705,8 @@ template <int HV> void gates_impl(const float* ab, const float* dt, const float*
     check("gdn_gates");
 }
 void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream, int v_heads) {
-    if (v_heads == 32) gates_impl<32>(ab, dt, ssm_a, gate, beta, T, stream);
+    if (v_heads == 16) gates_impl<16>(ab, dt, ssm_a, gate, beta, T, stream);
+    else if (v_heads == 32) gates_impl<32>(ab, dt, ssm_a, gate, beta, T, stream);
     else gates_impl<48>(ab, dt, ssm_a, gate, beta, T, stream);
 }
 
