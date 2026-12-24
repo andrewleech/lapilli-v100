@@ -285,6 +285,17 @@ const SERVEUR_FR = [
   [/^the model was put to sleep externally; POST \/wake before using it$/, () => "le modèle a été mis en veille par un autre outil\u00a0: réveille-le (POST /wake) avant de t'en servir"],
   [/^the model cannot wake: (.*)$/s, (e) => `le modèle ne se réveille pas\u00a0: ${e}`],
   [/^the server is stopping$/, () => "le serveur s'arrête"],
+  // (v0.17) Basalt 0.8.0 to 0.10.0: a server paused by another tool (POST /pause; the page's Load and a message get the second
+  // form, the server's own first load the first), a request refused by --max-queue or that waited --queue-timeout, and the
+  // solo session's engine restarted under a request (serve/router.py, serve/engine/process_solo.py; the handler adds "; the
+  // next request restarts it")
+  [/^the server is paused; POST \/wake (before loading a model|to serve requests again)$/,
+   (q) => `le serveur est en pause\u00a0: réveille-le (POST /wake) ${q === "before loading a model" ? "avant de charger un modèle" : "pour qu'il réponde de nouveau"}`],
+  [/^the request waited ([\d.]+(?:e[+-]?\d+)?) s for (.+) \(queue-timeout\); try again shortly$/s,
+   (n, m) => `la requête a attendu ${n.replace(".", ",")}\u00a0s pour ${m} (queue-timeout)\u00a0: réessaie dans un instant`],
+  [/^(\d+) requests are waiting already \(max-queue\); try again shortly$/,
+   (n) => `${n === "1" ? "1\u00a0requête attend" : `${n}\u00a0requêtes attendent`} déjà (max-queue)\u00a0: réessaie dans un instant`],
+  [/^the engine restarted during the request$/, () => "le moteur a redémarré pendant la requête"],
   // (v0.16) About › Page settings: the update check's switch (serve/update_check.py), as the page's own note says it
   [/^turned off on the server's command line or in its config file \(--no-update-check\): change it there$/,
    () => "éteint par la ligne de commande ou le fichier de config du serveur (--no-update-check)\u00a0: change-le là"],

@@ -336,6 +336,7 @@ void Runtime::shed_if_low() {
 
 void Runtime::release_park_heap() {
     if (!conversations || conversations->take_freed() == 0) return;
+    if (!basalt::core::park_heap_release()) return;   // (Lapilli) as v0.16 unless BASALT_PARK_HEAP_RELEASE=1
     (void) basalt::core::CheckpointBytes::allocator_type::release_pooled();
     basalt::platform::release_free_heap();
 }

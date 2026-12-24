@@ -351,7 +351,7 @@ const Moniteur = (() => {
     const e = etatDe(live);
     // the model's status
     const libelles = {connexion: tr("Connecting…", "Connexion…"), chargement: tr("Loading the model", "Chargement du modèle"), lecture: tr("Reading the message", "Lecture du message"), reflexion: tr("Thinking", "Réflexion"),
-                      ecriture: tr("Writing", "Écriture"), repos: tr("Idle", "Au repos"), attente: live.state === "unloaded" ? tr("Model unloaded", "Modèle déchargé") : live.state === "asleep" ? tr("Asleep", "En veille") : tr("Waiting", "En attente")};
+                      ecriture: tr("Writing", "Écriture"), repos: tr("Idle", "Au repos"), attente: live.state === "unloaded" ? tr("Not loaded", "Pas chargé") : live.state === "asleep" ? tr("Asleep", "En veille") : tr("Waiting", "En attente")};
     $("etat-libelle").textContent = libelles[e] || tr("Idle", "Au repos");
     for (const b of document.querySelectorAll("#etat-badges .badge")) b.classList.toggle("allume", b.dataset.b === e || (b.dataset.b === "attente" && live.queued > 0));
     let detail = [], part = 0, ton = null;

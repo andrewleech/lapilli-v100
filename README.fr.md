@@ -749,10 +749,14 @@ morceau (`prefill_width_test`), qu'une V100 manquait sur une forme sur quatre, p
 `--exp prefill_narrow=2`. Par défaut, pour la vitesse, les formes pour lesquelles cuBLAS n'a pas d'algorithme de ce genre (640 × 2560
 et plus petites) ne gardent ces bits que jusqu'à 1 024 lignes par morceau. Pour les
 modèles d'une carte, chaque ligne d'un produit donne les mêmes bits quelle que soit la largeur de sa fenêtre : un brouillon
-change la vitesse, jamais la réponse ; à deux cartes, c'est vrai pour une place donnée des experts, qui par défaut bouge
-pendant l'écriture (`--adapt-fixed` la fige). De même sur une carte quand ses experts n'y tiennent pas tous, comme le
-Qwen4 à 1M de contexte (les trois quarts en RAM) : une réponse peut alors changer d'un passage à l'autre, même avec la même
-graine, sauf si la ligne du modèle dans le fichier de config porte `"adapt-fixed": true`.
+change la vitesse, jamais la réponse. À deux cartes, les experts ne se placent pas pareil avec et sans brouillon : la réponse
+peut donc changer, sur la v0.16 comme sur la v0.17 (mesuré sur le Flash-Next et Tinfield-1). Quand les experts restent aux mêmes
+places sur les deux cartes, dès le départ et sans mouvement, le brouillon ne change pas la réponse : le même texte et les mêmes
+probabilités, jeton par jeton (mesuré sur la v0.16 et la v0.17 avec `--spec 2`). Par défaut, les experts bougent aussi pendant
+l'écriture ; `--adapt-fixed` rend ces mouvements identiques d'un passage à l'autre, pour les mêmes demandes dans le même ordre.
+De même sur une carte quand ses experts n'y tiennent pas tous, comme le Qwen4 à 1M de contexte (les trois quarts en RAM) : une
+réponse peut alors changer d'un passage à l'autre, même avec la même graine, sauf si la ligne du modèle dans le fichier de
+config porte `"adapt-fixed": true`.
 
 **Conversations reprises** (mesurées avec les v0.8 et v0.9). Par défaut, une conversation reprise de son cache ne lit que
 ses nouveaux jetons, le plus rapide : sa réponse peut différer dans les derniers bits de la même conversation lue depuis son
@@ -1440,6 +1444,12 @@ gpu`). Sous Linux, des utilisateurs l'ont compilé avec les mêmes options CMake
   projections en NVFP4, que le brouillon refuse sur une V100.
 - **Sans la mémoire virtuelle du pilote** (une V100 sous Windows) : chaque place tient tout son contexte dès le départ,
   une demande à la fois sauf si `--max-running` en demande plus, et Inkling 2 Mini y tourne, là où Basalt refuse de le charger.
+- **Gemma 4 26B-A4B garde les fenêtres de lot de la v0.16 sans la mémoire virtuelle du pilote** : Basalt 0.8.0 élargit les
+  fenêtres qui vérifient les brouillons de plusieurs demandes sur un paquet à experts, de 16 lignes à 64 au plus, et Gemma 4
+  26B-A4B écrivait alors huit réponses à la fois 11,5 % moins vite sur une V100 sous Windows (353 jetons/s contre 399,
+  toutes les réponses ensemble). Lapilli garde les fenêtres de 16 lignes sur une carte sans la mémoire virtuelle du pilote :
+  les mêmes réponses à la vitesse de la v0.16. `BASALT_GEMMA4_WIDE_WINDOWS=1` y rallume les plus larges, et `=0` garde
+  celles de 16 lignes sur toute carte.
 - **Un départ sur deux cartes garde la zone de prêt du message**, comme la v0.16 : Basalt 0.8.0 retire cette copie en RAM
   des experts qu'emprunte la lecture d'un message quand les experts tournent sur plus d'une carte, et chaque lecture les
   reprenait alors dans le fichier du paquet avant le premier mot (le Flash-Next et Tinfield-1 lisaient un message
@@ -1449,6 +1459,12 @@ gpu`). Sous Linux, des utilisateurs l'ont compilé avec les mêmes options CMake
   aussi du fichier, et `basalt-bench` mesurait encore le Flash-Next 25,5 % moins vite sur un message de 4K. Lapilli ne
   fait tourner ce quota qu'avec `BASALT_VICTIM_QUOTA=1`. Sous Windows, la zone reste sous le même plafond de 45 % de la
   RAM : une machine qui n'a pas la place pour toute la zone en garde ce qui tient, et le moteur le dit au départ.
+- **Une conversation qui reprend n'attend pas que la mémoire libérée retourne au système**, comme la v0.16 : Basalt 0.9.0
+  rend au système la mémoire que libèrent ses conversations rangées en RAM chaque fois qu'il en range ou en reprend une, et
+  une reprise l'attend avant de lire le message (avec ce rendu, le Flash-Next reprenait une conversation 13 ms plus tard à
+  chaque fois par le serveur). Lapilli ne le fait qu'avec `BASALT_PARK_HEAP_RELEASE=1`. Sans cette variable, comme la v0.16,
+  un serveur au repos garde cette mémoire pour ses conversations suivantes, jusqu'à ce qu'un pool de segments se vide ou que
+  la garde de RAM en ait besoin.
 - **L'accès pair à pair est coupé par défaut sur Volta** : sur la machine d'essai, les copies directes entre les deux V100
   rendaient des données fausses. Les copies passent par l'hôte. `BASALT_PEER_NO_P2P=0` rallume l'accès pair à pair, à vos
   risques. Deux utilisateurs l'allument sur des paires PCIe, après un essai exact à l'octet réussi sur leurs cartes mères (voir

@@ -3,7 +3,7 @@
 # list. New code stays under the limit. Listed at Lapilli v0.17, when the check came with Basalt 0.8.0.
 #
 # Lapilli's own files: the page and its tests, the V100's dense products
-3914 serve/web/lapilli.js
+3923 serve/web/lapilli.js
 1688 serve/web/lapilli.css
 1614 serve/web/lapilli-images.js
 1232 serve/web/lapilli-monitor.js

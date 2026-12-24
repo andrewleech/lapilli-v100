@@ -1054,7 +1054,7 @@ const Imagier = (() => {
         <span class="doux petit">${esc(quand(f.cree))}</span></div>
       <div class="im-cadre im-cadre--video"><video controls loop muted playsinline autoplay preload="auto"></video></div>
       <p class="im-scene__prompt"></p>
-      <p class="petit doux im-scene__infos">${morceaux(infos(f))}</p>
+      <p class="petit doux im-scene__infos morceaux--propres">${morceaux(infos(f))}</p>
       <div class="carte__pied im-actions">${actions(true, f)}</div>`;
     el.querySelector(".im-cadre").style.setProperty("--ar", ratio(f.largeur, f.hauteur));
     const v = el.querySelector("video");
@@ -1079,7 +1079,7 @@ const Imagier = (() => {
       ${plusieurs ? `<div class="im-bande" role="radiogroup" aria-label="${tr("Images of this run", "Images de cette série")}">${fiches.map((x, i) =>
         `<button type="button" role="radio" class="im-bande__img" aria-checked="${i === scene.choix}" data-i="${i}" aria-label="Image ${i + 1}"><img alt="" data-vignette="${esc(x.id)}" src="${vignette(x)}"></button>`).join("")}</div>` : ""}
       <p class="im-scene__prompt"></p>
-      <p class="petit doux im-scene__infos">${morceaux(infos(f))}</p>
+      <p class="petit doux im-scene__infos morceaux--propres">${morceaux(infos(f))}</p>
       <div class="carte__pied im-actions">${actions()}</div>`;
     el.querySelector(".im-cadre").style.setProperty("--ar", ratio(f.largeur, f.hauteur));
     const img = el.querySelector(".im-cadre img");

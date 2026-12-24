@@ -1,6 +1,7 @@
 // tests/models/qwen4exp/load/late_sizes_test.cpp - the sizes the start allocates after its expert cache, and the cache's
 // segments, computed from the geometry and the flags alone (late_bytes.hpp, ExpertCache::segments,
 // conversation_checkpoint_bytes): each equals what the allocator it stands for lays out (host only, no pack file).
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
@@ -167,7 +168,9 @@ int main() {
           "the peer prompt's main-card allocation is reserved before the cache");
 
     // ---- what a batch start without the elastic KV's tail leaves out of its cache for the slots' first use
-    const uint64_t counts = (uint64_t) core::Verifier::batch_graph_count(32), per = 8ull << 20;
+    // (Lapilli) a V100 plans each count's graphs at the verifier's own budget (late_bytes.cpp, batch_first_bytes): the same rule
+    const uint64_t counts = (uint64_t) core::Verifier::batch_graph_count(32),
+                   per = core::kCudaCC == 70 ? (uint64_t) core::Verifier::kBatchGraphBytes : 8ull << 20;
     check(generate::batch_first_bytes(true, 32, 0, 1, 10ull << 20, gran) == 0, "one slot: nothing for later slots");
     check(generate::batch_first_bytes(true, 32, 0, 4, 0, gran) == counts * per, "no graph budget: every count's graphs");
     check(generate::batch_first_bytes(true, 32, 5ull << 20, 4, 0, gran) == counts * per - (5ull << 20), "the graphs past the budget");

@@ -58,6 +58,7 @@ struct TestRequest final : Request {
     using Request::ids32;
     using Request::n;
     using Request::max_new;
+    using Request::want_cvec;
     Flow prepare_image() override { return Flow::proceed; }
     Flow decode() override { return Flow::proceed; }
     Flow set_sampling() override { return Flow::proceed; }
@@ -87,6 +88,9 @@ struct Harness {
         if (!rt.text_tokenizer.load(vocab_json, "", types, err)) { std::printf("FAIL tokenizer: %s\n", err.c_str()); ++g_fail; }
         rt.conversations = basalt::core::ConversationCache(1 << 20, 4);
         rt.live_ok = true;
+        // (Lapilli) restore() sets want_cvec (cvec_wanted) before the respell; upstream's two bools both began false, our
+        // core::ReadAs begins with the control vector on: the request reads as the cells were written, as there
+        req.want_cvec = rt.cvec_cached;
         req.ids.assign(prompt.begin(), prompt.end());
         req.ids32 = prompt;
         req.n = (int64_t) prompt.size();

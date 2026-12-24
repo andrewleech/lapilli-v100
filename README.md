@@ -732,11 +732,14 @@ than the V100 paths, and a test of the GDN mixer split between two cards that wr
 same buffer (the split itself was right). Upstream's check that a prompt's products give the same bits at every chunk width (`prefill_width_test`),
 which a V100 failed on one shape of four, passes with the setting it asks for, `--exp prefill_narrow=2`. By default, for
 speed, the shapes cuBLAS has no such algorithm for (640 × 2560 and smaller) keep those bits up to 1,024 rows a chunk only. For the models of one card, every row of a product gives the
-same bits whatever the width of its window, so a drafter changes the speed, never the answer; on two cards that holds for a
-given place of the experts, which by default moves as the model writes (`--adapt-fixed` keeps it fixed). The same goes for
-one card when its experts do not all fit on it, as with the Qwen4 at a 1M context (three quarters of them in RAM): an answer
-can then change from one run to the next, even with the same seed, unless the model's line in the config file sets
-`"adapt-fixed": true`.
+same bits whatever the width of its window, so a drafter changes the speed, never the answer. On two cards the experts are not
+placed the same way with and without the drafter, so the answer can change, in v0.16 as in v0.17 (measured on the Flash-Next and
+Tinfield-1). With the experts held in the same places on both cards, from the start and without moves, the drafter does not
+change the answer: the same text and the same probabilities, token by token (measured on v0.16 and v0.17 with `--spec 2`). By
+default the experts also move as the model writes; `--adapt-fixed` makes those moves the same from one run to the next, for the
+same requests in the same order. The same goes for one card when its experts do not all fit on it, as with the Qwen4 at a 1M
+context (three quarters of them in RAM): an answer can then change from one run to the next, even with the same seed, unless the
+model's line in the config file sets `"adapt-fixed": true`.
 
 **Continued conversations** (measured with v0.8 and v0.9). By default a conversation continued from the cache reads only its
 new tokens, the fastest: its answer can differ in the last bits from the same conversation read from its start (a different
@@ -1380,6 +1383,11 @@ options (see their reports).
   which the drafter refuses on a V100.
 - **Without the driver's virtual memory** (a V100 under Windows): each slot holds its whole context from the start, one
   request at a time unless `--max-running` asks for more, and Inkling 2 Mini runs there, where Basalt refuses to load it.
+- **Gemma 4 26B-A4B keeps v0.16's batch windows without the driver's virtual memory**: Basalt 0.8.0 widens the windows that
+  check the drafts of several requests on a pack with experts, from 16 rows to up to 64, and Gemma 4 26B-A4B then wrote
+  eight answers at once 11.5% slower on one V100 under Windows (353 tokens/s against 399, all the answers together). Lapilli
+  keeps the 16-row windows on a card without the driver's virtual memory: the same answers at v0.16's speed.
+  `BASALT_GEMMA4_WIDE_WINDOWS=1` turns the wider ones on there too, and `=0` keeps the 16-row windows on any card.
 - **A start on two cards keeps the prompt's lend region**, as v0.16 did: Basalt 0.8.0 drops this RAM copy of the experts a
   prompt read borrows when the experts run on more than one card, and each read then took them back from the pack file
   before the first word (the Flash-Next and Tinfield-1 read a prompt of about 4,200 tokens 10% slower through the server).
@@ -1388,6 +1396,11 @@ options (see their reports).
   quota): those came back from the file too, and `basalt-bench` still measured the Flash-Next 25.5% slower on a 4K prompt.
   Lapilli runs that quota only with `BASALT_VICTIM_QUOTA=1`. Under Windows the region stays within the same roof of 45% of
   the RAM: a machine without room for all of it keeps what fits, and the engine says how much at start.
+- **A resumed conversation does not wait for freed memory to go back to the system**, as in v0.16: Basalt 0.9.0 gives the
+  memory its parked conversations free back to the system each time it parks or resumes one, and a resume waits for it
+  before reading the prompt (with that release, the Flash-Next resumed a conversation 13 ms later each time through the
+  server). Lapilli does it only with `BASALT_PARK_HEAP_RELEASE=1`. Without it, as in v0.16, an idle server keeps that memory
+  for its next conversations, until a segment pool is cleared or the RAM guard needs it.
 - **Peer-to-peer access is off by default on Volta**: on the test machine, direct copies between the two V100s returned wrong
   data. The copies go through the host instead. `BASALT_PEER_NO_P2P=0` turns peer access back on, at your own risk. Two users
   run it on with PCIe pairs after a byte-exact test passed on their boards (see koldfrontier's and nkhaooat's reports): run

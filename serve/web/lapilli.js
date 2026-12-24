@@ -1275,8 +1275,8 @@ async function supprimerModele(nom) {
   try {
     const j = await Catalogue.demanderSuppression(s.id);
     ok = true;
-    texte = tr(`${nom} was removed: ${go(j.freed)}\u00a0GB freed on the disk. You can download it again below.`,
-      `${nom} est supprimé\u00a0: ${go(j.freed)}\u00a0Go rendus sur le disque. Tu peux le retélécharger plus bas.`);
+    texte = tr(`${nom} was removed: its file (${go(j.freed)}\u00a0GB) was deleted from the model folder. You can download it again below.`,
+      `${nom} est supprimé\u00a0: son fichier (${go(j.freed)}\u00a0Go) a été effacé du dossier des modèles. Tu peux le retélécharger plus bas.`);
   } catch (e) {
     texte = tr(`${nom} was not removed. ${Catalogue.raison(e.detail || e.message, [nom, s.label])}`, `${nom} n'a pas été supprimé. ${Catalogue.raison(e.detail || e.message, [nom, s.label])}`);
   }
@@ -1458,7 +1458,7 @@ function dessinerPastille(m) {
   if (geste && geste.ok !== false && !m.swap && geste.quoi !== "remove") {      // (v0.9) a Remove loads nothing
     if (geste.apres == null && geste.quoi === "unload" && live.state !== "unloaded") { poserPastille("attente", tr("Unloading…", "Déchargement…")); return; }
     if (geste.apres == null && geste.quoi !== "unload" && ["idle", "unloaded", "asleep"].includes(live.state)) { poserPastille("chargement", tr("Loading…", "Chargement…")); return; }
-    if (geste.apres != null && geste.quoi === "unload" && live.state !== "unloaded") { poserPastille("attente", tr("Model unloaded", "Modèle déchargé")); return; }
+    if (geste.apres != null && geste.quoi === "unload" && live.state !== "unloaded") { poserPastille("attente", tr("Not\u00a0loaded", "Pas\u00a0chargé")); return; }
     if (geste.apres != null && geste.quoi !== "unload" && live.state === "loading") { poserPastille("repos", tr("Idle", "Au\u00a0repos")); return; }
   }
   const e = etatDe(live);
@@ -1470,7 +1470,7 @@ function dessinerPastille(m) {
     reflexion: tr(`Thinking${live.tok_s ? ` · ${nf(live.tok_s, 1)} tokens/s` : ""}`, `Réflexion${live.tok_s ? ` · ${nf(live.tok_s, 1)}\u00a0jetons/s` : ""}`),
     ecriture: tr(`Writing${live.tok_s ? ` · ${nf(live.tok_s, 1)} tokens/s` : ""}`, `Écriture${live.tok_s ? ` · ${nf(live.tok_s, 1)}\u00a0jetons/s` : ""}`),
     attente: live.state === "unloaded" ? (m.images && m.images.server === "ready"
-      ? (m.images.loaded === "video" ? tr("Video model loaded", "Modèle vidéo chargé") : tr("Image model loaded", "Modèle d'images chargé")) : tr("Model unloaded", "Modèle déchargé"))
+      ? (m.images.loaded === "video" ? tr("Video model loaded", "Modèle vidéo chargé") : tr("Image model loaded", "Modèle d'images chargé")) : tr("Not\u00a0loaded", "Pas\u00a0chargé"))
       : live.state === "asleep" ? tr("Asleep", "En\u00a0veille") : tr(`Waiting · ${nf(live.queued)}`, `En\u00a0attente · ${nf(live.queued)}`),
     repos: tr("Idle", "Au\u00a0repos"),
   };
@@ -1918,6 +1918,10 @@ const Partage = (() => {
   const annoncerMode = (...x) => { const el = annonce(...x); annoncesMode.push(el); return el; };
   const oublierMode = () => { for (const el of annoncesMode) el.remove(); annoncesMode = []; };
   let supprimes = [];            // the ids deleted on the server (its last list): gone from this browser's own list too
+  // (v0.17) the open conversation another device deleted, and the toast that said so: when it comes back (that device's "Undo"),
+  // the toast goes and the page says it is back (a toast says the state of now: seen on the real test, "deleted" under a list
+  // that had it again)
+  let supprimeeAilleurs = null;  // {id, annonce}
   const tenus = new Map();       // id -> {modifie, empreinte}: the copy the server holds, as this page last sent or read it
   const envois = new Map();      // id -> {encore}: a send in flight; a change made meanwhile goes after it
   const derniers = new Map();    // id -> when its last send ended (performance.now()): a list asked before does not undo it
@@ -2025,7 +2029,7 @@ const Partage = (() => {
   }
   function sortir() {
     const etait = actif || attente;
-    actif = false; attente = false; periode = null; rev = null; tenus.clear();
+    actif = false; attente = false; periode = null; rev = null; tenus.clear(); supprimeeAilleurs = null;
     memoire.ecrire("partage-actif", false);
     Partage.dessiner();
     let l = memoire.lire("conversations", []);
@@ -2052,7 +2056,12 @@ const Partage = (() => {
     rev = liste.rev;
     if (avant && !convs.some((c) => c.id === avant)) {
       courante = null; memoire.ecrire("courante", null); dessinerFil();
-      annonce("info", tr("Conversation deleted on another device", "Conversation supprimée sur un autre appareil"), "", 5000);
+      supprimeeAilleurs = {id: avant, annonce: annonce("info", tr("Conversation deleted on another device", "Conversation supprimée sur un autre appareil"), "", 5000)};
+    } else if (supprimeeAilleurs && convs.some((c) => c.id === supprimeeAilleurs.id)) {
+      supprimeeAilleurs.annonce.remove();
+      // said only if this page opened nothing else since (otherwise its user has moved on: the list shows it back)
+      if (!courante) annonce("info", tr("Conversation restored on another device", "Conversation rétablie sur un autre appareil"), "", 5000);
+      supprimeeAilleurs = null;
     }
     if (aLire.length && (await charger(aLire)) && aLire.includes(courante)) dessinerFil();
     dessinerConvs();

@@ -158,7 +158,7 @@ const Catalogue = (() => {
     dessiner();
     try {
       const j = await demanderSuppression(id);
-      annonce("succes", tr(`${nom} removed`, `${nom} supprimé`), tr(`${go(j.freed)}\u00a0GB freed on the disk.`, `${go(j.freed)}\u00a0Go rendus sur le disque.`), 5000);
+      annonce("succes", tr(`${nom} removed`, `${nom} supprimé`), tr(`Its file (${go(j.freed)}\u00a0GB) was deleted from the model folder.`, `Son fichier (${go(j.freed)}\u00a0Go) a été effacé du dossier des modèles.`), 5000);
     } catch (e) {
       annonce("erreur", tr(`${nom} was not removed`, `${nom} n'a pas été supprimé`), raison(e.detail || e.message, [r && r.name, id, nom]), 8000);
     }

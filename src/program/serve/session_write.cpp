@@ -383,7 +383,10 @@ bool SessionRuntime::park_untiered(int64_t kept) {
     const size_t before_slot = conversations->slot_bytes();
     const bool dropped = conversations->drop_untiered_park(target * segment);
     const size_t recycled = pool.bytes() - std::min(pool.bytes(), before_pool);
-    if (dropped && (!pool.bytes() || before_slot - std::min(before_slot, recycled) >= segment)) {
+    // (Lapilli) Basalt 0.9.0 (#2878) also gives the heap back when the dropped park freed a segment or more that the pool did
+    // not take: a park then waits for it. As in v0.16, only when the pool ends empty, unless BASALT_PARK_HEAP_RELEASE=1.
+    const bool unrecycled = basalt::core::park_heap_release() && before_slot - std::min(before_slot, recycled) >= segment;
+    if (dropped && (!pool.bytes() || unrecycled)) {
         (void) conversations->take_freed();
         basalt::platform::release_free_heap();
     }

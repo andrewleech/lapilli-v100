@@ -553,7 +553,7 @@ public:
     void recycle_slot(SavedConversation&& image, size_t limit, bool replace_pool = true) {
         if (!image.from_slot || !image.recycle_segments || enabled() || spill_) return;
         image.recycle_segments = false;
-        if (replace_pool) { freed_ += segment_pool_.bytes(); segment_pool_.clear(false); }
+        if (replace_pool) { freed_ += segment_pool_.bytes(); segment_pool_.clear(!park_heap_release()); }
         const size_t before = segment_pool_.bytes();
         if (limit < ConversationBuffer::segment_bytes || before >= limit) return;
         const size_t image_before = image.bytes();
@@ -879,7 +879,7 @@ public:
         else freed_ += bytes_;
         entries_.clear();
         freed_ += segment_pool_.bytes();
-        segment_pool_.clear(false);
+        segment_pool_.clear(!park_heap_release());
         bytes_ = 0;
         slot_bytes_ = 0;
         slot_count_ = 0;

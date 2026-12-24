@@ -227,6 +227,8 @@ def gemma4() -> dict:
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("_f8", "_fp4")):
             continue
         dst, src = node.args[0], node.args[1]
+        if isinstance(dst, ast.Constant) and dst.value == "output.weight":
+            continue   # (Lapilli) the head, written here since Basalt 0.10.0 (#2996, an untied lm_head): a global matrix, EXTRA's
         if not (isinstance(dst, ast.BinOp) and isinstance(src, ast.BinOp) and ast.unparse(dst.left) == "b"
                 and ast.unparse(src.left) == "L"):
             raise Problem(f"line {node.lineno}: {ast.unparse(node)[:80]} is not `b + name, L + name`")

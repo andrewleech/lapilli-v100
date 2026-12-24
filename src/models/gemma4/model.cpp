@@ -756,7 +756,16 @@ uint64_t Gemma4Model::position_bytes() const {
 bool Gemma4Model::experts_off() const { return experts_ && experts_->off_card(); }
 
 int Gemma4Model::window_rows() const {
-    return gemma4::window_rows(sessions(), !experts_off());
+    // (Lapilli, V100) Without the driver's virtual memory management (a V100 under Windows) v0.16 ran without the KV pool, and
+    // a pack with experts then kept its batch windows at kRows rows (`pooled || !moe`); Basalt 0.8.0 dropped that path. Its
+    // wide windows give each of eight slots three drafts a round instead of one, and a V100 wrote eight answers at once 11%
+    // slower with them (Lapilli v0.17's measurements): such a card keeps v0.16's windows, unless BASALT_GEMMA4_WIDE_WINDOWS=1;
+    // =0 keeps them on any card.
+    static const bool wide_on = [] {
+        const char* e = std::getenv("BASALT_GEMMA4_WIDE_WINDOWS");
+        return e != nullptr ? e[0] == '1' : core::vmm::supported();
+    }();
+    return gemma4::window_rows(sessions(), !experts_off() && (wide_on || !pack_.geo.moe()));
 }
 
 uint64_t Gemma4Model::pool_room() const {

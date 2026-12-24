@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <new>
@@ -182,6 +183,18 @@ private:
     std::vector<Segment> segments_;
     size_t size_ = 0;
 };
+
+// (Lapilli) Basalt 0.9.0 (#2987) gives the parks' freed memory back to the OS once a round: after a park or a restore
+// that freed some (Runtime::release_park_heap), rather than when a segment pool is cleared. It runs only with
+// BASALT_PARK_HEAP_RELEASE=1, since a restore then waits for it before the prompt's read; unset, the memory goes back
+// as in Lapilli v0.16, when a segment pool is cleared.
+inline bool park_heap_release() {
+    static const bool on = [] {
+        const char* v = std::getenv("BASALT_PARK_HEAP_RELEASE");
+        return v != nullptr && std::atoi(v) > 0;
+    }();
+    return on;
+}
 
 // Only completed full segments are interchangeable without changing the image's allocation or copy layout.
 class ConversationSegmentPool {
