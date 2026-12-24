@@ -123,6 +123,13 @@ STATES_DONE = ("completed", "failed", "cancelled")
 DATA_URL = re.compile(r"^data:image/(png|jpeg|jpg|webp);base64,", re.I)
 
 
+# (Lapilli) v0.17: an image job takes the cards from the model shown, as when one model is loaded at a time; with several models
+# loaded at once (--max-loaded-models above 1) it would end the wrong one, so the job is refused at once with this sentence, and
+# nothing ends (Images._run). The page says it in French (serve/web/lapilli-langue.js, SERVEUR_FR). The cards are shared in v0.18.
+ONE_MODEL_AT_A_TIME = ("in v0.17 the Images tab works with one model loaded at a time, and this server can keep {n} at once "
+                       "(--max-loaded-models {n}): restart it with --max-loaded-models 1, the default")
+
+
 class ImagesError(ValueError):
     """A request this module refuses: its message is the reason, for a 400."""
 
@@ -524,6 +531,8 @@ class Images:
                         self._finish(job, "failed", str(e) or type(e).__name__)
 
     def _run(self, job: Job) -> None:
+        if getattr(self.router, "max_loaded", 1) > 1 and getattr(self.router, "multi", False):   # (Lapilli) ONE_MODEL_AT_A_TIME
+            return self._finish(job, "failed", ONE_MODEL_AT_A_TIME.format(n=self.router.max_loaded))
         svc = self.router.shown()
         job.state = "waiting"                           # for the cards: a chat request or a load may hold them
         turn = self.router.join(svc)

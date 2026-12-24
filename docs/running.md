@@ -244,6 +244,12 @@ no line when it parks (DeepSeek) shows them after its first restore, without evi
 
 ## The page on its own port: `--web-port`
 
+(Lapilli) Not yet: the server refuses `--web-port` and `--web-host` at start, on the command line and as `web-port` and
+`web-host` in a `--config` file. Lapilli's page calls all its routes on the server's port (the models, the chat, the voice,
+the images, the conversations), so on a port of its own it would not work, and those routes would stay on `--port`. The
+split comes in a later version. Until then, keep the server on this PC with `--host 127.0.0.1` (the default), or open it
+with a key, `--api-key`. The rest of this section is Basalt's, for when the page has a port of its own.
+
 `--web-port N` puts the page on a listener of its own (`--web-host`, default `127.0.0.1`), so the APIs
 can be published (a tunnel, `--host 0.0.0.0`) while the page stays on this PC. The page's port serves the page, `/web/*`,
 the fonts, `/api-monitor`, `/status`, the page's data (`/api/state/stream`, `/api/logs`, `/api/monitor`, the chat's docs routes) and

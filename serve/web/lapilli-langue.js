@@ -73,6 +73,9 @@ const SERVEUR_FR = [
    (n) => `Crée des vidéos avec leur son, de ${n}\u00a0secondes au plus, à partir d'une description ou d'une image de départ.`],
   [/^FFmpeg, GPL \(for the videos\)$/, () => "FFmpeg, GPL (pour les vidéos)"],
   [/^the image server stopped during the job$/, () => "le serveur d'images s'est arrêté pendant la création"],
+  // (Lapilli, v0.17) an image job with several models loaded at once (serve/images.py, ONE_MODEL_AT_A_TIME)
+  [/^in v0\.17 the Images tab works with one model loaded at a time, and this server can keep (\d+) at once \(--max-loaded-models \d+\): restart it with --max-loaded-models 1, the default$/,
+   (n) => `en v0.17, l'onglet Images travaille avec un seul modèle chargé à la fois, et ce serveur peut en garder ${n} en même temps (--max-loaded-models ${n})\u00a0: relance-le avec --max-loaded-models 1, la valeur par défaut`],
   [/^It needs ([\d.]+) GB free on this disk; ([\d.]+) GB are free\.$/,
    (a, b) => `Il faut ${a.replace(".", ",")}\u00a0Go de libre sur ce disque\u00a0; il y en a ${b.replace(".", ",")}\u00a0Go.`],
   // (v0.8) About > Models: the catalog's descriptions, the machine's fit, the download's refusals and errors

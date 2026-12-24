@@ -87,6 +87,17 @@ class FrenchPageWords(unittest.TestCase):
         self.assertSaidByOneForm("the engine restarted during the request", "the engine restarted during the request")
         self.assertSaidByOneForm(restart_hint("the engine restarted during the request"), "the next request restarts it")
 
+    def test_an_image_job_with_several_models_loaded_at_once(self):
+        # (v0.17) the Images tab refuses a job when --max-loaded-models is above 1: the sentence its own _run gives the job
+        from serve import images as I
+        for keep in (2, 4):
+            im = I.Images.__new__(I.Images)
+            im.router = types.SimpleNamespace(max_loaded=keep, multi=True)
+            job = I.Job(id="1", params={})
+            im._run(job)
+            self.assertEqual(job.state, "failed")
+            self.assertSaidByOneForm(job.error, "one model loaded at a time")
+
     def test_the_engines_refusals_stay_as_the_engine_writes_them(self):
         """v0.16's rule: no form of the page takes an engine line; with the handler's hint around it, only the hint is said in
         French and the engine's words stay inside, as they are."""

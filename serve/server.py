@@ -54,6 +54,8 @@ from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file,
                             exposed_without_key, lan_addresses, origins_of, url_host)
 from serve.router import Router  # noqa: E402
 from serve.startup import Registry, Shared  # noqa: E402
+from serve.images_cards import give_cards  # noqa: E402
+from serve.web_port import refuse_web_port  # noqa: E402
 from serve.api.lora import FOLDER as LORA_FOLDER, Adapters, LoraError, parse_alias, start_room  # noqa: E402
 from serve.service_sleep import meminfo_mib  # noqa: E402
 from serve.service import Service  # noqa: E402
@@ -1054,6 +1056,7 @@ def main() -> int:
         fail(f"port {a.port} is in use (--port N)")
     except ValueError as e:
         fail(str(e))
+    refuse_web_port(a, fail)                            # (Lapilli) after Basalt's checks of the two flags: serve/web_port.py
     split = a.web_port is not None
     if shared.allowed_hosts:
         print(tagged("warning", "Host check off, any name is accepted (--allowed-host *)") if "*" in shared.allowed_hosts
@@ -1104,17 +1107,6 @@ def main() -> int:
 
     router.voice = voice_of(a, router)               # (Lapilli, v0.14) the voice beside the chat (serve/voice.py)
 
-    def give_cards(s: Service) -> None:
-        """What leaves the cards before this model loads: the image server, the voice's ear if it sits on one of them."""
-        images, voice = router.images, router.voice
-
-        def release() -> None:
-            if images is not None:
-                images.release_gpu()
-            if voice is not None:
-                voice.leave(getattr(s, "gpu_indices", None))
-        if images is not None or voice is not None:
-            s.release_gpu = release
     # (Lapilli) About > Page settings, "Keep conversations and images on the server": off until a page turns it on, for every
     # page of this server (serve/page_conversations.py, serve/page_gallery.py); kept in the server's folder, beside the page's
     # engine settings; the images the page makes go into the gallery as their jobs finish
@@ -1255,7 +1247,7 @@ def main() -> int:
                 replica.start_idle_unload(unloader=lambda idle_for=None, r=replica: router.unload(r, idle_for=idle_for))
                 replica.start_idle_sleep(announce=not shared_sleep, name=s.model if several else None)
                 replica.on_loaded = announcer(replica, m)
-                give_cards(replica)                     # (Lapilli) the Images tab borrows the cards from it
+                give_cards(router, replica)             # (Lapilli) the Images tab borrows the cards from it
 
         for i in ok:
             if stopped.is_set():
