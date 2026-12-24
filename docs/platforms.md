@@ -24,7 +24,7 @@ environment and installs a Python 3.12-3.14 where there is none.
 
 ## Release archives
 
-Each release carries one archive, `lapilli-v100-vX.Y.Z-v100.N-windows-x64.zip`: `bin\` (`basalt`, `basalt-bench` and
+Each release carries one archive, `lapilli-v100-vX.Y.Z-v100.N-windows-x64.zip`: `bin\` (`basalt`, `basalt-bench`, `basalt-device` and
 `basalt-vision`; `sd-server` and `sd-cli` for the [Images tab](images.md); `speech` for [the voice](voice.md)), `serve\`, `tools\`
 (what the server and the converter import), `data\`, `docs\`, `pyproject.toml` and `uv.lock`, and the licences. It is built for the seven model
 families of the [README](../README.md#build), and holds no CUDA libraries and no Python environment. Needs:
