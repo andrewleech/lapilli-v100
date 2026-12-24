@@ -10,6 +10,9 @@ The cards hold one engine at a time. A picture or a video takes the chat model's
 unloads the chat model and starts `sd-server` on one card. The next chat message waits for the job to end, then the server
 stops `sd-server` and loads the chat model again. `sd-server` listens on `127.0.0.1` only, behind the Lapilli server.
 
+In v0.17 the Images tab works with one model loaded at a time: when `--max-loaded-models` lets two or more be loaded at
+once, it refuses its jobs and says why, and the default, 1, keeps it working.
+
 Back to the [README](../README.md).
 
 ## Install a model from the page
