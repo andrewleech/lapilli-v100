@@ -108,10 +108,10 @@ class SlowTab(Tab):
         super().stop()
         self.referee.leaves(ME)
 
-    def _generate(self, job):
+    def _generate(self, lane, part):
         self.free.clear()
         threading.Timer(self.rng.random() * 0.06, self.free.set).start()
-        super()._generate(job)
+        return super()._generate(lane, part)
 
 
 class Mix(Beside):

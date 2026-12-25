@@ -69,22 +69,29 @@ class Tab(I.Images):
     def _alive(self) -> bool:
         return self.up
 
+    def _server(self) -> str:
+        return "ready" if self.up else "stopped"
+
     def _start(self) -> None:
         self.events.append(("start", ME))
-        self.up, self.server_state = True, "ready"
+        self.up = True
 
     def stop(self) -> None:
         if self.up:
             self.events.append(("end", ME))
-        self.up, self.server_state = False, "stopped"
+        self.up = False
 
-    def _generate(self, job) -> None:
+    def _generate(self, lane, part) -> tuple:
+        job = part.job
+        if not self.up:
+            job.state = "starting"
+            self._start()
         self.events.append(("image", job.id.split("-")[1]))
         job.state = "generating"
         while not self.free.wait(0.01):
             if job.cancel:
-                return self._finish(job, "cancelled", "cancelled")
-        self._finish(job, *(("completed",) if self.up else ("failed", "the image server stopped")))
+                return "cancelled", "cancelled"
+        return ("completed", None) if self.up else ("failed", "the image server stopped")
 
 
 class Beside(CoResident):

@@ -1,10 +1,10 @@
-"""Images.stop(): the state is written even when the waits fail, and self.proc is kept for poll() callers. A fake
+"""Lane.stop(): the state is written even when the waits fail, and self.proc is kept for poll() callers. A fake
 process whose wait raises twice (TimeoutExpired on the first and on the kill's second) must not make stop() raise.
 """
 import subprocess
 import unittest
 
-from serve.images import Images
+from serve.images import Images, Lane
 
 
 class FlakyProc:
@@ -47,33 +47,42 @@ class QuietProc:
         return 0
 
 
-def bare_images(proc):
-    images = object.__new__(Images)
-    images.proc = proc
-    images.server_state = "ready"
-    return images
+def bare_lane(proc):
+    lane = object.__new__(Lane)
+    lane.proc = proc
+    lane.state = "ready"
+    return lane
 
 
 class ImagesStop(unittest.TestCase):
     def test_wait_raises_twice_still_stops(self):
         proc = FlakyProc()
-        images = bare_images(proc)
-        images.stop()   # must not raise
-        self.assertEqual(images.server_state, "stopped")
-        self.assertIs(images.proc, proc, "stop() nulled self.proc: poll() callers lost the handle")
+        lane = bare_lane(proc)
+        lane.stop()   # must not raise
+        self.assertEqual(lane.state, "stopped")
+        self.assertIs(lane.proc, proc, "stop() nulled self.proc: poll() callers lost the handle")
         self.assertEqual(proc.calls, ["terminate", "wait:30", "kill", "wait:10"])
 
     def test_wait_succeeds_without_kill(self):
         proc = QuietProc()
-        images = bare_images(proc)
-        images.stop()
-        self.assertEqual(images.server_state, "stopped")
+        lane = bare_lane(proc)
+        lane.stop()
+        self.assertEqual(lane.state, "stopped")
         self.assertEqual(proc.calls, ["terminate", "wait:30"])
 
     def test_no_process_still_stops(self):
-        images = bare_images(None)
+        lane = bare_lane(None)
+        lane.stop()
+        self.assertEqual(lane.state, "stopped")
+
+    def test_one_card_that_does_not_end_does_not_keep_the_others(self):
+        # (Lapilli) two cards of images: the second sd-server is stopped even when the first one's end is late
+        first, second = FlakyProc(), QuietProc()
+        images = object.__new__(Images)
+        images.lanes = [bare_lane(first), bare_lane(second)]
         images.stop()
-        self.assertEqual(images.server_state, "stopped")
+        self.assertEqual([lane.state for lane in images.lanes], ["stopped", "stopped"])
+        self.assertEqual(second.calls, ["terminate", "wait:30"])
 
 
 if __name__ == "__main__":

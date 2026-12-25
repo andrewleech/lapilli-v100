@@ -18,6 +18,7 @@ if __name__ == "__main__":  # basalt-bench runs this file from the caller's work
 from serve import ROOT, adapters, flag_table
 from serve.engine.image_source import parse_url_host
 from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vision_mode
+from serve.images_cards import image_cards
 from serve.util.config_json import load_config_json, without_comments
 from serve.util.console import tagged
 from serve.util.parallel import parallel_map
@@ -982,8 +983,8 @@ class LoraSpec(argparse._AppendAction):
 
 
 # the converters a server option's `type` names in the flag table
-CONVERTERS = {"int": int, "float": float, "lower": str.lower, "running-count": running_count, "kv-pool": kv_pool_setting,
-              "vision": vision_setting, "image-url-host": image_url_host, "budget": budget_count, "answer-room": answer_room,
+CONVERTERS = {"int": int, "float": float, "lower": str.lower, "running-count": running_count, "image-cards": image_cards,
+              "kv-pool": kv_pool_setting, "vision": vision_setting, "image-url-host": image_url_host, "budget": budget_count, "answer-room": answer_room,
               "cost": cost_rate, "video-tokens": video_tokens}
 ACTIONS = {"switch": "store_true", "append": "append", "on-off": argparse.BooleanOptionalAction,
            "lora": LoraSpec}                # (Lapilli) --lora and --lora-scaled into one list, in the order given

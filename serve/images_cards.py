@@ -4,6 +4,7 @@ for a job of the image server, through the router (on_lent_cards). give_cards is
 (serve/server.py); leave_cards is the router's (Router.pause, Router.sleep_control)."""
 from __future__ import annotations
 
+import argparse
 import subprocess
 import sys
 import time
@@ -11,15 +12,28 @@ import time
 from serve.engine.errors import GpuBusy
 
 
+def image_cards(v: str) -> str:
+    """--images-card: one card's number or several, each once ("0,1")."""
+    cards = v.split(",")
+    if not all(c.isascii() and c.isdigit() for c in cards) or len({int(c) for c in cards}) != len(cards):
+        raise argparse.ArgumentTypeError(f"{v!r}: a card's number, or several different ones (0,1)")
+    return v
+
+
+def server_cards(images) -> frozenset:
+    """The cards of the image server, one or several (--images-card)."""
+    return frozenset(int(c) for c in str(images.cfg.card).split(","))
+
+
 def on_lent_cards(images, job) -> None:
     """(v0.18) An image job borrows its cards from the router (serve/router_loans.py). First come, first served: the requests for a model of
     these cards that came before it go first, with their answers; those that come after wait for this job, and go before the next one. So
     neither waits for ever, and a model loaded for a request is not ended before its answer. With several chat models loaded at once, the
-    image server's card, and only that one: the others go on serving and loading. With one at a time, every card."""
-    router, card = images.router, images.cfg.card
+    image server's cards, and only those: the others go on serving and loading. With one at a time, every card."""
+    router = images.router
     router.shown()                                       # ServerStarting before the start has checked a model: the checks read the cards' memory
     job.state = "waiting"                                # for its cards: a chat request or a load may hold them
-    loan = router.lend({card} if router.max_loaded > 1 else None)
+    loan = router.lend(server_cards(images) if router.max_loaded > 1 else None)
     try:
         while not loan.held:
             idle = router.wait_idle(loan, 0.5)
@@ -32,11 +46,8 @@ def on_lent_cards(images, job) -> None:
                 if not router.take(loan):
                     time.sleep(0.1)
         if loan.ended:
-            print(f"[server] {', '.join(s.model for s in loan.ended)} unloaded: card {card} makes images", flush=True)
-        if not images._alive():
-            job.state = "starting"
-            images._start()
-        images._generate(job)
+            print(f"[server] {', '.join(s.model for s in loan.ended)} unloaded: card {images.cfg.card} makes images", flush=True)
+        images._share(job)
     finally:
         router.give_back(loan)
 
@@ -49,7 +60,9 @@ def give_cards(router, s) -> None:
     images, voice = router.images, router.voice
 
     def making() -> GpuBusy:
-        return GpuBusy(f"card {images.cfg.card} is working for the Images tab: try again when it is done")
+        cards = server_cards(images)
+        card = min(cards & set(getattr(s, "gpu_indices", None) or ()) or cards)
+        return GpuBusy(f"card {card} is working for the Images tab: try again when it is done")
 
     def release() -> None:
         if images is not None:
@@ -57,13 +70,13 @@ def give_cards(router, s) -> None:
                 if not s.booting:
                     raise making()
                 time.sleep(0.1)                         # the load of the start waits: refused, it would end the server (boot_error)
-            if router.max_loaded == 1 or images.cfg.card in router.cards(s):
+            if router.max_loaded == 1 or server_cards(images) & router.cards(s):
                 images.release_gpu()
         if voice is not None:
             voice.leave(getattr(s, "gpu_indices", None))
 
     def wakes(short: list | None = None) -> None:
-        if images is not None and not short and images.cfg.card in router.cards(s):
+        if images is not None and not short and server_cards(images) & router.cards(s):
             if images.making():
                 raise making()
             images.release_gpu()
