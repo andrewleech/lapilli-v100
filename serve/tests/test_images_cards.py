@@ -3,6 +3,7 @@ on_lent_cards; serve/router_loans.py): every card with one model loaded at a tim
 several loaded at once (--max-loaded-models) its own card, and that one only: the other models go on serving and loading."""
 from __future__ import annotations
 
+import json
 import threading
 import time
 import types
@@ -175,6 +176,48 @@ class InLine(Beside):
         self.assertEqual(self.router.pause(unload=True), "unloaded")
         self.assertEqual((self.told(), self.up(), self.tab.up), ([("end", "A"), ("start", ME), ("image", "1"), ("end", ME), ("start", "A"),
                                                                  ("done", "A"), ("end", "A")], [], False))
+
+
+    def test_a_load_goes_in_line_too(self):
+        """POST /v1/load during an image: it waits for its end, and goes before the job behind."""
+        self.fresh("A")
+        jobs, said = [self.making(), self.image()], []
+        load = threading.Thread(target=lambda: said.append(self.post("/v1/load", {"model": "A"})), daemon=True)
+        load.start()
+        self.asked(2)
+        self.assertEqual((said, self.up()), ([], []))
+        self.tab.free.set()
+        load.join(10)
+        for job in jobs:
+            self.made(job)
+        self.assertEqual([s[0] for s in said], [200])
+        self.assertEqual(self.told(), [("end", "A"), ("start", ME), ("image", "1"), ("end", ME), ("start", "A"), ("end", "A"), ("start", ME),
+                                       ("image", "2")])
+
+    def test_a_question_refused_during_an_image(self):
+        """max-queue, then queue-timeout: 429 and 503, with Retry-After, and the image goes on."""
+        def asks():
+            c = self.conn()
+            try:
+                c.request("POST", "/v1/chat/completions", json.dumps({"model": "A", "messages": [{"role": "user", "content": "hi"}]}),
+                          {"Content-Type": "application/json"})
+                r = c.getresponse()
+                return r.status, r.getheader("Retry-After"), json.loads(r.read())["error"]["code"]
+            finally:
+                c.close()
+        self.fresh("A")
+        job, replies = self.making(), {}
+        waiting = self.chat_later("A", replies)
+        self.asked(2)
+        self.router.max_queue = 1
+        self.assertEqual(asks(), (429, "5", "rate_limit_exceeded"))
+        self.router.max_queue, self.router.queue_timeout = 0, 0.3
+        self.assertEqual(asks(), (503, "5", "queue_timeout"))
+        self.assertEqual((job.state, replies), ("generating", {}))
+        self.tab.free.set()
+        waiting.join(10)
+        self.made(job)
+        self.assertEqual(replies["A"][0], 200)
 
 
 class InLineOfSlots(InLine):

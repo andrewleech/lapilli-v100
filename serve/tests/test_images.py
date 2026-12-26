@@ -243,6 +243,22 @@ class Switch(unittest.TestCase):
         self.assertEqual(base["sample_params"], {"sample_steps": 40, "guidance": {"txt_cfg": 6.0}})
         self.assertEqual((base["ref_images"], base["negative_prompt"]), ([REF], "blurry"))
 
+    def test_one_card_asks_it_the_same_to_the_byte(self):
+        """--images-card takes several cards: with one, the requests, the command line and the environment are those of before."""
+        self.run_job(count=3, seed=7)
+        self.run_job(model="base", seed=-1, negative_prompt="blurry")
+        files = lambda name: (f'{{"diffusion_model": "diffusion_models/{name}-Q8_0.gguf", "llm": "text_encoders/Qwen3VL-8B-Instruct-Q8_0.gguf", '
+                              '"llm_vision": "text_encoders/mmproj-Qwen3VL-8B-Instruct-F16.gguf", "vae": "vae/qwen_image_2.1_vae_bf16.safetensors"}')
+        start, *asked = self.notes()                        # the bytes read, then written again: json gives the same ones
+        self.assertEqual([json.dumps(n["img_gen"]) for n in asked], [
+            '{"prompt": "a fox", "width": 1024, "height": 1024, "seed": 7, "preview": "proj", "preview_interval": 1, "output_format": "png", '
+            f'"model": {{"recipe": "qwen-image-21-turbo", "models": {files("qwen_image_2.1_turbo")}}}, "batch_count": 3}}',
+            '{"prompt": "a fox", "width": 1024, "height": 1024, "seed": -1, "preview": "proj", "preview_interval": 1, "output_format": "png", '
+            f'"model": {{"recipe": "qwen-image-21", "models": {files("qwen_image_2.1")}}}, "batch_count": 1, "negative_prompt": "blurry", '
+            '"sample_params": {"sample_steps": 40, "guidance": {"txt_cfg": 6.0}}}'])
+        self.assertEqual(start, {"argv": ["--model-dir", str(self.models), "--listen-ip", "127.0.0.1", "--listen-port", str(self.images.cfg.port),
+                                          "-W", "1024", "-H", "1024"], "cuda_visible_devices": "1", "ggml_cuda_p2p": False})
+
     def test_a_cancel_reaches_sd_server(self):
         job = self.images.submit(check({"prompt": "a fox"}))
         deadline = time.time() + 30
@@ -627,6 +643,54 @@ class TwoCards(unittest.TestCase):
         self.assertEqual(job.state, "failed")
         self.assertIn("card 1 reports 8.9", job.error)
         self.assertEqual(self.run_job(count=2).state, "completed")
+
+    def side_by_side(self, *asked):
+        """Jobs at work at the same time, each on its card."""
+        jobs = [self.images.submit(check({"prompt": "a fox", **x})) for x in asked]
+        self.until(lambda: all(j.parts and j.parts[0].remote for j in jobs))
+        self.assertEqual([j.state for j in jobs], ["generating"] * len(jobs))
+        self.assertEqual(sorted(j.parts[0].lane.card for j in jobs), [0, 1])
+        return jobs
+
+    @unittest.skipUnless(FFMPEG, "ffmpeg is needed for the video tests (LAPILLI_TEST_FFMPEG)")
+    def test_a_video_beside_an_image(self):
+        models_dir(Path(self.tmp.name), video=True)
+        video, image = self.side_by_side({"model": "wan22-5b", "width": 832, "height": 480, "frames": 9}, {})
+        for job in (video, image):
+            self.assertTrue(self.images.wait(job, 60))
+            self.assertEqual(job.state, "completed", job.error)
+        self.assertEqual((video.video[4:8], video.images, image.video, len(image.images)), (b"ftyp", [], None, 1))
+        self.assertEqual({x.loaded_kind for x in self.images.lanes}, {"video", "image"})
+
+    def test_a_cancel_of_one_of_two_jobs(self):
+        kept, dropped = self.side_by_side({}, {})
+        self.images.cancel(dropped.id)
+        for job, state in ((dropped, "cancelled"), (kept, "completed")):
+            self.assertTrue(self.images.wait(job, 60))
+            self.assertEqual(job.state, state, job.error)
+        self.assertEqual([x.alive() for x in self.images.lanes], [True, True])
+
+    def test_an_sd_server_that_dies_during_a_batch(self):
+        """The job fails and says it, the other card's share ends at once; the next batch starts that sd-server again, and it alone."""
+        job = self.images.submit(check({"prompt": "a fox", "count": 4}))
+        self.until(lambda: len(job.parts) == 2 and all(x.remote for x in job.parts))
+        dead = job.parts[1].lane
+        dead.proc.kill()
+        self.assertTrue(self.images.wait(job, 30))
+        self.assertEqual((job.state, job.error, job.images), ("failed", "the image server stopped during the job", []))
+        self.assertEqual((job.parts[0].state, sum("cancel" in n for n in self.notes())), ("cancelled", 1))
+        self.assertEqual([x.alive() for x in self.images.lanes], [x is not dead for x in self.images.lanes])
+        self.assertEqual(self.run_job(count=2).state, "completed")
+        self.assertEqual([n["cuda_visible_devices"] for n in self.notes() if "argv" in n][2:], [str(dead.card)])
+
+    def test_the_images_of_a_batch_keep_their_order(self):
+        job = images_mod.Job(id="x", params={"count": 3})
+        first, last = job.parts = [images_mod.Part(job, 0, 2), images_mod.Part(job, 2, 1)]
+        first.images, last.images = ["1", "2"], ["3"]
+        self.images._part_done(last, "completed", None)         # the last card is done first
+        self.assertFalse(job.done.is_set())
+        self.images._part_done(first, "completed", None)
+        self.assertEqual((job.state, job.images), ("completed", ["1", "2", "3"]))
 
     def test_the_tab_names_every_card(self):
         self.assertEqual(self.images.state()["card"], "0, 1")
