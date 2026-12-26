@@ -59,7 +59,8 @@ Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<floa
     vision::Image img;
     std::string err;
     if (!vision::decode_image(data, bytes, img, err)) return fail(err);
-    const vision::Geometry geo;
+    vision::Geometry geo;
+    if (g_.n_embd == 1024) geo.max_tokens = 16384;   // OvisOCR (Qwen3.5-0.8B): its processor's 16,777,216 pixels
     const vision::Size sz = vision::fit_size(img.w, img.h, geo);
     std::vector<float> patches;
     vision::patchify(vision::to_canvas(img, sz), geo, patches);
