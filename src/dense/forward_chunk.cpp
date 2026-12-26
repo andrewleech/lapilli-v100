@@ -195,7 +195,7 @@ bool block_ctx_window(Model& m, SessionState& st, int n, int64_t pos, std::strin
         all_wg = all_wg && D.k.type == bd.layers[0].k.type && D.v.type == bd.layers[0].k.type;
     auto run_body = [&]() {
         kernels::PdlScope pdl(true, true);
-        const void* xq = wnorm(m, st.dacc, bd.hidden_norm, all_wg ? nullptr : b.xn, bd.layers[0].k.type, H, n, bd.eps, s);
+        const void* xq = wnorm(m, st.dacc, bd.hidden_norm, all_wg ? nullptr : b.xn, bd.layers[0].k, n, bd.eps, s);
         BlockOps ops{m, bd, s};
         ops.kx = all_wg ? nullptr : b.xn;
         spec::dflash2::context_layers(ops, (int) bd.layers.size(), block_shape(m, bd), xq, b.bk, b.bv, b.bpos, n,

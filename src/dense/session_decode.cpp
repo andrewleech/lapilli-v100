@@ -171,9 +171,10 @@ Result Session::decode_window(const model::DecodeRequest& r) {
 // (no drafts, and a one-row window writes its state in place, so no state commit either); (Lapilli) on a V100 from the
 // slots whose shares of its rows would hold one draft each, behind a whole block of the drafter's
 int Session::round_rows(int slots) const {
-    const int one_row = fp4_hardware() ? kOneRowSlots : batch_rows() / 2;
-    if (g_.moe_experts == 0) return slots >= one_row ? slots : std::min(batch_rows(), kRoundRows);
-    return std::min(batch_rows(), std::max(kRoundRows, 2 * slots));   // past 32 slots two rows a slot (a draft each)
+    const int cap = round_batch_rows(slots);
+    const int one_row = fp4_hardware() ? kOneRowSlots : cap / 2;
+    if (g_.moe_experts == 0) return slots >= one_row ? slots : std::min(cap, kRoundRows);
+    return std::min(cap, std::max(kRoundRows, 2 * slots));   // past 32 slots two rows a slot (a draft each)
 }
 
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
@@ -235,9 +236,9 @@ void Session::batch_pack(const model::BatchView& v, std::vector<BatchSeg>& segs,
 }
 
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) {
-    if (v.n < 1 || v.n > kernels::kWindowSegsMax) {
-        err = "dense batch window of " + std::to_string(v.n) + " segments exceeds kWindowSegsMax (" +
-              std::to_string(kernels::kWindowSegsMax) + ")";
+    if (v.n < 1 || v.n > kernels::kBatchSegsMax) {
+        err = "dense batch window of " + std::to_string(v.n) + " segments exceeds kBatchSegsMax (" +
+              std::to_string(kernels::kBatchSegsMax) + ")";
         return false;
     }
     for (int i = 0; i < v.n; ++i) {
@@ -436,8 +437,8 @@ bool Session::join_commit() {
 // The rows a window keeps go into its session's recurrent state as soon as they are known: they wait for it in the window
 // scratch, where the next window of any session writes its own.
 Result Session::decode_kept(model::ModelSession* const* sessions, const int* kept, int n) {
-    Session* due[kernels::kWindowSegsMax];   // the sessions whose commits go out in one launch
-    CommitJob jobs[kernels::kWindowSegsMax];
+    Session* due[kernels::kBatchSegsMax];   // the sessions whose commits go out in one launch
+    CommitJob jobs[kernels::kBatchSegsMax];
     int k = 0;
     const auto flush = [&] {
         if (k > 0) commit_due(due, jobs, k);
@@ -463,7 +464,7 @@ Result Session::decode_kept(model::ModelSession* const* sessions, const int* kep
         if (job.st == nullptr) continue;
         due[k] = s;
         jobs[k++] = job;
-        if (k == kernels::kWindowSegsMax) flush();
+        if (k == kernels::kBatchSegsMax) flush();
     }
     flush();
     return {};

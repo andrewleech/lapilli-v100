@@ -98,10 +98,10 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
 /// Device-resident segment geometry shared across all attention layers of one batch window.
 struct AttnBatchMeta {
     int32_t n = 0;
-    int32_t row0[kWindowSegsMax + 1] = {};
-    int32_t tile0[kWindowSegsMax + 1] = {};
-    int32_t pos0[kWindowSegsMax] = {};
-    const uint32_t* tree_mask[kWindowSegsMax] = {};
+    int32_t row0[kBatchSegsMax + 1] = {};
+    int32_t tile0[kBatchSegsMax + 1] = {};
+    int32_t pos0[kBatchSegsMax] = {};
+    const uint32_t* tree_mask[kBatchSegsMax] = {};
 };
 /// One segment's KV cache addresses for one attention layer (packed [segment][layer] on device at stride `kv_stride`).
 struct AttnSegKv {

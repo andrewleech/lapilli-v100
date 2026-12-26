@@ -27,13 +27,14 @@ struct BatchWindow {
 
     /// False with `err` for an empty window, more than `cap` rows in all (or more segments than a WindowSegs holds), or a
     /// window past `context`.
-    bool build(const DecodeRequest* reqs, int n, int cap, int64_t context, std::string& err) {
+    bool build(const DecodeRequest* reqs, int n, int cap, int64_t context, std::string& err,
+               int max_segs = kernels::kWindowSegsMax) {
         segs.clear();
         tokens.clear();
         positions.clear();
         rows = 0;
         max_pos = 0;
-        if (n < 1 || n > kernels::kWindowSegsMax) {
+        if (n < 1 || n > max_segs) {
             err = "a batch of " + std::to_string(n) + " windows";
             return false;
         }

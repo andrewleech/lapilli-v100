@@ -87,7 +87,21 @@ public:
 
     // (Lapilli, V100) the rows dense_mmvq takes in one product: past them a window's products go to iq_mmvq, which reads its
     // activations again for every row (the 27B's gate, 17,408 x 5,120: 142 us for 16 rows on dense_mmvq, 447 on iq_mmvq).
-    int batch_rows() const override { return fp4_hardware() ? m_.rows : std::min(m_.rows, kernels::kDenseMaxRows); }
+    // With FP16 copies of its matrices (f16_window.hpp) a window holds kBatchSegsMax rows and as many segments.
+    bool f16_wide() const {
+        // the routed experts have not run past 16 rows
+        return !fp4_hardware() && g_.moe_experts == 0 && f16_window_rows(m_, kernels::kBatchSegsMax);
+    }
+    int batch_rows() const override {
+        if (fp4_hardware()) return m_.rows;
+        return std::min(m_.rows, f16_wide() ? kernels::kBatchSegsMax : kernels::kDenseMaxRows);
+    }
+    // up to kDenseMaxRows running slots, a round packs as with 16-row windows
+    int round_batch_rows(int slots) const override {
+        if (!fp4_hardware() && slots <= kernels::kDenseMaxRows) return std::min(m_.rows, kernels::kDenseMaxRows);
+        return batch_rows();
+    }
+    int batch_segs() const override { return f16_wide() ? kernels::kBatchSegsMax : kernels::kWindowSegsMax; }
     Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override;
     int round_rows(int slots) const override;
 

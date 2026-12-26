@@ -53,6 +53,7 @@ struct Linear {
     int64_t rows = 0, cols = 0;
     const float* scale = nullptr;
     const float* row_scales = nullptr;
+    const uint16_t* f16 = nullptr;   ///< (Lapilli, V100) resident FP16 weights [rows][cols], without `scale` (f16_window.hpp)
 };
 
 struct Layer {
@@ -159,6 +160,7 @@ struct Options {
     /// read over the bus by every decode window and staged to the card for each prompt chunk (0, or at least max_context:
     /// all on the card)
     int64_t kv_resident = 0;
+    bool fp16_weights = false;          ///< --fp16-weights: Q8_0 products on FP16 copies (dense/f16_window.hpp)
     /// The KV pool: every session's per-position cells (the attention layers' and the MTP drafter's) are backed from one
     /// pool on the card as its conversation grows (core::ElasticArray over the whole context, core::KvPool), so a session
     /// costs its recurrent state and small buffers alone until it holds cells. One card, every cell on it.
@@ -187,10 +189,11 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
 /// (the block drafter's planes and copies).
 bool attach_drafter(Model& m, std::string& err);
 std::unique_ptr<model::ModelSession> make_session(Model& m, std::string& err);
-/// With the KV pool, once every session is made: the prompt workspaces placed, then the pool sized from the device memory
-/// left past `reserve` bytes and the spare the batch windows' graphs take; it holds one session of the whole context and the
+/// Once every session is made: with Options::fp16_weights, the FP16 copies (dense/f16_window.hpp), if the card has room past
+/// `reserve` bytes and what comes later.  Then, with the KV pool, the prompt workspaces placed and the pool sized from the device
+/// memory left past `reserve` bytes and the spare the batch windows' graphs take; it holds one session of the whole context and the
 /// floor --kv-pool asks for the slots asked (kv_floor_shape) beside their graphs, or fails (core::kv_pool_context_refusal,
-/// core::check_kv_floors: the floor's refusal names the largest count this start holds). Without it nothing.
+/// core::check_kv_floors: the floor's refusal names the largest count this start holds).
 bool size_kv_pool(Model& m, uint64_t reserve, std::string& err);
 /// With the KV pool: the device memory a slot's own window graphs take while it runs (one per window length it runs
 /// alone, a few MiB each), counted in the pool's budget beside its pages (core::PooledKv::set_unmapped).

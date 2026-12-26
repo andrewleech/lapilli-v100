@@ -271,6 +271,7 @@ model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDraf
 }
 
 Model::~Model() {
+    f16.reset();   // its cuBLAS handles before the streams
     if (pre_stream) cudaStreamDestroy(pre_stream);
     if (clear_stream) cudaStreamDestroy(clear_stream);
     if (pre_in) cudaEventDestroy(pre_in);
@@ -666,9 +667,13 @@ bool room_for_session(Model& m, uint64_t reserve) {
 }
 
 bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
-    if (!m.o.kv_pool) return true;
     const core::OnDevice on(m.dev);
-    if (!m.ensure_chunk(err)) return false;   // the prompt workspaces before the pool takes what is left
+    if (m.o.kv_pool && !m.ensure_chunk(err)) return false;   // the prompt workspaces before the pool takes what is left
+    if (m.o.fp16_weights) {   // (Lapilli, V100) from what is left past the pool's one conversation
+        const uint64_t full = m.o.kv_pool ? pool_conv_bytes(m, m.o.max_context) : 0, room = pool_room(m, reserve);
+        if (!f16_window_load(m, room > full ? room - full : 0, err)) return false;
+    }
+    if (!m.o.kv_pool) return true;
     const uint64_t budget = pool_room(m, reserve);
     const uint64_t pos_bytes = pool_position_bytes(m);
     const core::KvFloorPlan one{1, m.o.max_context, [&](int64_t p) { return pool_conv_bytes(m, p); }};

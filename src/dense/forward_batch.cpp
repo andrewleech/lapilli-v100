@@ -17,7 +17,7 @@ void batch_gdn(Model& m, const Layer& L, int gi, size_t gdn_floats, int S, int r
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd, C = g.conv_channels();
-    const void* xq = wnorm(m, b.x, L.attn_norm, b.xn, L.qkv.type, H, rows, g.eps, s);
+    const void* xq = wnorm(m, b.x, L.attn_norm, b.xn, L.qkv, rows, g.eps, s);
     kernels::DecRecArgs a = gdn_args(m, L);
     a.qkv = b.rq;
     a.single_in_place = true;   // a one-row segment's state goes straight back (stage_batch marks its session)
@@ -29,7 +29,7 @@ void batch_gdn(Model& m, const Layer& L, int gi, size_t gdn_floats, int S, int r
         kernels::dec_gdn_gates(a, rows, b.gab, m.gate_side);
     }
     cudaEventRecord(m.gate_join, m.gate_side);
-    prod_group(m, b.xn, xq, L.qkv.type, {{&L.qkv, b.rq}, {&L.z, b.z}}, rows, s);
+    prod_group(m, b.xn, xq, L.qkv, {{&L.qkv, b.rq}, {&L.z, b.z}}, rows, s);
     cudaStreamWaitEvent(s, m.gate_join, 0);
     // the raw output in b.y, normed there in place when the out product reads fp32 rows
     a.o = b.y;
@@ -46,7 +46,7 @@ void batch_gdn(Model& m, const Layer& L, int gi, size_t gdn_floats, int S, int r
                                        b.btab->sdst, (size_t) gi * m.rows * C, (size_t) gi * m.rows * g.gdn_v_heads, b.gab,
                                        trees);
     }
-    prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), rows, s), b.x, rows, s);
+    prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out, rows, s), b.x, rows, s);
 }
 
 }  // namespace
@@ -100,12 +100,12 @@ void batch_body(Model& m, const BatchSeg* segs, int S, const std::function<void(
         if (m.lb > 0) return;   // the second card of a split has no head
         bool need_xn = !on_wg(w.head.type);
         for (int k = 0; k < S && !need_xn; ++k) need_xn = segs[k].st->hid != nullptr;
-        prod(m, w.head, wnorm(m, b.x, w.out_norm, need_xn ? b.xn : nullptr, w.head.type, H, rows, g.eps, s), b.hl, rows, s);
+        prod(m, w.head, wnorm(m, b.x, w.out_norm, need_xn ? b.xn : nullptr, w.head, rows, g.eps, s), b.hl, rows, s);
     }
 }
 
 void stage_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3) {
-    if (S < 1 || S > kernels::kWindowSegsMax) return;
+    if (S < 1 || S > kernels::kBatchSegsMax) return;
     WindowScratch& b = m.ws;
     const cudaStream_t s = segs[0].st->stream;
     if (m.ws_done) cudaStreamWaitEvent(s, m.ws_done, 0);
@@ -173,9 +173,9 @@ bool batch_graph(Model& m, const BatchSeg* segs, int S, core::CapturedGraph*& gr
 }  // namespace
 
 bool forward_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3, std::string& err) {
-    if (S < 1 || S > kernels::kWindowSegsMax) {
-        err = "dense batch window of " + std::to_string(S) + " segments exceeds kWindowSegsMax (" +
-              std::to_string(kernels::kWindowSegsMax) + ")";
+    if (S < 1 || S > kernels::kBatchSegsMax) {
+        err = "dense batch window of " + std::to_string(S) + " segments exceeds kBatchSegsMax (" +
+              std::to_string(kernels::kBatchSegsMax) + ")";
         return false;
     }
     SplitCards cards;

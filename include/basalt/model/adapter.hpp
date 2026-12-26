@@ -10,6 +10,7 @@
 #include "basalt/core/decode_host_timing.hpp"
 #include "basalt/core/window_parts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/window_segs.hpp"
 #include "basalt/kernels/lora.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/kv_formats.hpp"
@@ -131,6 +132,7 @@ struct LoadRequest {
     RopeFlags rope;                   ///< the rope scaling flags, for a model that takes them (rope_flags.hpp)
     RouteFlags route;                 ///< the lossy routing flags, for a model that takes them (route_flags.hpp)
     int64_t kv_resident = 0;          ///< --kv-resident: K/V cells per attention layer kept in VRAM (0: all)
+    bool fp16_weights = false;        ///< --fp16-weights: int8 weights' products on FP16 copies (the dense stack)
     int64_t kv_floor = 0;             ///< --kv-pool: the KV held from start as a floor, in tokens (core::kKvFloorFull: all of it); 0: none, the pool is elastic
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
     bool exact_resume = false;        ///< (Lapilli) --exact-resume: a prompt read on the model's grid (prompt_grid)
@@ -247,6 +249,14 @@ public:
     /// The rows one batch window may hold: what decode_batch accepts. A model whose packing cap (batch_rows) can move between
     /// a round's planning and its window returns the larger one here.
     virtual int batch_capacity() const { return batch_rows(); }
+    /// The rows one batch window of a round of `slots` running windows packs at most.
+    virtual int round_batch_rows(int slots) const {
+        (void) slots;
+        return batch_rows();
+    }
+    /// The segments one batch window holds at most.  Past kWindowSegsMax the model's kernels and tables must take them
+    /// (BatchWindow::device_segs does not).
+    virtual int batch_segs() const { return kernels::kWindowSegsMax; }
     /// The rows a round of `slots` running windows fills at most: a model whose rows cost more than drafts return when many
     /// slots run returns fewer (with one row a slot, no slot drafts). Past batch_rows() the round runs several windows of at
     /// most batch_rows() rows each.
