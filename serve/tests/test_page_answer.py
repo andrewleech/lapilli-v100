@@ -1,28 +1,41 @@
 """(Lapilli, v0.18) What a model has written stays the same elements in the page while the rest of it comes."""
 from __future__ import annotations
 
+import json
 import unittest
 
 from serve.tests.page_in_node import NODE, play
 
 BLOCKS = r"""
-  class Block {                                                             // one block of what is written, as a browser would hold it
-    constructor(html) { this.html = html; }
-    isEqualNode(other) { return !!other && other.html === this.html; }
-    remove() { if (this.box) this.box.childNodes = this.box.childNodes.filter((x) => x !== this); }
-    replaceWith(other) { other.box = this.box; this.box.childNodes = this.box.childNodes.map((x) => (x === this ? other : x)); }
-  }
-  class Box {
-    constructor() { Object.assign(this, {childNodes: [], dataset: {}, classList: {add() {}, remove() {}}, scrollHeight: 0, scrollTop: 0, clientHeight: 0}); }
-    cloneNode() { return new Box(); }
-    append(...blocks) { for (const x of blocks) { x.remove(); x.box = this; this.childNodes = [...this.childNodes, x]; } }
-    set innerHTML(html) { this.childNodes = []; this.append(...html.split(/(?<=\n)(?=<)/).filter(Boolean).map((x) => new Block(x))); }
-    get html() { return this.childNodes.map((x) => x.html).join(""); }
+  class Part {                                                              // what is written, as a browser would hold it: an element (its tag), or words
+    constructor(tag, data) { Object.assign(this, {tag, data, childNodes: [], className: "", dataset: {}, scrollHeight: 0, scrollTop: 0, clientHeight: 0}); }
+    get name() { return this.tag ? this.tag.match(/\w+/)[0] : ""; }
+    get closed() { return /^(br|hr|wbr|img)$/.test(this.name) || this.tag.endsWith("/>"); }
+    get inside() { return this.childNodes.map((x) => x.html).join(""); }
+    get html() { return this.data ?? (this.className && "|") + this.tag + this.inside + (this.closed ? "" : `</${this.name}>`); }
     get textContent() { return this.html.replace(/<[^>]*>/g, ""); }
-    querySelectorAll() { return []; }
+    get classList() { return {add: (x) => { this.className = x; }, remove: () => { this.className = ""; }}; }
+    set innerHTML(html) {
+      let at = this; this.childNodes = [];
+      for (const x of html.match(/<[^>]*>|[^<]+/g) || []) {
+        if (x.startsWith("</")) { at = at.box; continue; }
+        const part = x[0] === "<" ? new Part(x) : new Part(null, x);
+        at.append(part); if (part.tag && !part.closed) at = part;
+      }
+    }
+    append(x) { x.remove(); x.box = this; this.childNodes = [...this.childNodes, x]; }
+    remove() { if (this.box) this.box.childNodes = this.box.childNodes.filter((x) => x !== this); }
+    replaceWith(x) { x.box = this.box; this.box.childNodes = this.box.childNodes.map((y) => (y === this ? x : y)); }
+    removeAttribute() {}
+    appendData(words) { this.data += words; }
+    cloneNode() { return new Part(this.tag, this.data); }
+    isEqualNode(other) { return !!other && other.html === this.html; }
+    all() { return this.childNodes.flatMap((x) => [x, ...x.all()]); }
+    querySelectorAll(what) { return this.all().filter((x) => (what[0] === "." ? x.className : what.split(", ").includes(x.name))); }
   }
-  const box = new Box(), seen = [], fold = {dataset: {}, open: true, querySelector: (what) => (what === ".outil__corps" ? box : new Box())},
-    parts = {".reponse": new Box(), "details.reflexion": fold, ".outils": {children: [], appendChild() { this.children.push(fold); }}, [WHERE]: box};
+  const box = new Part("<div>"), seen = [], cursors = [], first = () => box.all().find((x) => (x.data || "").includes("first")),
+    fold = {dataset: {}, open: true, querySelector: (what) => (what === ".outil__corps" ? box : new Part("<div>"))},
+    parts = {".reponse": new Part("<div>"), "details.reflexion": fold, ".outils": {children: [], appendChild() { this.children.push(fold); }}, [WHERE]: box};
   ctx.elementMessage = () => ({dataset: {}, classList: {toggle() {}}, querySelectorAll: () => [],
     querySelector: (what) => (parts[what] ??= ctx.document.createElement("p"))});
   run("sante = {model: 'm', max_context: 8192}; santeLue = true;");
@@ -30,18 +43,18 @@ BLOCKS = r"""
   const pieces = PIECES.map((x) => piece(x)).concat(piece({}, "stop"));
   await send("Write it");
   chats()[0].ok({ok: true, status: 200, body: {getReader: () => ({read: async () => {
-    await wait(100); seen.push(box.childNodes);
+    await wait(100); if (first()) seen.push(first()); cursors.push(box.querySelectorAll(".").length);
     return pieces.length ? {value: pieces.shift(), done: false} : {done: true};
   }})}});
   await wait(1200);
-  const m = run("convs[0].messages[1]"), last = box.childNodes, first = last.findIndex((x) => x.html.includes("first"));
-  return {found: first >= 0, the_same_since_it_came: seen.slice(2).every((x) => x[first] === last[first]), whole: WHOLE};
+  const m = run("convs[0].messages[1]");
+  return {found: seen.length > 2, the_same_since_it_came: seen.every((x) => x === first()), one_cursor: Math.max(...cursors) <= 1, whole: WHOLE};
 """
-STAYS = {"found": True, "the_same_since_it_came": True, "whole": True, "broken": []}
+STAYS = {"found": True, "the_same_since_it_came": True, "one_cursor": True, "whole": True, "broken": []}
 
 
 def written(where: str, pieces: str, whole: str) -> dict:
-    """A model writes `pieces`: is the block that holds the word "first" the same element until the end, and all of it there?"""
+    """A model writes `pieces`: is what holds the word "first" the same in the page until the end, and is all of it there?"""
     script = BLOCKS.replace("WHERE", f'"{where}"').replace("PIECES", pieces).replace("WHOLE", whole)
     return play(script, scripts=("marked.umd.js", "highlight.min.js"))
 
@@ -52,7 +65,16 @@ class WhatIsWritten(unittest.TestCase):
 
     def test_a_block_of_the_answer_stays(self):
         pieces = r'["Here:\n\n```js\nlet first = 1;\n```\n\n", "One", " more.\n\n", "The", " end."].map((content) => ({content}))'
-        self.assertEqual(written(".reponse", pieces, 'box.html === run("enHtml")(m.texte)'), STAYS)
+        self.assertEqual(written(".reponse", pieces, 'box.inside === run("enHtml")(m.texte)'), STAYS)
+
+    def test_what_is_finished_stays_in_the_block_being_written(self):
+        """A list, a table, a code or a paragraph is one block: with it, all that was finished in it was drawn again."""
+        for name, text in {"an item of a list": ["- the first, `with code`\n- One", " more\n", "- The", " end"],
+                           "a line of a table": ["| A | B |\n|---|---|\n| first | 1 |\n| One", " more | 2 |\n", "| The", " end | 3 |"],
+                           "the words before a code": ["The first words.\n\n```js\nlet a = 1;\n", "let b", " = 2;\n", "```"],
+                           "the start of a paragraph": ["The first words,", " one", " more,", " and the end."]}.items():
+            with self.subTest(name):
+                self.assertEqual(written(".reponse", json.dumps(text) + ".map((content) => ({content}))", 'box.inside === run("enHtml")(m.texte)'), STAYS)
 
     def test_a_line_of_the_thinking_stays(self):
         pieces = r'["The first line.\n", "One", " more.\n", "The", " end."].map((reasoning_content) => ({reasoning_content}))'
@@ -61,7 +83,7 @@ class WhatIsWritten(unittest.TestCase):
     def test_an_argument_of_a_tool_call_stays(self):
         pieces = r"""['{"note": "the first\\nof two", "text": "One', ' more,\\n', 'and', ' the end\\n."}'].map((x, i) => (
           {tool_calls: [{index: 0, function: {...(i ? {} : {name: "write"}), arguments: x}}]}))"""
-        self.assertEqual(written("", pieces, 'box.html === run("corpsOutil")(m.outils[0], false)'), STAYS)
+        self.assertEqual(written("", pieces, 'box.inside === run("corpsOutil")(m.outils[0], false)'), STAYS)
 
 
 if __name__ == "__main__":
