@@ -111,6 +111,9 @@ protected:
     bool batch_forward(const model::BatchView& v, std::string& err) override;
     void batch_take(const model::BatchView& v, int i) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override;
+    // session_batch_pick.cpp
+    bool batch_draw_together(const model::BatchView&) override { return batch_tables(); }
+    bool batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) override;
 
 public:
     int prefill_window_rows() const override { return m_.split || m_.prompt_split ? 0 : kChunk; }
@@ -189,7 +192,12 @@ private:
     }
     bool join_commit();
     Result settle(int64_t pos, bool defer = false);
-    Result commit_rows(int n, int T);
+    Result commit_rows(int n, int T, CommitJob* batched = nullptr);
+    // session_batch_pick.cpp
+    bool batch_tables();
+    bool plain_greedy() const;
+    void launch_commit(int n, bool conv_only);
+    static void commit_due(Session* const* due, const CommitJob* jobs, int k);
     core::HeadRows head_rows() const { return {st_.logits, st_.stream, d_hist_, history_len_, output_row_}; }
     bool lp_buffers(std::string& err);
     bool prepare_draw(const model::DecodeRequest& r, std::string& err);
@@ -238,6 +246,12 @@ private:
     size_t d_hist_cap_ = 0;
     std::vector<int> lp_scratch_;
     std::vector<std::unique_ptr<void, DevFree>> owned_;
+    // the tables of the batches this session leads (batch_tables)
+    kernels::GdnCommitRow* d_commit_ = nullptr;
+    const float** d_pick_rows_ = nullptr;
+    int32_t* d_batch_picks_ = nullptr;
+    int32_t* h_batch_picks_ = nullptr;
+    std::vector<const float*> pick_rows_;
 };
 
 }  // namespace basalt::dense

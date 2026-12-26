@@ -408,6 +408,17 @@ bool prompt_split_read(Stage& stage, Model& main, SessionState& st, const int32_
 
 /// The commit of the last window's first n rows into the recurrent state.
 void commit_window(Model& m, SessionState& st, int n, cudaStream_t s, bool conv_only = false);
+/// The commit's arguments for the session's rows of the last window (n_keep and conv_only left to the caller).
+kernels::GdnCommitLayers commit_args(const Model& m, const SessionState& st);
+/// Marks a commit launched on `s`, which the next window waits for.
+void record_commit(Model& m, cudaStream_t s);
+/// commit_window for up to kWindowSegsMax sessions of one card in one launch; `table` is a device array of n_jobs rows.
+struct CommitJob {
+    SessionState* st = nullptr;
+    int n = 0;
+    bool conv_only = false;
+};
+void commit_windows(Model& m, const CommitJob* jobs, int n_jobs, kernels::GdnCommitRow* table, cudaStream_t s);
 
 /// The block drafter's context from the last window's first n rows (st.dacc) at positions pos.. .
 bool block_ctx_window(Model& m, SessionState& st, int n, int64_t pos, std::string& err);

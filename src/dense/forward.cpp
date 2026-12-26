@@ -13,11 +13,9 @@ int moe_unit_rows() {
     return n;
 }
 
-void commit_window(Model& m, SessionState& st, int n, cudaStream_t s, bool conv_only) {
+kernels::GdnCommitLayers commit_args(const Model& m, const SessionState& st) {
     const Geometry& g = m.g;
     const int C = g.conv_channels();
-    if (m.n_gdn == 0 || n <= 0) return;
-    cudaMemcpyAsync(st.n_keep, &n, sizeof(int32_t), cudaMemcpyHostToDevice, s);
     kernels::GdnCommitLayers a;
     a.state = st.gdn;
     const WindowScratch& b = m.ws;
@@ -32,11 +30,22 @@ void commit_window(Model& m, SessionState& st, int n, cudaStream_t s, bool conv_
     a.h_k = g.gdn_k_heads;
     a.h_v = g.gdn_v_heads;
     a.n_layers = m.n_gdn;
+    return a;
+}
+
+void record_commit(Model& m, cudaStream_t s) {
+    if (m.commit_n < m.commit_ev.size()) cudaEventRecord(m.commit_ev[m.commit_n++], s);
+    else cudaStreamSynchronize(s);   // (more commits than events between two windows: this one lands before the next)
+}
+
+void commit_window(Model& m, SessionState& st, int n, cudaStream_t s, bool conv_only) {
+    if (m.n_gdn == 0 || n <= 0) return;
+    cudaMemcpyAsync(st.n_keep, &n, sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    kernels::GdnCommitLayers a = commit_args(m, st);
     a.n_keep = st.n_keep;
     a.conv_only = conv_only ? 1 : 0;
     kernels::gdn_commit_layers(a, s, 64, n);
-    if (m.commit_n < m.commit_ev.size()) cudaEventRecord(m.commit_ev[m.commit_n++], s);
-    else cudaStreamSynchronize(s);   // (more commits than events between two windows: this one lands before the next)
+    record_commit(m, s);
 }
 
 namespace {

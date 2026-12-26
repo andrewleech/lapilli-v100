@@ -213,6 +213,8 @@ void free_state(SessionState& st) {
 
 Session::~Session() {
     if (shape_windows_) basalt::log::info("basalt dense tree", "windows %lld, nodes %lld, branches %lld", shape_windows_, shape_nodes_, shape_branches_);
+    if (commit_pending_) cudaEventSynchronize(st_.join);   // a batched commit writes this state from another session's stream
+    if (h_batch_picks_) cudaFreeHost(h_batch_picks_);
     st_.peer.reset();
     free_state(st_);
     if (done_) cudaEventDestroy(done_);
