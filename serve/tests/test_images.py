@@ -597,6 +597,28 @@ class TwoCards(unittest.TestCase):
         self.assertEqual(job.state, "cancelled")
         self.assertGreaterEqual(sum("cancel" in n for n in self.notes()), 2)
 
+    def test_a_cancel_one_card_does_not_hear_stops_its_sd_server_alone(self):
+        stuck, other = [self.images.submit(check({"prompt": p})) for p in ("never ends", "a fox")]
+        self.until(lambda: stuck.state == other.state == "generating")
+        with mock.patch.object(images_mod, "CANCEL_S", 1):
+            self.images.cancel(stuck.id)
+            self.assertTrue(self.images.wait(stuck, 30), "the job keeps its card for ever")
+        self.assertTrue(self.images.wait(other, 30))
+        self.assertEqual((stuck.state, other.state), ("cancelled", "completed"), other.error)
+        self.assertEqual([lane.alive() for lane in self.images.lanes], [False, True])
+
+    def test_a_model_installed_during_an_image_waits_for_an_sd_server_that_knows_it(self):
+        """The idle card's sd-server started before the install ended: it would refuse the new model's files."""
+        turbo = self.models / "diffusion_models/qwen_image_2.1_turbo-Q8_0.gguf"
+        turbo.unlink()
+        self.assertEqual(self.run_job(model="base", count=2).state, "completed")      # an sd-server on each card
+        first = self.images.submit(check({"prompt": "a fox", "model": "base"}))
+        self.until(lambda: first.state == "generating")
+        turbo.write_bytes(b"x")                             # the install puts its last file, then says so
+        self.images._installed()
+        job = self.run_job(model="turbo")
+        self.assertEqual((first.state, job.state, job.error), ("completed", "completed", None))
+
     def test_a_card_that_fails_fails_the_batch_and_the_next_job_runs(self):
         with mock.patch.object(images_mod, "card_compute_cap", side_effect=lambda c: "8.9" if c == 1 else "7.0"):
             job = self.run_job(count=2)

@@ -647,7 +647,8 @@ class Images:
 
     def _share(self, job: Job) -> None:
         """The cards are lent (serve/images_cards.py): the job on them, a batch of images shared between them. A card left idle while
-        another works takes the next job in the queue, unless a chat request or a model load waits."""
+        another works takes the next job in the queue, unless a chat request or a model load waits, or an install ended since its
+        sd-server started (it knows the files that were there then)."""
         name = job.params["model"]
         lanes = sorted(self.lanes, key=lambda x: not (x.alive() and x.model == name))      # first the one that has the model
         video = MODELS[name].get("kind") == "video"
@@ -670,7 +671,7 @@ class Images:
         while True:
             if part is None:
                 with self.lock:
-                    while self.busy and (self.closing or not self.queue or self.router.queue):
+                    while self.busy and (self.closing or not self.queue or self.router.queue or self.new_files and lane.alive()):
                         self.wake.wait(0.5)
                     if not self.busy:
                         return
