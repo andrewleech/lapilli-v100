@@ -128,8 +128,8 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
   [running](../running.md#one-model-post-sleep-and-post-wake-with-model-name)). `POST /v1/vram` applies the reserve to every
   loaded model; its answer is the model used last's, with each loaded model's in `models`.
 - `idle-sleep` and `idle-unload` apply to each model on its own. `POST /v1/unload` ends the model it names and keeps the others.
-- (Lapilli) A job of [the Images tab](../images.md) takes one card, `--images-card`: the models on it leave for the time of the job, and
-  the others go on. The image server does not count as a loaded model.
+- (Lapilli) A job of [the Images tab](../images.md) takes the card (or cards) of `--images-card`: the models there leave for the time of the
+  job, and the others go on. The image server does not count as a loaded model.
 
 ## Queue limits
 

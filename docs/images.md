@@ -15,7 +15,7 @@ loads the chat model again, or wakes it when it was [parked in RAM](configuratio
 With several models loaded at once ([`--max-loaded-models`](configuration/models.md#several-models-loaded-at-once) 2 or more), a job
 takes only the card `sd-server` runs on (`--images-card`). The models on that card finish the answers they are writing, then leave it;
 the models on the other cards go on answering and loading. A message for a model of that card waits for the job to end. A model spread
-over several cards, or a pool, leaves them all.
+over several cards, or a pool, leaves them all. With several cards given to `--images-card`, a job takes them all.
 
 Back to the [README](../README.md).
 

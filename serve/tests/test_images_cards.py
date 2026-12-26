@@ -394,6 +394,28 @@ class TwoCards(Beside):
         self.assertEqual((self.tab.up, self.up()), (False, ["A", "B"]))
 
 
+class BothCards(Beside):
+    """--images-card 0,1, and a model on each card."""
+    CARD = "0,1"
+
+    def test_both_models_leave_for_a_job(self):
+        self.fresh("A", "B")
+        job = self.making()
+        self.assertEqual((self.up(), self.loaded()), ([], []))
+        self.assertIn("[server] A, B unloaded: card 0,1 makes images", self.out.getvalue())
+        for name, card in (("A", 0), ("B", 1)):
+            with self.assertRaisesRegex(GpuBusy, f"^card {card} is working for the Images tab: try again when it is done$"):
+                self.svcs[name].load()
+        replies = {}
+        later = self.chat_later("B", replies)
+        self.wait_until(lambda: self.queued() == ["B"])
+        self.tab.free.set()
+        self.made(job)
+        later.join(10)
+        self.assertEqual(replies["B"][0], 200)
+        self.assertEqual(self.story(), [("end", "A"), ("end", "B"), ("start", ME), ("image", "1"), ("end", ME), ("start", "B")])
+
+
 class InService(Beside):
     """The model in service, the one the page writes to, stays the same when an image makes it leave its card."""
     NAMES = ("B", "A", "C")                             # B is the first of the list, on card 1
