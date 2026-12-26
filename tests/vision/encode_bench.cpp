@@ -25,11 +25,11 @@ int main(int argc, char** argv) {
     geo.max_tokens = 16384;
     if (!file.open(argv[1], err) || !mp.open(file.range("vision/mmproj"), err) || !enc.init(mp, geo.max_tokens, err))
         return std::fprintf(stderr, "%s\n", err.c_str()), 1;
-    std::printf("image\tsize\ttokens\tdecode\tresize\tnormalize\tpatchify\tencode\ttotal (ms)\n");
+    std::printf("image\tsize\ttokens\tdecode\tresize\tpatchify\tencode\ttotal (ms)\n");
     for (int i = 3; i < argc; ++i) {
         std::ifstream in(argv[i], std::ios::binary);
         const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-        std::vector<double> ms[6];
+        std::vector<double> ms[5];
         Size sz;
         std::vector<float> rows, patches;
         for (int r = 0; r <= repeats; ++r) {
@@ -48,15 +48,12 @@ int main(int argc, char** argv) {
             sz = fit_size(img.w, img.h, geo);
             const Image canvas = to_canvas(img, sz);
             lap();
-            std::vector<float> planar;
             patches.clear();
-            normalize_planar(canvas, planar);
-            lap();
-            patchify(planar, sz, geo, patches);
+            patchify(canvas, geo, patches);
             lap();
             if (!enc.encode(patches, sz, rows)) return std::fprintf(stderr, "%s: %s\n", argv[i], enc.last_error().c_str()), 1;
             lap();
-            if (r) ms[5].push_back(std::chrono::duration<double, std::milli>(t - start).count());
+            if (r) ms[4].push_back(std::chrono::duration<double, std::milli>(t - start).count());
         }
         if (const char* dir = std::getenv("DUMP")) {   // the input patches and the embeddings, to compare builds
             std::string name = argv[i];

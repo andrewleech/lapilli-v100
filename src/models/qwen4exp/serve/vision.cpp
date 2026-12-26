@@ -381,9 +381,8 @@ Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<floa
     if (!basalt::vision::decode_image(data, bytes, img, err)) return {Status::Error, err};
     const basalt::vision::Geometry geo = vision_geometry();
     const basalt::vision::Size sz = basalt::vision::fit_size(img.w, img.h, geo);
-    std::vector<float> planar, patches;
-    basalt::vision::normalize_planar(basalt::vision::to_canvas(img, sz), planar);
-    basalt::vision::patchify(planar, sz, geo, patches);
+    std::vector<float> patches;
+    basalt::vision::patchify(basalt::vision::to_canvas(img, sz), geo, patches);
     if (Result r = encode_patches(patches, sz.w, sz.h, rows); !r.ok()) return r;
     n_rows = (int) (rows.size() / (size_t) e_.g.n_embd);
     grid = {sz.w / (geo.patch * geo.merge), sz.h / (geo.patch * geo.merge)};
