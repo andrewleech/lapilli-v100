@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 
@@ -30,6 +31,16 @@ struct Size {
     bool operator==(const Size& o) const { return w == o.w && h == o.h; }
 };
 
+/// What a request asks of one picture's size.
+struct ImageSizing {
+    int64_t min_pixels = 0, max_pixels = 0;   ///< the area it is scaled into; 0: the geometry's own, whose maximum also caps these
+    bool resize = true;                       ///< false: never resampled
+    bool standard() const { return min_pixels == 0 && max_pixels == 0 && resize; }
+};
+
+/// One word of an ENC line: min_pixels=N, max_pixels=N (N > 0) or resize=0.  False, with `s` untouched, for any other.
+bool take_sizing(std::string_view word, ImageSizing& s);
+
 /// The most pixels one image may have.  A decode guard, not the model's input size: `fit_size` scales the picture
 /// into `max_tokens` merged tokens, so this only bounds the work one request can ask for.  64 MP accepts a phone
 /// camera's full-resolution photo.
@@ -48,11 +59,15 @@ void over_white(Image& img, const std::vector<uint8_t>& alpha);
 /// `src` resampled to w x h (Pillow-style bicubic).
 Image resize_bicubic_to(const Image& src, int w, int h);
 
-/// The canvas size for a w x h picture: a multiple of patch * merge, within [min_tokens, max_tokens] merged tokens.
-Size fit_size(int w, int h, const Geometry& g);
+/// The canvas size for a w x h picture: a multiple of patch * merge a side, its area within `s`'s limits.
+Size fit_size(int w, int h, const Geometry& g, const ImageSizing& s = {});
 
 /// The picture resized to the `target` canvas, each side on its own (no padding).
 Image to_canvas(const Image& src, Size target);
+
+/// An image file as the canvas `patchify` reads.  Without resizing, the picture keeps its pixels and its last column and row
+/// are repeated up to whole merge groups; one past max_tokens is refused.
+bool read_canvas(const uint8_t* data, size_t len, const Geometry& g, const ImageSizing& s, Image& canvas, std::string& err);
 
 /// Patch rows [n_patches][3 * patch * patch] (channel, row, column order) of a canvas, the patches in merge order: for each
 /// 2x2 group of patches in raster order, its (dy, dx) patches.  A value is (v - 127.5) / 127.5: the processor's fused

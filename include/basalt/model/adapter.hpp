@@ -53,6 +53,9 @@ namespace basalt::lora {
 struct Model;
 struct Fitted;
 }
+namespace basalt::vision {
+struct ImageSizing;
+}
 
 namespace basalt::model {
 
@@ -623,8 +626,10 @@ public:
     virtual std::string take_vram_line() { return {}; }
     /// An encoded picture: `n_rows` embedding rows of the model's width (the encoder's whole block), and its grid of
     /// merged tokens when the model places rows by it (else {0, 0}). Rows with no vision support leave the default.
-    virtual Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, ImageGrid& grid) {
-        (void) data; (void) bytes; (void) rows; (void) n_rows; (void) grid;
+    /// `sizing` is standard() unless the model reads_patches().
+    virtual Result encode_image(const uint8_t* data, size_t bytes, const vision::ImageSizing& sizing, std::vector<float>& rows, int& n_rows,
+                                ImageGrid& grid) {
+        (void) data; (void) bytes; (void) sizing; (void) rows; (void) n_rows; (void) grid;
         return {Status::NotImplemented, "this model takes no images"};
     }
     /// For a model whose encoder reads the shared preprocessor's patches (basalt/vision/preprocess.hpp and video.hpp):

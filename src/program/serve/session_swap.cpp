@@ -264,8 +264,9 @@ bool SessionRuntime::next_batch_window() {
     return ok;
 }
 
-// ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms> [fit=WxH]` per image, or one `ENC ERR
-// <message>`. `fit` is the encoder's pixel canvas, independent of the embedding grid.
+// ENC <image> <out> [sizing] [<image> <out> [sizing] ...]: one `ENC OK <n> <nx> <ny> <ms> [fit=WxH]` per image, or
+// one `ENC ERR <message>`. Sizing is min_pixels=N, max_pixels=N or resize=0 (vision::take_sizing). `fit` is the
+// encoder's pixel canvas, independent of the embedding grid.
 // ENCV <video> <out> [k=v ...] (a model that reads the shared preprocessor's patches): one `ENC OK <groups> <nx> <ny>
 // <ms> <time,time,...>`, the file holding one record per two-frame group.
 bool SessionRuntime::enc_command(const std::string& cmd) {
@@ -354,7 +355,8 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
         std::string word;
         in >> word;
         std::vector<std::string> words;
-        constexpr const char* usage = "expected: ENC <image> <out> ...";
+        std::vector<basalt::vision::ImageSizing> sizings;   // one per pair
+        constexpr const char* usage = "expected: ENC <image> <out> [min_pixels=N] [max_pixels=N] [resize=0] ...";
         for (;;) {
             in >> std::ws;
             if (in.eof()) break;
@@ -364,10 +366,16 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
                 fail = usage;
                 break;
             }
+            if (words.size() % 2 == 0) {
+                if (!sizings.empty() && basalt::vision::take_sizing(word, sizings.back())) continue;
+                sizings.emplace_back();
+            }
             words.push_back(word);
         }
         if (words.empty() || words.size() % 2 != 0) fail = usage;
         for (size_t i = 0; i + 1 < words.size() && fail.empty(); i += 2) {
+            const basalt::vision::ImageSizing& sizing = sizings[i / 2];
+            if (!sizing.standard() && !session().reads_patches()) { fail = "this model takes no min_pixels, max_pixels or do_resize"; break; }
             std::vector<uint8_t> bytes;
             if (std::FILE* fi = basalt::platform::open_file_utf8(words[i], "rb")) {
                 uint8_t buf[16384];
@@ -380,7 +388,7 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
             basalt::model::ImageGrid grid;
             const auto te = Clock::now();
             const auto encode = [&, &ses = session()] {   // a round may make another slot's session the current one
-                return ses.encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
+                return ses.encode_image(bytes.data(), bytes.size(), sizing, rows, rows_n, grid);
             };
             const basalt::model::Result er = bytes.empty() ? basalt::model::Result{basalt::model::Status::Error, "cannot read the image " + words[i]}
                                              : batch_on() && session().encodes_beside() ? encode_beside(encode, windows_failed)
