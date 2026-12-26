@@ -54,19 +54,18 @@ Result Session::prefill_chunk(const model::PrefillRequest& r) {
     return {};
 }
 
-Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
+Result Session::encode_image(const uint8_t* data, size_t bytes, const vision::ImageSizing& sizing, std::vector<float>& rows, int& n_rows,
+                             model::ImageGrid& grid) {
     if (!m_.encoder) return {Status::NotImplemented, m_.o.arch + ": started without --vision"};
     const core::OnDevice on(m_.dev);   // the encode may run on a worker thread (beside the slots' windows)
-    vision::Image img;
-    std::vector<uint8_t> alpha;
-    std::string err;
-    if (!vision::decode_image(data, bytes, img, err, vision::kMaxImagePixels, &alpha)) return fail(err);
-    vision::over_white(img, alpha);
     vision::Geometry geo;
     if (g_.n_embd == 1024) geo.max_tokens = 16384;   // OvisOCR (Qwen3.5-0.8B): its processor's 16,777,216 pixels
-    const vision::Size sz = vision::fit_size(img.w, img.h, geo);
+    vision::Image canvas;
+    std::string err;
+    if (!vision::read_canvas(data, bytes, geo, sizing, canvas, err)) return fail(err);
+    const vision::Size sz{canvas.w, canvas.h};
     std::vector<float> patches;
-    vision::patchify(vision::to_canvas(img, sz), geo, patches);
+    vision::patchify(canvas, geo, patches);
     if (Result r = encode_patches(patches, sz.w, sz.h, rows); !r.ok()) return r;
     n_rows = (int) (rows.size() / (size_t) g_.n_embd);
     grid = {sz.w / (geo.patch * geo.merge), sz.h / (geo.patch * geo.merge), sz.w, sz.h};

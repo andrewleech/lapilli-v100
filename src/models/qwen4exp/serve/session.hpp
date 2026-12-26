@@ -134,8 +134,8 @@ public:
     // pictures
     bool reads_patches() const override;
     void images_begin(const std::vector<ImageKvHold>& holds) override { e_.vis_kv_holds = holds; }
-    basalt::model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
-                                       basalt::model::ImageGrid& grid) override;
+    basalt::model::Result encode_image(const uint8_t* data, size_t bytes, const basalt::vision::ImageSizing& sizing,
+                                       std::vector<float>& rows, int& n_rows, basalt::model::ImageGrid& grid) override;
     basalt::model::Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
     void images_done() override;
     basalt::model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid,
