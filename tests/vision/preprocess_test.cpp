@@ -53,13 +53,12 @@ int main() {
                 ++failures;
             }
         }
-        // the processor's fused rescale and normalise: (v - 127.5) / 127.5
+        // the processor's fused rescale and normalise, (v - 127.5) / 127.5, with one-pixel patches
         Image px{2, 1, {0, 128, 255, 255, 1, 127}};
-        std::vector<float> planar;
-        normalize_planar(px, planar);
-        if (planar.size() != 6 || planar[0] != -1.0f || planar[1] != 1.0f || planar[2] != (128.0f - 127.5f) / 127.5f ||
-            planar[3] != (1.0f - 127.5f) / 127.5f || planar[4] != 1.0f || planar[5] != (127.0f - 127.5f) / 127.5f) {
-            std::fprintf(stderr, "FAIL normalize_planar: not (v - 127.5) / 127.5\n");
+        std::vector<float> patches;
+        patchify(px, Geometry{1, 1, 1, 4096}, patches);
+        if (patches != std::vector<float>{-1.0f, (128.0f - 127.5f) / 127.5f, 1.0f, 1.0f, (1.0f - 127.5f) / 127.5f, (127.0f - 127.5f) / 127.5f}) {
+            std::fprintf(stderr, "FAIL patchify: not (v - 127.5) / 127.5\n");
             ++failures;
         }
     }
@@ -222,6 +221,10 @@ int main() {
             {97, 211, 289, 83, "upx_downy"},
             {613, 43, 197, 91, "downx_upy"},
             {1200, 17, 2, 17, "horiz_heap_tile"},
+            // past the threading grain: the rows split across workers
+            {2001, 1503, 997, 901, "threads_2d"},
+            {1501, 1003, 701, 1003, "threads_horiz"},
+            {1003, 1501, 1003, 701, "threads_vert"},
         };
 
         bool saw_clamped_zero = false, saw_clamped_255 = false;

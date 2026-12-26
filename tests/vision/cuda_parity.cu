@@ -339,9 +339,8 @@ int run_encoder(const char* mmproj, const char* image) {
     if (!decode_image(bytes.data(), bytes.size(), img, err)) { std::printf("%s\n", err.c_str()); return 2; }
     const Geometry geo;
     const Size sz = fit_size(img.w, img.h, geo);
-    std::vector<float> planar, patches;
-    normalize_planar(to_canvas(img, sz), planar);
-    patchify(planar, sz, geo, patches);
+    std::vector<float> patches;
+    patchify(to_canvas(img, sz), geo, patches);
     const int tokens = sz.w / 32 * (sz.h / 32);
     std::printf("encoder: %dx%d -> %d tokens\n", img.w, img.h, tokens);
     CpuEncoder cpu;
