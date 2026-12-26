@@ -205,21 +205,12 @@ Flow Runtime::dispatch() {
             }
             const BusyScope busy_scope("batch window");
             const BusyClock busy(busy_s, busy_on, busy_from);
-            const size_t active = (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; });
             if (bs.size() == 1) {
                 const auto& sl = bs.front();
                 if (!sl.swapped && sl.pend.empty() && !stopped(0)) prefault_during_decode(sl.p);
                 else finish_park_prefault(true);
             }
-            if (!next_batch_window()) return Flow::error;
-            if (park_pool_active()) shed_if_low();
-            // a slot that ended its request has its last figures out with its BDONE (the map's too)
-            const bool ended = active != (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; });
-            stats_tick(ended, ended);
-            if (!batch_on()) {
-                stats_peer_slots();
-                slot_session(0).between_requests();
-            }
+            if (!batch_window_step()) return Flow::error;
             return Flow::next;
         }
         if (!drain_split_pipeline()) return Flow::error;
@@ -227,6 +218,7 @@ Flow Runtime::dispatch() {
     } else {
         if (trace_state_.load() != 0) trace_reply(true);   // a TRACE taken while slots decoded, its dump not
                                                            // finished then: idle now, so wait for it here
+        encoder_idle();
         round_end_ = {};   // idle: the gap from here to a later first round is not command work
         // asleep, the GPU is not the engine's to call (sleep_order.hpp): the idle work below, all of which reads it,
         // waits for the WAKE
@@ -289,7 +281,7 @@ Flow Runtime::dispatch() {
         return Flow::next;
     }
     if (line.rfind("ENC ", 0) == 0 || line.rfind("ENCM ", 0) == 0 || line.rfind("ENCV ", 0) == 0) {   // the in-engine encoder, between requests and windows
-        enc_command(line);
+        if (!enc_command(line)) return Flow::error;
         return Flow::next;
     }
     if (line.rfind("VRAM", 0) == 0) {   // between requests, not a request

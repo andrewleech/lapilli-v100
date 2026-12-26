@@ -580,6 +580,9 @@ public:
     /// backing; active sessions also keep room for their next window.
     struct ImageKvHold { int64_t positions = 0; bool active = false; };
     virtual void images_begin(const std::vector<ImageKvHold>& holds) { (void) holds; }
+    /// encode_image reads and changes nothing that a decode window uses (no memory lent by the model, no session state), so it
+    /// may run on another thread while the batch slots decode.
+    virtual bool encodes_beside() const { return false; }
     /// A request's pictures are encoded: the encoder gives its memory back.
     virtual void images_done() {}
     /// Feeds `n_rows` embedding rows (from encode_image) at positions pos.. instead of token embeddings; `grid` as

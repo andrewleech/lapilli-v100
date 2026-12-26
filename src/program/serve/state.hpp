@@ -224,7 +224,9 @@ public:
     virtual int64_t idle_copy_limit() const { return 0; }
     virtual bool slot_copy_possible(int, int64_t) { return true; }
     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
-    virtual void enc_command(const std::string& cmd) = 0;
+    virtual bool enc_command(const std::string& cmd) = 0;   // false: a decode window beside the encode failed
+    /// No slot decodes: the encoder gives back the memory it kept between pictures (enc_command).
+    virtual void encoder_idle() {}
     virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
     virtual bool park_idle_engine(std::string& e) = 0;
     /// Seconds until the next conversation becomes parkable - one still inside the `kParkAfterBusy` grace - or <0
@@ -277,6 +279,8 @@ public:
     /// kMapEveryCells experts (a big map's line, ~74 KB for 24,576 experts, cost ~0.5 % of the writing speed twice
     /// a second, through the pipe to the server).
     void stats_tick(bool force = false, bool with_map = false);
+    /// One round of the batch slots' windows, with what follows it (shedding, the console's figures). False: a window failed.
+    bool batch_window_step();
     ConsoleStats::Clock::time_point map_last_{};
     double map_every_ = ConsoleStats::kEverySeconds;
     static constexpr size_t kMapEveryCells = 8192;

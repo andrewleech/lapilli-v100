@@ -56,6 +56,7 @@ Result Session::prefill_chunk(const model::PrefillRequest& r) {
 
 Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
     if (!m_.encoder) return {Status::NotImplemented, m_.o.arch + ": started without --vision"};
+    const core::OnDevice on(m_.dev);   // the encode may run on a worker thread (beside the slots' windows)
     vision::Image img;
     std::string err;
     if (!vision::decode_image(data, bytes, img, err)) return fail(err);
