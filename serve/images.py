@@ -34,7 +34,7 @@ from pathlib import Path
 from serve.engine import lifeline
 from serve.engine.errors import GpuBusy, QueueFull, QueueTimeout, ServerPaused, ServerStarting
 from serve.engine.vision import Vision
-from serve.images_cards import on_lent_cards
+from serve.images_cards import on_lent_cards, with_room
 from serve.images_install import Installer, ffmpeg_path, sd_cli_next_to
 
 # The models the page and the API can ask for, in the order the page shows them. Each one: sd-server's recipe,
@@ -349,6 +349,8 @@ class Lane:
         self.state = "stopped"                  # stopped, starting, ready
         self.loaded_kind: str | None = None     # "image" or "video": the kind of the last model it ran (the pill)
         self.model: str | None = None           # that model's name
+        self.free: int | None = None            # with several cards: its free memory before sd-server started, in MiB (with_room)
+        self.short = False                      # and whether it lacked room for the last job it was asked for
 
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
@@ -646,12 +648,11 @@ class Images:
                 self.stop()
 
     def _share(self, job: Job, loan) -> None:
-        """The cards are lent (serve/images_cards.py): the job on them, a batch of images shared between them."""
-        name = job.params["model"]
-        lanes = sorted(self.lanes, key=lambda x: not (x.alive() and x.model == name))      # first the one that has the model
-        video = MODELS[name].get("kind") == "video"
-        total = 1 if video else job.params["count"]
+        """The cards are lent (serve/images_cards.py): the job on them, a batch of images shared between those that have room for it."""
+        total = 1 if MODELS[job.params["model"]].get("kind") == "video" else job.params["count"]
+        lanes = with_room(self, job, loan) if len(self.lanes) > 1 else self.lanes
         n = min(len(lanes), total)
+        lanes = lanes + [x for x in self.lanes if x not in lanes]       # these may have room for the next job
         sizes = [total // n + (i < total % n) for i in range(n)]
         parts = [Part(job, sum(sizes[:i]), size, lane=lanes[i]) for i, size in enumerate(sizes)]
         with self.lock:
@@ -665,25 +666,32 @@ class Images:
             t.join()
 
     def _next(self, lane: Lane, loan) -> Part | None:
-        """The next queued job, for a card with nothing to do while another works; None once no card works any more. The router says
-        whether it may begin (CardLoans.beside): else it stays in the queue, for the worker to ask for the cards again."""
+        """The next queued job, for a card with nothing to do while another works; None once no card works any more. It needs room there
+        (with_room), and the router says whether it may begin (CardLoans.beside): else it stays in the queue, for the card that is done
+        next, or for the worker to ask for the cards again."""
+        def head() -> Job | None:
+            return self.queue[0] if self.queue else None
+
         def take():
             with self.lock:
                 # an install ended since this card's sd-server started: it knows the files that were there then
-                if not self.busy or not self.queue or self.closing or self.new_files and lane.alive():
+                if not self.busy or head() is not job or self.closing or self.new_files and lane.alive():
                     return None
-                job = self.queue.pop(0)
+                self.queue.pop(0)
                 job.started, job.state = time.time(), "starting"
                 job.parts = [Part(job, 0, job.params["count"], lane=lane)]
                 self.busy += 1
                 return job.parts[0]
 
         while self.busy:
-            part = self.router.beside(loan, take)       # its lock, then ours: never the other way round
-            if part is not None:
-                return part
             with self.lock:
-                if self.busy:
+                job = head()
+            if job is not None and lane in with_room(self, job):
+                part = self.router.beside(loan, take)   # its lock, then ours: never the other way round
+                if part is not None:
+                    return part
+            with self.lock:
+                if self.busy and head() is job:         # nothing new since it looked
                     self.wake.wait(0.5)
         return None
 

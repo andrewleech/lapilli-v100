@@ -538,9 +538,10 @@ class TwoCards(unittest.TestCase):
     tearDown, notes, run_job = Switch.tearDown, Switch.notes, Switch.run_job
 
     def setUp(self):
-        cap = mock.patch.object(images_mod, "card_compute_cap", return_value="7.0")      # whatever this machine's cards are
-        cap.start()
-        self.addCleanup(cap.stop)
+        for what in (mock.patch.object(images_mod, "card_compute_cap", return_value="7.0"),      # whatever this machine's cards are
+                     mock.patch("serve.util.vram.free_mib", return_value=32_000)):
+            what.start()
+            self.addCleanup(what.stop)
         Switch.setUp(self)
         for lane in self.images.lanes:                  # the port after a free one may be another test's
             lane.port = free_port()

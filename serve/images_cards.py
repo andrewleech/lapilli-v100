@@ -10,6 +10,7 @@ import sys
 import time
 
 from serve.engine.errors import GpuBusy
+from serve.util import vram
 
 
 def image_cards(v: str) -> str:
@@ -50,6 +51,42 @@ def on_lent_cards(images, job) -> None:
         images._share(job, loan)
     finally:
         router.give_back(loan)
+
+
+def with_room(images, job, loan=None) -> list:
+    """(v0.18) Of the image server's several cards, those that can take a job, the one that has its model first. On a card where the voice or
+    another program holds the memory, or on a smaller one, sd-server would leave a part of the model in the RAM, and a batch ends with its
+    slowest card. So a card needs room for the model's files, or as much as the card with the most. Its free memory is read before its
+    sd-server starts, and kept while that one lives. Every card, when no memory can be read; else none that cannot be. With `loan`, the
+    memory of the chat model that just left is waited for: it comes back within a moment."""
+    name = job.params["model"]
+    size = images._files_size(images.files().get(name, {})) >> 20
+
+    def has(x) -> bool:
+        return x.alive() and x.model == name
+
+    def look() -> list:
+        for x in images.lanes:
+            if not x.alive():
+                x.free = vram.free_mib(x.card)
+        known = [x.free for x in images.lanes if x.free is not None]
+        most = max(known, default=0) - 1024             # two empty cards do not read exactly the same
+        return [x for x in images.lanes if not known or has(x) or x.free is not None and x.free >= min(size or most, most)]
+
+    room, still = look(), 0
+    for _ in range(12 if loan is not None and loan.ended else 0):
+        if len(room) == len(images.lanes) or still == 4:        # the same for a second: another program holds the rest
+            break
+        before = [x.free for x in images.lanes]
+        time.sleep(0.25)
+        room = look()
+        still = still + 1 if before == [x.free for x in images.lanes] else 0
+    for x in images.lanes:
+        if x not in room and not x.short:
+            why = "its memory cannot be read" if x.free is None else f"{x.free / 1024:.1f} GiB free, the model's files are {size / 1024:.1f} GiB"
+            print(f"[server] card {x.card} makes no image for now: {why}", flush=True)
+        x.short = x not in room
+    return sorted(room, key=lambda x: not has(x))
 
 
 def give_cards(router, s) -> None:

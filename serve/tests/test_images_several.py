@@ -1,13 +1,15 @@
 """(Lapilli, v0.18) The Images tab on several cards (--images-card 0,1) beside the chat models: a batch shared between its cards, jobs side by
-side, and what holds the next job back (Images._next, CardLoans.beside). What sd-server is asked: test_images.py, TwoCards."""
+side, and what holds the next job back (Images._next, CardLoans.beside, with_room). What sd-server is asked: test_images.py, TwoCards."""
 from __future__ import annotations
 
 import threading
 import time
 import unittest
+from unittest import mock
 
+from serve import images as I
 from serve.engine.errors import GpuBusy
-from serve.tests.images_beside import ME, Beside, number
+from serve.tests.images_beside import CARD_MIB, ME, Beside, number
 
 PAUSED = "the server is paused; POST /wake to serve requests again"
 CARD_0, CARD_1 = f"{ME} 0", f"{ME} 1"                   # their sd-servers, in `events`
@@ -126,6 +128,114 @@ class OneModelOnBothOfSlots(OneModelOnBoth):
     def setUp(self):
         super().setUp()
         self.engines["A"].slots = 2
+
+
+class Room(Several):
+    """A card with no room for the images: the voice, or another program, holds its memory."""
+    NAMES = ("A",)
+    CARDS = {"A": [0, 1]}
+    MAX = 1
+
+    def setUp(self):
+        super().setUp()
+        self.files_gib = 25
+        self.tab._files_size = lambda files: self.files_gib << 30
+
+    def says(self, card):
+        return [x for x in self.out.getvalue().splitlines() if x.startswith(f"[server] card {card} makes no image")]
+
+    def test_the_next_job_waits_for_the_card_with_room(self):
+        self.voice_mib[1] = 10_000
+        first = self.making()
+        second = self.image()
+        time.sleep(1.2)                                 # the idle card looked at it more than once
+        self.assertEqual((second.state, self.told()), ("queued", [("start", CARD_0), ("image", "1 on 0")]))
+        self.assertEqual(self.says(1), ["[server] card 1 makes no image for now: 21.5 GiB free, the model's files are 25.0 GiB"])
+        self.tab.free.set()
+        self.made(first)
+        self.made(second)
+        self.assertEqual((self.told()[2:], len(self.says(1))), ([("image", "2 on 0")], 1))
+
+    def test_a_batch_stays_on_the_card_with_room(self):
+        self.voice_mib[1] = 10_000
+        job = self.made(self.image(3))
+        self.assertEqual((self.told(), [x.count for x in job.parts]), ([("start", CARD_0), ("image", "1 on 0")], [3]))
+        self.voice_mib.clear()
+        job = self.made(self.image(3))                  # the voice left
+        self.assertEqual((sorted(self.told()[2:]), [x.count for x in job.parts]), ([("image", "2 on 0"), ("image", "2 on 1"), ("start", CARD_1)], [2, 1]))
+
+    def test_the_first_card_may_be_the_one_without(self):
+        self.voice_mib[0] = 10_000
+        self.made(self.image())
+        self.made(self.image(2))
+        self.assertEqual(self.told(), [("start", CARD_1), ("image", "1 on 1"), ("image", "2 on 1")])
+
+    def test_as_much_as_the_other_is_enough(self):
+        self.voice_mib = {0: 10_000, 1: 10_500}         # neither holds the files: sd-server leaves a part of the model in the RAM on both
+        self.assertEqual((len(self.made(self.image(2)).parts), self.says(0), self.says(1)), (2, [], []))
+
+    def test_room_for_the_files_is_enough(self):
+        self.voice_mib[1] = 10_000
+        for self.files_gib, shares in ((17, 2), (22, 1)):
+            self.assertEqual(len(self.made(self.image(2)).parts), shares)
+            self.tab.stop()
+        self.assertEqual(self.says(1), ["[server] card 1 makes no image for now: 21.5 GiB free, the model's files are 22.0 GiB"])
+
+    def test_a_memory_that_cannot_be_read(self):
+        for known, shares in (((), 2), ((0,), 1)):      # nothing says it: as if there were room; one card alone does: the other may not be there
+            with self.subTest(known=known), mock.patch("serve.util.vram.free_mib", lambda c: self.free_mib(c) if c in known else None):
+                self.assertEqual(len(self.made(self.image(2)).parts), shares)
+                self.tab.stop()
+        self.assertEqual(self.says(1), ["[server] card 1 makes no image for now: its memory cannot be read"])
+
+    def test_the_memory_of_the_model_that_left_is_waited_for(self):
+        for how, seconds in (("all at once", 0.6), ("little by little", 1.6)):
+            with self.subTest(how):
+                self.fresh("A")
+                back, said = [], []
+
+                def late(card):
+                    """Card 1 gives its memory back a moment after the engine ended."""
+                    if card == 1 and ("end", "A") in self.events:
+                        back.append(back[0] if back else time.monotonic() + seconds)
+                        left = max(0.0, back[0] - time.monotonic()) / seconds
+                        said.append(int(20_000 * (left if how == "little by little" else left > 0)))
+                        return CARD_MIB - said[-1]
+                    return self.free_mib(card)
+                with mock.patch("serve.util.vram.free_mib", late):
+                    job = self.made(self.image(2))
+                self.assertEqual(([x.count for x in job.parts], self.says(1)), ([1, 1], []))
+                self.assertGreater(said[0], 19_000)
+
+    def test_a_memory_that_another_program_holds_is_not_waited_for_long(self):
+        self.voice_mib[1] = 10_000
+        self.fresh("A")
+        looks = []
+        with mock.patch("serve.util.vram.free_mib", lambda c: (looks.append(time.monotonic()), self.free_mib(c))[1]):
+            job = self.made(self.image(2))
+        self.assertEqual([x.count for x in job.parts], [2])
+        self.assertLess(looks[-1] - looks[0], 2)
+
+    def test_the_one_that_has_the_model_goes_first(self):
+        self.voice_mib[0] = 10_000
+        self.made(self.image())
+        self.voice_mib = {}
+        self.made(self.image())
+        self.assertEqual(self.told(), [("start", CARD_1), ("image", "1 on 1"), ("image", "2 on 1")])
+
+    def test_whatever_its_room_was_when_it_started(self):
+        self.voice_mib = {0: 10_000, 1: 10_000}
+        self.made(self.image())
+        self.voice_mib = {}                             # card 1 has more now, but it would read the files again
+        self.made(self.image())
+        self.assertEqual(self.told(), [("start", CARD_0), ("image", "1 on 0"), ("image", "2 on 0")])
+
+    def test_what_its_own_sd_server_holds_does_not_count(self):
+        files = self.tab.files()
+        with mock.patch.object(self.tab, "files", lambda: {**files, "base": files["turbo"]}):
+            self.made(self.image())
+            job = self.made(self.tab.submit(I.check({"prompt": "a fox", "model": "base", "count": 2})))
+        self.assertEqual(([x.lane.card for x in job.parts], self.says(0)), ([0, 1], []))
 
 
 class ModelsBeside(Several):
