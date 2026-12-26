@@ -147,5 +147,16 @@ struct GdnCommitLayers {
 };
 /// From `blocks` persistent blocks (grid-stride); each loads its next item while the current one runs.
 void gdn_commit_layers(const GdnCommitLayers& a, void* stream, int blocks = 32, int max_n = 8);
+/// One session's part of a batched commit: its state and its window rows' first row in each buffer.
+struct GdnCommitRow {
+    float* state = nullptr;
+    const float *h = nullptr, *qkv = nullptr, *gate = nullptr, *beta = nullptr;
+    int32_t n_keep = 0, conv_only = 0;
+};
+/// gdn_commit_layers for n_rows sessions in one launch, `blocks` blocks each: row r of `rows` (a device array) replaces
+/// a's state, h, qkv, gate, beta, n_keep and conv_only.  a.conv_only nonzero says every row is conv only: the histories
+/// alone then go out, one pass of blocks.
+void gdn_commit_layers_rows(const GdnCommitLayers& a, const GdnCommitRow* rows, int n_rows, void* stream, int blocks = 32,
+                            int max_n = 8);
 
 }  // namespace basalt::kernels

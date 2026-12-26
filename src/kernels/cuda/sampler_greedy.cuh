@@ -27,9 +27,10 @@ namespace {
 /// /// two candidates by taking the larger value and, on equality, the SMALLER index - the same total order.
 __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vocab,
                                       const int* __restrict__ history, int history_len, const SamplerParams p,
-                                      int pmin, int plen, int* __restrict__ out) {
+                                      int pmin, int plen, int* __restrict__ out,
+                                      const float* const* __restrict__ rows) {
     const int t = blockIdx.x;
-    const float* l = logits + (size_t) t * n_vocab;
+    const float* l = rows ? rows[t] : logits + (size_t) t * n_vocab;
     (void) pmin;
     const int* hrow = history ? history + (size_t) t * history_len : nullptr;
     int hlen = 0;
@@ -124,7 +125,8 @@ __device__ __forceinline__ void am_merge(float ov, int oi, float& bv, int& best)
 #endif
 // grid (kAmCtas, n_tokens), cluster (kAmCtas, 1, 1), kAmThreads threads
 __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(const float* __restrict__ logits,
-                                                                            int n_vocab, int* __restrict__ out) {
+                                                                            int n_vocab, int* __restrict__ out,
+                                                                            const float* const* __restrict__ rows) {
 #if AM_CLUSTER
     __shared__ float sv[32];
     __shared__ int si[32];
@@ -133,7 +135,7 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(cons
     unsigned rank;
     asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(rank));
     asm volatile("barrier.cluster.arrive.relaxed.aligned;\n" ::: "memory");
-    const float* l = logits + (size_t) blockIdx.y * n_vocab;
+    const float* l = rows ? rows[blockIdx.y] : logits + (size_t) blockIdx.y * n_vocab;
     float bv = __int_as_float(0xff800000);   // -inf; `n_vocab` is "no candidate", as in sampler_greedy_kernel
     int best = n_vocab;
     constexpr int S = kAmCtas * kAmThreads;
@@ -176,7 +178,7 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(cons
         if (lane == 0) out[blockIdx.y] = (best < n_vocab) ? best : 0;
     }
 #else
-    (void) logits; (void) n_vocab; (void) out;
+    (void) logits; (void) n_vocab; (void) out; (void) rows;
     __trap();
 #endif
 }
