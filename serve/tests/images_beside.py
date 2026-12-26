@@ -60,7 +60,7 @@ class Flag(I.Lane):
     up = False
 
     def __init__(self, tab, lane, who):
-        super().__init__(lane.cfg, lane.card, lane.port)
+        super().__init__(lane.cfg, lane.card, lane.port - lane.cfg.port)
         self.tab, self.who = tab, who
 
     def alive(self) -> bool:

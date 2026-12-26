@@ -141,7 +141,7 @@ class ImagesConfig:
     card: int | str = 0                         # the card it may see, or several ("0,1"): one sd-server on each
     port: int = 8099                            # on 127.0.0.1 only; the next cards take the next ports
     cap_gib: int = 40                           # Windows: the hard cap of its working set, from its start
-    log: str | None = None                      # its output; next to the engine's log by default
+    log: str | None = None                      # its output, next to the model folder by default; sd-server.card1.log for a second card
     ffmpeg: str | None = None                   # ffmpeg: a video job's AVI made MP4 for the page; video needs it
 
 
@@ -341,10 +341,14 @@ def openai_params(req: dict) -> dict:
 
 
 class Lane:
-    """One card and its sd-server."""
+    """One card and its sd-server, the `nth` of the cards given."""
 
-    def __init__(self, cfg: ImagesConfig, card: int, port: int):
-        self.cfg, self.card, self.port = cfg, card, port
+    def __init__(self, cfg: ImagesConfig, card: int, nth: int):
+        self.cfg, self.card, self.port = cfg, card, cfg.port + nth
+        self.log = cfg.log or os.path.join(os.path.dirname(os.path.abspath(cfg.models)), "sd-server.log")
+        if nth:                                 # two programs that write one file overwrite each other on Windows
+            root, ext = os.path.splitext(self.log)
+            self.log = f"{root}.card{card}{ext}"
         self.proc = None
         self.state = "stopped"                  # stopped, starting, ready
         self.loaded_kind: str | None = None     # "image" or "video": the kind of the last model it ran (the pill)
@@ -368,17 +372,16 @@ class Lane:
         head = list(self.cfg.server) if isinstance(self.cfg.server, (list, tuple)) else [self.cfg.server]
         args = head + ["--model-dir", self.cfg.models, "--listen-ip", "127.0.0.1",
                        "--listen-port", str(self.port), "-W", "1024", "-H", "1024"]
-        log = self.cfg.log or os.path.join(os.path.dirname(os.path.abspath(self.cfg.models)), "sd-server.log")
         self.state = "starting"
         self.loaded_kind = self.model = None
-        with open(log, "ab") as out:
+        with open(self.log, "ab") as out:
             self.proc = lifeline.popen(args, env=env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         _cap(self.proc, self.cfg.cap_gib)
         deadline = time.time() + 60
         while time.time() < deadline:
             if not self.alive():
                 self.state = "stopped"
-                raise RuntimeError(f"the image server stopped at start (exit code {self.proc.poll()}, log {log})")
+                raise RuntimeError(f"the image server stopped at start (exit code {self.proc.poll()}, log {self.log})")
             code, _ = self.http("GET", "/sdcpp/v1/capabilities", None, timeout=2)
             if code == 200:
                 self.state = "ready"
@@ -448,7 +451,7 @@ class Images:
     def __init__(self, cfg: ImagesConfig, router):
         self.cfg, self.router = cfg, router
         self.lock = threading.Lock()
-        self.lanes = [Lane(cfg, int(c), cfg.port + i) for i, c in enumerate(str(cfg.card).split(","))]
+        self.lanes = [Lane(cfg, int(c), i) for i, c in enumerate(str(cfg.card).split(","))]
         self.busy = 0                           # the cards at work, of those lent now
         self.jobs: dict[str, Job] = {}
         self.order: list[str] = []

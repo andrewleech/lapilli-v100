@@ -5,6 +5,7 @@ catalog files, the Turbo's own schedule kept, the base's steps and guidance); a 
 from __future__ import annotations
 
 import base64
+import dataclasses
 import os
 import http.client
 import json
@@ -626,6 +627,17 @@ class TwoCards(unittest.TestCase):
         self.assertEqual(job.state, "failed")
         self.assertIn("card 1 reports 8.9", job.error)
         self.assertEqual(self.run_job(count=2).state, "completed")
+
+    def test_each_card_has_its_log(self):
+        """Two programs that write one file overwrite each other on Windows; and the error names the log to read."""
+        logs = [Path(self.tmp.name) / name for name in ("sd.log", "sd.card1.log")]
+        self.assertEqual(self.run_job(count=2).state, "completed")
+        for lane, log in zip(self.images.lanes, logs):
+            self.assertEqual(log.read_text().strip(), f"listening on port {lane.port}")
+        self.images.stop()
+        self.images.lanes[1].cfg = dataclasses.replace(self.images.cfg, server=[sys.executable, "-c", "raise SystemExit(7)"])
+        job = self.run_job(count=2)
+        self.assertEqual((job.state, job.error), ("failed", f"the image server stopped at start (exit code 7, log {logs[1]})"))
 
     def test_the_batch_progress_counts_every_image(self):
         job = images_mod.Job(id="x", params={"count": 4})

@@ -133,6 +133,7 @@ def main():
     FILES.update(os.path.relpath(os.path.join(d, n), MODEL_DIR).replace(os.sep, "/") for d, _, names in os.walk(MODEL_DIR) for n in names)
     note({"argv": args, "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
           "ggml_cuda_p2p": "GGML_CUDA_P2P" in os.environ})
+    print(f"listening on port {port}", flush=True)
     ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
 
 
