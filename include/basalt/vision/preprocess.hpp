@@ -54,12 +54,10 @@ Size fit_size(int w, int h, const Geometry& g);
 /// The picture resized to the `target` canvas, each side on its own (no padding).
 Image to_canvas(const Image& src, Size target);
 
-/// The canvas as planar float [3][h][w], (v - 127.5) / 127.5: the processor's fused rescale and normalise with mean and std 0.5.
-void normalize_planar(const Image& canvas, std::vector<float>& out);
-
-/// Patch rows [n_patches][3 * patch * patch] (channel, row, column order), the patches in merge order: for each
-/// 2x2 group of patches in raster order, its (dy, dx) patches.  `planar` as from normalize_planar.
-void patchify(const std::vector<float>& planar, Size canvas, const Geometry& g, std::vector<float>& out);
+/// Patch rows [n_patches][3 * patch * patch] (channel, row, column order) of a canvas, the patches in merge order: for each
+/// 2x2 group of patches in raster order, its (dy, dx) patches.  A value is (v - 127.5) / 127.5: the processor's fused
+/// rescale and normalise with mean and std 0.5.
+void patchify(const Image& canvas, const Geometry& g, std::vector<float>& out);
 
 /// The canvas of whole merge groups (patch * merge pixels a side) holding a w x h picture at its top left.
 Size padded_canvas(int w, int h, const Geometry& g);

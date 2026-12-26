@@ -179,9 +179,8 @@ int main(int argc, char** argv) {
         const auto warm_t0 = std::chrono::steady_clock::now();
         const Image gray{2048, 2048, std::vector<uint8_t>((size_t) 2048 * 2048 * 3, 128)};
         const Size sz = fit_size(gray.w, gray.h, geo);
-        std::vector<float> planar, patches, out;
-        normalize_planar(to_canvas(gray, sz), planar);
-        patchify(planar, sz, geo, patches);
+        std::vector<float> patches, out;
+        patchify(to_canvas(gray, sz), geo, patches);
         const bool ok = encode(patches, sz, out);
         std::fprintf(stderr, "basalt-vision: warmed up at %d image tokens%s in %.1f s\n", sz.w / 32 * (sz.h / 32), ok ? "" : " (failed)",
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - warm_t0).count());
@@ -248,9 +247,8 @@ int main(int argc, char** argv) {
         }
         over_white(img, alpha);
         const Size sz = fit_size(img.w, img.h, geo);
-        std::vector<float> planar, patches, out;
-        normalize_planar(to_canvas(img, sz), planar);
-        patchify(planar, sz, geo, patches);
+        std::vector<float> patches, out;
+        patchify(to_canvas(img, sz), geo, patches);
         if (!encode(patches, sz, out)) { std::printf("ERR the vision encoder failed\n"); std::fflush(stdout); continue; }
         const int nx = sz.w / 32, ny = sz.h / 32, n = nx * ny;
         FILE* o = std::fopen(out_path.c_str(), "wb");

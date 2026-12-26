@@ -63,9 +63,8 @@ Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<floa
     vision::over_white(img, alpha);
     const vision::Geometry geo;
     const vision::Size sz = vision::fit_size(img.w, img.h, geo);
-    std::vector<float> planar, patches;
-    vision::normalize_planar(vision::to_canvas(img, sz), planar);
-    vision::patchify(planar, sz, geo, patches);
+    std::vector<float> patches;
+    vision::patchify(vision::to_canvas(img, sz), geo, patches);
     if (Result r = encode_patches(patches, sz.w, sz.h, rows); !r.ok()) return r;
     n_rows = (int) (rows.size() / (size_t) g_.n_embd);
     grid = {sz.w / (geo.patch * geo.merge), sz.h / (geo.patch * geo.merge), sz.w, sz.h};
