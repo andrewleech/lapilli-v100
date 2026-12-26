@@ -473,7 +473,7 @@ if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE)
 add_library(dense STATIC src/dense/model.cpp src/dense/model_planes.cpp src/dense/forward.cpp
   src/dense/forward_batch.cpp src/dense/forward_chunk.cpp src/dense/forward_draft.cpp src/dense/session.cpp
   src/dense/session_decode.cpp src/dense/session_draft.cpp src/dense/session_prompt.cpp src/dense/session_state.cpp
-  src/dense/session_batch_pick.cpp
+  src/dense/session_batch_pick.cpp src/dense/f16_window.cpp
   src/dense/stage.cpp src/dense/stage_chain.cpp src/dense/stage_prompt_split.cpp src/dense/hgemm.cpp)
 target_include_directories(dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(dense PUBLIC model session_core kernels head_index window_gemm mmq prefill_direct_product_v70 prefill_fp4 prefill_fp8 core warnings

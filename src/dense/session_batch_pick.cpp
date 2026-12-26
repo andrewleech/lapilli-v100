@@ -5,7 +5,7 @@ namespace basalt::dense {
 
 void commit_windows(Model& m, const CommitJob* jobs, int n_jobs, kernels::GdnCommitRow* table, cudaStream_t s) {
     if (m.n_gdn == 0 || n_jobs <= 0) return;
-    kernels::GdnCommitRow rows[kernels::kWindowSegsMax];
+    kernels::GdnCommitRow rows[kernels::kBatchSegsMax];
     int max_n = 0;
     bool conv_only = true;
     for (int i = 0; i < n_jobs; ++i) {
@@ -27,7 +27,7 @@ bool Session::batch_tables() {
     if (d_commit_) return true;
     const core::OnDevice on(m_.dev);
     const size_t rows = (size_t) m_.rows;
-    const size_t commit_bytes = (size_t) kernels::kWindowSegsMax * sizeof(kernels::GdnCommitRow);
+    const size_t commit_bytes = (size_t) kernels::kBatchSegsMax * sizeof(kernels::GdnCommitRow);
     void* v = nullptr;
     if (h_batch_picks_ == nullptr &&
         cudaHostAlloc((void**) &h_batch_picks_, rows * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess) {

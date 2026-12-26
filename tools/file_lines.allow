@@ -24,7 +24,7 @@
 # Basalt's files that the V100's paths lengthened past the limit
 1803 src/kernels/cuda/gqa_decode_mma.cuh
 1408 serve/server.py
-1414 src/dense/forward_ops.hpp
+1330 src/dense/forward_ops.hpp
 1209 src/models/hy4flash/kernels/mla.cu
 1204 src/prefill/peer_share.cpp
 1190 src/models/qwen4exp/kernels/q80_vhead.cu

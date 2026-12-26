@@ -3,6 +3,8 @@
 #pragma once
 
 #include "internal.hpp"
+#include "forward_route.hpp"
+#include "f16_window.hpp"
 
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/kernels/dense_mmvq.hpp"   // (Lapilli, V100)
@@ -49,15 +51,6 @@ static inline bool cuda_ok(const char* what, std::string& err) {
 
 namespace wg = kernels::wgemm;
 
-// A decode window's products: F8 and NVFP4-plane matrices on window_gemm, whose rows' arithmetic never depends on the
-// window's rows (up to Model::rows) and which applies the tensor scale; others (the drafters' Q8_0) on MMQ with the tile of
-// kNarrow or Model::rows rows whatever the window's rows (activations quantized for the whole tile, the bounds {0, T} saying
-// which rows are written), the scale applied after.  The window gemm's activations go to m.ws.xq, MMQ's to m.ws.x8.
-static inline bool on_wg(int type) { return type == kTypeF8 || type == kTypeNvfp4Planes || type == kTypeQ8P; }
-// the scale the step after a prompt chunk product applies: an NVFP4 matrix's on MMQ (its product leaves it out), none after
-// F8 and NVFP4 planes (their products apply it)
-static inline const float* post_scale(const Linear& l) { return l.type == kTypeF8 || l.type == kTypeNvfp4Planes ? nullptr : l.scale; }
-static inline int mmq_tile(const Model& m, int T) { return T <= kNarrow ? kNarrow : m.rows; }
 // the vocabulary rows the block drafter's head scores: the first kDraftVocab when the head is in planes or F8, else all
 static inline int64_t draft_vocab(const Model& m) {
     const Linear& hd = m.w.head;
@@ -71,109 +64,6 @@ static inline int64_t draft_vocab(const Model& m) {
     return lead && hd.rows > kDraftVocab ? kDraftVocab : m.g.n_vocab;
 }
 
-// rows 0..T-1 of x readied for products of `type`
-// (Lapilli, V100) A decode window's NVFP4 and Q8_0 products of up to kMmvqRows rows run on iq_mmvq where the card has no
-// FP4 tensor cores: dp4a, one warp per weight row, each weight part decoded once for every row of the window. MMQ's NVFP4
-// path there emulates int8 mma on tiles of 8 rows (one row: 18 tok/s, a third of what the weights' bytes allow). Its
-// activations are q8_1 rows (n_in / 32 blocks each), not MMQ's blocks: wact and mmq_run both read this one test, and every
-// decode-window product takes its activations from wact (wnorm, resid_act).  Prompt chunks (gemm, chunk_act) keep MMQ.
-// BASALT_DENSE_MMVQ_ROWS (read once, 0 to kBatch; default kBatch): the widest window off MMQ, 0 = MMQ for every window (the
-// same binary for an A/B). Measured on a V100 (27B), a verify window's median: iq_mmvq 29.9 / 32.0 / 40.6 /
-// 47.9 / 57.5 / 65.9 / 74.6 / 82.4 ms for 1 to 8 rows (each row re-reads its activations), MMQ 57.2 to 60.6 ms for any of
-// them (its 128-row tiles at one block an SM): 4 rows on iq_mmvq gave 56.5 / 152 / 50 j/s conv / struct / prose with the
-// block drafter, 0 gave 63 / 153 / 38.  dense_mmvq (below) beats MMQ at nearly every width up to 16 (its table says where).
-constexpr int kMmvqRows = kBatch;
-static inline int mmvq_rows() {
-    static const int v = [] {
-        const char* e = std::getenv("BASALT_DENSE_MMVQ_ROWS");
-        const int r = e && *e ? std::atoi(e) : kMmvqRows;
-        return r < 0 ? 0 : r > kBatch ? kBatch : r;
-    }();
-    return v;
-}
-// (Lapilli, V100) BASALT_DENSE_MMVQ_SPLIT (read once; default 1): those products on dense_mmvq, the same q8_1 values in a
-// layout whose 16 activation bytes a lane reads in one load at a constant offset per column (iq_mmvq's q8_1 blocks: four
-// loads over five cache lines each, hence the 8 ms each further row of a window cost); the same bits as iq_mmvq
-// (dense_mmvq_bench), at the widths where it beats MMQ (dense_mmvq_faster: its measured table), MMQ at the others.  0 =
-// iq_mmvq up to BASALT_DENSE_MMVQ_ROWS (an A/B on the same binary: 0 with 4 rows is the engine before dense_mmvq).
-static inline bool mmvq_split_on() {
-    static const bool on = [] {
-        const char* e = std::getenv("BASALT_DENSE_MMVQ_SPLIT");
-        return !(e && *e == '0');
-    }();
-    return on;
-}
-// (Lapilli, V100) BASALT_DENSE_MMVQ_VARIANT (read once; unset or 0: dense_mmvq's measured table):
-// one variant at every width, 21 = the tensor cores (fp16, not the same bits: the quality gate runs through it this way).
-// BASALT_DENSE_MMA (read once; default 0: one arithmetic at every width): 1 sends the widths where they win (5 rows and
-// more) to the tensor cores: the fastest (struct 246 against 179 j/s), but a row's result then depends on its window's
-// width, and the greedy text on the drafter's choices (measured: it changed from one run to the next).
-// BASALT_DENSE_HMMA (read once; default 1): the widths where they win to the tensor cores with dp4a's arithmetic (variant
-// 23: the same bits at every width); 0 = dp4a at every width.
-static inline void dense_variant_once() {
-    static const bool done = [] {
-        const char* e = std::getenv("BASALT_DENSE_MMVQ_VARIANT");
-        if (e && *e) kernels::dense_mmvq_set_rows_per_warp(std::atoi(e));
-        const char* m = std::getenv("BASALT_DENSE_MMA");
-        if (m && *m == '1') kernels::dense_mmvq_set_tensor_cores(true);
-        const char* x = std::getenv("BASALT_DENSE_HMMA");
-        if (x && *x == '0') kernels::dense_mmvq_set_exact(false);
-        return true;
-    }();
-    (void) done;
-}
-// where a decode window's product of `type` with `cols` inputs runs: wact and mmq_run ask with the same three (the layout
-// of dense_mmvq is the window's, T rows a chunk)
-enum class Route { Mmq, Iq, Dense };
-static inline Route route(int type, int64_t cols, int T) {
-    dense_variant_once();
-    if (!(type == kTypeNvfp4 || type == kTypeQ8_0) || T > mmvq_rows() || fp4_hardware()) return Route::Mmq;
-    if (!mmvq_split_on() || cols % kernels::kDenseChunk != 0 || T > kernels::kDenseMaxRows) return Route::Iq;
-    return kernels::dense_mmvq_faster(type, T) ? Route::Dense : Route::Mmq;
-}
-
-static inline const void* wact(Model& m, const float* x, int type, int64_t cols, int T, cudaStream_t s) {
-    if (on_wg(type)) {
-        wg::pack(x, cols, cols, T, m.ws.xq, s);
-        return m.ws.xq;
-    }
-    const Route r = route(type, cols, T);   // T q8_1 rows (iq_mmvq or dense_mmvq's layout), within the kBatch rows of q8_slot
-    if (r == Route::Dense) {
-        kernels::dense_quantize_q8(x, T, cols, m.ws.x8, s);
-        return m.ws.x8;
-    }
-    if (r == Route::Iq) {
-        kernels::quantize_q8_1_rows(x, T, cols, m.ws.x8, s);
-        return m.ws.x8;
-    }
-    prefill::mmq::quantize(x, nullptr, m.ws.x8, type, cols, cols, mmq_tile(m, T), s);
-    return m.ws.x8;
-}
-// the RMS norm of x's rows into xn, readied for products of `type` (one kernel on the window gemm)
-static inline const void* wnorm(Model& m, const float* x, const float* w, float* xn, int type, int64_t cols, int T, float eps,
-                  cudaStream_t s) {
-    if (on_wg(type)) {
-        wg::norm_pack(x, w, eps, cols, T, m.ws.xq, xn, s);
-        return m.ws.xq;
-    }
-    kernels::rms_norm_rows(x, w, xn, T, cols, eps, s);
-    return wact(m, xn, type, cols, T, s);
-}
-// the same for BF16 rows (the residual); on dense_mmvq's route the norm and the quantizer are one kernel (the same xn and
-// the same activations: dense_fused_parity)
-static inline const void* wnorm(Model& m, const uint16_t* x, const float* w, float* xn, int type, int64_t cols, int T, float eps,
-                  cudaStream_t s) {
-    if (on_wg(type)) {
-        wg::norm_pack(x, w, eps, cols, T, m.ws.xq, xn, s);
-        return m.ws.xq;
-    }
-    if (route(type, cols, T) == Route::Dense) {
-        kernels::dense_norm_quantize(x, w, xn, eps, T, cols, m.ws.x8, s);
-        return m.ws.x8;
-    }
-    kernels::rms_norm_rows(x, w, xn, T, cols, eps, s);
-    return wact(m, xn, type, cols, T, s);
-}
 // the window's first rows: the embedding (BF16 in the pack) into the BF16 residual, exactly
 static inline void embed_rows(Model& m, const int32_t* tok, int T, cudaStream_t s) {
     const int H = m.g.n_embd;
@@ -181,7 +71,7 @@ static inline void embed_rows(Model& m, const int32_t* tok, int T, cudaStream_t 
     kernels::to_bf16(m.ws.tmp, m.ws.x, (int64_t) T * H, s);
 }
 static inline void mmq_run(Model& m, const Linear& l, const void* xq, float* y, int T, cudaStream_t s) {
-    const Route r = route(l.type, l.cols, T);   // y [T][rows], as MMQ leaves it (ld = rows); the tensor scale still the caller's
+    const Route r = route(m, l, T);   // never F16; y [T][rows], as MMQ leaves it (ld = rows); the tensor scale still the caller's
     if (r == Route::Dense) {
         kernels::dense_mmvq(l.type, l.w, xq, y, (int) l.cols, (int) l.rows, T, s);
         return;
@@ -228,7 +118,11 @@ static inline void prod(Model& m, const Linear& l, const void* xq, float* y, int
         wg::gemm(c, xq, T, m.ws.w8, s);
         return;
     }
-    if (route(l.type, l.cols, T) == Route::Dense) {
+    if (route(m, l, T) == Route::F16) {
+        f16_run(m, l, xq, y, T, s);
+        return;
+    }
+    if (route(m, l, T) == Route::Dense) {
         const kernels::DenseSeg sg{l.w, (int) l.rows, l.scale, y};
         kernels::dense_mmvq_segs(l.type, &sg, 1, xq, (int) l.cols, T, s);
         return;
@@ -236,12 +130,14 @@ static inline void prod(Model& m, const Linear& l, const void* xq, float* y, int
     mmq_run(m, l, xq, y, T, s);
     if (l.scale) kernels::scale_values(y, l.scale, (int64_t) T * l.rows, s);
 }
-// Several matrices of one input (x, readied in xq for `type`): one window gemm call when they all run there alike.
+// Several matrices of one input (x, readied in xq for `in`): one window gemm call when they all run there alike.
 struct Out {
     const Linear* l;
     float* y;
 };
-static inline void prod_group(Model& m, const float* x, const void* xq, int type, std::initializer_list<Out> outs, int T, cudaStream_t s) {
+static inline void prod_group(Model& m, const float* x, const void* xq, const Linear& in, std::initializer_list<Out> outs, int T, cudaStream_t s) {
+    const Linear* readied = &in;
+    const int type = in.type;
     bool one = on_wg(type) && outs.size() <= (size_t) wg::kMaxMatrices;
     for (const Out& o : outs) one = one && o.l->type == type && o.l->cols == outs.begin()->l->cols;
     if (one) {
@@ -254,8 +150,8 @@ static inline void prod_group(Model& m, const float* x, const void* xq, int type
     // (Lapilli, V100) the matrices of one input on dense_mmvq's route: one launch, each with its scale (the same bits as
     // one prod each; the small k and v rows share the launch with q)
     bool dense = outs.size() <= (size_t) kernels::kDenseMaxSegs;
-    for (const Out& o : outs) dense = dense && o.l->type == type && o.l->cols == outs.begin()->l->cols;
-    if (dense && route(type, outs.begin()->l->cols, T) == Route::Dense) {
+    for (const Out& o : outs) dense = dense && o.l->type == type && o.l->cols == outs.begin()->l->cols && !on_f16(m, *o.l, T);
+    if (dense && !on_f16(m, in, T) && route(m, *outs.begin()->l, T) == Route::Dense) {
         kernels::DenseSeg sg[kernels::kDenseMaxSegs];
         int n = 0;
         for (const Out& o : outs) sg[n++] = {o.l->w, (int) o.l->rows, o.l->scale, o.y};
@@ -263,7 +159,7 @@ static inline void prod_group(Model& m, const float* x, const void* xq, int type
         return;
     }
     for (const Out& o : outs) {
-        if (o.l->type != type) xq = wact(m, x, type = o.l->type, o.l->cols, T, s);
+        if (o.l->type != readied->type || on_f16(m, *o.l, T) != on_f16(m, *readied, T)) xq = wact(m, x, *(readied = o.l), T, s);
         prod(m, *o.l, xq, o.y, T, s);
     }
 }
@@ -276,7 +172,12 @@ static inline void prod_add(Model& m, const Linear& l, const void* yq, uint16_t*
         wg::gemm(c, yq, T, m.ws.w8, s);
         return;
     }
-    if (route(l.type, l.cols, T) == Route::Dense) {   // the add in the product's store: add_scaled's FMUL, FADD, rounding
+    if (route(m, l, T) == Route::F16) {
+        f16_run(m, l, yq, m.ws.tmp, T, s);
+        kernels::add_scaled(x, m.ws.tmp, nullptr, (int64_t) T * l.rows, s);
+        return;
+    }
+    if (route(m, l, T) == Route::Dense) {   // the add in the product's store: add_scaled's FMUL, FADD, rounding
         kernels::dense_mmvq_add_bf16(l.type, l.w, l.scale, yq, x, (int) l.cols, (int) l.rows, T, s);
         return;
     }
@@ -298,20 +199,28 @@ static inline void prod_swiglu(Model& m, const Linear& gate, const Linear& up, c
     }
     WindowScratch& b = m.ws;
     float* out = h ? h : b.h;
-    if (on_wg(gate.type) || on_wg(up.type)) {   // products (their scales applied), then SwiGLU
-        prod_group(m, x, xq, gate.type, {{&gate, b.g}, {&up, b.u}}, T, s);
+    if (on_wg(gate.type) || on_wg(up.type) || on_f16(m, gate, T) || on_f16(m, up, T)) {   // products (their scales applied), then SwiGLU
+        prod_group(m, x, xq, gate, {{&gate, b.g}, {&up, b.u}}, T, s);
         kernels::swiglu_scaled(b.g, b.u, nullptr, nullptr, out, T, gate.rows, gate.rows, s);
-    } else if (up.type == gate.type && up.cols == gate.cols && route(gate.type, gate.cols, T) == Route::Dense) {
+    } else if (up.type == gate.type && up.cols == gate.cols && route(m, gate, T) == Route::Dense) {
         const kernels::DenseSeg sg[2] = {{gate.w, (int) gate.rows, nullptr, b.g}, {up.w, (int) up.rows, nullptr, b.u}};
         kernels::dense_mmvq_segs(gate.type, sg, 2, xq, (int) gate.cols, T, s);   // one launch, the sums as mmq_run leaves them
         kernels::swiglu_scaled(b.g, b.u, gate.scale, up.scale, out, T, gate.rows, gate.rows, s);
     } else {
         mmq_run(m, gate, xq, b.g, T, s);
-        if (up.type != gate.type) xq = wact(m, x, up.type, up.cols, T, s);
+        if (up.type != gate.type) xq = wact(m, x, up, T, s);
         mmq_run(m, up, xq, b.u, T, s);
         kernels::swiglu_scaled(b.g, b.u, gate.scale, up.scale, out, T, gate.rows, gate.rows, s);
     }
     if (h16) wg::pack(out, gate.rows, gate.rows, T, h16, s);
+}
+// (Lapilli, V100) a SwiGLU whose down product runs on FP16: h straight into down's FP16 rows in m.ws.hq (not m.ws.xq, which
+// holds gate's activations)
+static inline const void* swiglu_f16(Model& m, const Linear& gate, const Linear& up, const float* x, const void* xq, int T, cudaStream_t s) {
+    WindowScratch& b = m.ws;
+    prod_group(m, x, xq, gate, {{&gate, b.g}, {&up, b.u}}, T, s);
+    kernels::swiglu_scaled_f16(b.g, b.u, nullptr, nullptr, static_cast<uint16_t*>(b.hq), (int64_t) T * gate.rows, s);
+    return b.hq;
 }
 
 // The prompt chunk's residual stream: BF16 rows in ChunkScratch::x's buffer; its activations between the F8 / NVFP4
@@ -533,7 +442,7 @@ static inline void win_attn_out(Model& m, const Layer& L, int T, cudaStream_t s,
         yq = b.xq;
     } else {
         kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s);
-        yq = wact(m, b.ag, L.o.type, (int64_t) g.n_head * g.head_dim, T, s);
+        yq = wact(m, b.ag, L.o, T, s);
     }
     prod_add(m, L.o, yq, b.x, T, s);
 }
@@ -583,8 +492,8 @@ static inline void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
     const bool all_wg = on_wg(L.q.type) && L.k.type == L.q.type && L.v.type == L.q.type;
-    const void* xq = wnorm(m, b.x, L.attn_norm, all_wg ? nullptr : b.xn, L.q.type, H, T, g.eps, s);
-    prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, T, s);
+    const void* xq = wnorm(m, b.x, L.attn_norm, all_wg ? nullptr : b.xn, L.q, T, g.eps, s);
+    prod_group(m, all_wg ? nullptr : b.xn, xq, L.q, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, T, s);
     kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
                              pos, s, 256, true, 0, b.pos0, q8, far_kv);
     // K8V5 stores V rotated: the merge cannot gate, so the output is rotated back here and the gate runs in the epilogue.
@@ -603,8 +512,8 @@ static inline void win_cells(Model& m, const Layer& L, uint16_t* kc, uint16_t* v
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const bool all_wg = on_wg(L.k.type) && L.v.type == L.k.type;
-    const void* xq = wnorm(m, b.x, L.attn_norm, all_wg ? nullptr : b.xn, L.k.type, g.n_embd, T, g.eps, s);
-    prod_group(m, all_wg ? nullptr : b.xn, xq, L.k.type, {{&L.k, b.k}, {&L.v, b.v}}, T, s);
+    const void* xq = wnorm(m, b.x, L.attn_norm, all_wg ? nullptr : b.xn, L.k, T, g.eps, s);
+    prod_group(m, all_wg ? nullptr : b.xn, xq, L.k, {{&L.k, b.k}, {&L.v, b.v}}, T, s);
     kernels::attn_qk_prepare(nullptr, b.k, b.v, nullptr, L.k_norm, g.eps, g.rope, b.pos, T, 0, g.n_kv, nullptr, kc, vc, pos, s, 256,
                              true, 0, b.pos0, q8);
 }
@@ -627,7 +536,7 @@ static inline void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, i
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd, C = g.conv_channels();
-    const void* xq = wnorm(m, b.x, L.attn_norm, b.xn, L.qkv.type, H, T, g.eps, s);
+    const void* xq = wnorm(m, b.x, L.attn_norm, b.xn, L.qkv, T, g.eps, s);
     float* qkv = b.rec_qkv + (size_t) gi * m.rows * C;   // a lone window's rows from row 0 (rec_row)
     kernels::DecRecArgs a = gdn_args(m, L);
     // (Lapilli, V100) without block clusters each of a head's four blocks would compute its gates: they run once, beside the
@@ -642,7 +551,7 @@ static inline void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, i
         }
         cudaEventRecord(m.gate_join, m.gate_side);
     }
-    prod_group(m, b.xn, xq, L.qkv.type, {{&L.qkv, qkv}, {&L.z, b.z}}, T, s);
+    prod_group(m, b.xn, xq, L.qkv, {{&L.qkv, qkv}, {&L.z, b.z}}, T, s);
     if (gates_apart) cudaStreamWaitEvent(s, m.gate_join, 0);
     a.state = st.gdn + (size_t) gi * st.gdn_floats;
     a.qkv = qkv;
@@ -657,11 +566,11 @@ static inline void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, i
     if (!kernels::dec_gdn_clusters()) a.o = b.y;
     // ... and the closing norm leaves the out product's activations themselves, on dense_mmvq's route
     const bool dense_out = !kernels::dec_gdn_clusters() && g.value_width() % kernels::kDenseChunk == 0 &&
-                           route(L.out.type, g.value_width(), T) == Route::Dense;
+                           route(m, L.out, T) == Route::Dense;
     if (dense_out) a.dense_q8 = (uint8_t*) b.x8;
     if (gates_apart) kernels::dec_gdn_rec_split_gates(a, T, b.gab, s);
     else kernels::dec_gdn_rec(a, T, s);
-    prod_add(m, L.out, on_wg(L.out.type) ? b.xq : dense_out ? b.x8 : wact(m, b.y, L.out.type, g.value_width(), T, s), b.x, T, s);
+    prod_add(m, L.out, on_wg(L.out.type) ? b.xq : dense_out ? b.x8 : wact(m, b.y, L.out, T, s), b.x, T, s);
 }
 
 // (Lapilli, V100) BASALT_MOE_UNITS (read once; default 1): a window's routed experts read once for the rows that share them
@@ -879,20 +788,23 @@ static inline void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
     if (g.moe_experts > 0) {   // the shared expert's product into tmp beside the router and the routed experts, then the gated sum
-        const void* xq = wnorm(m, b.x, L.ffn_norm, b.xn, L.gate.type, H, T, g.eps, s);
+        const void* xq = wnorm(m, b.x, L.ffn_norm, b.xn, L.gate, T, g.eps, s);
         cudaEventRecord(m.ffn_fork, s);
         cudaStreamWaitEvent(m.ffn_side, m.ffn_fork, 0);
         {
             kernels::PdlScope p(kernels::pdl_state().on, true);   // its first kernel follows the wait
-            if (L.up.type == L.gate.type && L.down.type == L.gate.type && route(L.gate.type, H, T) == Route::Dense &&
-                route(L.down.type, g.n_ff, T) == Route::Dense) {   // (Lapilli, V100) SwiGLU and down's quantizer in one kernel
+            if (on_f16(m, L.down, T)) {
+                prod(m, L.down, swiglu_f16(m, L.gate, L.up, b.xn, xq, T, m.ffn_side), b.tmp, T, m.ffn_side);
+            } else if (L.up.type == L.gate.type && L.down.type == L.gate.type && route(m, L.gate, T) == Route::Dense &&
+                       route(m, L.up, T) == Route::Dense &&
+                       route(m, L.down, T) == Route::Dense) {   // (Lapilli, V100) SwiGLU and down's quantizer in one kernel
                 const kernels::DenseSeg sg[2] = {{L.gate.w, (int) L.gate.rows, nullptr, b.g}, {L.up.w, (int) L.up.rows, nullptr, b.u}};
                 kernels::dense_mmvq_segs(L.gate.type, sg, 2, xq, H, T, m.ffn_side);
                 kernels::dense_swiglu_quantize(b.g, b.u, L.gate.scale, L.up.scale, T, L.gate.rows, b.x8, m.ffn_side);
                 prod(m, L.down, b.x8, b.tmp, T, m.ffn_side);
             } else {
                 prod_swiglu(m, L.gate, L.up, b.xn, xq, b.h, T, m.ffn_side);
-                prod(m, L.down, wact(m, b.h, L.down.type, g.n_ff, T, m.ffn_side), b.tmp, T, m.ffn_side);
+                prod(m, L.down, wact(m, b.h, L.down, T, m.ffn_side), b.tmp, T, m.ffn_side);
             }
         }
         cudaEventRecord(m.ffn_join, m.ffn_side);
@@ -900,16 +812,20 @@ static inline void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         return;
     }
     const bool all_wg = on_wg(L.gate.type) && L.up.type == L.gate.type;
-    const void* xq = wnorm(m, b.x, L.ffn_norm, all_wg ? nullptr : b.xn, L.gate.type, H, T, g.eps, s);
+    const void* xq = wnorm(m, b.x, L.ffn_norm, all_wg ? nullptr : b.xn, L.gate, T, g.eps, s);
     if (on_wg(L.down.type)) {   // h straight into the down product's bf16 rows
         prod_swiglu(m, L.gate, L.up, all_wg ? nullptr : b.xn, xq, nullptr, T, s, b.hq);
         prod_add(m, L.down, b.hq, b.x, T, s);
         return;
     }
+    if (on_f16(m, L.down, T)) {
+        prod_add(m, L.down, swiglu_f16(m, L.gate, L.up, all_wg ? nullptr : b.xn, xq, T, s), b.x, T, s);
+        return;
+    }
     // (Lapilli, V100) on dense_mmvq's route: gate and up in one launch, SwiGLU and down's quantizer in one kernel (h is not
     // written: only down's activations read it), down's add in its store
-    if (L.up.type == L.gate.type && L.down.type == L.gate.type && route(L.gate.type, H, T) == Route::Dense &&
-        route(L.down.type, g.n_ff, T) == Route::Dense) {
+    if (L.up.type == L.gate.type && L.down.type == L.gate.type && route(m, L.gate, T) == Route::Dense &&
+        route(m, L.up, T) == Route::Dense && route(m, L.down, T) == Route::Dense) {
         const kernels::DenseSeg sg[2] = {{L.gate.w, (int) L.gate.rows, nullptr, b.g}, {L.up.w, (int) L.up.rows, nullptr, b.u}};
         kernels::dense_mmvq_segs(L.gate.type, sg, 2, xq, H, T, s);
         kernels::dense_swiglu_quantize(b.g, b.u, L.gate.scale, L.up.scale, T, L.gate.rows, b.x8, s);
@@ -917,7 +833,7 @@ static inline void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         return;
     }
     prod_swiglu(m, L.gate, L.up, all_wg ? nullptr : b.xn, xq, b.h, T, s);
-    prod_add(m, L.down, wact(m, b.h, L.down.type, g.n_ff, T, s), b.x, T, s);
+    prod_add(m, L.down, wact(m, b.h, L.down, T, s), b.x, T, s);
 }
 
 // ---- prompt chunk layers: the residual rows are m.cs.x
@@ -1233,13 +1149,13 @@ struct BlockOps {
     }
     int ff() const { return bd.layers[0].gate.rows; }
     const void* norm(Kind k, int l, const uint16_t* x, const float* w, int R) {
-        return wnorm(m, x, w, m.ws.xn, lin(k, l).type, m.g.n_embd, R, bd.eps, s);
+        return wnorm(m, x, w, m.ws.xn, lin(k, l), R, bd.eps, s);
     }
-    const void* act(Kind k, int l, const float* x, int cols, int R) { return wact(m, x, lin(k, l).type, cols, R, s); }
+    const void* act(Kind k, int l, const float* x, int /*cols*/, int R) { return wact(m, x, lin(k, l), R, s); }
     void prod(Kind k, int l, const void* xq, float* y, int R) { forward_detail::prod(m, lin(k, l), xq, y, R, s); }
     void qkv(int l, const float* x, const void* xq, float* q, float* k, float* v, int R) {
         const BlockDrafter::Layer& D = bd.layers[(size_t) l];
-        prod_group(m, x, xq, D.q.type, {{&D.q, q}, {&D.k, k}, {&D.v, v}}, R, s);
+        prod_group(m, x, xq, D.q, {{&D.q, q}, {&D.k, k}, {&D.v, v}}, R, s);
     }
     void swiglu(int l, const float* x, const void* xq, float* h, int R) {
         const BlockDrafter::Layer& D = bd.layers[(size_t) l];
@@ -1249,7 +1165,7 @@ struct BlockOps {
     const float* kx = nullptr;
     void kv(int l, const void* xq, float* k, float* v, int n) {
         const BlockDrafter::Layer& D = bd.layers[(size_t) l];
-        prod_group(m, kx, xq, D.k.type, {{&D.k, k}, {&D.v, v}}, n, s);
+        prod_group(m, kx, xq, bd.layers[0].k, {{&D.k, k}, {&D.v, v}}, n, s);
     }
 };
 
@@ -1269,7 +1185,7 @@ static inline void win_tap(Model& m, size_t j, const uint16_t* rows16, float* da
     const void* xq = rows16;
     if (!on_wg(fc.type)) {
         kernels::to_f32(rows16, m.ws.tmp, (int64_t) T * fc.cols, s);
-        xq = wact(m, m.ws.tmp, fc.type, fc.cols, T, s);
+        xq = wact(m, m.ws.tmp, fc, T, s);
     }
     prod(m, fc, xq, j == 0 ? dacc : m.ws.tmp, T, s);
     if (j > 0) kernels::add_scaled(dacc, m.ws.tmp, nullptr, (int64_t) T * m.g.n_embd, s);
@@ -1388,8 +1304,8 @@ static inline void batch_attn(Model& m, const Layer& L, int ai, int rows, const 
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
     const bool all_wg = on_wg(L.q.type) && L.k.type == L.q.type && L.v.type == L.q.type;
-    const void* xq = wnorm(m, b.x, L.attn_norm, all_wg ? nullptr : b.xn, L.q.type, H, rows, g.eps, s);
-    prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, rows, s);
+    const void* xq = wnorm(m, b.x, L.attn_norm, all_wg ? nullptr : b.xn, L.q, rows, g.eps, s);
+    prod_group(m, all_wg ? nullptr : b.xn, xq, L.q, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, rows, s);
     // every segment's queries and cache cells in one launch, then every segment's attention in one launch
     const kernels::AttnBatchMeta* meta = batch_ameta(m);
     const bool mtp = ai < 0;

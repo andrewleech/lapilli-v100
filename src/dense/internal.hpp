@@ -8,6 +8,7 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "f16_window.hpp"
 #include "hgemm.hpp"
 
 #include <cuda_runtime.h>
@@ -212,6 +213,7 @@ public:
     std::unique_ptr<prefill::mmq::Context> mmq;        // the decode windows' MMQ products
     std::unique_ptr<prefill::mmq::Context> mmq_chunk;  // the prompt chunks' (their stream-k scratch apart from the windows')
     std::unique_ptr<Hgemm> hg;                   // (Lapilli, V100) the prompt chunks' NVFP4 and Q8_0 products on FP16 (hgemm.hpp)
+    F16WindowPtr f16;                            // (Lapilli, V100) the decode windows' FP16 copies (null: none)
     bool f16_act = false;                        // the activations a chunk readied last are hg's, not MMQ's
     // a prompt chunk runs on pre_stream, at the greatest priority: decode windows of other sessions (at the lowest) run
     // beside it in what it leaves
@@ -412,7 +414,7 @@ void commit_window(Model& m, SessionState& st, int n, cudaStream_t s, bool conv_
 kernels::GdnCommitLayers commit_args(const Model& m, const SessionState& st);
 /// Marks a commit launched on `s`, which the next window waits for.
 void record_commit(Model& m, cudaStream_t s);
-/// commit_window for up to kWindowSegsMax sessions of one card in one launch; `table` is a device array of n_jobs rows.
+/// commit_window for up to kBatchSegsMax sessions of one card in one launch; `table` is a device array of n_jobs rows.
 struct CommitJob {
     SessionState* st = nullptr;
     int n = 0;

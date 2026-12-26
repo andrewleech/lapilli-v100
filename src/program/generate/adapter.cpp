@@ -450,6 +450,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.rope = o.rope;
     lreq.route = o.route;
     lreq.kv_resident = o.kv_resident;
+    lreq.fp16_weights = o.fp16_weights;
     lreq.kv_floor = o.kv_floor;
     lreq.diag_rows = o.diag_rows;
     lreq.exact_resume = o.exact_resume;   // (Lapilli)
