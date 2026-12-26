@@ -120,7 +120,7 @@ class Checks(unittest.TestCase):
 
     def test_images_card(self):
         from serve.tests.test_config import parse
-        for given, want in ((1, "1"), ("0,1", "0,1")):      # a number in the file still works
+        for given, want in ((1, "1"), ("0,1", "0,1"), ("0, 1", "0,1")):      # a number in the file still works
             self.assertEqual(str(parse([], {"server": {"images-card": given}})[0].images_card), want)
         self.assertEqual(parse([])[0].images_card, "0")
         for bad in ("x", "0,", "0,0", "-1"):
@@ -627,6 +627,9 @@ class TwoCards(unittest.TestCase):
         self.assertEqual(job.state, "failed")
         self.assertIn("card 1 reports 8.9", job.error)
         self.assertEqual(self.run_job(count=2).state, "completed")
+
+    def test_the_tab_names_every_card(self):
+        self.assertEqual(self.images.state()["card"], "0, 1")
 
     def test_each_card_has_its_log(self):
         """Two programs that write one file overwrite each other on Windows; and the error names the log to read."""

@@ -541,7 +541,7 @@ class Images:
             jobs = [{k: v for k, v in self.jobs[i].view(with_images=False).items() if k != "preview"} for i in self.order[:JOBS_KEPT]]
             server = self._server()
         install = {k: self._plan(k) for k in MODELS if k not in files}
-        return {"configured": True, "server": server, "card": self.lanes[0].card,
+        return {"configured": True, "server": server, "card": self.lanes[0].card if len(self.lanes) == 1 else ", ".join(str(x.card) for x in self.lanes),
                 "install_job": install_job,
                 "models": {k: {"label": v["label"], "description": v["description"], "available": k in files,
                                "install": None if install.get(k) is None else {x: y for x, y in install[k].items() if x != "names"},

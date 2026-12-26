@@ -17,6 +17,16 @@ takes only the card `sd-server` runs on (`--images-card`). The models on that ca
 the models on the other cards go on answering and loading. A message for a model of that card waits for the job to end. A model spread
 over several cards, or a pool, leaves them all. With several cards given to `--images-card`, a job takes them all.
 
+With several cards given to `--images-card` (`0,1`), one `sd-server` runs on each of them:
+
+- a batch of images is shared between the cards, and the jobs of the queue run side by side; one image, or one video, takes one card;
+- a message that comes meanwhile waits for the jobs being made, and is answered before the next one begins;
+- a card where the voice, or another program, holds the memory that the model's files need makes no image, unless the other cards have
+  no more room than it: the console says so, and the jobs wait for the other cards. Left to choose its place, the voice keeps off all
+  the cards of the images;
+- each `sd-server` reads the model's files for itself, with its own working set (`--images-cap-gib` is for each of them), and writes its
+  own log: `sd-server.log` for the first card, `sd-server.card1.log` for card 1 as a second one.
+
 Back to the [README](../README.md).
 
 ## Install a model from the page
@@ -161,7 +171,7 @@ bin\basalt.exe serve models\Qwen3.8-27B-QUASAR-NVFP4.basalt --gpu 0 --kv int8 --
 | `--images-ffmpeg EXE` | `ffmpeg`: the video models need it (default: the one Install put in the model folder, else the system's) |
 | `--images-card N[,N]` | the card `sd-server` may use (default 0), or several (`0,1`): one `sd-server` on each, on the next ports; a batch of images is shared between them, and queued jobs run side by side |
 | `--images-port PORT` | `sd-server`'s port, on `127.0.0.1` only (default 8099) |
-| `--images-cap-gib GIB` | Windows: a hard cap on `sd-server`'s working set, from its start (default 40) |
+| `--images-cap-gib GIB` | Windows: a hard cap on the working set of `sd-server`, of each one with several cards, from its start (default 40) |
 
 Keep the model files on an SSD: a job reads the files of its model at start (about 35 GiB for LTX-2.3).
 

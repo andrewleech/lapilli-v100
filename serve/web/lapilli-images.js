@@ -1493,8 +1493,8 @@ const Imagier = (() => {
       reprendre();
     });
   }
-  function lireNote() {                                // the card the images are made on
-    $("im-moteur-note").textContent = etat && etat.card != null ? tr(`GPU ${etat.card}`, `Carte ${etat.card}`) : "";
+  function lireNote(c = String(etat?.card ?? ""), s = c.includes(",") ? "s" : "") {      // the card the images are made on, or several ("0, 1")
+    $("im-moteur-note").textContent = c && tr(`GPU${s} ${c}`, `Carte${s} ${c}`);
   }
 
   // the tab is shown: the server's state again, and the gallery as other tabs may have left it

@@ -15,10 +15,10 @@ from serve.util import vram
 
 def image_cards(v: str) -> str:
     """--images-card: one card's number or several, each once ("0,1")."""
-    cards = v.split(",")
+    cards = [c.strip() for c in v.split(",")]
     if not all(c.isascii() and c.isdigit() for c in cards) or len({int(c) for c in cards}) != len(cards):
         raise argparse.ArgumentTypeError(f"{v!r}: a card's number, or several different ones (0,1)")
-    return v
+    return ",".join(cards)
 
 
 def server_cards(images) -> frozenset:

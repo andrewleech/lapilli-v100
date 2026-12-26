@@ -1,5 +1,5 @@
 """(Lapilli, v0.18) Cards that the router lends for a while (Router.lend). With several chat models loaded at once (--max-loaded-models), an
-image job borrows the card of the image server, and that one only (serve/images_cards.py, on_lent_cards): the models of the other cards
+image job borrows the cards of the image server, and those only (serve/images_cards.py, on_lent_cards): the models of the other cards
 go on serving and loading meanwhile. With one at a time, a job borrows every card: only the router's books say which requests came before
 it, and that their answers have ended (those of an engine of several slots, --max-running, hold no fifo).
 
