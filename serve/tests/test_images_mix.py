@@ -13,7 +13,7 @@ import unittest
 from serve.engine.errors import WakeBlocked
 from serve.frontend import ChatTemplate
 from serve.service import Service
-from serve.tests.images_beside import ME, Beside, SlotEngine, Tab
+from serve.tests.images_beside import ME, Beside, Flag, SlotEngine, Tab, number
 from serve.tests.test_router import TEMPLATE
 
 
@@ -29,7 +29,7 @@ class Referee:
                 if held & set(cards):
                     self.say(f"{who} starts on the card of {other}")
             self.on[who] = set(cards)
-            chat = sorted({w.rstrip("'") for w in self.on if w != ME})      # A' is a replica of A
+            chat = sorted({w.rstrip("'") for w in self.on if not w.startswith(ME)})      # A' is a replica of A
             if len(chat) > self.most:
                 self.say(f"{chat} run at once, {self.most} allowed")
 
@@ -92,25 +92,28 @@ class SlowEngine(SlotEngine):
             yield event
 
 
+class SlowFlag(Flag):
+    def start(self):
+        self.tab.referee.takes(self.who, [self.card])
+        time.sleep(self.tab.rng.random() * 0.012)
+        super().start()
+
+    def stop(self):
+        super().stop()
+        self.tab.referee.leaves(self.who)
+
+
 class SlowTab(Tab):
-    referee = None
+    LANE, referee = SlowFlag, None
 
     def __init__(self, *args):
         self.rng = random.Random(ME)
         super().__init__(*args)
 
-    def _start(self):
-        self.referee.takes(ME, [self.cfg.card])
-        time.sleep(self.rng.random() * 0.012)
-        super()._start()
-
-    def stop(self):
-        super().stop()
-        self.referee.leaves(ME)
-
     def _generate(self, lane, part):
-        self.free.clear()
-        threading.Timer(self.rng.random() * 0.06, self.free.set).start()
+        n = number(part.job)
+        self.let.discard(n)
+        threading.Timer(self.rng.random() * 0.06, self.let.add, [n]).start()
         return super()._generate(lane, part)
 
 
@@ -127,6 +130,7 @@ class Mix(Beside):
         self.referee = Referee(self.MAX)
         super().setUp()
         self.tab.referee = self.referee
+        self.tab.free.clear()
         for s in self.router.engines:
             s.engine.referee, s.engine.slots = self.referee, self.SLOTS.get(s.engine.name, 0)
         self.threads, self.jobs, self.said = [], [], []
@@ -150,7 +154,7 @@ class Mix(Beside):
         if kind == "chat":
             self.ask(kind, "/v1/chat/completions", {"model": name, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64})
         elif kind == "image":
-            self.jobs.append(self.image())
+            self.jobs.append(self.image(1 if len(self.tab.lanes) == 1 else steps % 3 + 1))
         elif kind == "cancel" and self.jobs:
             self.tab.cancel(self.jobs[-1].id)
         elif kind in ("load", "unload"):
@@ -171,10 +175,10 @@ class Mix(Beside):
         self.assertEqual(status, 200)
         said = json.loads(body).get("unload")
         with self.router.cv:
-            if not self.began:                          # the image whose card was had before the pause goes on
+            if not self.began:                          # the images whose card was had before the pause go on
                 self.began = len(self.events)
                 had = any(loan.held for loan in self.router.loans)
-                self.under_way = [j.id.split("-")[1] for j in self.jobs if had and not j.done.is_set()][:1]
+                self.under_way = [number(j) for j in self.jobs if had and j.started and not j.done.is_set()]
         self.given = said in ("unloaded", "not loaded")
         self.had = self.given or said is None
         self.said.append((self.how, said))
@@ -203,7 +207,7 @@ class Mix(Beside):
                     books &= runs
                 self.assertEqual(runs, books)
             if self.router.paused and self.began:
-                began = [e[1] for e in self.events[self.began:] if e[0] == "image"]
+                began = [e[1].split()[0] for e in self.events[self.began:] if e[0] == "image"]
                 self.assertEqual([i for i in began if i not in self.under_way], [], "an image began while the server was paused")
         if self.given:
             self.assertEqual(self.referee.on, {}, "a card is held after the pause gave them away")
@@ -256,6 +260,16 @@ class MixOneModel(Mix):
     NAMES = ("A",)
     CARDS = {"A": [0]}
     MAX = 1
+
+
+class MixOnTwoImageCards(Mix):
+    """--images-card 0,1: batches shared, jobs side by side. The models of both cards leave for them; D is on a third one."""
+    CARDS = {"A": [0], "B": [1], "C": [0, 1], "D": [2]}
+    CARD, MAX = "0,1", 3
+
+
+class MixOneAtATimeOnTwoImageCards(MixOneAtATime):
+    CARD = "0,1"
 
 
 class MixWithTheModelCache(Mix):

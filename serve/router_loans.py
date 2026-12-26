@@ -145,6 +145,14 @@ class CardLoans:
             loan.held = self._idle(loan) and not self.loaded_on(loan)
             return loan.held
 
+    def beside(self, loan: Loan, take):
+        """Another job on cards that are had, beside one that goes on: what `take` gives, or None when a request waits for these cards, or
+        when the server takes none (paused, asleep, stopping). In one step with the books, as lend."""
+        with self.cv:
+            if self._closed() is None and not any(self._on(t.svc, loan) for t in self.queue):
+                return take()
+        return None
+
     def give_back(self, loan: Loan) -> None:
         """The cards are the chat models' again: the requests that waited for them go."""
         with self.cv:

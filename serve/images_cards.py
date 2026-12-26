@@ -47,7 +47,7 @@ def on_lent_cards(images, job) -> None:
                     time.sleep(0.1)
         if loan.ended:
             print(f"[server] {', '.join(s.model for s in loan.ended)} unloaded: card {images.cfg.card} makes images", flush=True)
-        images._share(job)
+        images._share(job, loan)
     finally:
         router.give_back(loan)
 

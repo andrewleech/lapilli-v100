@@ -645,10 +645,8 @@ class Images:
             if new:
                 self.stop()
 
-    def _share(self, job: Job) -> None:
-        """The cards are lent (serve/images_cards.py): the job on them, a batch of images shared between them. A card left idle while
-        another works takes the next job in the queue, unless a chat request or a model load waits, or an install ended since its
-        sd-server started (it knows the files that were there then)."""
+    def _share(self, job: Job, loan) -> None:
+        """The cards are lent (serve/images_cards.py): the job on them, a batch of images shared between them."""
         name = job.params["model"]
         lanes = sorted(self.lanes, key=lambda x: not (x.alive() and x.model == name))      # first the one that has the model
         video = MODELS[name].get("kind") == "video"
@@ -658,28 +656,43 @@ class Images:
         parts = [Part(job, sum(sizes[:i]), size, lane=lanes[i]) for i, size in enumerate(sizes)]
         with self.lock:
             job.parts, self.busy = parts, n
-        helpers = [threading.Thread(target=self._lane, args=(lane, parts[i] if i < n else None), name=f"images-{lane.card}", daemon=True)
+        helpers = [threading.Thread(target=self._lane, args=(lane, parts[i] if i < n else None, loan), name=f"images-{lane.card}", daemon=True)
                    for i, lane in enumerate(lanes) if i]
         for t in helpers:
             t.start()
-        self._lane(lanes[0], parts[0])
+        self._lane(lanes[0], parts[0], loan)
         for t in helpers:
             t.join()
 
-    def _lane(self, lane: Lane, part: Part | None) -> None:
+    def _next(self, lane: Lane, loan) -> Part | None:
+        """The next queued job, for a card with nothing to do while another works; None once no card works any more. The router says
+        whether it may begin (CardLoans.beside): else it stays in the queue, for the worker to ask for the cards again."""
+        def take():
+            with self.lock:
+                # an install ended since this card's sd-server started: it knows the files that were there then
+                if not self.busy or not self.queue or self.closing or self.new_files and lane.alive():
+                    return None
+                job = self.queue.pop(0)
+                job.started, job.state = time.time(), "starting"
+                job.parts = [Part(job, 0, job.params["count"], lane=lane)]
+                self.busy += 1
+                return job.parts[0]
+
+        while self.busy:
+            part = self.router.beside(loan, take)       # its lock, then ours: never the other way round
+            if part is not None:
+                return part
+            with self.lock:
+                if self.busy:
+                    self.wake.wait(0.5)
+        return None
+
+    def _lane(self, lane: Lane, part: Part | None, loan) -> None:
         """One card's work while the cards are lent; it ends when no card works any more."""
         while True:
+            part = part or self._next(lane, loan)
             if part is None:
-                with self.lock:
-                    while self.busy and (self.closing or not self.queue or self.router.queue or self.new_files and lane.alive()):
-                        self.wake.wait(0.5)
-                    if not self.busy:
-                        return
-                    job = self.queue.pop(0)
-                    job.started, job.state = time.time(), "starting"
-                    part = Part(job, 0, job.params["count"], lane=lane)
-                    job.parts = [part]
-                    self.busy += 1
+                return
             try:
                 try:
                     state, error = self._generate(lane, part)
