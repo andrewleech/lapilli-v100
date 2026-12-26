@@ -32,6 +32,8 @@ Inkling 2 Mini `fp16`, `fp8` and `int8`; the 27B and Qwen3.6-35B-A3B `fp16`, `in
 not accept stops the start with a sentence that says so. Of these formats, our V100s have measured `fp16` and `int8` (and the
 DeepSeek Coder's default `fp8`); the others are accepted there but not measured.
 
+(Lapilli) OvisOCR2 and OvisOCR3, 0.8B OCR models, run on the `qwen35` architecture: [guide](ovisocr.md).
+
 GLM-5.3-Flash (`glm5next`) is KDA blocks with sparse-MLA between them and an expert tier of its own; what it
 answers and what it does not is on its [page](glm-5-3-flash.md), in
 [Not measured](glm-5-3-flash.md#not-measured) - including its number in the [BF16 gate](../precision/quality.md) next to

@@ -498,7 +498,7 @@ images a request may name: [image sources](configuration/image-sources.md). An i
 
 ### Image size
 
-With Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.6-35B-A3B and OvisOCR an image is scaled to whole 32-pixel cells within the model's own limits, one image token per cell, and a request may choose the size. Another model refuses these options:
+With Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.6-35B-A3B and [OvisOCR](models/ovisocr.md) an image is scaled to whole 32-pixel cells within the model's own limits, one image token per cell, and a request may choose the size. Another model refuses these options:
 
 | Option | What it does |
 | --- | --- |
