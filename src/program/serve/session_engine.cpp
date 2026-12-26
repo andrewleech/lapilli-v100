@@ -224,6 +224,7 @@ bool SessionRuntime::vram_command(const std::string& cmd, std::string& e, bool, 
 
 void SessionRuntime::sleep_command(bool down, std::string& e, std::string& reply) {
     int64_t slots = -1;
+    if (down) encoder_idle();
     if (const basalt::model::Result r = session().set_low_memory(down, slots); !r.ok()) {
         e = r.message;
         return;
