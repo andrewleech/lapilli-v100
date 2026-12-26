@@ -9,7 +9,8 @@
 // fill with recent repeats, while the longer key still finds an old source of the text being quoted. The tables double as
 // the history grows, up to 128 to 256 bytes per token of capacity (8 more per token used); appends are amortized O(1).
 // A proposal checks the candidates of both, extends each match backwards up to `max_match`, and takes the longest
-// (most recent on ties). Matches shorter than `min_match` propose nothing.
+// (most recent on ties). Matches shorter than `min_match` propose nothing. BASALT_SUFFIX_RECENT=1 takes the most
+// recent match of at least `min_match` instead, from the last RECENT_SPAN tokens.
 // A generation that quotes its input follows one source position for hundreds of tokens, so the drafter also keeps
 // the position its last proposal read from and reads on from it while the history keeps reproducing it: a cursor
 // hit needs no search and cannot answer with another occurrence of the same suffix. The cursor is state like
@@ -26,6 +27,7 @@ class SuffixDrafter {
 public:
     static constexpr int WAYS = 8;
     static constexpr int LONG_ORDER = 8;
+    static constexpr size_t RECENT_SPAN = 262144;   // how far back BASALT_SUFFIX_RECENT=1 looks
 
     /// The proposals that let a lookup window replace a drafter's launch: as many as the window carries (window - 1
     /// tokens), and no more than LONG_ORDER when the window is wider. A proposal never holds more than window - 1, so a
@@ -71,6 +73,7 @@ private:
     static void push(Slot* s, size_t end);
     uint64_t key_at(size_t end) const;
     uint64_t long_key_at(size_t end) const;
+    int long_order() const;
     void grow();   // both tables twice as wide, the keys in again
     bool is_prefix_of(const int32_t* tokens, size_t n) const;
     void sync_prefix(const int32_t* tokens, size_t n, bool extend);

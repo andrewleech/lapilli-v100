@@ -2,11 +2,21 @@
 #include "basalt/spec/suffix_drafter.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 namespace basalt::spec {
 
 namespace {
+// A search takes the longest match by default, the most recent one with BASALT_SUFFIX_RECENT=1.
+bool recent() {
+    static const bool enabled = [] {
+        const char* e = std::getenv("BASALT_SUFFIX_RECENT");
+        return e && *e == '1' && !e[1];
+    }();
+    return enabled;
+}
+
 uint64_t mix(uint64_t x) {
     x ^= x >> 33;
     x *= 0xff51afd7ed558ccdull;
@@ -20,7 +30,7 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
     : min_match_(std::max(3, min_match)), max_match_(std::max(min_match_, max_match)) {
     while (max_cap_ < capacity_tokens * 2) max_cap_ <<= 1;   // load factor <= 0.5 at the nominal capacity
     size_t cap = std::min(max_cap_, kFirstCap);
-    table_.assign(cap, Slot{});
+    if (!recent()) table_.assign(cap, Slot{});
     long_.assign(cap, Slot{});
     mask_ = cap - 1;
 }
@@ -38,7 +48,7 @@ void SuffixDrafter::grow() {
     const size_t cap = std::min(max_cap_, (mask_ + 1) * 2);
     if (cap == mask_ + 1) return;
     std::vector<Slot> old[2] = {std::move(table_), std::move(long_)};
-    table_.assign(cap, Slot{});
+    if (!recent()) table_.assign(cap, Slot{});
     long_.assign(cap, Slot{});
     mask_ = cap - 1;
     std::vector<uint32_t> was = std::move(dirty_);
@@ -93,9 +103,12 @@ uint64_t SuffixDrafter::key_at(size_t end) const {
     return mix(a * 0x9E3779B97F4A7C15ull ^ mix(b + 0x632BE59BD9B4E019ull) ^ (c << 1)) | 1ull;   // never 0
 }
 
+// The second table's key length: the shortest accepted match when the most recent one is wanted.
+int SuffixDrafter::long_order() const { return recent() ? std::min(min_match_, LONG_ORDER) : LONG_ORDER; }
+
 uint64_t SuffixDrafter::long_key_at(size_t end) const {
     uint64_t h = 0x9E3779B97F4A7C15ull;
-    for (int i = 0; i < LONG_ORDER; ++i) h = mix(h ^ (uint32_t) hist_[end - (size_t) i]) + (uint64_t) i;
+    for (int i = 0, order = long_order(); i < order; ++i) h = mix(h ^ (uint32_t) hist_[end - (size_t) i]) + (uint64_t) i;
     return h | 1ull;   // never 0
 }
 
@@ -115,6 +128,8 @@ SuffixDrafter::Slot* SuffixDrafter::find_slot(std::vector<Slot>& table, uint64_t
 }
 
 void SuffixDrafter::append(const int32_t* tokens, size_t n) {
+    const bool newest = recent();
+    const size_t order = (size_t) long_order();
     for (size_t i = 0; i < n; ++i) {
         // The appended token is the source's next token while the generation follows it; one token off and the
         // cursor no longer names a source, so it goes. Compared before push_back: at a lag of one the cursor sits
@@ -127,8 +142,8 @@ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
         const size_t end = hist_.size() - 1;
         if (end < 2) continue;
         if (std::max(used_[0], used_[1]) * 2 >= mask_ + 1) grow();   // up to max_cap_, the load factor stays <= 0.5
-        push(find_slot(table_, key_at(end), true), end);
-        if (end >= (size_t) LONG_ORDER - 1) push(find_slot(long_, long_key_at(end), true), end);
+        if (!newest) push(find_slot(table_, key_at(end), true), end);
+        if (end + 1 >= order) push(find_slot(long_, long_key_at(end), true), end);
     }
 }
 
@@ -163,8 +178,10 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
     }
     // The trigram slot holds only the newest repeats of a common trigram; the long slot keeps the repeats of the last
     // LONG_ORDER tokens, so an older source of a quoted stretch survives there. Longest match wins, the long slot's first.
-    const Slot* slots[2] = {n >= (size_t) LONG_ORDER ? find_slot(long_, long_key_at(cur), false) : nullptr,
-                            find_slot(table_, key_at(cur), false)};
+    // In recent mode the one slot is keyed by long_order() tokens and its first match of min_match_ wins.
+    const bool newest = recent();
+    const Slot* slots[2] = {n >= (size_t) long_order() ? find_slot(long_, long_key_at(cur), false) : nullptr,
+                            newest ? nullptr : find_slot(table_, key_at(cur), false)};
     size_t best_end = 0;
     int best_len = 0;
     for (const Slot* s : slots) {
@@ -172,6 +189,7 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
         for (int w = 0; w < s->n; ++w) {
             const size_t p = s->pos[w];
             if (p >= cur) continue;                         // the current suffix itself
+            if (newest && (best_len >= min_match_ || cur - p > RECENT_SPAN)) continue;
             int len = 0;
             while (len < max_match_ && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
             if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
@@ -236,17 +254,20 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
         const uint64_t a = (uint32_t) at(cur - 2), b = (uint32_t) at(cur - 1), c = (uint32_t) at(cur);
         return mix(a * 0x9E3779B97F4A7C15ull ^ mix(b + 0x632BE59BD9B4E019ull) ^ (c << 1)) | 1ull;
     }();
+    const bool newest = recent();
+    const int order = long_order();
     uint64_t lkey = 0;
-    if (tot >= (size_t) LONG_ORDER) {
+    if (tot >= (size_t) order) {
         uint64_t h = 0x9E3779B97F4A7C15ull;
-        for (int i = 0; i < LONG_ORDER; ++i) h = mix(h ^ (uint32_t) at(cur - (size_t) i)) + (uint64_t) i;
+        for (int i = 0; i < order; ++i) h = mix(h ^ (uint32_t) at(cur - (size_t) i)) + (uint64_t) i;
         lkey = h | 1ull;
     }
-    const Slot* slots[2] = {tot >= (size_t) LONG_ORDER ? find_slot_ro(long_, lkey) : nullptr,
-                            find_slot_ro(table_, tri_key)};
+    const Slot* slots[2] = {tot >= (size_t) order ? find_slot_ro(long_, lkey) : nullptr,
+                            newest ? nullptr : find_slot_ro(table_, tri_key)};
     size_t best_end = 0;
     int best_len = 0;
     for (size_t p = cur > 0 ? cur - 1 : 0; p >= base_n && p < cur; --p) {
+        if (newest && (best_len >= min_match_ || cur - p > RECENT_SPAN)) break;
         int len = 0;
         while (len < max_match_ && len <= (int) p && at(p - (size_t) len) == at(cur - (size_t) len)) ++len;
         if (len > best_len) { best_len = len; best_end = p; }
@@ -257,6 +278,7 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
         for (int w = 0; w < s->n; ++w) {
             const size_t p = s->pos[w];
             if (p >= cur) continue;
+            if (newest && (best_len >= min_match_ || cur - p > RECENT_SPAN)) continue;
             int len = 0;
             while (len < max_match_ && len <= (int) p && at(p - (size_t) len) == at(cur - (size_t) len)) ++len;
             if (len > best_len) { best_len = len; best_end = p; }
