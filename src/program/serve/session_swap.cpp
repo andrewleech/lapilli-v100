@@ -268,7 +268,8 @@ bool SessionRuntime::next_batch_window() {
 // <message>`. `fit` is the encoder's pixel canvas, independent of the embedding grid.
 // ENCV <video> <out> [k=v ...] (a model that reads the shared preprocessor's patches): one `ENC OK <groups> <nx> <ny>
 // <ms> <time,time,...>`, the file holding one record per two-frame group.
-void SessionRuntime::enc_command(const std::string& cmd) {
+bool SessionRuntime::enc_command(const std::string& cmd) {
+    bool windows_failed = false;
     const bool video = cmd.rfind("ENCV ", 0) == 0;
     const bool retain = cmd.rfind("ENCM ", 0) == 0;
     std::vector<std::string> replies;
@@ -378,8 +379,12 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             int rows_n = 0;
             basalt::model::ImageGrid grid;
             const auto te = Clock::now();
+            const auto encode = [&, &ses = session()] {   // a round may make another slot's session the current one
+                return ses.encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
+            };
             const basalt::model::Result er = bytes.empty() ? basalt::model::Result{basalt::model::Status::Error, "cannot read the image " + words[i]}
-                                                           : session().encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
+                                             : batch_on() && session().encodes_beside() ? encode_beside(encode, windows_failed)
+                                                                                        : encode();
             if (!er.ok()) { fail = er.message.empty() ? "image encoding failed" : er.message; break; }
             if (basalt::core::diagnostics().decode_timing)
                 basalt::log::info("basalt serve", "image %zu/%zu: grid %dx%d, %d rows, encoder %d ms",
@@ -405,12 +410,16 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                               std::to_string(ms_since(te)) + fit + (handle.empty() ? "" : " media=" + handle));
         }
     }
-    session().images_done();
+    // beside running slots the encoder keeps its memory for the next picture, whose allocation and weight upload would
+    // otherwise repeat (encoder_idle gives it back)
+    if (!(batch_on() && session().encodes_beside())) session().images_done();
+    if (windows_failed) return false;   // the round's ERR stays the engine's last line: the server reports it as the cause
     // the server raises the refusal to the client; the engine log keeps it beside the cache and KV lines that explain it
     if (!fail.empty()) basalt::log::info("basalt serve", "the %s could not be read: %s", video ? "video" : "image", fail.c_str());
     if (!fail.empty()) std::printf("ENC ERR %s\n", fail.c_str());
     else for (const std::string& r : replies) std::printf("%s\n", r.c_str());
     std::fflush(stdout);
+    return true;
 }
 
 }  // namespace basalt::program::serve

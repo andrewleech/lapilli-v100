@@ -122,6 +122,7 @@ public:
     Result prefill_chunk(const model::PrefillRequest& r) override;
 
     bool reads_patches() const override { return m_.encoder != nullptr; }
+    bool encodes_beside() const override { return true; }   // the encoder has its own stream, product handle and arena
     Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override;
     Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
 
