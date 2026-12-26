@@ -475,11 +475,12 @@ class Vision:
                 self._evict()
 
     def encode_media(self, jobs: list) -> tuple[Path, list]:
-        """Encode a request's images and videos, (kind, bytes, video options) in prompt order, into one embeddings
-        file; return it and per item an image's token count or a video's VideoRows."""
+        """Encode a request's images and videos, (kind, bytes, options) in prompt order, into one embeddings file; return
+        it and per item an image's token count or a video's VideoRows. An image's options are its ENC sizing words."""
         pins = []
         try:
-            images = self._encode_pinned([data for kind, data, _ in jobs if kind == "image"], pins)
+            sizes = [opts or "" for kind, _, opts in jobs if kind == "image"]
+            images = self._encode_pinned([data for kind, data, _ in jobs if kind == "image"], pins, *([sizes] if any(sizes) else []))
             parts, k = [], 0
             for kind, data, opts in jobs:
                 if kind == "image":
@@ -581,24 +582,29 @@ class Vision:
         if key in self.cache:
             self.cache[key] = self.cache.pop(key)
 
-    def _encode_pinned(self, images: list[bytes], pins: list[str]) -> list[tuple[bytes, int]]:
-        return [self._encode_one(data, pins) for data in images]
+    @staticmethod
+    def _sized(key: str, words: str) -> str:
+        """The cache key of an image's embeddings at the size `words` ask for."""
+        return hashlib.sha256(f"{key} {words}".encode()).hexdigest()[:32] if words else key
 
-    def _encode_one(self, data: bytes, pins: list[str]) -> tuple[bytes, int]:
+    def _encode_pinned(self, images: list[bytes], pins: list[str], sizes: list[str] | None = None) -> list[tuple[bytes, int]]:
+        return [self._encode_one(data, pins, sizes[i] if sizes else "") for i, data in enumerate(images)]
+
+    def _encode_one(self, data: bytes, pins: list[str], words: str = "") -> tuple[bytes, int]:
         rkey = hashlib.sha256(data).hexdigest()[:32]
         raw_keys = getattr(self, "raw_keys", {})
         with self.lock:
             nkey = raw_keys.get(rkey)
             if nkey is not None:
-                blob = self._read_verified(nkey)
+                key = self._sized(nkey, words)
+                blob = self._read_verified(key)
                 if blob is not None:
-                    self._pin(nkey, pins)
-                    return blob, self.cache[nkey][1]
+                    self._pin(key, pins)
+                    return blob, self.cache[key][1]
         if nkey is not None:
             data = self.normalize(data)
-            key = hashlib.sha256(data).hexdigest()[:32]
-        else:
-            key = rkey
+            rkey = hashlib.sha256(data).hexdigest()[:32]
+        key = self._sized(rkey, words)
         with self.lock:
             self._pin(key, pins)
             blob = self._read_verified(key)
@@ -611,7 +617,7 @@ class Vision:
             img, part, out = directory / f"{key}-{tag}.img", directory / f"{key}-{tag}.part", directory / f"{key}.sve"
             img.write_bytes(data)
             try:
-                line = self._enc(img, part)
+                line = self._enc(img, part, words) if words else self._enc(img, part)
             finally:                                                   # also when the pipe is gone
                 _unlink_quietly(img)
             if not line.startswith("OK"):
@@ -621,13 +627,13 @@ class Vision:
             os.replace(part, out)                                      # published whole: a reader never sees half of it
             return self._remember(key, out, int(line.split()[1]))
 
-    def _enc(self, img: Path, out: Path) -> str:
+    def _enc(self, img: Path, out: Path, words: str = "") -> str:
         """One ENC round trip with the sidecar: its `OK <n> ...` or `ERR ...` line."""
         if self.proc is None:
             self.stopped = True
             return ""
         try:
-            self.proc.stdin.write(f"ENC {_enc_path(img)} {_enc_path(out)}\n")
+            self.proc.stdin.write(f"ENC {_enc_path(img)} {_enc_path(out)} {words}".rstrip() + "\n")
             self.proc.stdin.flush()
         except (OSError, ValueError):                   # pipe broken: the sidecar stopped
             self.stopped = True
@@ -778,41 +784,44 @@ class EngineVision(Vision):
         """Shutdown: the work folder goes with the embeddings cached in it."""
         self._close_workdir()
 
-    def _encode_pinned(self, images: list[bytes], pins: list[str]) -> list[tuple[bytes, int]]:
+    def _encode_pinned(self, images: list[bytes], pins: list[str], sizes: list[str] | None = None) -> list[tuple[bytes, int]]:
         """Every image not cached yet goes to the engine in one ENC, so it borrows its slots once."""
-        keys, datas = [], {}                              # each key is pinned where it is known; datas[k] hashes to k
+        keys, datas = [], {}                              # each key is pinned where it is known; datas[k] is its image
         results = {}                                      # key -> (verified bytes, tokens): the read the model gets
         raw_keys = getattr(self, "raw_keys", {})
         rkeys = [hashlib.sha256(data).hexdigest()[:32] for data in images]
+        sizes = sizes or [""] * len(images)
         need_norm = []
         with self.lock:
-            for i, (data, rkey) in enumerate(zip(images, rkeys)):
+            for i, (data, rkey, size) in enumerate(zip(images, rkeys, sizes)):
                 nkey = raw_keys.get(rkey)
+                key = self._sized(nkey or rkey, size)
                 if nkey is None:
-                    keys.append(rkey)
-                    datas[rkey] = data
-                    self._pin(rkey, pins)
+                    keys.append(key)
+                    datas[key] = data
+                    self._pin(key, pins)
                     continue
                 # read() left these bytes as they came, so only the cached answer can stand for them: it is read
                 # here, as on the sidecar path. Without it the image is normalized again, never encoded as it came.
-                if nkey not in results:
-                    blob = self._read_verified(nkey)
+                if key not in results:
+                    blob = self._read_verified(key)
                     if blob is not None:
-                        results[nkey] = (blob, self.cache[nkey][1])
-                if nkey in results:
-                    keys.append(nkey)
-                    self._pin(nkey, pins)
+                        results[key] = (blob, self.cache[key][1])
+                if key in results:
+                    keys.append(key)
+                    self._pin(key, pins)
                 else:
                     keys.append(None)
-                    need_norm.append((i, data, rkey))
-        normalized = [(i, rkey, self.normalize(data)) for i, data, rkey in need_norm]
+                    need_norm.append((i, data, rkey, size))
+        normalized = [(i, rkey, size, self.normalize(data)) for i, data, rkey, size in need_norm]
         with self.lock:
-            for i, rkey, data in normalized:
-                key = hashlib.sha256(data).hexdigest()[:32]
-                raw_keys[rkey] = key
-                keys[i] = key
+            for i, rkey, size, data in normalized:
+                nkey = hashlib.sha256(data).hexdigest()[:32]
+                raw_keys[rkey] = nkey
+                keys[i] = key = self._sized(nkey, size)
                 datas[key] = data
                 self._pin(key, pins)
+            words = {k: size for k, size in zip(keys, sizes) if size}   # key -> its ENC sizing words
             todo = []
             for k in dict.fromkeys(keys):
                 if k in results:
@@ -827,13 +836,14 @@ class EngineVision(Vision):
             # per attempt, as on the sidecar path: the engine holds an image while it reads it
             tag = uuid.uuid4().hex[:8]
             directory = self._ensure_workdir()
-            jobs = [(directory / f"{k}-{tag}.img", directory / f"{k}-{tag}.part") for k in todo]
+            jobs = [(directory / f"{k}-{tag}.img", directory / f"{k}-{tag}.part", *([words[k]] if k in words else []))
+                    for k in todo]
             try:
-                for (img, _), k in zip(jobs, todo):
+                for (img, *_), k in zip(jobs, todo):
                     img.write_bytes(datas[k])
                 register = self.media_cache and getattr(self.engine, "info", {}).get("media_cache") == 1
                 lines = self.engine.encode_images(jobs, register=True) if register else self.engine.encode_images(jobs)
-                for k, (_, part), line in zip(todo, jobs, lines):
+                for k, (_, part, *_), line in zip(todo, jobs, lines):
                     n = int(line.split()[1])              # an ERR line raises here, as it did before
                     out = directory / f"{k}.sve"
                     os.replace(part, out)                 # published whole: a reader never sees half of it
@@ -842,7 +852,7 @@ class EngineVision(Vision):
                     if register and handle:
                         self._media_handles[k] = handle
             finally:
-                for img, part in jobs:
+                for img, part, *_ in jobs:
                     _unlink_quietly(img)
                     _unlink_quietly(part)
             return [results[k] for k in keys]

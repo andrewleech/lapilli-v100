@@ -127,7 +127,7 @@ public:
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     // [vision] a picture's rows: the encoder's region borrows the prompt path's buffers (and the room planned beside the
     // caches) while a request's pictures are read; images_done gives it back
-    model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+    model::Result encode_image(const uint8_t* data, size_t bytes, const basalt::vision::ImageSizing&, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
     void images_done() override;
     model::Result encode_video(const std::string& path, double fps, int max_frames,

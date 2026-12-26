@@ -6,6 +6,7 @@
 #include "preprocess_internal.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -74,10 +75,27 @@ bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
     return true;
 }
 
-Size fit_size(int w, int h, const Geometry& g) {
+bool take_sizing(std::string_view word, ImageSizing& s) {
+    if (word == "resize=0") {
+        s.resize = false;
+        return true;
+    }
+    const bool lo = word.starts_with("min_pixels=");
+    if (!lo && !word.starts_with("max_pixels=")) return false;
+    word.remove_prefix(11);
+    int64_t n = 0;
+    const auto [end, ec] = std::from_chars(word.data(), word.data() + word.size(), n);
+    if (ec != std::errc() || end != word.data() + word.size() || n <= 0) return false;
+    (lo ? s.min_pixels : s.max_pixels) = n;
+    return true;
+}
+
+Size fit_size(int w, int h, const Geometry& g, const ImageSizing& s) {
     if (w <= 0 || h <= 0 || g.patch <= 0 || g.merge <= 0 || g.max_tokens <= 0) return {0, 0};
     const int64_t f = (int64_t) g.patch * g.merge;
-    const int64_t min_px = (int64_t) std::max(0, g.min_tokens) * f * f, max_px = (int64_t) g.max_tokens * f * f;
+    int64_t max_px = (int64_t) g.max_tokens * f * f;
+    if (s.max_pixels > 0) max_px = std::clamp(s.max_pixels, f * f, max_px);
+    const int64_t min_px = std::min(s.min_pixels > 0 ? s.min_pixels : (int64_t) std::max(0, g.min_tokens) * f * f, max_px);
     // the reference smart_resize's arithmetic: doubles, and Python round() (nearbyint rounds half to even in the
     // default rounding mode)
     auto round_f = [f](double x) { return (int64_t) std::nearbyint(x / (double) f) * f; };
@@ -95,13 +113,13 @@ Size fit_size(int w, int h, const Geometry& g) {
     }
     hb = std::max(f, hb);
     wb = std::max(f, wb);
-    // Clamping one axis up to `f` (or extreme aspect ratios) can push the product past max_tokens; shrink until it fits.
-    while ((hb / f) * (wb / f) > g.max_tokens) {
+    // Clamping one axis up to `f` (or extreme aspect ratios) can push the product past max_px; shrink until it fits.
+    while (hb * wb > max_px) {
         if (hb == f && wb == f) break;
         if (hb == f) {
-            wb = std::max(f, (int64_t) g.max_tokens * f);
+            wb = max_px / (f * f) * f;
         } else if (wb == f) {
-            hb = std::max(f, (int64_t) g.max_tokens * f);
+            hb = max_px / (f * f) * f;
         } else {
             const double beta = std::sqrt((double) hb * (double) wb / (double) max_px);
             const int64_t h2 = std::max(f, floor_f((double) hb / beta));
@@ -335,6 +353,41 @@ Image resize_bicubic_to(const Image& src, int w, int h) { return resize_bicubic(
 
 Image to_canvas(const Image& src, Size target) {
     return resize_bicubic(src, target.w, target.h);
+}
+
+bool read_canvas(const uint8_t* data, size_t len, const Geometry& g, const ImageSizing& s, Image& canvas, std::string& err) {
+    Image img;
+    if (!decode_image(data, len, img, err)) return false;
+    if (s.resize) {
+        canvas = to_canvas(img, fit_size(img.w, img.h, g, s));
+        return true;
+    }
+    const Size to = padded_canvas(img.w, img.h, g);
+    const int f = g.patch * g.merge;
+    const int64_t tokens = (int64_t) (to.w / f) * (to.h / f);
+    if (tokens > g.max_tokens) {
+        err = "the image is " + std::to_string(img.w) + "x" + std::to_string(img.h) + " pixels, " + std::to_string(tokens) +
+              " image tokens without resizing; the limit is " + std::to_string(g.max_tokens);
+        return false;
+    }
+    if (to == Size{img.w, img.h}) {
+        canvas = std::move(img);
+        return true;
+    }
+    canvas.w = to.w;
+    canvas.h = to.h;
+    canvas.rgb.resize((size_t) to.w * to.h * 3);
+    const size_t row = (size_t) to.w * 3, have = (size_t) img.w * 3;
+    for (int y = 0; y < to.h; ++y) {
+        uint8_t* d = canvas.rgb.data() + (size_t) y * row;
+        if (y >= img.h) {
+            std::memcpy(d, d - row, row);
+            continue;
+        }
+        std::memcpy(d, img.rgb.data() + (size_t) y * have, have);
+        for (size_t x = have; x < row; ++x) d[x] = d[x - 3];
+    }
+    return true;
 }
 
 void patchify(const Image& canvas, const Geometry& g, std::vector<float>& out) {

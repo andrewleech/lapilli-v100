@@ -53,6 +53,25 @@ int main() {
                 ++failures;
             }
         }
+        // a request's own limits, exact pixels as in smart_resize (grids from transformers 5.27.1); the model's maximum caps them
+        struct Sized { int w, h; int64_t lo, hi; int ow, oh; };
+        const Sized sized[] = {{2550, 3300, 0, 1000000, 864, 1120}, {2550, 3300, 0, 2000000, 1216, 1600}, {2481, 3508, 0, 3000000, 1440, 2048},
+                               {1275, 1650, 0, 500000, 608, 800}, {3300, 2550, 0, 8000000, 3200, 2464}, {640, 480, 1500000, 0, 1440, 1088}};
+        Geometry ocr;
+        ocr.max_tokens = 16384;
+        for (const Sized& c : sized) {
+            const Size got = fit_size(c.w, c.h, ocr, {c.lo, c.hi});
+            if (got.w != c.ow || got.h != c.oh) {
+                std::fprintf(stderr, "FAIL fit_size %dx%d within %lld..%lld pixels: %dx%d, want %dx%d\n", c.w, c.h, (long long) c.lo,
+                             (long long) c.hi, got.w, got.h, c.ow, c.oh);
+                ++failures;
+            }
+        }
+        if (!(fit_size(9000, 9000, Geometry{}, {0, 1ll << 40}) == fit_size(9000, 9000, Geometry{})) ||
+            !(fit_size(900, 900, Geometry{}, {0, 1}) == Size{32, 32})) {
+            std::fprintf(stderr, "FAIL fit_size: a request's maximum past the model's, or below one token\n");
+            ++failures;
+        }
         // the processor's fused rescale and normalise, (v - 127.5) / 127.5, with one-pixel patches
         Image px{2, 1, {0, 128, 255, 255, 1, 127}};
         std::vector<float> patches;

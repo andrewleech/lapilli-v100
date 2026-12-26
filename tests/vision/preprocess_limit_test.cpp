@@ -134,6 +134,25 @@ int main() {
           "the decoded pixels are the image's");
     check(err.empty(), "a decoded image has no error");
 
+    // Without resizing a picture keeps its pixels and is filled to whole 32-pixel groups; one past the tokens is refused.
+    {
+        Image canvas;
+        ImageSizing as_is;
+        check(take_sizing("resize=0", as_is) && !as_is.resize, "resize=0 is read");
+        check(read_canvas(one.data(), one.size(), Geometry{}, as_is, canvas, err) && canvas.w == 32 && canvas.h == 32, "a 1x1 image fills one group");
+        bool red = canvas.rgb.size() == 32 * 32 * 3;
+        for (size_t i = 0; red && i < canvas.rgb.size(); ++i) red = canvas.rgb[i] == (i % 3 == 0 ? 255 : 0);
+        check(red, "the fill repeats the edge pixels");
+        Geometry none;
+        none.max_tokens = 0;
+        check(!read_canvas(one.data(), one.size(), none, as_is, canvas, err) && err.find("without resizing") != std::string::npos,
+              "an image past the token limit is refused, not scaled");
+        err.clear();
+        ImageSizing s;
+        check(!take_sizing("max_pixels=0", s) && !take_sizing("max_pixels=9x", s) && !take_sizing("resize=1", s) && s.standard(),
+              "a malformed sizing word is left alone");
+    }
+
     // Malformed GGUF projector files must be refused cleanly (no div-by-zero, wraparound OOB, or stack overflow).
     auto write_gguf = [](const std::string& path, const std::vector<uint8_t>& data) {
         std::FILE* f = basalt::platform::open_file_utf8(path, "wb");
