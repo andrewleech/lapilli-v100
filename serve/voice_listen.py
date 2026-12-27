@@ -163,13 +163,15 @@ class Microphone:
         for i in range(0, len(sound), 32000):                # a second at a time: what waited may be long
             if self.gone:
                 return
-            piece, t0 = sound[i: i + 32000], time.perf_counter()
+            piece, voice, t0 = sound[i: i + 32000], h.who and h.voice, time.perf_counter()
             h.sound(piece)
             took = time.perf_counter() - t0
             with self.lock:
                 self.waits -= len(piece)
                 waits = self.waits / 32000
-            if late and len(piece) == 32000:                 # the machine may have done something else for a moment: then it catches up
+            # a second in which a voice took its place says nothing: its network has heard all that came while it was made ready, once
+            if late and len(piece) == 32000 and (h.who and h.voice) is voice:
+                # the machine may have done something else for a moment: then it catches up
                 self.slow, self.took = (self.slow + 1, self.took + took) if took > TOO_SLOW else (0, 0.0)
                 if h.who and waits > BEHIND_S and self.slow > 1 and self.took > JUDGED_S:
                     h.everyone()

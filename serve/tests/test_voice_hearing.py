@@ -233,12 +233,12 @@ class Known(Room):
 
 
     def test_a_busy_moment_is_not_a_slow_processor(self):
-        """The machine does something else for four seconds, then the filter catches up: it is judged once it has. One that never keeps up is
-        found out in a few seconds, the slower the sooner."""
-        for pause, cost, slow in ((4.0, 0.4, 0), (0.0, 1.3, 14), (0.0, 3.0, 10)):
+        """The machine does something else for four seconds, then the filter catches up: it is judged once it has. So is a voice that takes its
+        place after two seconds when both were made at once. One that never keeps up is found out in a few seconds, the slower the sooner."""
+        for pause, cost, slow in ((4.0, 0.4, 0), ("voice", 0.75, 0), (0.0, 1.3, 14), (0.0, 3.0, 10)):
             clock, heard, given_up = [0.0], [0.0], []
             mic = voice_listen.Microphone.__new__(voice_listen.Microphone)
-            mic.waits, mic.slow, mic.took, mic.gone, mic.lock = 0, 0, 0.0, False, threading.Lock()
+            mic.waits, mic.slow, mic.took, mic.gone, mic.lock = 0 if pause != "voice" else 48000, 0, 0.0, False, threading.Lock()
 
             def spend(seconds):
                 clock[0] += seconds                                          # and the microphone goes on meanwhile
@@ -246,8 +246,12 @@ class Known(Room):
 
             def sound(piece):
                 heard[0] += len(piece) / 32000
-                spend(cost * len(piece) / 32000 + (pause if 5 <= heard[0] < 5 + len(piece) / 32000 else 0.0))
-            h = SimpleNamespace(who="near", sound=sound, everyone=lambda: given_up.append(clock[0]))
+                if pause == "voice":
+                    h.voice = heard[0] >= 3
+                    spend(1.35 if heard[0] < 3 else 4.0 if heard[0] < 4 else cost * len(piece) / 32000)
+                else:
+                    spend(cost * len(piece) / 32000 + (pause if 5 <= heard[0] < 5 + len(piece) / 32000 else 0.0))
+            h = SimpleNamespace(who="near", voice=None, sound=sound, everyone=lambda: given_up.append(clock[0]))
             with mock.patch.object(voice_listen, "time", SimpleNamespace(perf_counter=lambda: clock[0])):
                 while clock[0] < 30 and not given_up:
                     if mic.waits < 1024:
