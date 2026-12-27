@@ -2938,9 +2938,9 @@ function ecrireBlocs(el, html) {
 }
 function ecrireDans(el, neuf) {
   const a = [...el.childNodes], b = [...neuf.childNodes], seul = (x) => x.cloneNode(false);
-  b.forEach((x, i) => { const y = a[i];
+  b.forEach((x, i) => { const y = a[i], u = y && y.data, v = x.data; let n = 0;
     if (!y) el.append(x); else if (x.isEqualNode(y)) return;
-    else if (y.data && x.data && x.data.startsWith(y.data)) y.appendData(x.data.slice(y.data.length));
+    else if (u && v) { while (n < u.length && u[n] === v[n]) n++; y.replaceData(n, u.length - n, v.slice(n)); }   // words: their end only ("**bo", then bold)
     else if (seul(x).isEqualNode(seul(y))) ecrireDans(y, x); else y.replaceWith(x);
   });
   for (const x of a.slice(b.length)) x.remove();

@@ -27,7 +27,7 @@ BLOCKS = r"""
     remove() { if (this.box) this.box.childNodes = this.box.childNodes.filter((x) => x !== this); }
     replaceWith(x) { x.box = this.box; this.box.childNodes = this.box.childNodes.map((y) => (y === this ? x : y)); }
     removeAttribute() {}
-    appendData(words) { this.data += words; }
+    replaceData(at, count, words) { this.data = this.data.slice(0, at) + words + this.data.slice(at + count); }
     cloneNode() { return new Part(this.tag, this.data); }
     isEqualNode(other) { return !!other && other.html === this.html; }
     all() { return this.childNodes.flatMap((x) => [x, ...x.all()]); }
@@ -72,7 +72,8 @@ class WhatIsWritten(unittest.TestCase):
         for name, text in {"an item of a list": ["- the first, `with code`\n- One", " more\n", "- The", " end"],
                            "a line of a table": ["| A | B |\n|---|---|\n| first | 1 |\n| One", " more | 2 |\n", "| The", " end | 3 |"],
                            "the words before a code": ["The first words.\n\n```js\nlet a = 1;\n", "let b", " = 2;\n", "```"],
-                           "the start of a paragraph": ["The first words,", " one", " more,", " and the end."]}.items():
+                           "the start of a paragraph": ["The first words,", " one", " more,", " and the end."],
+                           "the words before a bold one": ["The first words. One **mo", "re** and", " the end."]}.items():
             with self.subTest(name):
                 self.assertEqual(written(".reponse", json.dumps(text) + ".map((content) => ({content}))", 'box.inside === run("enHtml")(m.texte)'), STAYS)
 
