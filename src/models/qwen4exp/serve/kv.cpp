@@ -573,14 +573,16 @@ int64_t Engine::kv_admission_floor(const KvSide& sd, const basalt::core::Session
     return admission_floor_slots(cache_floor_slots_side(sd), split_floor, new_cells, kReadCells, peers);
 }
 
-// Whether the cells slot b needs for `positions` positions fit on every side as the room is now: the free VRAM above the reserve,
-// the window graphs' room and what the read's kernels load later, then the expert cache's elastic tail down to the floor a read
-// keeps.  The cells are backed one step at a time as the prompt reads (Session::kv_admit); this is the check of the last
-// step, which needs the most.  False keeps the whole backing up front, as does a reproducible start (its KV budget is planned
-// for whole requests).
+// Whether to back slot b's cells for `positions` positions one step at a time as the prompt reads (Session::kv_admit): some side
+// takes from its expert cache for them, and every side holds them as the room is now (the free VRAM above the reserve, the
+// window graphs' room and what the read's kernels load later, then the cache's elastic tail down to the floor a read keeps).
+// This is the check of the last step, which needs the most.  False backs the whole up front: where it fits in free VRAM steps
+// keep nothing for the cache, a fit that does not hold is refused before the read, and a reproducible start plans its KV
+// budget for whole requests.
 bool Engine::kv_can_back(int b, int64_t positions) {
     if (kv_floor <= 0 || o.reproducible) return false;
     const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
+    bool takes_cache = false;
     for (int k = 0; k <= (int) stages.size(); ++k) {
         const KvSide sd = kv_side(k);
         basalt::core::SessionState& s = stage_state((size_t) k, b);
@@ -594,6 +596,7 @@ bool Engine::kv_can_back(int b, int64_t positions) {
         const int64_t room = read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom() +
                                                            (kLazyKernelsMib << 20));
         if (add <= room) continue;
+        takes_cache = true;
         const basalt::core::ExpertCache& cache = *sd.cache;
         if (!cache.segmented() || cache.elastic_bytes() <= 0) return false;
         const int64_t keep = std::max<int64_t>(0, (cache.mapped_bytes() - (add - room)) / gran * gran);
@@ -601,7 +604,7 @@ bool Engine::kv_can_back(int b, int64_t positions) {
         if (keep < full - cache.elastic_bytes() || cache.slots_after_shrink(keep) < kv_admission_floor(sd, s, cells - held))
             return false;
     }
-    return true;
+    return takes_cache;
 }
 
 // `shrink` false: only VRAM that is free now (a prompt read is running beside the windows, its loan in the

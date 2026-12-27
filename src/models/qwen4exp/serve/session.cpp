@@ -678,9 +678,9 @@ Result Session::kv_back(int64_t positions) {
     return e_.slot_kv_back(b_, positions);
 }
 
-// A cold read's admission: with every card able to back the whole prompt and its first window (kv_can_back), only the first
-// step's cells are backed now and prefill_chunk backs the rest as the read reaches them, so a long prompt reads with the larger
-// expert cache until the KV needs the room. Otherwise the whole is backed at once.
+// A cold read's admission: where the whole prompt's KV would take from an expert cache and still fits (kv_can_back), only the
+// first step's cells are backed now and prefill_chunk backs the rest as the read reaches them, so a long prompt reads with the
+// larger expert cache until the KV needs the room. Otherwise the whole is backed at once.
 Result Session::kv_admit(int64_t positions) {
     if (positions <= kPrefillGrowth || !e_.kv_can_back(b_, positions)) return kv_back(positions);
     prefill_target_ = prefill_backed_ = 0;

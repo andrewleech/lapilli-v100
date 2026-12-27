@@ -796,8 +796,8 @@ private:
     bool cards_idle(const char* what, std::string& e);
     bool zero_slot(int b, std::string& e);
     basalt::model::Result slot_kv_back(int b, int64_t positions);
-    /// Whether slot b's cells can all be backed for `positions` positions on every side, with the cache above its floors after
-    /// the shrinks, while the room is read now: what a cold read checks before it backs its KV in steps (Session::kv_admit).
+    /// Whether a cold read backs slot b's KV for `positions` positions in steps (Session::kv_admit): some side's cache gives room
+    /// for it, and every side can hold the whole with its cache above the floor, as the room is read now.
     bool kv_can_back(int b, int64_t positions);
     void slot_kv_trim(int b, int64_t positions);
     bool trims_due() const;
