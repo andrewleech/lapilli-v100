@@ -103,7 +103,7 @@ Given on the command line or in a config file ([configuration](../configuration/
 | `--ple-io direct` or `ram` | `direct` (the default) reads the n-gram table's rows from the SSD, so it takes no RAM of its own; `ram` locks the table in RAM at start and reads its rows faster. A rotational disk needs `ram`. |
 | `--kv` | `fp16` (default), `int8` (recommended) or `k8v4` (accepted as on Flash-Next, not measured on this model). (Lapilli) `nvfp4` and `k8v5` are not ported to the V100: the start stops with a sentence naming the three that run. |
 | `--max-context` | Default 8,192, up to 1,048,576. |
-| `--drafter`, `--spec` | `mtp` (on a V100 the default when the pack has one), `dflash2` (the default for a pack without an MTP) or `dmtp` (the default on one card or beside a peer when the pack has its section); neither block drafter runs with a layer split; `--spec` default 8, `0` turns drafting off ([drafting](#drafting)). |
+| `--drafter`, `--spec` | `mtp` (on a V100 the default when the pack has one), `dflash2` (the default for a pack without an MTP) or `dmtp` (the default on one card or beside a peer when the pack has its section); `dmtp` does not run with a layer split; `--spec` default 8, `0` turns drafting off ([drafting](#drafting)). |
 | `--max-running` | The most requests that run at once, 1 to 64, default 1 (continuous batching: every slot's cells and state come from the KV pool; the batch windows are sized for N). |
 | `gpu`, `gpu-mode`, `gpu-share` | Cards and what they do together: `peer` and `split` as on Flash-Next, and the server's `pool` (one engine per card). One card by default. |
 | `--vision`, `--video-max-tokens` | Images and video ([images and video](#images-and-video)). |
@@ -131,8 +131,7 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
   main card: its room past the experts the main card lacks holds copies of the main card's coldest experts, so a long context's KV does not
   move those experts to the CPU ([GPUs](../configuration/gpus.md#peer-mode)); (Lapilli) the elastic KV needs the driver's virtual
   memory, which a V100 does not have under Windows ([platforms](../platforms.md#windows-limitations)). The DFlash 2 drafter runs beside a peer as it
-  does on one card, but not with a layer split, where the MTP drafts (in Lapilli its taps would come from a prefill that Lapilli does not
-  keep). The server's
+  does on one card; with a layer split the MTP drafts unless `--drafter dflash2` asks for the block drafter ([drafting](#drafting)). The server's
   `gpu-mode pool` runs one single-card engine per card, each needing room for the model and its KV cache, with `--max-running`
   per card ([GPUs](../configuration/gpus.md#request-pooling)).
 
@@ -155,7 +154,7 @@ releases it. Set the limit to zero to skip caching.
 ## Drafting
 
 On by default (`--spec` default 8; `--spec 0` turns it off). On a V100 the pack's MTP drafts, with a layer split too; its
-DFlash 2 block drafter, when it has one, drafts with `--drafter dflash2` on one card or beside a peer (below), and by default only
+DFlash 2 block drafter, when it has one, drafts with `--drafter dflash2` on one card, beside a peer or with a layer split (below), and by default only
 in a pack without an MTP. Greedy output is bitwise the same
 with drafting on or off. The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the
 `mtp/draft_vocab` section): its draft steps score those tokens' head rows, plus the conversation's own tokens that the list
@@ -207,6 +206,9 @@ that the conversations used: each draft's anchor, a prompt's latest 768) instead
 listed tokens' rows on the card: the whole codebooks stay in pinned host memory, read for the other tokens (the same
 values, so the same drafts). (Lapilli) Basalt's measurements, on Blackwell. It is
 much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose.
+
+With a layer split the drafter, its rings and a copy of the output head stay on the first card. The stages write their
+target layers' features to pinned host memory that every card maps, so the cards need no peer access.
 
 On a V100 (Lapilli) the MTP stays the default when the pack has both, and `--drafter dflash2` takes the block drafter: there it
 writes structured output 59 to 61% faster than the MTP and prose 5% slower, and reads a prompt of 4K, 16K and 32K tokens at 4,815,

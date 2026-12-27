@@ -5,8 +5,10 @@
 #include "pool_floor_room.hpp"
 #include "../cli/kv_batch.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/host_plan.hpp"
 
 #include <cstdlib>   // getenv
+#include <cstring>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -195,15 +197,42 @@ int Engine::init_verify() {
         basalt::log::warn("basalt serve", "verify window arena %.1f MiB, the expert cache was sized for %.1f MiB",
                           (double) ver.arena_held() / 1048576.0, (double) window_arena_planned / 1048576.0);
     if (df_on) {   // the windows and the prompt chunks write the block drafter's taps
+        const auto& targets = dflash2.config().targets;
+        const int64_t ld = dflash2.tap_ld();
         if (!multi_gpu) {
             for (int st = 0; st < n_stages; ++st)
-                stage_ver(st).set_dflash2_taps(dflash2.taps(0), dflash2.tap_ld(), dflash2.config().targets);
-            sp.set_dflash2_taps(dflash2.taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets);
-        } else {   // (Lapilli) never: engine_run keeps the block drafter off a layer split, whose taps come from the last
-                   // stage's prefill (upstream's Prefill::set_dflash2_taps_ring and last_dflash2_taps, which Lapilli's prefill does
-                   // not keep)
-            basalt::log::error("basalt serve", "dflash2: the block drafter does not run across a layer split in Lapilli");
-            return 1;
+                stage_ver(st).set_dflash2_taps(dflash2.taps(0), ld, targets);
+            sp.set_dflash2_taps(dflash2.taps(1), ld, basalt::core::Dflash2Drafter::kTapRows, targets);
+        } else {
+            // a layer split: the stages write the taps to mapped pinned host memory, which the drafter's card reads (the cards
+            // need no peer access): one buffer a chain for the windows, a ring of one prompt chunk's rows per stage
+            auto mapped_taps = [&](int64_t rows, float*& dev_out) -> bool {
+                const size_t bytes = (size_t) rows * (size_t) ld * sizeof(float);
+                float* host = nullptr;
+                if (basalt::core::host_alloc((void**) &host, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                    basalt::log::error("basalt serve", "dflash2: layer-split tap allocation failed");
+                    return false;
+                }
+                df_tap_hosts.push_back(host);
+                if (cudaHostGetDevicePointer((void**) &dev_out, host, 0) != cudaSuccess) {
+                    basalt::log::error("basalt serve", "dflash2: layer-split tap mapping failed");
+                    return false;
+                }
+                std::memset(host, 0, bytes);
+                return true;
+            };
+            if (!mapped_taps(ver.max_t(), df_tap_dev[0])) return 1;
+            if (pipe_batch_on && !mapped_taps(ver.max_t(), df_tap_dev[1])) return 1;
+            for (int st = 0; st < n_stages; ++st) {
+                const basalt::core::OnDevice on(st == 0 ? 0 : stages[(size_t) st - 1]->dev);
+                stage_ver(st).set_dflash2_taps(df_tap_dev[0], ld, targets);
+            }
+            df_pf_tap_dev.assign((size_t) n_stages, nullptr);
+            for (float*& ring : df_pf_tap_dev)
+                if (!mapped_taps(basalt::core::Dflash2Drafter::kTapRows, ring)) return 1;
+            sp.set_dflash2_taps_ring(df_pf_tap_dev, ld, basalt::core::Dflash2Drafter::kTapRows, targets);
+            for (auto& st : stages)   // each chunk's ring buffer is handed down with its rows
+                st->sp.set_dflash2_taps(nullptr, ld, basalt::core::Dflash2Drafter::kTapRows, targets);
         }
     }
     if (dm_on) {   // the DMTP drafter's taps take the same wiring (the two block drafters never load together)

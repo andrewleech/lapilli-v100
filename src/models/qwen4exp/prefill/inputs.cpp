@@ -16,6 +16,7 @@ using namespace detail;
 
 bool Prefill::Run::Chunk::inputs() {
     m.gemm.keep_weights(laned);   // (Lapilli) whatever the scratch holds is another read's
+    if (first_stage && !owner.df_taps_ring_.empty()) owner.df_taps_ = owner.df_taps_ring_[owner.df_tap_slot_];
     // ---- embeddings, broadcast to the four streams - or, in a later stage of a layer split, the rows the
     // previous stage handed on
     if (owner.hand_in_ != nullptr) {

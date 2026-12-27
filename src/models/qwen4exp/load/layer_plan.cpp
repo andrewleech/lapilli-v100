@@ -1,5 +1,6 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "context.hpp"
 #include "window_rows.hpp"
 
@@ -38,6 +39,20 @@ int layer_plan(Context& context) {
     // Once sessions and heads are allocated, cache_fill prices each stage's post-cache buffers from their exact shapes.
     // the pipeline's two microbatches take windows wider than the ordinary rows (cache_size): the cut counts their growth
     const int64_t pipe_wide_mib = pipe_batch_want ? pipe_wide_cut_mib(o.batch, o.spec) : 0;
+    int64_t drafter_mib = engine_local::kSplitDrafterMib;
+    if ((multi_gpu || *context.split_same) && !o.dflash2.empty() && o.spec >= 2) {
+        // the block drafter instead: its section, rings, taps and scratch, and its copy of the head
+        const auto& section = context.srcs->dflash2;
+        basalt::core::Dflash2Config dc;
+        basalt::core::NativeHead::Form head;
+        if (!basalt::core::Dflash2Config::from_meta(context.model_file->meta(), g, section.bytes, dc, err) ||
+            !basalt::core::NativeHead::plan_form(o.native_shards, *context.model_file, head, err))
+            return fatal_start_error(err);
+        const uint64_t bytes = basalt::core::Dflash2Drafter::plan_bytes(dc, g, std::max(o.batch, 1),
+                                                                        basalt::models::qwen4exp::window_rows(o),
+                                                                        section.bytes, head.bytes()) + head.bytes();
+        drafter_mib = (int64_t) ((bytes + (1ull << 20) - 1) >> 20);
+    }
     auto stage_room = [&](int dev, bool later, int64_t extra_mib) -> int64_t {
         const basalt::core::OnDevice on(dev);
         size_t fb = 0, tb = 0;
@@ -64,7 +79,7 @@ int layer_plan(Context& context) {
         const int64_t kv_cells = elastic_kv_floor(context);
         in.max_context = kv_cells > 0 ? kv_cells : o.max_context;
         in.room = [&, ns](size_t i) -> uint64_t {
-            return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0, i == 0 ? engine_local::kSplitDrafterMib : i + 1 == ns ? engine_local::kSplitHeadMib : 0);
+            return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0, i == 0 ? drafter_mib : i + 1 == ns ? engine_local::kSplitHeadMib : 0);
         };
         in.split_at = &split_at;
         in.split_devs = &split_devs;

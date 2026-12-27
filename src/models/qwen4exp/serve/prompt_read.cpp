@@ -672,10 +672,12 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
                            [&] { return rt_.mtp.prefill_store(owner, R_rows, nxt.data(), T, p0, ce, first_needed); })) return false;
         }
         if (rt_.df_on) {   // the block drafter's context: the chunk's last rows, the ones its window can still reach
-            const basalt::prefill::Prefill::TapRows taps = rt_.sp.dflash2_tap_rows();
+            const basalt::prefill::Prefill::TapRows taps = head.dflash2_tap_rows();
             const int64_t tail = p0 + T - taps.n;
             if (taps.n < T) rt_.dflash2.skip_prompt_gap(rt_.df_read_sess, tail);
-            if (!rt_.dflash2.commit(1, rt_.df_read_sess, (int) taps.row0, (int) taps.n, tail, nullptr, ce)) return false;
+            const basalt::core::OnDevice on_df(0);
+            if (!rt_.dflash2.commit(1, rt_.df_read_sess, (int) taps.row0, (int) taps.n, tail, nullptr, ce,
+                                    rt_.multi_gpu ? head.last_dflash2_taps() : nullptr)) return false;
         }
         if (rt_.dm_on) {   // the DMTP drafter's context: the same chunk rows
             const basalt::prefill::Prefill::TapRows taps = rt_.sp.dflash2_tap_rows();
