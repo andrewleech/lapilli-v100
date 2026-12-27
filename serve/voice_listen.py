@@ -42,6 +42,7 @@ READY, EVENT, ALONE = 20, 21, 22
 PAYLOAD_MAX = 1 << 24
 BEHIND_S, TOO_SLOW, JUDGED_S = 1.0, 0.9, 4.0 # the filter is late from this many seconds of sound that wait for it; when, late, it takes more than
                                              # this part of a second to hear one, and again, for this long, this processor cannot keep up
+WAITS_S = 0.25                               # from this much sound that waits, the filter computes only where someone may speak
 
 
 def read_message(f):
@@ -156,7 +157,7 @@ class Microphone:
                     return
 
     def _hear(self, h, sound: bytes) -> None:
-        late = len(sound) >= BEHIND_S * 32000
+        late, h.late = len(sound) >= BEHIND_S * 32000, len(sound) >= WAITS_S * 32000
         if not late:
             self.slow, self.took = 0, 0.0
         for i in range(0, len(sound), 32000):                # a second at a time: what waited may be long

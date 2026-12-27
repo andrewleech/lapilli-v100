@@ -244,6 +244,7 @@ class Hearing:
         self.t = Who(**{k: v for k, v in want.items() if k in Who.__dataclass_fields__})
         self.rest = b""                                      # what does not fill a sample, or a frame, yet
         self.vad = tools.vad()                               # of the sound the turns are made of
+        self.late = False                                    # sound waits already for what is being heard: told by who gives it
         if not self.who:
             return
         self.raw, self.alone = Kept(), Kept()                # the microphone's sound; the voice alone
@@ -436,9 +437,9 @@ class Hearing:
 
     def _take_out(self, x: np.ndarray) -> None:
         """More of the microphone's sound through the network, which rests while nobody has spoken for a moment: a quiet room costs nothing.
-        Not while the voice speaks: someone who interrupts it is heard at once."""
+        Not while the voice speaks: someone who interrupts it is heard at once; unless sound waits for it, which they would wait behind."""
         n = int(self.t.quiet_s * RATE) // FRAME
-        if self.turns.state == "idle" and not self.turns.playing and len(self.p) > n and max(self.p[-n:]) < 0.1:
+        if self.turns.state == "idle" and (self.late or not self.turns.playing) and len(self.p) > n and max(self.p[-n:]) < 0.1:
             self.held = np.concatenate([self.held, x])
             old = len(self.held) - int(self.t.before_s * RATE)
             if old > 0:
@@ -692,13 +693,23 @@ class Hearing:
         if best.like(mark) >= max(least, self.voice.like(mark) + 0.1):
             self.making = _Making(self, mark, begin, since, "known", best)
 
+    def _meanwhile(self, new: _Making) -> list:
+        """What came while that voice was made ready, out of its network, half a second at a time: only where someone may have spoken. Whoever
+        speaks now would wait for the silence before them, on a processor that has other work."""
+        n, out = int(self.t.quiet_s * RATE) // FRAME, []
+        for i in range(new.end, self.raw.end, RATE // 2):
+            x = self.raw.cut(i, min(i + RATE // 2, self.raw.end))
+            near = self.p[max(0, i // FRAME - n): (i + len(x) + int(self.t.before_s * RATE)) // FRAME + 1]
+            out.append(new.stream.push(x * new.gain, max(near, default=1.0) >= 0.1) / new.gain)
+        return out
+
     def _change(self) -> None:
         """The voice made ready takes its place: the turns are made again from where it began to speak, after the last words told already (a
         sentence may have ended, and been answered, while it was being made ready)."""
         new, self.making = self.making, None
         if new.failed is not None:
             raise new.failed
-        out = np.concatenate([new.out, new.stream.push(self.raw.cut(new.end, self.raw.end) * new.gain) / new.gain])
+        out = np.concatenate([new.out, *self._meanwhile(new)])
         self.voice, self.stream, self.first, self.held = new.voice, new.stream, np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32)
         since = -(-max(min(max(new.since, self.pressed), self.turns.pos), self.done, new.at) // FRAME) * FRAME
         self.sure, self.away = None, 0

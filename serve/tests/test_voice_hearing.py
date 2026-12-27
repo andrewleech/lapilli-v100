@@ -3,6 +3,7 @@ the stand-ins of voice_room.py."""
 import json
 import random
 import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -356,6 +357,23 @@ class Quiet(Room):
             h.sound(bytes(FRAME * 2))
         self.assertGreater(len(runs), 95)
 
+    def test_nobody_waits_behind_a_silence(self):
+        """The machine did something else while the voice spoke, and someone interrupts it: of the silence that waited before their words, the
+        network computes the last moment only."""
+        runs, said, run = [], [], self.tools.isolator.chunk.run
+        self.tools.isolator.chunk.run = lambda names, feeds: runs.append((feeds["wav"].shape[1] - 384) / RATE) or run(names, feeds)
+        mic = voice_listen.Microphone(lambda who: self.tools, {"who": "known"}, [self.me], said.append, lambda at, pcm: None)
+        mic.send(voice_listen.PLAYING, b"\1")
+        x = room(12, (ME, 10, 1, 0.4))
+        mic.send(voice_listen.SOUND, x.tobytes())
+        for _ in range(500):
+            if not mic.waits:
+                break
+            time.sleep(0.02)
+        mic.send(voice_listen.CLOSE, b"")
+        self.assertEqual([(e["e"], round(e["from"] / RATE, 1)) for e in said if e["e"] == "start"], [("start", 9.6)])
+        self.assertLess(sum(runs), 5)                                        # the first second, the words and what is around them
+
 
 class Near(Room):
     def test_the_voice_that_starts(self):
@@ -589,6 +607,27 @@ class Near(Room):
         self.assertEqual(self.how(), ["first"])
         pauses = [round(e["from"] / RATE) for e in said if e["e"] == "pause"]
         self.assertEqual(pauses, [2, 10])
+
+    def test_what_came_meanwhile_is_computed_where_someone_spoke(self):
+        """The voice took its time to be made ready, and someone speaks as it takes its place: their words do not wait for the silence."""
+        jobs, runs, said, alone = [], [], [], np.zeros(20 * RATE, dtype=np.int16)
+        t = tools(jobs.append)
+        run = t.isolator.chunk.run
+        t.isolator.chunk.run = lambda names, feeds: runs.append((feeds["wav"].shape[1] - 384) / RATE) or run(names, feeds)
+
+        def give(at, pcm):
+            alone[at: at + len(pcm)] = pcm
+        x = room(18, (ME, 2, 4, 0.4), (ME, 15, 2, 0.4))
+        h = H.Hearing(t, {"who": "near"}, said.append, give)
+        for i in range(0, len(x), FRAME):
+            if jobs and i > 15.5 * RATE:
+                jobs.pop()()
+                runs.clear()
+            h.sound(x[i: i + FRAME].tobytes())
+        self.assertEqual([e["how"] for e in said if e["e"] == "voice"], ["first"])
+        self.assertEqual([round(e["from"] / RATE) for e in said if e["e"] == "pause"], [2, 15])
+        self.assertLess(sum(runs), 7)                                        # of the twelve seconds that came since: the end of the first words, the others
+        self.assertGreater(np.abs(alone[15 * RATE: 15 * RATE + 1500]).max(), 0.35 * 32768)           # the first of which is whole
 
     def test_a_network_that_fails_is_said(self):
         t = tools()
