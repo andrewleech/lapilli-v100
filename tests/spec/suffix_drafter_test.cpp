@@ -2,6 +2,7 @@
 #include "basalt/spec/suffix_drafter.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -14,6 +15,8 @@ void check(bool ok, const char* what) {
 }
 
 void unit_tests() {
+    const char* mode = std::getenv("BASALT_SUFFIX_RECENT");
+    const bool recent = mode && std::strcmp(mode, "1") == 0;
     {   // a repeated passage is proposed verbatim
         SuffixDrafter d;
         const std::vector<int32_t> doc = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
@@ -32,14 +35,31 @@ void unit_tests() {
         int32_t out[4];
         check(d.propose(4, out) == 0, "no match proposes nothing");
     }
-    {   // two occurrences of the trigram: the longer match wins even though it is older
+    {   // two occurrences of the trigram: the longer match wins even though it is older, unless the newest is asked for
         SuffixDrafter d;
         const std::vector<int32_t> doc = {7, 8, 1, 2, 3, 100, 101, 9, 1, 2, 3, 200, 201, 50, 7, 8, 1, 2, 3};
         d.append(doc.data(), doc.size());
         int32_t out[2];
         const int n = d.propose(2, out);
-        check(n == 2 && out[0] == 100 && out[1] == 101, "longest match preferred over most recent");
-        check(d.last_match() == 5, "longest match length 5");
+        if (recent) {
+            check(n == 2 && out[0] == 200 && out[1] == 201, "newest exact trigram preferred");
+        } else {
+            check(n == 2 && out[0] == 100 && out[1] == 101, "longest match preferred over most recent");
+            check(d.last_match() == 5, "longest match length 5");
+        }
+    }
+    if (recent) {
+        SuffixDrafter d;
+        const std::vector<int32_t> doc = {1, 2, 3, 4, 5, 6, 7, 8, 9, 4, 5, 6, 44, 1, 2, 3};
+        d.sync(doc.data(), doc.size());
+        int32_t out[3];
+        check(d.propose(3, out) == 3 && out[0] == 4, "start of copied run");
+        check(d.propose_after(&doc[3], 3, 3, out) == 3 && out[0] == 7, "extend the cursor across a hypothetical match");
+        d.append(&doc[3], 3);
+        check(d.propose(3, out) == 3 && out[0] == 7, "continue copying instead of restarting at the newer 4 5 6");
+        const int32_t diverge = 44;
+        d.append(&diverge, 1);
+        check(d.propose(3, out) == 3 && out[0] == 1, "restart at a new match after rejecting a draft");
     }
     {   // a match shorter than min_match is ignored (only a bigram in common)
         SuffixDrafter d(4);
@@ -69,8 +89,12 @@ void unit_tests() {
         d.append(doc.data(), doc.size());
         int32_t out[4];
         const int n = d.propose(4, out);
-        check(n == 4 && out[0] == 1012 && out[3] == 1015, "an old source behind a common trigram is found");
-        check(d.last_match() >= 12, "its match is the whole quoted stretch");
+        if (recent) {
+            check(n == 4 && out[0] == 3007, "newest match after repeated trigram");
+        } else {
+            check(n == 4 && out[0] == 1012 && out[3] == 1015, "an old source behind a common trigram is found");
+            check(d.last_match() >= 12, "its match is the whole quoted stretch");
+        }
     }
     {   // a reset forgets the whole history
         SuffixDrafter d;
@@ -316,7 +340,7 @@ void unit_tests() {
               slot.last_match() == reference.last_match(),
               "a stale cursor does not survive admission");
     }
-    {   // the case the cursor is for: two copies of one suffix, different continuations, and an accept that
+    if (!recent) {   // the case the cursor is for: two copies of one suffix, different continuations, and an accept that
         // puts the newer copy level. max_match of 8 is what the quote reaches, so both cap alike and the
         // search tie-break (most recent first) hands the answer to the other copy; the locked source does not.
         const std::vector<int32_t> two = {
