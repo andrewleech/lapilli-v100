@@ -610,12 +610,17 @@ bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
     // and a request with its own seed keep the drafter's best candidates and the plain draws.
     st_.dtemp = block_ && sampled && sampling_.draw_drafts ? sampling_.temperature : 0.0f;
     st_.dseed = sampling_.seed;
-    if (r.drawn_drafts && st_.dtemp > 0.0f && r.n_tokens > 1) {
+    // (Lapilli) The window's rows can go on past the drafts this block drew (copies of the text appended to them, up to 8 on
+    // a block of 7): those rows have no draft of their own, and what the buffers hold there is an older, wider block's.
+    const bool here = drawn_block_.pos == r.pos && drawn_block_.anchor == r.tokens[0];
+    const int n_drawn = r.drawn_drafts && here ? std::min(r.n_tokens - 1, drawn_block_.n) : 0;
+    drawn_block_.n = 0;   // one window's
+    if (n_drawn > 0 && st_.dtemp > 0.0f) {
         sampling_.drafts = st_.dids;
         sampling_.q_ids = st_.dq_ids;
         sampling_.q_p = st_.dq_p;
         sampling_.q_n = m_.w.dflash.top_k;
-        sampling_.n_drawn = r.n_tokens - 1;
+        sampling_.n_drawn = n_drawn;
     }
     if (history_len_ > 0) {
         const size_t need = (size_t) std::max(history_len_, kHistoryCap) * kWindow;

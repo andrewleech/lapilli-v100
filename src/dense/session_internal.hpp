@@ -218,6 +218,13 @@ private:
     bool drafter_ = false, block_ = false;
     bool use_block_ = false;   // of both: which one the next drafts come from
     int n_draft_ = 0;
+    /// (Lapilli) How many drafts the block drafter drew after `anchor` at `pos`, as draft_end read them, for the one window
+    /// that begins there; 0: none, or a window has had them.
+    struct DrawnBlock {
+        int64_t pos = -1;
+        int32_t anchor = -1;
+        int n = 0;
+    } drawn_block_;
     // a lone session's MTP chain: the steps launched (-1: none of its own), the position its first draft takes, the most
     // steps; each step's end and the first four floats of its pick, as the host and as the card see them
     int steps_made_ = -1, steps_cap_ = 0;
