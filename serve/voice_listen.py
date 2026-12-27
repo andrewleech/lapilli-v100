@@ -99,7 +99,8 @@ class Microphone:
 
     def __init__(self, tools, want: dict, voices: list, say, give):
         self.inbox: queue.SimpleQueue = queue.SimpleQueue()
-        self.waits = 0                                       # bytes of sound received and not heard yet
+        self.waits = self.came = 0                           # bytes of sound received and not heard yet; received in all
+        self.speaks, self.hearing = False, None              # whether the model's voice speaks now, whatever waits before that; what hears
         self.slow, self.took = 0, 0.0                        # the last seconds of sound that were heard too slowly, in a row: how many, and for how long
         self.gone = False                                    # closed: what it has not heard yet is for nobody
         self.lock = threading.Lock()
@@ -110,6 +111,14 @@ class Microphone:
         if kind == SOUND:
             with self.lock:
                 self.waits += len(data)
+                late = self.waits >= BEHIND_S * 32000
+            if self.hearing is not None:                     # here, not in the microphone's thread: the network may be computing there
+                self.hearing.ahead(self.came // 2, data, late, self.speaks)
+            self.came += len(data)
+        elif kind == PLAYING:
+            self.speaks = data[:1] == b"\1"
+        elif kind == FORGET and self.hearing is not None and self.hearing.nobody_early():
+            return                                           # of someone heard ahead: the microphone's thread has not got to them
         elif kind == CLOSE:
             self.gone = True
         self.inbox.put((kind, data))
@@ -125,7 +134,7 @@ class Microphone:
     def _work(self) -> None:
         from serve.voice_hearing import Hearing
         tools, want, voices, say, give = self.args
-        h = Hearing(tools(want.get("who")), want, say, give, voices)
+        h = self.hearing = Hearing(tools(want.get("who")), want, say, give, voices)
         while True:
             messages = [self.inbox.get()]
             while True:

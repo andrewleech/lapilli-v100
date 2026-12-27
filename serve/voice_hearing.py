@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import threading
 from array import array
-from collections import namedtuple
+from collections import deque, namedtuple
 from dataclasses import dataclass
 
 import numpy as np
@@ -65,6 +65,11 @@ class Who:
                                              # from its other end
     alone_s: float = 60.0
     away: float = 1.2                        # seconds of it that the network takes away: whose voice it is is looked at without waiting for a pause
+    ahead_far: float = 3.0                   # ahead of the filter, dB under its level up to which someone who speaks may be it;
+    ahead_s: float = 1.0                     # this long after they began, they are someone else when their print is less like its own than
+    ahead_like: float = 0.25                 # this. For a minute after such a mistake, nobody is heard ahead before their print is more like
+    ahead_sure: float = 0.35                 # its own than this,
+    ahead_most: float = 1.8                  # looked at until then. That late, the filter has found their words too, or there were none
 
 
 def judged(like: float, seconds: float, under: float, taken: float, above: float, sure: float, here: float, quiet: bool, others: bool) -> bool:
@@ -223,6 +228,49 @@ class _Making:
         tools.apart(work)
 
 
+class Ahead:
+    """The microphone's sound as it comes, while the filter is late and the model's voice speaks: when someone interrupts it."""
+
+    def __init__(self, tools: Tools, timing: Timing, at: int, warned: bool):
+        """at: the position it begins at; warned: someone else was taken for the voice listened to, not long ago: nobody is told before their
+        print is known."""
+        self.ear, self.prints, self.turns, self.warned = tools.vad(), tools.prints, Turns(lambda sound: 0.0, timing), warned
+        self.turns.playing = True
+        self.turns.again(at, np.zeros(0, dtype=np.int16))
+        self.x, self.d, self.rest = deque(maxlen=2 * RATE // FRAME), array("f"), b""     # the last frames; the dB of all; what does not fill one yet
+        self.begin, self.wait, self.over = None, 0.0, False  # where someone began to speak; how long after it their print is looked at next
+
+    def hear(self, data: bytes, voice: Voice, known: list, t: Who):
+        """More of it: "start" when someone as loud as the voice listened to speaks, "other" when it was not that voice, or one of those known."""
+        data = self.rest + data
+        whole = len(data) // (FRAME * 2) * (FRAME * 2)
+        self.rest = data[whole:]
+        for x in np.frombuffer(data[:whole], dtype="<i2").astype(np.float32).reshape(-1, FRAME) / 32768.0:
+            self.x.append(x)
+            self.d.append(db(x))
+            near = max(self.d[-t.span:]) >= voice.level - t.ahead_far
+            for e in self.turns.feed(pcm(x), self.ear(pcm(x * voice.gain)) if near else 0.0):
+                if self.begin is None:
+                    self.begin, self.wait = e["from"], t.ahead_s
+                    if not self.warned:
+                        yield "start"
+            if self.begin is None or self.turns.pos < self.begin + self.wait * RATE:
+                continue
+            n = int(self.wait * RATE) // FRAME
+            said = nearest(np.concatenate(list(self.x)[-n:]), np.array(self.d[-n:]))
+            loud, self.wait = level(said), self.wait + 0.4
+            mark = self.prints(said * gain(loud))
+            # when no voice is recorded, someone much louder is about to take its place
+            like = 1.0 if not known and loud >= voice.level + t.louder else max(v.like(mark) for v in known or [voice])
+            self.over = not self.warned or like >= t.ahead_sure or self.wait > t.ahead_most
+            if self.warned and like >= t.ahead_sure:
+                yield "start"
+            elif not self.warned and like < t.ahead_like:
+                yield "other"
+            if self.over:
+                return
+
+
 class Hearing:
     """One microphone. Its sound goes in; say(event) tells what happens: serve/voice_turn.py's events and, with the filter,
       {"e": "who", "from", "to", "mine", …}           after a "pause" (or the "end" of a button): whether what this turn has said since its
@@ -234,10 +282,12 @@ class Hearing:
                                                       cannot keep up with the filter
       {"e": "learned", "print", "weight", "here", "level"}    "near": what its turns have taught of that voice since; given back with its
                                                       sample ("learned"), it is known as well by another microphone
-    and give(position, sound) gives that voice alone (int16), for the ear: what it says of a position replaces what it said before."""
+    and give(position, sound) gives that voice alone (int16), for the ear: what it says of a position replaces what it said before. While the
+    filter is late, ahead() says the "start" of someone who interrupts the model's voice, or a "drop" when it was nobody, before the rest."""
 
     def __init__(self, tools: Tools, want: dict, say, give=None, voices=()):
         self.tools, self.say, self.give = tools, say, give
+        self.say_early = say                                 # from another thread: ahead()
         self.turns = Turns(tools.complete, Timing(**{k: v for k, v in want.items() if k in Timing.__dataclass_fields__}))
         self.turns.hold = want.get("hold") is True
         self.who = want.get("who") if tools.isolator and tools.prints and (voices or want.get("who") == "near") else None
@@ -245,6 +295,10 @@ class Hearing:
         self.rest = b""                                      # what does not fill a sample, or a frame, yet
         self.vad = tools.vad()                               # of the sound the turns are made of
         self.late = False                                    # sound waits already for what is being heard: told by who gives it
+        self.front: Ahead | None = None                      # what hears it as it comes, then;
+        self.early: int | None = None                        # where it heard someone, whom the filter has not got to yet: their turn is told;
+        self.fooled: int | None = None                       # and where that was someone else last
+        self.one, self.begun = threading.Lock(), False       # one "start" for both; whether there was one since a voice took its place
         if not self.who:
             return
         self.raw, self.alone = Kept(), Kept()                # the microphone's sound; the voice alone
@@ -315,6 +369,36 @@ class Hearing:
         self._hear()
         if self.making is None:
             self._look() if self.who == "near" else self._look_known() if len(self.known) > 1 else None
+
+    def ahead(self, at: int, data: bytes, late: bool, speaks: bool) -> None:
+        """Sound that has just come (at: its position); late: seconds of it wait for the filter; speaks: the model's voice, now. Whoever interrupts
+        that voice is heard at once, by how loud they are, before the filter gets to them; "drop" follows when it was someone else. From another
+        thread than the rest."""
+        voice = self.voice if self.who and self.stream is not None and not self.turns.hold else None
+        if voice is None or voice.level is None or self.early is None and not (late and speaks and self.turns.state == "idle"):
+            self.front = None
+            return
+        if self.front is None and self.early is None:
+            self.front = Ahead(self.tools, self.turns.t, at, self.fooled is not None and at - self.fooled < self.t.alone_s * RATE)
+        for news in self.front.hear(data, voice, self.known, self.t) if self.front is not None else ():
+            if news == "other":
+                self.nobody_early()
+                continue
+            with self.one:
+                if self.who and self.turns.state == "idle":
+                    self.early = self.front.begin
+                    self.say_early({"e": "start", "from": self.early})
+        if self.front is not None and self.front.over:
+            self.front = None
+
+    def nobody_early(self) -> bool:
+        """Whoever was heard ahead of the filter is not the voice listened to, or is the model's own voice, says the server. False: nobody was."""
+        with self.one:
+            early, self.early = self.early, None
+            if early is not None:
+                self.fooled = early
+                self.say_early({"e": "drop"})
+        return early is not None
 
     def playing(self, on: bool) -> None:
         self.turns.playing = on
@@ -416,6 +500,7 @@ class Hearing:
         """This processor is too slow for the filter: from here on, the sound as it comes."""
         self.rest, self.who = pcm(self.raw.cut(self.turns.pos, self.raw.end)).tobytes() + self.rest, None
         self.vad, self.voice, self.stream, self.making = self.tools.vad(), None, None, None
+        self.nobody_early()                                 # they are heard again in a moment
         self.say({"e": "voice", "how": "slow"})
 
     # ------------------------------------------------------------------------------------------------------------- its work
@@ -518,6 +603,8 @@ class Hearing:
                 self.out.append(db(x))
                 p = self._spoken(k, self.vad(frame))
             self._tell(turns.feed(frame, p))
+            if (early := self.early) is not None and turns.pos > early + self.t.ahead_most * RATE:
+                self.nobody_early()
             if self.who and self.away >= self.t.away * RATE / FRAME:
                 self._look_at_it()
 
@@ -525,6 +612,11 @@ class Hearing:
         for e in events:
             if self.who and e["e"] == "start":
                 self._around(e["from"])
+                with self.one:
+                    self.begun, early, self.early = True, self.early, None
+                    if early is None:
+                        self.say(e)
+                continue
             if self.who and e["e"] == "pause" and self._is_nobody(e):
                 continue
             asked = self.who and self.voice is not None and self.stream is not None and not e.pop("any", False) \
@@ -627,6 +719,8 @@ class Hearing:
         self.refused = begin, e["to"]
         if who["like"] < 0.12 or who["taken"] > 15:          # surely someone else: that voice, said otherwise or from afar, is refused at times
             self._someone(e["to"] // FRAME)
+        if who["under"] <= self.t.ahead_far:                 # ahead of the filter, they would be taken for that voice
+            self.fooled = e["to"]
         if e["e"] == "pause":
             if self.sure is not None:
                 self.say({"e": "end", "from": e["from"], "to": self.sure, "why": "other", "p": e["p"]})
@@ -709,8 +803,8 @@ class Hearing:
         new, self.making = self.making, None
         if new.failed is not None:
             raise new.failed
-        out = np.concatenate([new.out, *self._meanwhile(new)])
         self.voice, self.stream, self.first, self.held = new.voice, new.stream, np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32)
+        out = np.concatenate([new.out, *self._meanwhile(new)])       # ahead() knows that voice already
         since = -(-max(min(max(new.since, self.pressed), self.turns.pos), self.done, new.at) // FRAME) * FRAME
         self.sure, self.away = None, 0
         self.alone.start(new.at, out)
@@ -724,11 +818,8 @@ class Hearing:
         self.turns.again(since, pcm(self.alone.cut(since - 9 * RATE, since) * self.gain))
         a, b = new.words
         self.say({"e": "voice", "how": new.how, "from": max(a, b - 10 * RATE), "to": b, "clean": new.voice.calm})
-        said, say = [], self.say
-        self.say = lambda e: (said.append(e["e"]), say(e))
-        try:
-            self._hear()
-        finally:
-            self.say = say
-        if under_way and "start" not in said:                # what had begun was not this voice
-            self.say({"e": "drop"})
+        self.begun = False
+        self._hear()
+        with self.one:
+            if under_way and not self.begun and self.early is None:          # what had begun was not this voice
+                self.say({"e": "drop"})

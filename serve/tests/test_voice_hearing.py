@@ -379,6 +379,129 @@ class Quiet(Room):
         self.assertLess(sum(runs), 5)                                        # the first second, the words and what is around them
 
 
+class Late(Room):
+    """The filter is late, on a processor that has other work, and the model's voice speaks: someone who interrupts it is heard at once."""
+    me = voice(ME, 8, 0.2).astype(np.float32)
+
+    def interrupted(self, *who, seconds=5, others=(), before=()):
+        """What is said of these voices as they come, then once the filter has heard them too."""
+        first, then = room(6, (ME, 1, 2, 0.4), *before), room(seconds, *who)
+        self.hear(first, {"who": "known"}, [self.me, *others])               # how loud the voice listened to is here
+        self.h.give, n = lambda at, pcm: None, len(self.said)
+        self.h.playing(True)
+        for i in range(0, len(then), 300):
+            self.h.ahead(len(first) + i, then[i: i + 300].tobytes(), True, True)
+        early = [(e["e"], round(e.get("from", 0) / RATE - 6, 1)) for e in self.said[n:]]
+        self.h.sound(then.tobytes())
+        return early, [e["e"] for e in self.said[n + len(early):] if e["e"] != "who"]
+
+    def test_who_interrupts_the_voice(self):
+        self.assertEqual(self.interrupted((ME, 1, 2, 0.4)), ([("start", 0.6)], ["pause"]))               # said once
+        self.assertEqual(self.interrupted((TV, 0, 5, 0.1)), ([], []))
+        self.assertEqual(self.interrupted((ME, 1, 0.1, 0.4)), ([("start", 0.6)], ["drop"]))              # a click: the filter says so
+        n = len(self.said)
+        for late, speaks in ((False, True), (True, False)):                  # the filter hears them as soon; there is no voice to stop
+            self.h.ahead(11 * RATE, room(3, (ME, 1, 2, 0.4)).tobytes(), late, speaks)
+            self.assertEqual((self.said[n:], self.h.front), ([], None))
+
+    def test_someone_else_as_near(self):
+        """The voice stops for half a second, once: after that nobody stops it before their print is known."""
+        early, then = self.interrupted((OTHER, 1, 2, 0.4), (OTHER, 5, 2, 0.4), (ME, 9, 2, 0.4), seconds=12)
+        self.assertEqual(([e for e, _ in early], then), (["start", "drop", "start"], ["pause"]))
+        self.assertEqual((early[0][1], round(early[2][1])), (0.6, 9))
+        early, _ = self.interrupted((OTHER, 1, 2, 0.4), others=[voice(OTHER, 8, 0.2).astype(np.float32)])
+        self.assertEqual(early, [("start", 0.6)])                            # recorded here as well: it is about to be listened to
+        self.tools.isolator.chunk = session("chunk_open.onnx")               # the filter itself has just refused them: not even once
+        early, _ = self.interrupted((OTHER, 1, 2, 0.4), before=[(OTHER, 4, 1.5, 0.4)])
+        self.assertEqual((early, [e["mine"] for e in self.said if e["e"] == "who"][:2]), ([], [True, False]))
+
+    def test_someone_nearer_than_the_television(self):
+        """It spoke first and is listened to: the one who interrupts is about to take its place, and is not someone else."""
+        x = room(12, (TV, 0, 12, 0.06), (ME, 8, 3, 0.4))
+        h = H.Hearing(self.tools, {"who": "near", "early": 0.0}, (said := []).append, lambda at, pcm: None)
+        h.sound(x[:6 * RATE].tobytes())
+        self.assertEqual([e["how"] for e in said if e["e"] == "voice"], ["first"])
+        h.turns.nobody()
+        n = len(said)
+        for i in range(6 * RATE, 11 * RATE, FRAME):
+            h.ahead(i, x[i: i + FRAME].tobytes(), True, True)
+        self.assertEqual([e["e"] for e in said[n:] if e["e"] != "learned"], ["start"])
+
+    def test_the_echo_of_the_voice(self):
+        """The server says that it was: at once, not after what waits. Who speaks over it is told when the filter hears them."""
+        self.interrupted()
+        x, n, mic = room(5, (OTHER, 1, 0.5, 0.4), (ME, 1.6, 2, 0.4)), len(self.said), mock.Mock(hearing=self.h)
+        self.h.ahead(11 * RATE, x[: RATE * 3 // 2].tobytes(), True, True)
+        voice_listen.Microphone.send(mic, voice_listen.FORGET, b"")
+        mic.inbox.put.assert_not_called()
+        voice_listen.Microphone.send(mic, voice_listen.FORGET, b"")          # of a turn that the filter has told
+        mic.inbox.put.assert_called_once_with((voice_listen.FORGET, b""))
+        self.h.sound(x.tobytes())
+        self.assertEqual([(e["e"], round(e.get("from", 0) / RATE - 11, 1)) for e in self.said[n:] if e["e"] in ("start", "drop")],
+                         [("start", 0.6), ("drop", -11), ("start", 1.2)])
+
+    def test_the_processor_cannot_follow(self):
+        self.interrupted()
+        self.h.ahead(11 * RATE, (x := room(3, (ME, 1, 2, 0.4))).tobytes(), True, True)
+        n = len(self.said)
+        self.h.sound(x[:RATE].tobytes())
+        self.h.everyone()
+        self.h.sound(x[RATE:].tobytes())
+        self.assertEqual([e["e"] for e in self.said[n:]], ["drop", "voice", "start"])        # heard again as everyone is
+
+    def test_while_the_first_voice_takes_its_place(self):
+        """What has come since goes through its network first, and nothing else is heard meanwhile. Someone who had begun to speak before that is
+        not dropped when they are heard ahead as well."""
+        for owner, when, at, told in (H.Hearing, "_meanwhile", 8, ("start", 7.6)), (H.Turns, "again", 6, ("start", 7.0)):
+            x, real, early = room(12, (ME, 1, 3, 0.4), (ME, at, 3, 0.4)), getattr(owner, when), []
+
+            def and_ahead(what, *args):
+                done, n = real(what, *args), len(said)
+                if what in (h, h.turns):
+                    for i in range(7 * RATE, 9 * RATE, FRAME):
+                        h.ahead(i, x[i: i + FRAME].tobytes(), True, True)
+                    early.extend((e["e"], round(e["from"] / RATE, 1)) for e in said[n:])
+                return done
+            h = H.Hearing(self.tools, {"who": "near"}, (said := []).append, lambda at, pcm: None)
+            h.sound(x[: 5 * RATE].tobytes())
+            h.settle((first := said[-1])["to"], 0.0)
+            h.sound(x[5 * RATE: 7 * RATE].tobytes())
+            h.heard(first["from"], first["to"])
+            n = len(said)
+            with self.subTest(when), mock.patch.object(owner, when, and_ahead):
+                h.sound(x[7 * RATE:].tobytes())
+                self.assertEqual((early, [e["e"] for e in said[n:] if e["e"] in ("start", "drop")]), ([told], ["start"]))
+
+    def test_while_the_network_computes(self):
+        """A voice takes its place: seconds of sound go through its network at once, and nothing of the microphone's own is heard meanwhile."""
+        said, busy, free, run = [], threading.Event(), threading.Event(), self.tools.isolator.chunk.run
+
+        def slowly(names, feeds):
+            busy.set()
+            free.wait(10)
+            return run(names, feeds)
+
+        def heard():
+            for _ in range(500):
+                if not mic.waits:
+                    break
+                time.sleep(0.01)
+        mic = voice_listen.Microphone(lambda who: self.tools, {"who": "known"}, [self.me], said.append, lambda at, pcm: None)
+        x = room(12, (ME, 1, 2, 0.4), (ME, 8, 2, 0.4))
+        mic.send(voice_listen.SOUND, x[:6 * RATE].tobytes())
+        heard()                                                              # the first sentence says how loud that voice is
+        self.tools.isolator.chunk.run = slowly
+        mic.send(voice_listen.PLAYING, b"\1")
+        for i in range(6 * RATE, len(x), FRAME):
+            mic.send(voice_listen.SOUND, x[i: i + FRAME].tobytes())
+            self.assertTrue(busy.wait(5))
+        self.assertEqual([(e["e"], round(e["from"] / RATE, 1)) for e in said if e["e"] == "start"], [("start", 0.6), ("start", 7.6)])
+        free.set()
+        heard()
+        mic.send(voice_listen.CLOSE, b"")
+        self.assertEqual([e["e"] for e in said if e["e"] in ("start", "drop")], ["start", "start"])
+
+
 class Near(Room):
     def test_the_voice_that_starts(self):
         x = room(16, (ME, 1, 2, 0.4), (OTHER, 6, 2, 0.4), (ME, 11, 2, 0.4))
