@@ -74,16 +74,18 @@ class ThinkWatch:
 class ServiceThink:
     """Service's thinking control inside a run: what a pass settles and how the thinking is closed."""
 
-    def _wrap_at_budget(self, soft, capped, pass_last0, cap, max_new, n, seg_len, rest_of_ctx) -> bool:
-        """Close immediately if little answer room remains. Otherwise let the engine finish its window."""
+    def _wrap_at_budget(self, soft, capped, pass_last0, cap, max_new, n, seg_len, rest_of_ctx) -> int:
+        """0: close now, little answer room remains. Otherwise the engine stops at its own pace, and this many tokens past the budget
+        are kept ((Lapilli) an eighth of the answer's room, WRAP_SOFT_MAX at least), so the next pass extends what the engine holds."""
         if capped or soft is None:
-            return True
+            return 0
         _, live_room, _ = pass_effective(self.engine, pass_last0, cap, max_new, n, seg_len,
                                          rest_of_ctx=rest_of_ctx, live=True)
-        if live_room - self.wrap_up_cost() < 2 * WRAP_SOFT_MAX:
-            return True
+        answer_room = live_room - self.wrap_up_cost()
+        if answer_room < 2 * WRAP_SOFT_MAX:
+            return 0
         soft.set()
-        return False
+        return max(WRAP_SOFT_MAX, answer_room // 8)
 
     def _settle_text_cap(self, ids, thinking, max_new, cap, n_pass0, budget, budget_ready, budget_asked):
         """The engine settles a text prompt's output cap before its first token. It answers with the cap of this pass:
