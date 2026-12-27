@@ -42,6 +42,11 @@ function trN(n, enUn, enPlus, frUn, frPlus) {
   return n === 1 ? enUn : enPlus;
 }
 
+/** (v0.19) Arabic and Hebrew, whatever the page's language: a block of `el` that has some goes the way of its first letters. */
+function dansSonSens(el) {
+  for (const x of el.children) if (/[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]/.test(x.textContent)) x.dir = "auto";
+}
+
 /** The HTML's French texts, put in place once, before the other scripts read the page. */
 function traduirePage(racine = document) {
   if (LANGUE !== "fr") return;

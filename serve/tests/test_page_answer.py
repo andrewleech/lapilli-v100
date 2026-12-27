@@ -31,6 +31,7 @@ BLOCKS = r"""
     getAnimations() { return this.querySelectorAll(".").map(() => ({set currentTime(t) { lit.push(t); }})); }   // the cursor's blink
     cloneNode() { return new Part(this.tag, this.data); }
     isEqualNode(other) { return !!other && other.html === this.html; }
+    get children() { return this.childNodes.filter((x) => x.tag); }
     all() { return this.childNodes.flatMap((x) => [x, ...x.all()]); }
     querySelectorAll(what) { return this.all().filter((x) => (what[0] === "." ? x.className : what.split(", ").includes(x.name))); }
   }
@@ -82,6 +83,13 @@ class WhatIsWritten(unittest.TestCase):
         """The words come many times a second, behind the same element: its blink starts again with each drawing."""
         pieces = '["The first words,", " one", " more,", " and the end."].map((content) => ({content}))'
         self.assertEqual(written(".reponse", pieces, "true", "lit: lit.length >= 4 && lit.every((t) => t === 0)"), {**STAYS, "lit": True})
+
+    def test_a_block_in_arabic_goes_the_way_of_its_words(self):
+        """Nothing said so: it stood on the left, the full stop on the wrong side, and a Latin word turned the sentence round."""
+        pieces = json.dumps(["The first.\n\n- \u0646\u0642\u0637\u0629, with `code`\n\n  \u0627\u062b\u0646\u0627\u0646\n\n", "One more.\n\n",
+                             "> \u05de\u05e9\u05e4\u05d8", " Lapilli.\n"]) + ".map((content) => ({content}))"
+        self.assertEqual(written(".reponse", pieces, "true", "sides: box.all().filter((x) => x.dir).map((x) => [x.name, x.dir])"),
+                         {**STAYS, "sides": [["ul", "auto"], ["blockquote", "auto"]]})
 
     def test_a_line_of_the_thinking_stays(self):
         pieces = r'["The first line.\n", "One", " more.\n", "The", " end."].map((reasoning_content) => ({reasoning_content}))'

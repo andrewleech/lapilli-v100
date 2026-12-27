@@ -2211,7 +2211,7 @@ function dessinerConvs() {
     if (j !== avant) { h += `<div class="convs__jour">${esc(j)}</div>`; avant = j; }
     h += `<div class="conv${c.id === courante ? " conv--active" : ""}" data-id="${esc(c.id)}">` +
       `<button type="button" class="conv__ouvrir" data-ouvrir="${esc(c.id)}" title="${esc(c.titre)}"${c.id === courante ? ' aria-current="true"' : ""}>` +
-      `<span class="conv__titre">${esc(c.titre)}</span><span class="conv__heure">${esc(heure(c.modifie))}</span></button>` +
+      `<span class="conv__titre" dir="auto">${esc(c.titre)}</span><span class="conv__heure">${esc(heure(c.modifie))}</span></button>` +
       `<button type="button" class="conv__suppr" data-suppr="${esc(c.id)}" title="${tr("Delete conversation", "Supprimer la conversation")}" aria-label="${tr(`Delete conversation: ${esc(c.titre)}`, `Supprimer la conversation\u00a0: ${esc(c.titre)}`)}">${ic("corbeille", "ic ic--p")}</button></div>`;
   }
   liste.innerHTML = h;
@@ -2750,7 +2750,7 @@ function majCompaction(m) {
   if (rep._texte !== texte) {
     rep._texte = texte;
     rep.innerHTML = leger ? `<p>${tr("The thinking of the responses above is no longer sent to the model. Every message stays as written.", "La réflexion des réponses ci-dessus n'est plus envoyée au modèle. Chaque message reste tel quel.")}</p>`
-      : m.texte ? enHtml(m.texte) : "";
+      : m.texte ? enHtml(m.texte) : ""; dansSonSens(rep);
   }
   const meta = leger ? [quand(m.temps)] : [m.ecrits != null ? tr(`${nf(m.ecrits)} tokens`, `${nf(m.ecrits)}\u00a0jetons`) : null, m.duree != null ? tr(`${nf(m.duree, 1)} s`, `${nf(m.duree, 1)}\u00a0s`) : null,
     m.gardes != null ? tr(`${nf(m.gardes)} ${m.gardes === 1 ? "step" : "steps"} kept as written`, `${nf(m.gardes)} ${m.gardes < 2 ? "étape gardée telle quelle" : "étapes gardées telles quelles"}`) : null, quand(m.temps)];
@@ -2876,7 +2876,7 @@ function elementMessage(m, i) {
     }
     if (m.texte) {
       const b = document.createElement("div");
-      b.className = "bulle";
+      b.className = "bulle"; b.dir = "auto";
       // what was said: in French, « ? » does not begin a line (a typed message may be code, and stays as it is)
       b.textContent = m.parle ? m.texte.replace(/ (?=[?!:;»%])/g, "\u00a0").replace(/« /g, "«\u00a0") : m.texte;
       el.appendChild(b);
@@ -2891,7 +2891,7 @@ function elementMessage(m, i) {
   el.className = "msg msg--lapilli";
   el.innerHTML = `<div class="msg__avatar"><img src="web/lapilli-logo.svg" alt=""></div><div class="msg__contenu">` +
     `<details class="reflexion" hidden><summary>${ic("reflexion", "ic ic--p")}<span class="reflexion__titre"></span>${ic("chevron", "ic ic--p chevron")}</summary>` +
-    `<div class="reflexion__corps"></div></details>` +
+    `<div class="reflexion__corps" dir="auto"></div></details>` +
     `<div class="reponse md"></div><div class="outils" hidden></div><div class="activite" hidden></div><div class="fin" hidden></div>` +
     `<div class="msg__meta"><span class="meta-texte morceaux--propres"></span><span class="meta-actions">` +
     `<button type="button" class="btn btn--icone" data-copier-msg title="${tr("Copy response", "Copier la réponse")}" aria-label="${tr("Copy response", "Copier la réponse")}">${ic("copier")}</button>` +
@@ -2932,7 +2932,7 @@ function majReflexion(el, m, vivant) {
   }
 }
 // what did not change stays the same elements, in a list or a table too: what a hand does on them (a button, a link, a selection) outlives the next words
-function ecrireBlocs(el, html) { const neuf = el.cloneNode(false); neuf.innerHTML = html; ecrireDans(el, neuf); }
+function ecrireBlocs(el, html, sens) { const neuf = el.cloneNode(false); neuf.innerHTML = html; if (sens) dansSonSens(neuf); ecrireDans(el, neuf); }
 function ecrireDans(el, neuf) {
   const a = [...el.childNodes], b = [...neuf.childNodes], seul = (x) => x.cloneNode(false);
   b.forEach((x, i) => { const y = a[i], u = y && y.data, v = x.data; let n = 0;
@@ -2951,7 +2951,7 @@ function majLapilli(el, m, vivant) {
     rep.innerHTML = ""; rep.hidden = true;           // nothing written (yet): the activity line, or the tool call, says what is going on
   } else {
     rep.hidden = false;
-    ecrireBlocs(rep, enHtml(m.texte || "") + (m.erreur ? `<div class="erreur-msg">${ic("erreur")}<span>${esc(m.erreur)}</span></div>` : ""));
+    ecrireBlocs(rep, enHtml(m.texte || "") + (m.erreur ? `<div class="erreur-msg">${ic("erreur")}<span>${esc(m.erreur)}</span></div>` : ""), true);
     if (vivant && !outils) {                         // the cursor after the last words, lit while they come: its blink starts again. Not during a tool call
       ([...rep.querySelectorAll("p, li, h1, h2, h3, h4, td")].pop() || rep).classList.add("curseur-ecriture");
       for (const x of rep.getAnimations({subtree: true})) x.currentTime = 0;

@@ -326,7 +326,7 @@ div.outil__cle { margin: 0 0 6px; }
 .erreur-msg { display: flex; gap: 10px; align-items: flex-start; padding: 12px 14px; border-radius: var(--r-m); background: var(--danger-teinte);
               color: var(--danger-texte); font-size: 14px; overflow-wrap: anywhere; }
 .erreur-msg .ic { flex: none; margin-top: 1px; }
-.curseur-ecriture::after { content: ""; display: inline-block; width: 8px; height: 1.05em; margin-left: 3px; vertical-align: -2px; border-radius: 2px;
+.curseur-ecriture::after { content: ""; display: inline-block; width: 8px; height: 1.05em; margin-inline-start: 3px; vertical-align: -2px; border-radius: 2px;
                            background: var(--accent-vif); animation: clignote 1s steps(2, start) infinite; }
 @keyframes clignote { to { visibility: hidden; } }
 .attente-points { display: inline-flex; gap: 5px; padding: 8px 0; }
@@ -482,8 +482,8 @@ div.outil__cle { margin: 0 0 6px; }
 .md > :last-child { margin-bottom: 0; }
 .md h1 { font-size: 22px; font-weight: 750; line-height: 1.25; margin: 6px 0 16px; padding-bottom: 10px; letter-spacing: -.02em;
          border-bottom: 2px solid color-mix(in srgb, var(--accent) 30%, var(--ligne)); }
-.md h2 { position: relative; font-size: 17.5px; font-weight: 700; line-height: 1.35; margin: 26px 0 10px; padding: 4px 0 4px 14px; letter-spacing: -.012em; }
-.md h2::before { content: ""; position: absolute; left: 0; top: 50%; transform: translateY(-50%); width: 4px; height: calc(100% - 8px); border-radius: 2px;
+.md h2 { position: relative; font-size: 17.5px; font-weight: 700; line-height: 1.35; margin: 26px 0 10px; padding: 4px 0; padding-inline-start: 14px; letter-spacing: -.012em; }
+.md h2::before { content: ""; position: absolute; inset-inline-start: 0; top: 50%; transform: translateY(-50%); width: 4px; height: calc(100% - 8px); border-radius: 2px;
                  background: linear-gradient(180deg, var(--accent-vif), color-mix(in srgb, var(--accent) 55%, transparent));
                  box-shadow: 0 0 8px color-mix(in srgb, var(--accent-vif) 45%, transparent); }
 .md h3 { font-size: 15.5px; font-weight: 700; line-height: 1.4; margin: 20px 0 8px; color: color-mix(in srgb, var(--encre) 90%, var(--accent)); }
@@ -498,27 +498,27 @@ div.outil__cle { margin: 0 0 6px; }
 .md a { color: var(--accent-texte); background-image: linear-gradient(currentColor, currentColor); background-size: 0% 1px; background-repeat: no-repeat;
         background-position: 0 100%; transition: background-size 250ms var(--courbe); text-decoration: none; }
 .md a:hover { background-size: 100% 1px; text-decoration: none; }
-.md code { font-family: var(--police-mono); font-size: .86em; padding: 1px 6px; border-radius: 6px; font-weight: 500;
+.md code { direction: ltr; unicode-bidi: isolate; font-family: var(--police-mono); font-size: .86em; padding: 1px 6px; border-radius: 6px; font-weight: 500;
            background: color-mix(in srgb, var(--accent) 9%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 20%, var(--ligne)); }
 .md ul, .md ol { margin: 0 0 14px; padding: 0; list-style: none; }
-.md li { position: relative; padding: 3px 0 3px 26px; }
+.md li { position: relative; padding: 3px 0; padding-inline-start: 26px; }
 .md li > p { margin: 0 0 6px; }
 .md li > p:last-child { margin-bottom: 0; }
-.md ul > li::before { content: ""; position: absolute; left: 9px; top: calc(.85em - 1px); width: 6px; height: 6px; border-radius: 50%;
+.md ul > li::before { content: ""; position: absolute; inset-inline-start: 9px; top: calc(.85em - 1px); width: 6px; height: 6px; border-radius: 50%;
                       background: radial-gradient(circle at 30% 30%, color-mix(in srgb, var(--accent-vif) 80%, white), var(--accent));
                       box-shadow: 0 0 7px color-mix(in srgb, var(--accent-vif) 45%, transparent); }
 .md ol { counter-reset: lp-ol; }
-.md ol > li { counter-increment: lp-ol; padding-left: 34px; }
-.md ol > li::before { content: counter(lp-ol); position: absolute; left: 0; top: calc(.85em - 8px); min-width: 22px; height: 22px; padding: 0 5px;
+.md ol > li { counter-increment: lp-ol; padding-inline-start: 34px; }
+.md ol > li::before { content: counter(lp-ol); position: absolute; inset-inline-start: 0; top: calc(.85em - 8px); min-width: 22px; height: 22px; padding: 0 5px;
                       border-radius: 11px; display: flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700;
                       font-variant-numeric: tabular-nums; color: var(--accent-texte);
                       background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 20%, transparent), color-mix(in srgb, var(--accent) 7%, transparent));
                       border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--ligne)); }
 .md li ul, .md li ol { margin: 4px 0 2px; }
-.md li > input[type="checkbox"] { margin: 0 8px 0 -2px; accent-color: var(--accent); }
+.md li > input[type="checkbox"] { margin: 0; margin-inline: -2px 8px; accent-color: var(--accent); }
 .md li.tache::before { display: none; }
-.md li.tache { padding-left: 4px; }
-.md blockquote { position: relative; margin: 0 0 14px; padding: 12px 16px 12px 18px; border-left: 4px solid var(--accent); border-radius: 0 12px 12px 0;
+.md li.tache { padding-inline-start: 4px; }
+.md blockquote { position: relative; margin: 0 0 14px; padding: 12px; padding-inline: 18px 16px; border-inline-start: 4px solid var(--accent); border-start-end-radius: 12px; border-end-end-radius: 12px;
                  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 8%, transparent), color-mix(in srgb, var(--encre) 3%, transparent));
                  color: var(--encre-2); font-style: italic; }
 .md blockquote p { margin: 0; }
@@ -533,19 +533,19 @@ div.outil__cle { margin: 0 0 6px; }
    in its frame; only a URL or code (no spaces) may break anywhere */
 .md th, .md td { overflow-wrap: break-word; word-break: normal; hyphens: manual; }
 .md td a, .md th a, .md td code, .md th code { word-break: break-all; }
-.md thead th { text-align: left; vertical-align: middle; padding: 10px 14px; font-size: 11.5px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase;
+.md thead th { text-align: start; vertical-align: middle; padding: 10px 14px; font-size: 11.5px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase;
                color: var(--encre); border-bottom: 1px solid color-mix(in srgb, var(--accent) 35%, var(--ligne));
                background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 16%, var(--surface)), color-mix(in srgb, var(--accent) 7%, var(--surface))); }
 .md tbody td { padding: 10px 14px; vertical-align: top; border-top: 1px solid var(--ligne-douce); color: var(--encre-2); }
 .md tbody tr:first-child td { border-top: 0; }
-.md th:not(:last-child), .md td:not(:last-child) { border-right: 1px solid var(--ligne-douce); }
+.md th:not(:last-child), .md td:not(:last-child) { border-inline-end: 1px solid var(--ligne-douce); }
 .md tbody tr:nth-child(even) td { background: color-mix(in srgb, var(--encre) 2.5%, transparent); }
 .md tbody tr:hover td { background: color-mix(in srgb, var(--accent) 7%, transparent); }
 .md tbody td:first-child { font-weight: 600; color: var(--encre); }
-.md th[align="right"], .md td[align="right"], .md th[align="center"], .md td[align="center"] { text-align: left; }
+.md th[align="right"], .md td[align="right"], .md th[align="center"], .md td[align="center"] { text-align: start; }
 .md td.md-num, .md th.md-num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
-.code-bloc { margin: 0 0 16px; border-radius: 12px; background: var(--code-fond); color: var(--code-encre); overflow: hidden;
+.code-bloc { direction: ltr; text-align: left; margin: 0 0 16px; border-radius: 12px; background: var(--code-fond); color: var(--code-encre); overflow: hidden;
              border: 1px solid color-mix(in srgb, var(--code-fond) 55%, var(--ligne)); box-shadow: 0 2px 12px rgba(0, 0, 0, .18); }
 .code-bloc__tete { display: flex; align-items: center; justify-content: space-between; gap: 8px; height: 38px; padding: 0 6px 0 14px;
                    font: 500 12px/1 var(--police-mono); color: var(--code-tete); border-bottom: 1px solid rgba(255, 255, 255, .07);
