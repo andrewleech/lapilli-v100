@@ -101,6 +101,22 @@ class ALineOfFacts(unittest.TestCase):
         self.assertGreater(left, 9)
 
 
+class ASheetOfPaper(unittest.TestCase):
+    def test_what_scrolls_on_the_screen_is_printed_whole(self):
+        """Ctrl+P gave one sheet with what the screen showed: the page is as high as the window, and each view scrolls inside it."""
+        page, paper, *styles = ((WEB / name).read_text(encoding="utf-8")
+                                for name in ("lapilli.html", "lapilli-impression.css", "lapilli.css", "lapilli-apropos.css"))
+        self.assertIn('href="web/lapilli-impression.css" media="print"', page)
+        rules = re.findall(r"([^{}]+)\{([^{}]*)\}", re.sub(r"(?s)/\*.*?\*/", "", paper))
+        whole, away = ({name.strip() for names, rule in rules if word in rule for name in names.split(",")} for word in ("overflow: visible", "display: none"))
+        views = {".vue--defile", ".fil-defile", ".reflexion__corps", ".outil__corps", ".compaction__corps > .reponse", ".code-bloc pre", ".reglages__defile"}
+        for name in views:                                                 # still what scrolls, and undone on paper
+            with self.subTest(name):
+                self.assertRegex("".join(styles), r"(?m)^" + re.escape(name) + r" \{[^}]*overflow(-[xy])?: auto")
+                self.assertIn(name, whole)
+        self.assertLessEqual({".entete", ".convs", ".saisie-zone"}, away)
+
+
 class AnIPhone(unittest.TestCase):
     def test_a_field_does_not_enlarge_the_page(self):
         """Touched, a field whose text is under 16 px makes Safari zoom in on it, and the page stays enlarged. "touch-callout" is its own:
