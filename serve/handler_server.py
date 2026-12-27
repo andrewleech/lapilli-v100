@@ -104,8 +104,7 @@ def _server(address, handler, sock: socket.socket | None) -> Server:
     return httpd
 
 
-def serve_http(target: Service | Router, *, make_handler, api_origin_script,
-               host="127.0.0.1", port=8080, web_host="127.0.0.1", web_port=None,
+def serve_http(target: Service | Router, *, make_handler, host="127.0.0.1", port=8080, web_host="127.0.0.1", web_port=None,
                sock: socket.socket | None = None) -> ThreadingHTTPServer:
     """The listening server. With `web_port` apart from `port`, two listeners: the page and its data on
     `web_host`/`web_port`, the client APIs on `host`/`port`; the API-side server is returned, its `.web` holding the
@@ -128,8 +127,7 @@ def serve_http(target: Service | Router, *, make_handler, api_origin_script,
         api_host = None if host in ("0.0.0.0", "", "::") or host == web_host else url_host(host)
         httpd = _server((host, port), make_handler(router, surface="api", web_port=web_port), sock)
         try:
-            web = Server((web_host, web_port), make_handler(router, surface="web",
-                                                            api_script=api_origin_script(api_host, port)))
+            web = Server((web_host, web_port), make_handler(router, surface="web", api_at=(api_host, port)))
         except OSError:
             httpd.server_close()
             raise

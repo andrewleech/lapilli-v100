@@ -92,8 +92,9 @@ check that both pages still render.
   is not provided.` Resend the image data in that case. Image file and URL access checks apply on upload.
 - Basalt's fields beyond OpenAI's (the reasoning effort tiers, `thinking`, `repetition_penalty`,
   `penalty_last_n`, `session_id`) are named in each request's schema and kept where the model takes them.
-- The three routes answer on both listeners of `--web-port`, as `/health` does: the API's documentation belongs
-  to the API's port.
+- The three routes answer on both listeners of `--web-port`, as `/health` does. (Lapilli) On each, "Try it out" and the programs that
+  read the document reach every route it names: the page's port gives the API's routes their own address (`servers`), and `--port`
+  names only what it answers.
 
 `serve/tests/test_openapi.py` holds the routes the document must name, so a route added without a word in the
 document fails a test.

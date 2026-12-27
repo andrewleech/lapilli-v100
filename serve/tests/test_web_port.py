@@ -22,6 +22,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.parse
 from pathlib import Path
 
 from serve import doctor, web_port as W
@@ -291,6 +292,37 @@ class BothPorts(unittest.TestCase):
                     self.check(split, one, secure=secure, Authorization=f"Bearer {KEY}")
 
 
+class TheDocument(unittest.TestCase):
+    """/docs sends a route where the document it read says: "Try it out" must reach it from either port."""
+
+    def tries(self, s: Served, port: int, host="127.0.0.1") -> list[tuple]:
+        """Each route of the document this port gives, and the port a try of it goes to."""
+        at = f"http://{host}:{port}/openapi.json"
+        doc = json.loads(s.ask(port, "GET", "/openapi.json", host=host)[2])
+        out = []
+        for path, item in doc["paths"].items():
+            to = urllib.parse.urlsplit(urllib.parse.urljoin(at, item.get("servers", doc["servers"])[0]["url"]))
+            self.assertEqual((to.scheme, to.path), ("http", "/"), path)
+            out.append((path.replace("{model}", "x"), to.hostname, to.port))
+        return out
+
+    def test_a_route_is_tried_where_it_answers(self):
+        with served() as s:
+            page, api = self.tries(s, s.web), self.tries(s, s.api)
+            for port, routes in ((s.web, page), (s.api, api)):
+                mine = {"Origin": f"http://127.0.0.1:{port}"}
+                for path, host, to in routes:
+                    status, headers, _ = s.ask(to, "OPTIONS", path, host=host, **mine)
+                    self.assertEqual(status, 204, f"{path} of the document on {port}, tried on {to}")
+                    if to != port:                           # another origin than the document's: the browser asks before it tries
+                        self.assertEqual(headers.get("Access-Control-Allow-Origin"), mine["Origin"], path)
+            self.assertEqual({to for _, _, to in api}, {s.api})                                  # the published port names no other
+            self.assertEqual({p for p, *_ in page} - {p for p, *_ in api}, {p for p, *_ in page if W.side(p) == W.WEB})
+        with served(split=False) as one:
+            self.assertEqual({p for p, *_ in self.tries(one, one.api)}, {p for p, *_ in page})
+            self.assertNotIn(b'"servers": [{"url": "//', one.ask(one.api, "GET", "/openapi.json")[2])
+
+
 class ThePage(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -375,6 +407,7 @@ class ThePage(unittest.TestCase):
             door = json.loads(s.ask(s.web, "GET", "/api/voice", host="127.0.0.3", **self.key)[2])["door"]
             self.assertEqual((door["hosts"], door["port"]), (["127.0.0.3"], s.web))
             self.assertIn(f'("127.0.0.2" || location.hostname) + ":{s.api}/"'.encode(), s.ask(s.web, "GET", "/", host="127.0.0.3")[2])
+            self.assertIn(f'"//127.0.0.2:{s.api}/"'.encode(), s.ask(s.web, "GET", "/openapi.json", host="127.0.0.3")[2])
 
 
 class Starts(unittest.TestCase):

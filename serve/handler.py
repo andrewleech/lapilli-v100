@@ -44,7 +44,7 @@ from serve.handler_raw import RawRoutes, stream_request
 from serve.handler_server import Server, _server, listen_socket, serve_http
 from serve.api.openapi import docs_page, spec as openapi_spec
 from serve.image_ids import owner as image_owner
-from serve.web_port import serves                          # (Lapilli) with --web-port: which port answers a route
+from serve.web_port import document, serves                # (Lapilli) with --web-port: which port answers a route
 
 
 # Routes that answer only a POST. A GET on one is a client that probed the address (a connectivity check from an
@@ -189,9 +189,10 @@ def api_origin_script(api_host: str | None, api_port: int) -> bytes:
             f'</script>\n').encode()
 
 
-def make_handler(target: Service | Router, surface=None, web_port=None, api_script=b""):
+def make_handler(target: Service | Router, surface=None, web_port=None, api_at=None):
     """`surface` None: one socket, every route. "api" or "web": one of the two listeners of split ports; the API one
-    takes `web_port` (the page's, whose origin it lets in), the web one `api_script` (api_origin_script)."""
+    takes `web_port` (the page's, whose origin it lets in), the web one `api_at` (api_origin_script's arguments)."""
+    api_script = api_origin_script(*api_at) if api_at else b""
     router = target if isinstance(target, Router) else Router([target])
     shared = router.shared                                  # the settings every model shares
 
@@ -759,7 +760,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 return self._static(asset, types[ext], cache)
             if path == "/openapi.json":                          # the API's own document; inert without a client, like the page
                 build = router.build()
-                return self._json(200, openapi_spec(build["version"] if build else None))
+                return self._json(200, document(openapi_spec(build["version"] if build else None), surface, self.headers.get("Host"), api_at))
             if path in ("/docs", "/redoc"):
                 return self._html(docs_page(path).encode())
             if path in ("", "/dashboard", "/api-monitor"):  # one shell serves both views; it is inert without the data, so it needs no key
@@ -1426,5 +1427,4 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
 
 
 def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0.0.1", web_port=None, sock=None):
-    return serve_http(target, make_handler=make_handler, api_origin_script=api_origin_script,
-                      host=host, port=port, web_host=web_host, web_port=web_port, sock=sock)
+    return serve_http(target, make_handler=make_handler, host=host, port=port, web_host=web_host, web_port=web_port, sock=sock)

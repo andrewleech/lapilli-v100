@@ -11,6 +11,8 @@ The page's scripts call their own routes where the page was opened, and the API'
 """
 from __future__ import annotations
 
+from serve.security import host_name, url_host
+
 WEB, API, BOTH = "web", "api", "both"
 
 ROUTES = {
@@ -74,3 +76,15 @@ def serves(path: str, surface: str | None) -> bool:
     if (path == "/api/config" or path.startswith("/api/config/")) and side(path) is None:
         return False
     return surface is None or side(path) in (surface, BOTH)
+
+
+def document(spec: dict, surface: str | None, host: str | None, api_at: tuple[str | None, int] | None) -> dict:
+    """The OpenAPI document as the listener `surface` gives it: a program that reads it, and "Try it out" in /docs, ask each route where
+    it answers. On the API's port, only the routes answered there; on the page's, the API's routes at `api_at`: its own address, or the
+    name this reader used (`host`, its Host header), and its port."""
+    if surface is None:
+        return spec
+    if surface == API:
+        return {**spec, "paths": {path: item for path, item in spec["paths"].items() if serves(path, API)}}
+    api = [{"url": f"//{url_host(api_at[0] or host_name(host))}:{api_at[1]}/"}]          # http or https, as the document was read
+    return {**spec, "paths": {path: item if serves(path, WEB) else {**item, "servers": api} for path, item in spec["paths"].items()}}
