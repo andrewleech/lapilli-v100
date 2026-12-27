@@ -2187,11 +2187,11 @@ function garderConvs() {
   if (Partage.actif()) { Partage.envoyer(); memoire.ecrire("courante", courante); return; }   // the server keeps them (above)
   if (Partage.attente()) return;                    // its list has not come yet: nothing to keep here
   if (convs.length > MAX_CONVS) convs.length = MAX_CONVS;
-  let retirees = 0, imagesRetirees = 0;
-  while (!memoire.ecrire("conversations", convs, (imagesRetirees || avertiImages) && sansElles)) {
-    if (allegerImages()) { imagesRetirees++; continue; }
-    if (convs.length <= 1) { if (!avertiPlace) annonce("alerte", tr("Browser storage full", "Stockage du navigateur plein"), tr("This conversation will not be kept after the page is closed.", "Cette conversation ne sera pas gardée une fois la page fermée."), 8000); avertiPlace = true; break; }
-    convs.pop(); retirees++;
+  let retirees = 0, imagesRetirees = 0, premiere = true;
+  tropGrandes.delete(convs[0]);                     // the one just written is tried again
+  for (; !memoire.ecrire("conversations", placees(), (imagesRetirees || avertiImages) && sansElles); premiere = false) {
+    if (premiere && tropGrande(convs[0])) { if (!avertiPlace) annonce("alerte", tr("Browser storage full", "Stockage du navigateur plein"), tr("This conversation will not be kept after the page is closed.", "Cette conversation ne sera pas gardée une fois la page fermée."), 8000); avertiPlace = true; }
+    else if (allegerImages()) imagesRetirees++; else if (retirerAncienne()) retirees++; else break;
   }
   if (memoire.bloquee && !avertiPlace) { avertiPlace = true; annonce("alerte", tr("Conversations not kept", "Conversations pas gardées"), memoire.dit(), 8000); }
   if (retirees && !averti) { averti = true; annonce("alerte", tr("Made room in the browser", "Place libérée dans le navigateur"), tr(`Oldest conversations removed: ${nf(retirees)}.`, `Conversations les plus anciennes retirées\u00a0: ${nf(retirees)}.`), 8000); }

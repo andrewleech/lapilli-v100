@@ -68,6 +68,23 @@ const toileFidele = () => {
   return cx.getImageData(0, 0, 4, 1).data.every((v, i) => i % 4 === 3 || Math.abs(v - 64) < 9);
 };
 
+/* (v0.19) A conversation that has no room here even alone, its images apart (a very long text; another program of this address, which takes
+ * the room), with what this browser last kept of it, or null. The others keep their place: to remove them would not make enough. */
+const tropGrandes = new WeakMap(), placees = () => convs.map((c) => (tropGrandes.has(c) ? tropGrandes.get(c) : c)).filter((c) => c);
+function tropGrande(c) {
+  const la = memoire.lire("conversations", []), sansImages = (cle, v) => (cle === "image" ? null : v);
+  if (!c || JSON.stringify([c], sansImages).length <= JSON.stringify(la).length || memoire.ecrire("conversations", [c], sansImages)) return false;
+  tropGrandes.set(c, la.find((x) => x.id === c.id) || null);
+  return true;
+}
+/** The oldest one gives its place up: false when there is one left. */
+function retirerAncienne() {
+  const l = convs.filter((c) => tropGrandes.get(c) !== null), c = l.pop();
+  if (!l.length) return false;
+  if (tropGrandes.has(c)) tropGrandes.set(c, null); else convs.splice(convs.indexOf(c), 1);
+  return true;
+}
+
 /** What another tab of this browser wrote joins this page's conversations. Each tab writes its whole list: the last one to write dropped
  *  what the others had begun. One this page is writing stays as it is here, and one missing there stays too: that tab may not know it (a
  *  deletion is told apart, below). */
