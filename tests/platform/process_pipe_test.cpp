@@ -6,9 +6,13 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
+#if defined(_WIN32)
+#include "basalt/platform/win.hpp"
+#endif
 
 #include <cctype>
 #include <cerrno>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +34,12 @@ void check(bool ok, const std::string& what) {
 }
 
 constexpr int kNotStarted = 3;   // `--exec` ends with this when exec_replacing returns with ENOENT
+// what a crash ends with, a fault's and abort()'s: the server's note names it
+#if defined(_WIN32)
+constexpr int kFault = static_cast<int>(0xC0000005u), kAbort = static_cast<int>(0xC0000409u);
+#else
+constexpr int kFault = 128 + SIGSEGV, kAbort = 128 + SIGABRT;
+#endif
 
 int child_echo() {
     // the protocol is newline-framed bytes: no text-mode translation may touch it
@@ -84,6 +94,26 @@ int main(int argc, char** argv) {
         basalt::core::progress_at("decode", 17, 64);
         std::abort();
     }
+    if (argc > 1 && std::strcmp(argv[1], "--crash-fault") == 0) {
+        basalt::platform::install_crash_handler();
+        basalt::core::progress_at("decode", 17, 64);
+        *reinterpret_cast<volatile int*>(static_cast<uintptr_t>(argc) * 32) = 1;
+    }
+#if defined(_WIN32)
+    // a handler that returns leaves the crash to the system, and its error report
+    if (argc > 1 && std::strcmp(argv[1], "--abort-handler") == 0) {
+        basalt::platform::install_crash_handler();
+        std::signal(SIGABRT, SIG_DFL)(SIGABRT);
+        return 0;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--fault-handler") == 0) {
+        basalt::platform::install_crash_handler();
+        EXCEPTION_RECORD fault{};
+        fault.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+        EXCEPTION_POINTERS ep{&fault, nullptr};
+        return (int) SetUnhandledExceptionFilter(nullptr)(&ep);
+    }
+#endif
     if (argc > 1 && std::strcmp(argv[1], "--hard-exit") == 0) {
         std::atexit([] {
             std::fputs("atexit-ran\n", stderr);
@@ -258,7 +288,7 @@ int main(int argc, char** argv) {
     check(spawn_piped({self, "--crash-terminate"}, crash_log, crashed, crash_err), "crash child starts: " + crash_err);
     if (crashed.in_fd >= 0) {
         const int rc = child_wait(crashed.child, 10000);
-        check(rc != 0, "crash child exits non-zero");
+        check(rc == kAbort, "crash child ends with abort()'s status");
         close_fd(crashed.in_fd);
         close_fd(crashed.out_fd);
         child_close(crashed.child);
@@ -276,7 +306,7 @@ int main(int argc, char** argv) {
     check(spawn_piped({self, "--crash-abort"}, abort_log, aborted, abort_err), "abort child starts: " + abort_err);
     if (aborted.in_fd >= 0) {
         const int rc = child_wait(aborted.child, 10000);
-        check(rc != 0, "abort child exits non-zero");
+        check(rc == kAbort, "abort child ends with abort()'s status");
         close_fd(aborted.in_fd);
         close_fd(aborted.out_fd);
         child_close(aborted.child);
@@ -287,6 +317,28 @@ int main(int argc, char** argv) {
               "crash handler logs SIGABRT and stage to stderr");
     }
     std::remove(abort_log.c_str());
+
+    // (Lapilli) a fault; and on Windows the handlers themselves
+    auto crash = [&](const std::string& how, int status, const std::string& line) {
+        PipedChild child;
+        std::string why, first;
+        check(spawn_piped({self, how}, crash_log, child, why), how + " starts: " + why);
+        if (child.in_fd < 0) return;
+        check(child_wait(child.child, 10000) == status, how + " ends with the crash's status");
+        close_fd(child.in_fd);
+        close_fd(child.out_fd);
+        child_close(child.child);
+        std::getline(std::ifstream(crash_log), first);
+        check(first.find("basalt crash: error: " + line) != std::string::npos, how + " writes its line to stderr");
+        std::remove(crash_log.c_str());
+    };
+#if defined(_WIN32)
+    crash("--crash-fault", kFault, "EXCEPTION_ACCESS_VIOLATION (0xC0000005) at 0x");
+    crash("--abort-handler", kAbort, "SIGABRT");
+    crash("--fault-handler", kFault, "EXCEPTION_ACCESS_VIOLATION");
+#else
+    crash("--crash-fault", kFault, "SIGSEGV at 0x40 in decode (17) chunk 64");
+#endif
 
     const std::string hard_log = temp_dir() + "/basalt_process_hard_exit_test.err";
     PipedChild hard;

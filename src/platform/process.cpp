@@ -459,7 +459,7 @@ void ignore_broken_pipe() {
 }
 
 namespace {
-std::atomic<bool> g_crash_logged{false};
+std::atomic<bool> g_crash_logged{false}, g_crash_written{false};
 
 struct CrashBuf {
     char data[512];
@@ -562,7 +562,18 @@ void write_crash_backtrace() noexcept {
     const int n = ::backtrace(frames, 24);
     if (n > 0) ::backtrace_symbols_fd(frames, n, STDERR_FILENO);
 #endif
+    g_crash_written.store(true);
 }
+
+#if defined(_WIN32)
+/// (Lapilli) Ends a process that crashed, with the status Windows would have given it. Its error report would read the
+/// whole process first: tens of GB of RAM, and the cards' memory, stay taken for a minute. A debugger gets the crash.
+void end_crashed(DWORD status) noexcept {
+    if (IsDebuggerPresent()) return;
+    for (int i = 0; i < 100 && !g_crash_written.load(); ++i) Sleep(10);   // another thread crashed first: its line
+    hard_exit(static_cast<int>(status));
+}
+#endif
 
 void on_terminate() noexcept {
     if (!g_crash_logged.exchange(true, std::memory_order_relaxed)) {
@@ -622,7 +633,8 @@ LONG WINAPI on_win_exception(EXCEPTION_POINTERS* ep) noexcept {
         write_crash_line(b);
         write_crash_backtrace();
     }
-    return EXCEPTION_CONTINUE_SEARCH;   // the system's own crash handling and the exit status stay as they were
+    if (ep != nullptr && ep->ExceptionRecord != nullptr) end_crashed(ep->ExceptionRecord->ExceptionCode);
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 void on_win_abort(int) noexcept {
@@ -634,6 +646,7 @@ void on_win_abort(int) noexcept {
         write_crash_line(b);
         write_crash_backtrace();
     }
+    end_crashed(0xC0000409u);   // what abort() ends with there
 }
 #else
 const char* posix_signal_name(int sig) noexcept {

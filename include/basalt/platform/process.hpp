@@ -100,6 +100,8 @@ void ignore_broken_pipe();
 /// Installs handlers for unhandled C++ exceptions (`std::set_terminate`) and fatal OS faults (access violation,
 /// stack overflow, illegal instruction, integer divide by zero, page fault) so a dying engine writes a single
 /// `basalt crash: error: ...` line with the fault kind, address and `basalt::core::progress()` stage before exiting.
+/// (Lapilli) On Windows it ends there, with the crash's exit status and without the system's error report; a debugger
+/// gets the crash.
 void install_crash_handler();
 
 /// Sets an environment variable of this process, which a child started from it inherits. The two platforms spell the

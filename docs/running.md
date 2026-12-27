@@ -203,7 +203,8 @@ stats page and `/metrics` (`basalt_conversation_parking_refused_total`) carry th
 engine's own `CONV` line prints. `/metrics` also carries the page-lock: `basalt_conversation_cache_locked_bytes` what
 the tier holds locked now, and `basalt_conversation_cache_lock_skipped_bytes_total` what the cap or the OS left
 unlocked since startup - a park whose lock was refused still parked, only slower to bring back. An engine that dies of a fault or an unhandled exception writes a `basalt crash: error: ...` line (the fault, the stage
-it was in) and the server's warning quotes it with the exit status. The folder also holds the conversation
+it was in) and the server's warning quotes it with the exit status. (Lapilli) On Windows it then ends at once, without Windows' own
+error report, which would keep its RAM and the cards' memory taken for up to a minute. The folder also holds the conversation
 cache. Nothing is unpacked from the model file: the server reads the tokenizer from its sections, and the engine and `basalt-vision`
 read the vision projector inside it.
 
