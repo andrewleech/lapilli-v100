@@ -628,15 +628,39 @@ class ServiceTurn:
             return True
         return False
 
-    def _load_in_turn(self, par, turn) -> None:
-        """(Lapilli) ensure_loaded under the FIFO, which `turn` holds already unless `par`. An engine that turns out to run one request at a
-        time (the page's "Requests served at once", changed since _wait_turn) leaves it to this one until its end."""
-        if not par:
-            self.ensure_loaded()
-            return
+    def _load_in_turn(self, par, turn, place=None):
+        """(Lapilli) ensure_loaded under the FIFO, which `turn` holds already unless `par`, yielding ("ping", None) keep-alives while it
+        lasts. An engine that turns out to run one request at a time (the page's "Requests served at once", changed since _wait_turn)
+        leaves it to this one until its end."""
         with contextlib.ExitStack() as start:            # of its own: `turn` also holds what lasts as long as the request
-            self.fifo.acquire()
-            start.callback(self.fifo.release)
-            self.ensure_loaded()
-            if not getattr(self.engine, "batch", 0):
+            if par:
+                while not self.fifo.acquire(timeout=QUEUE_BEAT_S, place=place):
+                    yield "ping", None
+                start.callback(self.fifo.release)
+            if self._ready():
+                self.ensure_loaded()
+            else:                                        # the engine ended while the request waited: minutes, for a large model
+                yield from self._load_beating()
+            if par and not getattr(self.engine, "batch", 0):
                 turn.enter_context(start.pop_all())
+
+    def _load_beating(self):
+        """ensure_loaded in a thread, with keep-alives until its end; what it raises is raised here."""
+        failed = []
+
+        def load():
+            try:
+                self.ensure_loaded()
+            except BaseException as e:
+                failed.append(e)
+        loading = threading.Thread(target=load, daemon=True)
+        loading.start()
+        try:
+            loading.join(QUEUE_BEAT_S)
+            while loading.is_alive():
+                yield "ping", None
+                loading.join(QUEUE_BEAT_S)
+        finally:                                         # the client left: the turn is this load's until its end all the same
+            loading.join()
+        if failed:
+            raise failed[0]

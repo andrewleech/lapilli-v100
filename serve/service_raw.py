@@ -69,7 +69,7 @@ class ServiceRaw:
                         self.waiting.pop(id(wait_key), None)
                         if par:                         # (Lapilli) it counts as running from here on, as in run()
                             self.live_reqs[id(st)] = (st, rate)
-                    self._load_in_turn(par, turn)
+                    yield from self._load_in_turn(par, turn, place)
                     with self.status_lock:
                         st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), generated=0,
                                   started=time.time(), first_token=None, tool=None, tail="", max_tokens=max_new,

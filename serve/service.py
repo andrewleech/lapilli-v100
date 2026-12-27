@@ -195,7 +195,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                     self._start_request(st, rate, par, wait_key, path, ids, max_new)
                     # restart a dead or unloaded engine; parallel requests serialize this start on the fifo
                     try:
-                        self._load_in_turn(par, turn)
+                        yield from self._load_in_turn(par, turn, place)
                         self._lora_recheck(sampling, settle=False)   # (Lapilli) a change that landed while it waited
                         gprompt0 = None
                         if forced_now and has_grammar:

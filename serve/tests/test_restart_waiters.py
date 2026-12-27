@@ -353,7 +353,7 @@ class SlotsChange(unittest.TestCase):
             self.engine.proc.wait(timeout=10)
             exe, args, *rest = self.engine.spawn
             self.engine.spawn = (exe, page.with_choice(args, page.CHOICES["slots"], "1"), *rest)
-            real(*a)
+            return real(*a)
         self.svc._load_in_turn = ended_first
         with mock.patch.object(Adapters, "place_one", return_value=None):
             self.joined(self.later(lambda: self.raw("LONGREPLY", out, "one")), 15)

@@ -73,6 +73,10 @@ class ServiceLoad:
 
     START_CTL_S = 30.0                                   # how long a start waits for the control lines of the engine that ended
 
+    def _ready(self) -> bool:
+        """The engine runs, awake, and its vision encoder with it."""
+        return self.loaded() and not self._vision_down() and getattr(self.engine, "asleep", False) is not True
+
     def ensure_loaded(self, ctl_held: bool = False):
         """Start the engine if it is not running, after the before_load hook and VRAM check. Caller holds fifo (`ctl_held`: and the
         control lines)."""
@@ -80,7 +84,7 @@ class ServiceLoad:
             raise GpuBusy("the model was put to sleep externally; POST /wake before using it")
         if self.boot_error is not None:
             raise EngineStartError(str(self.boot_error), self.boot_error.log)
-        if self.loaded() and not self._vision_down() and getattr(self.engine, "asleep", False) is not True:
+        if self._ready():
             return
         self.load_kind = "wake" if getattr(self.engine, "asleep", False) is True else "weights"
         self.loading = True
@@ -506,7 +510,7 @@ class ServiceLoad:
         """Start the engine if unloaded (POST /load and every generation request); may raise GpuBusy."""
         # keeps the idle thread from unloading before this request starts
         self.last_request_at = time.time()
-        if not self.external_sleep and self.loaded() and not self._vision_down() and getattr(self.engine, "asleep", False) is not True:
+        if not self.external_sleep and self._ready():
             return
         with self.fifo:
             self.ensure_loaded()
