@@ -4,37 +4,9 @@ from __future__ import annotations
 import json
 import unittest
 
-from serve.tests.page_in_node import NODE, play
+from serve.tests.page_in_node import NODE, PART, play
 
-BLOCKS = r"""
-  class Part {                                                              // what is written, as a browser would hold it: an element (its tag), or words
-    constructor(tag, data) { Object.assign(this, {tag, data, childNodes: [], className: "", dataset: {}, scrollHeight: 0, scrollTop: 0, clientHeight: 0}); }
-    get name() { return this.tag ? this.tag.match(/\w+/)[0] : ""; }
-    get closed() { return /^(br|hr|wbr|img)$/.test(this.name) || this.tag.endsWith("/>"); }
-    get inside() { return this.childNodes.map((x) => x.html).join(""); }
-    get html() { return this.data ?? (this.className && "|") + this.tag + this.inside + (this.closed ? "" : `</${this.name}>`); }
-    get textContent() { return this.html.replace(/<[^>]*>/g, ""); }
-    get classList() { return {add: (x) => { this.className = x; }, remove: () => { this.className = ""; }}; }
-    set innerHTML(html) {
-      let at = this; this.childNodes = [];
-      for (const x of html.match(/<[^>]*>|[^<]+/g) || []) {
-        if (x.startsWith("</")) { at = at.box; continue; }
-        const part = x[0] === "<" ? new Part(x) : new Part(null, x);
-        at.append(part); if (part.tag && !part.closed) at = part;
-      }
-    }
-    append(x) { x.remove(); x.box = this; this.childNodes = [...this.childNodes, x]; }
-    remove() { if (this.box) this.box.childNodes = this.box.childNodes.filter((x) => x !== this); }
-    replaceWith(x) { x.box = this.box; this.box.childNodes = this.box.childNodes.map((y) => (y === this ? x : y)); }
-    removeAttribute() {}
-    replaceData(at, count, words) { this.data = this.data.slice(0, at) + words + this.data.slice(at + count); }
-    getAnimations() { return this.querySelectorAll(".").map(() => ({set currentTime(t) { lit.push(t); }})); }   // the cursor's blink
-    cloneNode() { return new Part(this.tag, this.data); }
-    isEqualNode(other) { return !!other && other.html === this.html; }
-    get children() { return this.childNodes.filter((x) => x.tag); }
-    all() { return this.childNodes.flatMap((x) => [x, ...x.all()]); }
-    querySelectorAll(what) { return this.all().filter((x) => (what[0] === "." ? x.className : what.split(", ").includes(x.name))); }
-  }
+BLOCKS = PART + r"""
   const box = new Part("<div>"), seen = [], cursors = [], lit = [], first = () => box.all().find((x) => (x.data || "").includes("first")),
     fold = {dataset: {}, open: true, querySelector: (what) => (what === ".outil__corps" ? box : new Part("<div>"))},
     parts = {".reponse": new Part("<div>"), "details.reflexion": fold, ".outils": {children: [], appendChild() { this.children.push(fold); }}, [WHERE]: box};

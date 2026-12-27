@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import unittest
 
-from serve.tests.page_in_node import NODE, play
+from serve.tests.page_in_node import NODE, PART, play
 
 TITLES = r"""
   const written = [...String(elements.tuiles.innerHTML).matchAll(/id="tt-(\w+)">([^<]*)</g)].map((m) => [m[1], m[2]]);
@@ -46,6 +46,22 @@ class TheMonitorSaysWhatIsThere(unittest.TestCase):
                                 f"""run('Moniteur.montrerSousVue("creneaux")'); run('Moniteur.dessiner({{live: {{}}}})'); await wait();
                                 requests(/slots/)[0].ok(json({json.dumps([{"id": 0}, {**row, "state": state}])})); await wait();""")
                 self.assertEqual(got, {"badge": badge, "figure": figure})
+
+    def test_a_response_keeps_its_row(self):
+        """The table was drawn again each second: what a hand had selected in it was let go before it was copied."""
+        def reading(*ids: int) -> str:
+            rows = [{"id": i, "time": 1000 + i, "path": "/v1/chat/completions", "finish": "stop", "output_tokens": i, "duration_s": 1} for i in ids]
+            return json.dumps(f"Moniteur.dessiner({json.dumps({'live': {'state': 'idle'}, 'requests': rows})})")
+        got = play(PART + f"""
+            const table = elements["requetes-corps"] = new Part("<tbody>");
+            const rows = () => table.children, ids = () => rows().map((x) => x.children[1].textContent);
+            run('Moniteur.montrerSousVue("requetes")');
+            run({reading(2, 1)}); const [second, first] = rows();
+            run({reading(2, 1)}); const same = rows()[0] === second && rows()[1] === first;
+            run({reading(4, 3, 2, 1)}); const under = rows()[2] === second && rows()[3] === first, all = ids();
+            run({reading(*range(14, 2, -1))});
+            return {{same, under, all, last: ids()}};""", scripts=("lapilli-monitor.js",))
+        self.assertEqual(got, {"same": True, "under": True, "all": ["4", "3", "2", "1"], "last": [str(i) for i in range(14, 2, -1)], "broken": []})
 
     def test_a_restarted_servers_log_is_read_from_its_first_line(self):
         """The server starts again under an open Log: its lines count from 1 again. The page emptied the log, then went on asking for
