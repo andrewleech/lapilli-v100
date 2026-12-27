@@ -331,13 +331,22 @@ def openai_params(req: dict) -> dict:
     fmt = req.get("response_format", "b64_json")
     if fmt != "b64_json":
         raise ImagesError("response_format: only b64_json (this server keeps no image files)")
-    model = req.get("model")
-    names = {"base": "base", "qwen-image-2.1": "base", "qwen-image-21": "base",
-             "edit-2511": "edit-2511", "qwen-image-edit-2511": "edit-2511", "edit-2511-lightning": "edit-2511-lightning"}
-    model = names.get(model.lower(), "turbo") if isinstance(model, str) else "turbo"
+    asked = req.get("model")
+    names = {"qwen-image-21": "base", "qwen-image-21-turbo": "turbo",
+             **{n: k for k, v in MODELS.items() if v.get("kind") != "video" for n in (k, v["label"].lower().replace(" ", "-"))}}
+    model = names.get(asked.strip().lower().replace(" ", "-")) if isinstance(asked, str) and asked.strip() else "turbo"
+    if model is None:                                # OpenAI's own names among them, which many programs always send
+        model = "turbo"
+        print(f"[server] images: no image model is named {asked[:60]!r}: {MODELS[model]['label']} makes the pictures", flush=True)
     return check({"prompt": req.get("prompt"), "model": model, "width": int(m.group(1)), "height": int(m.group(2)),
                   "count": req.get("n", 1), "seed": req.get("seed", -1),
                   **({"negative_prompt": req["negative_prompt"]} if "negative_prompt" in req else {})})
+
+
+def openai_reply(job: Job) -> dict:
+    """That request's answer; "model" is not OpenAI's: which one made the pictures, whatever name was asked."""
+    return {"created": int(job.finished or time.time()), "model": job.params["model"], "output_format": "png",
+            "data": [{"b64_json": b} for b in job.images]}
 
 
 class Lane:

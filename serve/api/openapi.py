@@ -365,7 +365,7 @@ def _schemas() -> dict:
         # (Lapilli) OpenAI's images route (serve/images.py)
         "ImageRequest": {"type": "object", "properties": {
             "prompt": {"type": "string"},
-            "model": {"type": "string", "description": "the fast model when absent or unknown; `base` is the slower and finer one"},
+            "model": {"type": "string", "description": "`turbo`, the fast one, when absent or unknown; `base` is the slower and finer one"},
             "size": {"type": "string", "description": "WIDTHxHEIGHT, each a multiple of 32 from 256 to 2816, at most 2400x1792 pixels in all; "
                                                     "1024x1024 when absent"},
             "n": {"type": "integer", "minimum": 1, "maximum": 4},
@@ -374,6 +374,7 @@ def _schemas() -> dict:
             "required": ["prompt"], "additionalProperties": True},
         "ImageList": {"type": "object", "properties": {
             "created": {"type": "integer"}, "output_format": {"type": "string", "enum": ["png"]},
+            "model": {"type": "string", "description": "the one that made the pictures"},
             "data": {"type": "array", "items": {"type": "object", "properties": {"b64_json": {"type": "string"}}}}}},
     }
 

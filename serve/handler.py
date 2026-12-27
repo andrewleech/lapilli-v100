@@ -1179,7 +1179,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                                                    "message": "/v1/images is not implemented: images are not set up on "
                                                               "this server (--images-server)"}})
                         return
-                    from serve.images import openai_params
+                    from serve.images import openai_params, openai_reply
                     job = im.submit(openai_params(req), source="openai")
                     cancel = self._client_cancel()
                     while not im.wait(job, 1.0):
@@ -1188,7 +1188,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                             raise ClientGone
                     if job.refused is not None:              # a paused server, one that starts, a full queue: as a chat request
                         raise job.refused
-                    made = {"created": int(job.finished or time.time()), "output_format": "png", "data": [{"b64_json": b} for b in job.images]}
+                    made = openai_reply(job)
                     self._json(*((200, made) if job.state == "completed" else
                                  (500, {"error": {"type": "server_error", "message": job.error or job.state}})))
                     return

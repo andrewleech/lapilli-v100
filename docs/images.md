@@ -206,7 +206,8 @@ advance from its size, and the page counts it down.
 
 ## The API
 
-- `POST /v1/images/generations`, in OpenAI's form: it waits for its job and returns the pictures.
+- `POST /v1/images/generations`, in OpenAI's form: it waits for its job and returns the pictures. `model` is `turbo`, the fast
+  one, or `base`, the finer one; another name, OpenAI's own among them, gets the fast one, and the answer's `model` says so.
 - `GET /api/images`: what the tab can do (its models, their limits) and the recent jobs; `POST /api/images/jobs` starts a job,
   `GET /api/images/jobs/<id>` follows it, `POST /api/images/jobs/<id>/cancel` stops it. A video's MP4 is at
   `/api/images/jobs/<id>/video`.

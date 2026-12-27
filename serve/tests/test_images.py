@@ -5,7 +5,9 @@ catalog files, the Turbo's own schedule kept, the base's steps and guidance); a 
 from __future__ import annotations
 
 import base64
+import contextlib
 import dataclasses
+import io
 import os
 import http.client
 import json
@@ -113,6 +115,17 @@ class Checks(unittest.TestCase):
         self.assertEqual((p["width"], p["height"], p["count"], p["model"]), (1536, 1024, 2, "turbo"))
         self.assertEqual(openai_params({"prompt": "a", "model": "qwen-image-2.1"})["model"], "base")
         self.assertEqual(openai_params({"prompt": "a", "model": "qwen-image-edit-2511"})["model"], "edit-2511")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            for name, m in images_mod.MODELS.items():        # as the page writes it, and as its own API does
+                if m.get("kind") != "video":
+                    self.assertEqual([openai_params({"prompt": "a", "model": x})["model"] for x in (name, m["label"], m["label"].lower())], [name] * 3)
+            openai_params({"prompt": "a"})
+        self.assertEqual(out.getvalue(), "")
+        with contextlib.redirect_stdout(out):                # OpenAI's own names: a program made for it sends them, whatever answers
+            self.assertEqual(openai_params({"prompt": "a", "model": "dall-e-3"})["model"], "turbo")
+        self.assertIn("'dall-e-3'", out.getvalue())
+        self.assertIn("Qwen Image 2.1 Turbo", out.getvalue())
         with self.assertRaisesRegex(ImagesError, "response_format"):
             openai_params({"prompt": "a", "response_format": "url"})
         with self.assertRaisesRegex(ImagesError, "size"):
@@ -822,9 +835,9 @@ class Routes(Bench):
         self.assertLess(abs(v["now"] - time.time()), 5)    # the server's clock, for the page's timings
 
     def test_openai_generations(self):
-        code, out = self.call("POST", "/v1/images/generations", {"prompt": "a fox", "size": "512x512", "n": 2})
+        code, out = self.call("POST", "/v1/images/generations", {"prompt": "a fox", "size": "512x512", "n": 2, "model": "dall-e-3"})
         self.assertEqual(code, 200, out)
-        self.assertEqual(len(out["data"]), 2)
+        self.assertEqual((len(out["data"]), out["model"]), (2, "turbo"))           # the one that made them, whatever was asked
         base64.b64decode(out["data"][0]["b64_json"], validate=True)
         # the address the page gives, opened in a browser: it says which method it takes, never that it does not exist
         code, out = self.call("GET", "/v1/images/generations")
