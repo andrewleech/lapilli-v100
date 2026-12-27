@@ -129,9 +129,10 @@ const Apropos = (() => {
       lien(r).tabIndex = actif ? 0 : -1;
     }
     $("ap-barre-titre").textContent = nomDe(id);
-    memoire.ecrire("apropos.rubrique", id);
+    const nom = attendue || id;      // (v0.19) not the one shown meanwhile: a second F5, before the awaited one is there, still goes to it
+    memoire.ecrire("apropos.rubrique", nom);
     if (!o.liste) d.dataset.ecran = "rubrique";
-    const h = `#apropos/${id}`;
+    const h = `#apropos/${nom}`;
     if (location.hash !== h && !(o.liste && TEL.matches)) {
       if (o.pousser && TEL.matches) {
         if (!pousses) avant = location.hash;                    // the window's first step (it came from an address)
