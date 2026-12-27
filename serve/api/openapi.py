@@ -492,9 +492,9 @@ def _paths() -> dict:
         "/v1/cache/clear": {"post": post("Control", "clearCache", "empty the conversation cache", "ControlRequest")},
         "/v1/answer_now": {"post": post("Control", "answerNow", "end a running reply's thinking and answer",
                                         "ControlRequest")},
-        "/api/v1/generate": {"post": post("Compat", "koboldGenerate", "llama.cpp's generate", "KoboldRequest")},
+        "/api/v1/generate": {"post": post("Compat", "koboldGenerate", "KoboldCpp's generate", "KoboldRequest")},
         "/api/extra/generate/stream": {"post": post(
-            "Compat", "koboldGenerateStream", "llama.cpp's streamed generate", "KoboldRequest")},
+            "Compat", "koboldGenerateStream", "KoboldCpp's streamed generate", "KoboldRequest")},
         "/api/extra/tokencount": {"post": post("Compat", "koboldTokenCount", "the token count of a text",
                                                "KoboldRequest")},
         "/apply-template": {"post": post("Compat", "applyTemplate", "render the chat template without generating",

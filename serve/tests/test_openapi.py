@@ -70,6 +70,8 @@ class Spec(unittest.TestCase):
                 self.assertIn("responses", op, f"{method} {path}")
         self.assertIn("post", s["paths"]["/v1/chat/completions"])
         self.assertIn("get", s["paths"]["/v1/models"])
+        for path in ("/api/v1/generate", "/api/extra/generate/stream"):       # llama.cpp has no such route
+            self.assertIn("KoboldCpp", s["paths"][path]["post"]["summary"])
 
     def test_the_pages_render_the_spec_by_a_relative_url(self):
         for kind, marker in (("/docs", "swagger-ui-bundle"), ("/redoc", "redoc.standalone")):
