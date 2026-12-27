@@ -28,12 +28,13 @@ BLOCKS = r"""
     replaceWith(x) { x.box = this.box; this.box.childNodes = this.box.childNodes.map((y) => (y === this ? x : y)); }
     removeAttribute() {}
     replaceData(at, count, words) { this.data = this.data.slice(0, at) + words + this.data.slice(at + count); }
+    getAnimations() { return this.querySelectorAll(".").map(() => ({set currentTime(t) { lit.push(t); }})); }   // the cursor's blink
     cloneNode() { return new Part(this.tag, this.data); }
     isEqualNode(other) { return !!other && other.html === this.html; }
     all() { return this.childNodes.flatMap((x) => [x, ...x.all()]); }
     querySelectorAll(what) { return this.all().filter((x) => (what[0] === "." ? x.className : what.split(", ").includes(x.name))); }
   }
-  const box = new Part("<div>"), seen = [], cursors = [], first = () => box.all().find((x) => (x.data || "").includes("first")),
+  const box = new Part("<div>"), seen = [], cursors = [], lit = [], first = () => box.all().find((x) => (x.data || "").includes("first")),
     fold = {dataset: {}, open: true, querySelector: (what) => (what === ".outil__corps" ? box : new Part("<div>"))},
     parts = {".reponse": new Part("<div>"), "details.reflexion": fold, ".outils": {children: [], appendChild() { this.children.push(fold); }}, [WHERE]: box};
   ctx.elementMessage = () => ({dataset: {}, classList: {toggle() {}}, querySelectorAll: () => [],
@@ -48,14 +49,14 @@ BLOCKS = r"""
   }})}});
   await wait(1200);
   const m = run("convs[0].messages[1]");
-  return {found: seen.length > 2, the_same_since_it_came: seen.every((x) => x === first()), one_cursor: Math.max(...cursors) <= 1, whole: WHOLE};
+  return {found: seen.length > 2, the_same_since_it_came: seen.every((x) => x === first()), one_cursor: Math.max(...cursors) <= 1, whole: WHOLE, LIT};
 """
 STAYS = {"found": True, "the_same_since_it_came": True, "one_cursor": True, "whole": True, "broken": []}
 
 
-def written(where: str, pieces: str, whole: str) -> dict:
+def written(where: str, pieces: str, whole: str, lit: str = "") -> dict:
     """A model writes `pieces`: is what holds the word "first" the same in the page until the end, and is all of it there?"""
-    script = BLOCKS.replace("WHERE", f'"{where}"').replace("PIECES", pieces).replace("WHOLE", whole)
+    script = BLOCKS.replace("WHERE", f'"{where}"').replace("PIECES", pieces).replace("WHOLE", whole).replace("LIT", lit)
     return play(script, scripts=("marked.umd.js", "highlight.min.js"))
 
 
@@ -76,6 +77,11 @@ class WhatIsWritten(unittest.TestCase):
                            "the words before a bold one": ["The first words. One **mo", "re** and", " the end."]}.items():
             with self.subTest(name):
                 self.assertEqual(written(".reponse", json.dumps(text) + ".map((content) => ({content}))", 'box.inside === run("enHtml")(m.texte)'), STAYS)
+
+    def test_the_cursor_stays_lit_while_the_words_come(self):
+        """The words come many times a second, behind the same element: its blink starts again with each drawing."""
+        pieces = '["The first words,", " one", " more,", " and the end."].map((content) => ({content}))'
+        self.assertEqual(written(".reponse", pieces, "true", "lit: lit.length >= 4 && lit.every((t) => t === 0)"), {**STAYS, "lit": True})
 
     def test_a_line_of_the_thinking_stays(self):
         pieces = r'["The first line.\n", "One", " more.\n", "The", " end."].map((reasoning_content) => ({reasoning_content}))'

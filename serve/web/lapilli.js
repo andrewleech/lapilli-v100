@@ -2932,10 +2932,7 @@ function majReflexion(el, m, vivant) {
   }
 }
 // what did not change stays the same elements, in a list or a table too: what a hand does on them (a button, a link, a selection) outlives the next words
-function ecrireBlocs(el, html) {
-  const neuf = el.cloneNode(false); neuf.innerHTML = html;
-  ecrireDans(el, neuf);
-}
+function ecrireBlocs(el, html) { const neuf = el.cloneNode(false); neuf.innerHTML = html; ecrireDans(el, neuf); }
 function ecrireDans(el, neuf) {
   const a = [...el.childNodes], b = [...neuf.childNodes], seul = (x) => x.cloneNode(false);
   b.forEach((x, i) => { const y = a[i], u = y && y.data, v = x.data; let n = 0;
@@ -2955,7 +2952,10 @@ function majLapilli(el, m, vivant) {
   } else {
     rep.hidden = false;
     ecrireBlocs(rep, enHtml(m.texte || "") + (m.erreur ? `<div class="erreur-msg">${ic("erreur")}<span>${esc(m.erreur)}</span></div>` : ""));
-    if (vivant && !outils) ([...rep.querySelectorAll("p, li, h1, h2, h3, h4, td")].pop() || rep).classList.add("curseur-ecriture");   // not during a tool call
+    if (vivant && !outils) {                         // the cursor after the last words, lit while they come: its blink starts again. Not during a tool call
+      ([...rep.querySelectorAll("p, li, h1, h2, h3, h4, td")].pop() || rep).classList.add("curseur-ecriture");
+      for (const x of rep.getAnimations({subtree: true})) x.currentTime = 0;
+    }
     if (!m.texte && !m.erreur) rep.innerHTML = `<p class="doux">${m.arretee ? tr("Stopped before writing a response.", "Arrêté avant d'écrire une réponse.") : !m.meta ? tr("Response interrupted: the page was reloaded while it was being written.", "Réponse interrompue\u00a0: la page a été rechargée pendant son écriture.") : tr("No written response.", "Aucune réponse écrite.")}</p>`;
   }
   const fin = el.querySelector(".fin"), notes = [];
