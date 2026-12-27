@@ -106,10 +106,22 @@ void Engine::warm_host_planned_graphs() {
 void Engine::warm_pipe_graphs() {
     // chain B warms whenever chain A's batch graphs warm, on the same path and with the same row counts: host-planned (1..S+1)
     // or zero-doorbell (1..2*S, a job of two chats). ver_b.zero_doorbell() is not the test: it is false when every expert is
-    // resident, and then chain B never warmed.
+    // resident, and then chain B never warmed. A partial pipeline (partial_pipe) runs every row count of its windows on the
+    // device-planned tail of the verifiers that keep experts out of VRAM, so all four capture them all.
     const bool a_zero = ver.zero_doorbell();
+    const bool partial = partial_pipe();
     const bool pipe_ok = !solo() && !turns && ver.max_t() >= 2 && (a_zero || batch_spec);
     if (pipe_batch_on && pipe_ok && ver_b.max_t() >= 2) {
+        basalt::core::Verifier* const vs[4] = {&ver, &stage_ver(1), &ver_b, &stage_verb(1)};
+        if (partial) {   // a verifier that cannot plan its misses on the device never runs the pipeline: chain B's VRAM goes back
+            for (int k = 0; k < 4; ++k) {
+                if (vs[k]->zero_doorbell() || vs[k]->dm_rows() >= vs[k]->max_t()) continue;
+                std::string ge;
+                basalt::log::warn("basalt serve", "pipe batch: off: verifier %d of A0 A1 B0 B1 cannot plan its experts' misses on the device", k);
+                if (!pipe_give_back(ge) && !ge.empty()) basalt::log::warn("basalt serve", "pipe batch: chain B keeps its VRAM (%s)", ge.c_str());
+                return;
+            }
+        }
         // chain B: each row count captured on both cards
         const int dev1 = stages[0]->dev;
         auto free_mib = [&](int dev) {
@@ -120,12 +132,11 @@ void Engine::warm_pipe_graphs() {
         };
         cudaDeviceSynchronize();
         const double a0 = free_mib(0), b0 = free_mib(dev1);
-        const int top = std::min(a_zero ? ver.max_t() : S + 1, ver_b.max_t());
+        const int top = std::min(a_zero || partial ? ver.max_t() : S + 1, ver_b.max_t());
         const int narrow = serial_rows();
         // each of the pipe's four verifiers (chain A's two halves and chain B's) takes its row count on its own card
-        basalt::core::Verifier* const vs[4] = {&ver, &stage_ver(1), &ver_b, &stage_verb(1)};
         const int devs[4] = {0, dev1, 0, dev1};
-        const auto taken = [&](int k) { return k != 0 || a_zero; };   // (chain A's card-0 half: only with the zero-doorbell windows)
+        const auto taken = [&](int k) { return k != 0 || a_zero || partial; };   // (chain A's card-0 half: only with the zero-doorbell or device-planned windows)
         std::string err_b;
         // the row count R on every verifier that lacks it; false (err_b says why) when one does not capture
         const auto capture_rows = [&](int R, bool only_missing) {

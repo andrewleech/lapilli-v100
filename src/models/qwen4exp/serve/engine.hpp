@@ -311,6 +311,9 @@ private:
     bool pipe_wide_{};
     basalt::core::PoolMultiFn win_pool_fn{};
     void* win_pool_user{};
+    /// The two chains' stages run on two threads over one CPU expert pool and its work tables: a pipelined window's calls
+    /// into it take this lock (the device plan, ring and completion flags are each stage's own).
+    std::mutex pipe_pool_mu{};
     std::vector<basalt::core::SessionState> rviews{};
     std::vector<std::vector<basalt::core::SessionState>> sviews{};   ///< a layer split's later stages' views of a slot's state, per stage and slot
     basalt::core::SessionState* rsp{};
@@ -664,10 +667,14 @@ private:
     int64_t cache_floor_slots_side(const KvSide& sd);
     /// the side's own version: its cache holds every expert of its layers and its verifier runs the zero-doorbell windows
     bool side_all_resident(const KvSide& sd);
+    /// every expert of side k's layers is in a slot of its cache
+    bool side_experts_home(int side);
     /// every expert of every side's layers is in a slot of its cache (the pipeline's gate, see batch.cpp round_begin)
     bool pipe_experts_home();
     int resident_peers_side(const KvSide& sd, const basalt::core::SessionState& self);
     int peers_with_cells(const KvSide& sd, const basalt::core::SessionState& self);
+    /// the slots side sd's cache keeps for a fit of s backing `new_cells` more cells
+    int64_t kv_admission_floor(const KvSide& sd, const basalt::core::SessionState& s, int64_t new_cells);
     bool kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
     bool kv_release_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow = true, bool to_zero = false);
     bool cache_regrow_side(const KvSide& sd, std::string& e);
@@ -754,6 +761,9 @@ private:
     bool cards_idle(const char* what, std::string& e);
     bool zero_slot(int b, std::string& e);
     basalt::model::Result slot_kv_back(int b, int64_t positions);
+    /// Whether a cold read backs slot b's KV for `positions` positions in steps (Session::kv_admit): some side's cache gives room
+    /// for it, and every side can hold the whole with its cache above the floor, as the room is read now.
+    bool kv_can_back(int b, int64_t positions);
     void slot_kv_trim(int b, int64_t positions);
     void trims_due_apply();
     void room_take();

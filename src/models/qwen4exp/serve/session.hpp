@@ -73,6 +73,7 @@ public:
 
     // the cells and the running state
     basalt::model::Result kv_back(int64_t positions) override;
+    basalt::model::Result kv_admit(int64_t positions) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
     std::vector<CardKv> kv_by_card() const override;
@@ -201,6 +202,8 @@ private:
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
     float batch_scale_ = 1.0f;   ///< the factor on the slot's draft threshold in its last batch round
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)
+    int64_t prefill_target_ = 0;   ///< the positions a deferred cold read (kv_admit) backs by its end; 0: the KV is backed whole
+    int64_t prefill_backed_ = 0;   ///< the positions it has backed so far
 };
 
 }  // namespace basalt::models::qwen4exp::serve

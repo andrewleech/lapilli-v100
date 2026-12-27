@@ -275,13 +275,15 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
 
 /// Slot `b`'s session backs `positions` positions; while the experts want room back (pool_yield) or the pool is short,
 /// idle conversations (other than b's, the solo one only with `solo`) leave VRAM. Refused when none is left to go; an
-/// error when a window beside one's write failed (pool_park).
-basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool solo) {
+/// error when a window beside one's write failed (pool_park). `admit`: the cold admission of a prompt read, which the
+/// model may back as the read advances (kv_admit).
+basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool solo, bool admit) {
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
     bool failed = false;
     const bool yielded = pool_yield(b, positions, solo, failed);
     if (failed) return {basalt::model::Status::Error, kBesideFailed};
-    basalt::model::Result r = s.kv_back(positions);
+    const auto back = [&] { return admit ? s.kv_admit(positions) : s.kv_back(positions); };
+    basalt::model::Result r = back();
     if (r.ok() && yielded) s.kv_room_take();
     if (r.status != basalt::model::Status::Refused) return r;
     bool noted = false;
@@ -295,12 +297,12 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
         bool beside_failed = false;
         pool_park(idle.second, false, &beside_failed);
         if (beside_failed) return {basalt::model::Status::Error, kBesideFailed};
-        r = s.kv_back(positions);
+        r = back();
         if (r.status != basalt::model::Status::Refused) return r;
     }
     for (const int paused : pool_paused(b)) {   // (Lapilli) then the reads that gave way: each goes on from what it had read
         pool_park(paused, false);
-        r = s.kv_back(positions);
+        r = back();
         if (r.status != basalt::model::Status::Refused) return r;
     }
     return r;
