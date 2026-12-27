@@ -33,6 +33,7 @@ def on_lent_cards(images, job) -> None:
     image server's cards, and only those: the others go on serving and loading. With one at a time, every card."""
     router = images.router
     router.shown()                                       # ServerStarting before the start has checked a model: the checks read the cards' memory
+    images.check_port()                                  # said before a chat model leaves its card for nothing
     job.state = "waiting"                                # for its cards: a chat request or a load may hold them
     loan = router.lend(server_cards(images) if router.max_loaded > 1 else None)
     try:

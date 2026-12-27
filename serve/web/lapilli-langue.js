@@ -378,6 +378,8 @@ const SERVEUR_FR = [
   [/^prompt: (\d+) characters at most$/, (n) => `la description fait au plus ${Number(n).toLocaleString("fr-FR")}\u00a0caractères`],
   [/^the image server stopped at start \(exit code (-?\d+|None), log (.+)\)$/s,
    (c, f) => `le serveur d'images s'est arrêté au démarrage (code de sortie ${c}, journal ${f})`],
+  [/^port (\d+) is already taken, maybe by another Lapilli: restart this server with (--images-port \d+), for example$/,
+   (p, o) => `le port ${p} est déjà pris, peut-être par un autre Lapilli\u00a0: relance ce serveur avec ${o}, par exemple`],
   [/^the image server did not answer within (\d+) s$/, (n) => `le serveur d'images n'a pas répondu en ${n}\u00a0s`],
   [/^Lapilli is for V100 cards only \(compute capability 7\.0\): card (\d+) reports (.+)$/s,
    (n, c) => `Lapilli n'est fait que pour les V100 (capacité de calcul 7.0)\u00a0: la carte ${n} annonce ${c}`],

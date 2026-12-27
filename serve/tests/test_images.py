@@ -297,6 +297,25 @@ class Switch(Bench):
         self.assertEqual((job.state, self.images.making()), ("cancelled", False))
         self.assertEqual(self.run_job().state, "completed")      # the next one starts another sd-server
 
+    def test_two_servers_with_one_images_port(self):
+        """Two Lapilli on one machine, each with its Images tab: sd-server shares its port, so the second one's started too, and each image
+        went to either. It is refused, before the chat model leaves the card."""
+        self.run_job(prompt="the first server's")
+        self.svc.release_gpu = None                          # a chat model on its card again, sd-server left where it is
+        self.engine.restart()
+        first, port = self.images, self.images.cfg.port
+        self.images = Images(dataclasses.replace(first.cfg, card=0), self.router)
+        try:
+            job = self.run_job(prompt="the second server's")
+            self.assertEqual((job.state, job.error), ("failed", f"port {port} is already taken, maybe by another Lapilli: restart this server "
+                                                                f"with --images-port {port + 1}, for example"))
+            self.assertEqual([n["img_gen"]["prompt"] for n in self.notes() if "img_gen" in n], ["the first server's"])
+            self.assertTrue(self.engine.alive())
+            first.stop()                                     # the port it leaves is free at once
+            self.assertEqual(self.run_job().state, "completed")
+        finally:
+            first.close()
+
     def test_a_model_installed_during_an_image_is_there_for_the_next_one(self):
         """sd-server knows the files that were there when it started: one at work when an install ends starts again after its image."""
         turbo = self.models / "diffusion_models/qwen_image_2.1_turbo-Q8_0.gguf"

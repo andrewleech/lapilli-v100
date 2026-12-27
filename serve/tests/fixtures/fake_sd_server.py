@@ -125,6 +125,11 @@ class H(BaseHTTPRequestHandler):
         self.send(404, {"error": "not found"})
 
 
+class Server(ThreadingHTTPServer):
+    """Its port is opened to be shared, as sd-server's is (cpp-httplib's default)."""
+    allow_reuse_address, allow_reuse_port = os.name == "nt", os.name != "nt"
+
+
 def main():
     global MODEL_DIR
     args = sys.argv[1:]
@@ -134,7 +139,7 @@ def main():
     note({"argv": args, "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
           "ggml_cuda_p2p": "GGML_CUDA_P2P" in os.environ})
     print(f"listening on port {port}", flush=True)
-    ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+    Server(("127.0.0.1", port), H).serve_forever()
 
 
 if __name__ == "__main__":

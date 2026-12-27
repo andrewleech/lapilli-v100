@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -368,8 +369,16 @@ class Lane:
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
+    def check_port(self) -> None:
+        """Images.check_port, for this card."""
+        if not self.alive() and port_taken(self.port):
+            other = self.cfg.port + len(str(self.cfg.card).split(","))         # the first port after this server's own
+            raise RuntimeError(f"port {self.port} is already taken, maybe by another Lapilli: restart this server with "
+                               f"--images-port {other}, for example")
+
     def start(self) -> None:
         """sd-server on 127.0.0.1, one card, no peer access, its working set capped from its start (Windows)."""
+        self.check_port()
         # (Lapilli) for V100 cards only, as the engine (src/core/device.cu): sd-server itself would run on any card
         cap = card_compute_cap(self.card)
         if cap is not None and cap != "7.0":
@@ -900,6 +909,12 @@ class Images:
         states = {lane.state for lane in self.lanes if lane.alive()}
         return next((x for x in ("ready", "starting") if x in states), "stopped")
 
+    def check_port(self) -> None:
+        """Refuse to start sd-server beside a program that has its port (each card's its own). sd-server shares it (SO_REUSEPORT, SO_REUSEADDR
+        under Windows): next to another Lapilli's it would start all the same, and each request would go to either."""
+        for lane in self.lanes:
+            lane.check_port()
+
     def stop(self) -> None:
         for lane in self.lanes:
             lane.stop()
@@ -925,6 +940,16 @@ class Images:
             self.queue.clear()
             self.wake.notify_all()
         self.stop()
+
+
+def port_taken(port: int) -> bool:
+    """Whether a program listens on this port of this machine. A port just given back is free, although the system keeps its last connections
+    for a moment: they do not stop sd-server."""
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=0.2).close()       # Windows tries a closed port again for two seconds
+        return True
+    except OSError:
+        return False
 
 
 def _remote_error(obj) -> str | None:

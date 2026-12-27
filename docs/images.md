@@ -170,7 +170,7 @@ bin\basalt.exe serve models\Qwen3.8-27B-QUASAR-NVFP4.basalt --gpu 0 --kv int8 --
 | `--images-models DIR` | the model folder of step 3 (default: `models\images\`) |
 | `--images-ffmpeg EXE` | `ffmpeg`: the video models need it (default: the one Install put in the model folder, else the system's) |
 | `--images-card N[,N]` | the card `sd-server` may use (default 0), or several (`0,1`): one `sd-server` on each, on the next ports; a batch of images is shared between them, and queued jobs run side by side |
-| `--images-port PORT` | `sd-server`'s port, on `127.0.0.1` only (default 8099) |
+| `--images-port PORT` | `sd-server`'s port, on `127.0.0.1` only (default 8099), the first of them with several cards; two servers on one machine need ports of their own |
 | `--images-cap-gib GIB` | Windows: a hard cap on the working set of `sd-server`, of each one with several cards, from its start (default 40) |
 
 Keep the model files on an SSD: a job reads the files of its model at start (about 35 GiB for LTX-2.3).
