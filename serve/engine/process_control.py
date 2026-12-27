@@ -8,7 +8,7 @@ import time
 
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine import suspend
-from serve.engine.errors import EngineDied, EngineSilent, WakeBlocked
+from serve.engine.errors import ClientGone, EngineDied, EngineSilent, WakeBlocked
 from serve.engine.media_file import enc_path
 from serve.util import vram
 from serve.engine.process_lines import WLOCK_S, request_err
@@ -476,10 +476,12 @@ class EngineControl:
         fields = " ".join(f"{_enc_path(img)} {_enc_path(out)}" for img, out in jobs)
         return self._encode(("ENCM " if register else "ENC ") + fields, len(jobs), "image", timeout, cancel)
 
-    def encode_video(self, video, out, words: str = "", timeout: float | None = None) -> str:
+    def encode_video(self, video, out, words: str = "", timeout: float | None = None, *, cancel=None) -> str:
         """ENCV: the engine's in-process encoder reads the video file and writes one record per group to `out`; its
-        `OK <groups> <nx> <ny> <ms> <time,...>` line. As encode_images otherwise."""
-        return self._encode(f"ENCV {_enc_path(video)} {_enc_path(out)} {words}".rstrip(), 1, "video", timeout)[0]
+        `OK <groups> <nx> <ny> <ms> <time,...>` line. As encode_images otherwise; ClientGone when `cancel` ended it."""
+        for line in self._encode(f"ENCV {_enc_path(video)} {_enc_path(out)} {words}".rstrip(), 1, "video", timeout, cancel):
+            return line
+        raise ClientGone
 
     def _retire(self, why: str) -> None:
         """End the engine after an encode timeout: a late reply leaves the command stream unsafe to

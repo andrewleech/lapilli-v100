@@ -2,7 +2,7 @@
 // (CPU only): adjacent images without a separator token succeed in both legacy .sve and SVM1 manifest formats and
 // across mixed-image prefill, while pad-count mismatches, extra records, mixed pad types, and trailing pads fail; a
 // picture sent by its name alone is read from the conversation that holds it, and asked for where none does; (Lapilli)
-// a STOP ends an ENC between two pictures.
+// a STOP ends an ENC between two pictures, an ENCV between two groups.
 #include "session_runtime.hpp"
 
 #include "basalt/core/checkpoint_regions.hpp"
@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <memory>
 #include <optional>
@@ -84,6 +85,20 @@ struct FakeSession final : basalt::model::ModelSession {
     basalt::model::Result running_state(int64_t pos, bool save, basalt::core::RunningState& state) override {
         if (save) saved.push_back(pos);
         state.head = {1};
+        return {};
+    }
+    // (Lapilli) a video of four groups, each one encoded as a picture is
+    bool reads_video() const override { return true; }
+    basalt::model::Result encode_video(const std::string&, double, int, const std::function<bool(const std::vector<float>&, int)>& group,
+                                       int& groups, basalt::model::ImageGrid&, std::vector<double>& times) override {
+        for (groups = 0; groups < 4; ++groups) {
+            std::vector<float> rows;
+            int n = 0;
+            basalt::model::ImageGrid grid;
+            (void) encode_image(nullptr, 0, rows, n, grid);
+            if (!group(rows, n)) return {basalt::model::Status::Error, "the video's rows could not be written"};
+            times.push_back((double) groups);
+        }
         return {};
     }
 
@@ -955,6 +970,15 @@ int main() {
         h.rt->enc_command(line);
         CHECK(h.sess->image_encodes == 6 && h.sess->image_dones == 2);
         CHECK(std::filesystem::exists(rows[3]));
+
+        for (const int groups : {2, 4}) {   // a video of four groups: its client leaves during the second, then stays
+            const auto out = dir / ("video" + std::to_string(groups));
+            h.sess->image_encodes = h.sess->image_dones = 0;
+            h.sess->stopped_in_second = groups == 2 ? h.rt.get() : nullptr;
+            h.rt->enc_stop = false;
+            h.rt->enc_command("ENCV \"" + (dir / "picture0").generic_string() + "\" \"" + out.generic_string() + "\"");
+            CHECK(h.sess->image_encodes == groups && h.sess->image_dones == 1);
+        }
     }
 
     if (g_fail) {

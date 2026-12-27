@@ -1,6 +1,7 @@
-"""(Lapilli) A client that leaves while the pictures of its message are read: the ones after the picture under way are left out, the next
-request does not wait for them, and those already read are kept for a next try. The engine is a stand-in that takes ENC lines as
-src/program/serve/session_swap.cpp does, half a second a picture, and hears a STOP between two; no card, no model."""
+"""(Lapilli) A client that leaves while the pictures or the video of its message are read: what comes after the picture (or the group of
+the video) under way is left out, the next request does not wait for it, and the pictures already read are kept for a next try. The engine
+is a stand-in that takes ENC and ENCV lines as src/program/serve/session_swap.cpp does, half a second a picture or a group, and hears a
+STOP between two; no card, no model."""
 import base64
 import json
 import socket
@@ -32,13 +33,14 @@ def reader():
         if line == 'STOP':
             stop.set()
             continue
-        if line.startswith(('ENC ', 'GEN', 'BGEN')):
+        if line.startswith(('ENC', 'GEN', 'BGEN')):
             stop.clear()
         commands.put(line)
     commands.put('QUIT')
 threading.Thread(target=reader, daemon=True).start()
 if slots:
     print(f'INFO batch_slots={slots}', flush=True)
+print('VIDEO on a stand-in', flush=True)
 print('READY 4096 stop', flush=True)
 held = 0
 for line in iter(commands.get, 'QUIT'):
@@ -59,6 +61,15 @@ for line in iter(commands.get, 'QUIT'):
             Path(out).write_bytes(b'rows')
             replies.append('ENC OK 4 2 2 500')
         print('\n'.join(replies), flush=True)
+    elif line.startswith('ENCV '):
+        Path(shlex.split(line)[2]).write_bytes(b'rows')
+        for group in range(4):
+            if stop.is_set():
+                break
+            with seen.open('a') as f:
+                f.write('v')
+            time.sleep(.5)
+        print('ENC ERR stopped' if stop.is_set() else 'ENC OK 4 2 2 2000 0.5,1.5,2.5,3.5', flush=True)
     elif line.startswith(('GEN', 'BGEN')):
         print('T 90\nDONE 1 20 1 1 stop', flush=True)
         if line.startswith('BGEN'):
@@ -77,16 +88,20 @@ class StopBetweenPictures(unittest.TestCase):
         with mock.patch.object(process.subprocess, "Popen", lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
             self.engine = ProcessEngine("basalt", ["--seen", str(self.seen), "--max-running", str(slots)])
         self.addCleanup(self.engine.close)
-        vision = EngineVision({})
-        self.addCleanup(vision.close)
-        vision.attach(self.engine)
-        service = Service(self.engine, ByteTokenizer(), ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"), vision=vision)
+        self.vision = EngineVision({})
+        self.addCleanup(self.vision.close)
+        self.vision.attach(self.engine)
+        service = Service(self.engine, ByteTokenizer(), ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"), vision=self.vision)
         self.http = serve(service, port=0)
         self.addCleanup(self.http.server_close)
         self.addCleanup(self.http.shutdown)
 
     def request(self, path, pictures, stream=False):
-        """The four pictures of a message, each named by a letter, in the form of each API."""
+        """The pictures of a message, each named by a letter ("v": a video), in the form of each API."""
+        if pictures == "v":
+            video = "data:video/mp4;base64," + base64.b64encode(b"\0\0\0\x18ftypmp42").decode()
+            return json.dumps({"model": "basalt", "stream": stream, "max_tokens": 1, "messages": [
+                {"role": "user", "content": [{"type": "video_url", "video_url": {"url": video}}, {"type": "text", "text": "hi"}]}]}).encode()
         urls = [base64.b64encode(b"\x89PNG\r\n\x1a\n" + p.encode()).decode() for p in pictures]
         if path == "/v1/messages":
             parts = [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": u}} for u in urls]
@@ -105,9 +120,9 @@ class StopBetweenPictures(unittest.TestCase):
         with urllib.request.urlopen(req, timeout=20) as r:
             return json.load(r)
 
-    def leaves(self, path, stream):
+    def leaves(self, path, stream, pictures="abcd"):
         """The client goes once the first picture is under way; how long the next request then waits for its answer."""
-        data = self.request(path, "abcd", stream)
+        data = self.request(path, pictures, stream)
         with socket.create_connection(("127.0.0.1", self.http.server_address[1]), timeout=5) as s:
             s.sendall(f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data)
             limit = time.monotonic() + 5
@@ -129,6 +144,16 @@ class StopBetweenPictures(unittest.TestCase):
                 self.assertTrue(self.engine.alive())
                 self.answered(path, "abcd")              # asked again: what was read is not read twice
                 self.assertEqual(sorted(self.seen.read_text()), list("abcd"))
+
+    def test_a_video_stops_between_two_groups(self):
+        self.start(0)
+        waited = self.leaves("/v1/chat/completions", True, "v")
+        self.assertLessEqual(len(self.seen.read_text()), 2, "the engine read on for nobody")
+        self.assertLess(waited, 1.4, "the next request waited for the video of the one before")
+        self.assertEqual([p.name for p in self.vision.dir.iterdir() if p.suffix in (".vid", ".part")], [])
+        before = len(self.seen.read_text())
+        self.answered("/v1/chat/completions", "v")       # asked again, it is read whole
+        self.assertEqual(len(self.seen.read_text()), before + 4)
 
 
 if __name__ == "__main__":

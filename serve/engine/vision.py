@@ -529,6 +529,9 @@ class Vision:
             vid.write_bytes(data)
             try:
                 line = self._encv(vid, part, words)
+            except BaseException:
+                _unlink_quietly(part)
+                raise
             finally:
                 _unlink_quietly(vid)
             if not line.startswith("OK"):
@@ -763,7 +766,8 @@ class EngineVision(Vision):
 
     def _encv(self, video: Path, out: Path, words: str) -> str:
         """ENCV over the engine's own pipe: the engine borrows its slots once for the video's groups."""
-        return self.engine.encode_video(video, out, words)
+        left = client_left()
+        return self.engine.encode_video(video, out, words, **({"cancel": left} if left is not None else {}))
 
     def alive(self) -> bool:                            # the engine's life is the engine's business
         return True

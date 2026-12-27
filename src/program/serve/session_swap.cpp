@@ -288,7 +288,7 @@ bool SessionRuntime::next_batch_window() {
 
 // ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms> [fit=WxH]` per image, or one `ENC ERR
 // <message>`. `fit` is the encoder's pixel canvas, independent of the embedding grid. (Lapilli) A STOP read meanwhile ends it
-// before the next image: the lines of those that are done, then `ENC ERR stopped`.
+// before the next image, or the video's next group: the lines of the images that are done, then `ENC ERR stopped`.
 // ENCV <video> <out> [k=v ...] (a model that reads the shared preprocessor's patches): one `ENC OK <groups> <nx> <ny>
 // <ms> <time,time,...>`, the file holding one record per two-frame group.
 void SessionRuntime::enc_command(const std::string& cmd) {
@@ -347,6 +347,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             basalt::model::ImageGrid grid;
             std::vector<double> times;
             const auto put = [&](const std::vector<float>& rows, int n) {
+                if ((stopped = enc_stop.load())) return false;
                 if (!write_record(fo, rows, n, {0, 0})) {
                     fail = "short write to " + opath;
                     return false;
@@ -356,10 +357,10 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             };
             if (fo) {
                 const basalt::model::Result er = session().encode_video(vpath, vo.fps, vo.max_frames, put, groups, grid, times);
-                if (!er.ok() && fail.empty()) fail = er.message;
+                if (!er.ok() && fail.empty() && !stopped) fail = er.message;
                 std::fclose(fo);
             }
-            if (fail.empty())
+            if (fail.empty() && !stopped)
                 replies.push_back("ENC OK " + std::to_string(groups) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) +
                                   " " + std::to_string(ms_since(te)) + " " + basalt::vision::times_text(times));
         } else if (!basalt::vision::read_video(vpath, vo, v, fail)) {
@@ -376,6 +377,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                 const int we = errno;                       // the code from the failed open, taken at the failing call
                 if (!fo) fail = "cannot write " + opath + " (errno " + std::to_string(we) + ")";
                 for (int gi = 0; fail.empty() && gi < groups; ++gi) {
+                    if ((stopped = enc_stop.load())) break;
                     basalt::core::progress_beat();
                     const std::vector<float> part(patches.begin() + (ptrdiff_t) (gi * per), patches.begin() + (ptrdiff_t) ((gi + 1) * per));
                     const basalt::model::Result er = session().encode_patches(part, v.canvas.w, v.canvas.h, rows);
@@ -383,7 +385,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                     else if (!write_record(fo, rows, nx * ny, {nx, ny})) fail = "short write to " + opath;
                 }
                 if (fo) std::fclose(fo);
-                if (fail.empty())
+                if (fail.empty() && !stopped)
                     replies.push_back("ENC OK " + std::to_string(groups) + " " + std::to_string(nx) + " " + std::to_string(ny) + " " +
                                       std::to_string(ms_since(te)) + " " +
                                       basalt::vision::times_text(basalt::vision::group_times(v.indices, v.fps)));
