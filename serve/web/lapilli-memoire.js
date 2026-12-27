@@ -54,6 +54,12 @@ const memoire = {
   },
 };
 
+/* (v0.19) What is typed and not sent yet: this tab keeps it when the page is reloaded (F5, a new version of it). */
+try { document.getElementById("saisie").value = sessionStorage.getItem("lapilli.saisie") || ""; } catch (e) { /* this browser blocks storage */ }
+addEventListener("pagehide", () => {
+  try { sessionStorage.setItem("lapilli.saisie", $("saisie").value); } catch (e) { /* the same, or longer than there is room for */ }
+});
+
 /** False in a browser that hides from a page what it draws, against trackers (Firefox's resistFingerprinting, on in LibreWolf): what is
  *  read back is noise, and no error says so. An image is then used as its file is. */
 const toileFidele = () => {

@@ -95,6 +95,20 @@ class Full(unittest.TestCase):
 
 
 @unittest.skipUnless(NODE, "node runs the page")
+class Typed(unittest.TestCase):
+    def test_what_is_typed_outlives_a_reload(self):
+        """F5, or the page's own "Reload" when it was updated, left the field empty."""
+        got = play("""
+          const typed = () => { for (const f of listeners.pagehide || []) f({}); return ctx.tab["lapilli.saisie"]; };
+          const found = elements.saisie.value;
+          elements.saisie.value = "and then"; const left = typed();
+          await send("and then");
+          return {found, left, sent: typed()};""",
+                   before='c.tab = {"lapilli.saisie": "one\\ntwo"}; c.sessionStorage = {getItem: (k) => c.tab[k] ?? null, setItem(k, v) { c.tab[k] = v; }};')
+        self.assertEqual(got, {"found": "one\ntwo", "left": "and then", "sent": "", "broken": []})
+
+
+@unittest.skipUnless(NODE, "node runs the page")
 class TwoTabs(unittest.TestCase):
     """Each tab wrote the list it had read as it opened: the last one to write dropped the conversations begun in the others."""
 

@@ -3872,7 +3872,7 @@ function exporter() {
 (function demarrer() {
   ouvrirConvs(etroit() ? false : memoire.lire("panneau", true));
   chargerTiroir();
-  occupe(false);
+  occupe(false); ajusterSaisie();
   dessinerConvs();
   dessinerFil();
   montrerVue(location.hash.slice(1) || "discussion", {chargement: true});
