@@ -511,6 +511,7 @@ public:
     void prompt_command(const std::string& line);
     std::vector<std::pair<uint64_t, uint64_t>> freed_partial_owners_{};   ///< guarded by gent_mu: {freed_handle, replacement}
     std::atomic<bool> stop_req{};
+    std::atomic<bool> enc_stop{};   ///< (Lapilli) a STOP was read after the last ENC line, which ends before its next image
     std::atomic<bool> stdin_lost{};
     std::atomic<bool> ram_stop{};   ///< (Lapilli) ram_stop_reason is set: this request stops, whether the RAM comes back or not
     std::thread reader_{};

@@ -483,8 +483,10 @@ int Runtime::init_protocol() {
             line_out = head + " @" + std::to_string(seq);
             return true;
         };
+        bool enc_last = false;
         while (getline_fd(l)) {
             if (!l.empty() && l.back() == '\r') l.pop_back();
+            if (takes_image_stop(l, enc_stop, enc_last)) continue;   // (Lapilli)
             if (l == "STOP") { stop_request(); continue; }
             if (l == "TRACE") {   // a flight-recorder dump on request: the recorder's ticket is taken here (its
                 // calls are thread-safe), the one answer line comes from the command thread; a TRACE while one
@@ -538,6 +540,7 @@ int Runtime::init_protocol() {
         std::lock_guard<std::mutex> lk(in_mu);
         stdin_lost.store(true);
         stop_req.store(true);
+        enc_stop.store(true);
         in_eof = true;
         in_cv.notify_one();
     });

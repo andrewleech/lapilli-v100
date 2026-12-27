@@ -468,12 +468,13 @@ class EngineControl:
 
     ENC_TIMEOUT_S = 300.0
 
-    def encode_images(self, jobs: list, timeout: float | None = None, *, register: bool = False) -> list[str]:
+    def encode_images(self, jobs: list, timeout: float | None = None, *, register: bool = False, cancel=None) -> list[str]:
         """ENC: the engine's in-process image encoder reads each (image file, output file) of `jobs` and answers one
         `OK <n> <nx> <ny> <ms>` line per image. Caller holds the service FIFO; with batch slots the control lines are
-        taken here too (a decoding slot pauses for the encode). ValueError carries the engine's refusal."""
+        taken here too (a decoding slot pauses for the encode). ValueError carries the engine's refusal. (Lapilli) Once
+        `cancel` is set the engine stops before the next image: the lines of those it has read are returned."""
         fields = " ".join(f"{_enc_path(img)} {_enc_path(out)}" for img, out in jobs)
-        return self._encode(("ENCM " if register else "ENC ") + fields, len(jobs), "image", timeout)
+        return self._encode(("ENCM " if register else "ENC ") + fields, len(jobs), "image", timeout, cancel)
 
     def encode_video(self, video, out, words: str = "", timeout: float | None = None) -> str:
         """ENCV: the engine's in-process encoder reads the video file and writes one record per group to `out`; its
@@ -494,7 +495,7 @@ class EngineControl:
             except (OSError, subprocess.TimeoutExpired):
                 pass
 
-    def _encode(self, command: str, replies: int, what: str, timeout: float | None) -> list[str]:
+    def _encode(self, command: str, replies: int, what: str, timeout: float | None, cancel=None) -> list[str]:
         if not self.alive():
             raise EngineDied("the engine is not running")
         timeout = self.ENC_TIMEOUT_S if timeout is None else timeout
@@ -506,11 +507,15 @@ class EngineControl:
                     next(turn)
             except StopIteration:
                 have_ctl = True
+        told, detach = False, _attach_wake(cancel, self.lines)
         try:
             self._send(command)
             deadline = time.monotonic() + timeout
             got: list[str] = []
             while len(got) < replies:
+                if not told and cancel is not None and cancel.is_set():
+                    self._send("STOP")
+                    told = True
                 try:
                     line = self.lines.get(timeout=max(0.1, deadline - time.monotonic()))
                 except queue.Empty:
@@ -521,6 +526,8 @@ class EngineControl:
                 if line is None:
                     raise EngineDied("the engine ended")
                 line = line.strip()
+                if line == "ENC ERR stopped":
+                    return got
                 if line.startswith("ENC ERR"):
                     raise ValueError(f"the {what} could not be read: " + (line[8:].strip() or "the engine refused it"))
                 if line.startswith("ENC OK "):
@@ -530,6 +537,7 @@ class EngineControl:
                     raise EngineDied(f"the engine did not answer the {what} command")
             return got
         finally:
+            detach()
             if have_ctl:
                 self._release_control()
 

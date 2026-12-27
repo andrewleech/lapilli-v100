@@ -155,6 +155,9 @@ and the server sends the request again with those rows, from its cache or encode
 When the same picture appears several times in a batch, `--debug` reports the encoding time once.
 Later uses of those rows show `cache=hit ms=0.0` and keep the picture's token count and canvas size.
 
+A `STOP` read after an `ENC` (its client left) ends it before its next image, and no answer under way: the replies of the images
+that are done, which the server keeps, then `ENC ERR stopped`.
+
 ### Image embedding handles
 
 The server's opt-in diagnostic `--media-cache` reuses immutable image embeddings with

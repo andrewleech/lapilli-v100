@@ -24,6 +24,24 @@ inline bool parse_batch_identity(const char* text, int& slot, uint64_t& rid, con
     return true;
 }
 
+/// (Lapilli) The images' own STOP. `line`, as the input thread reads it: a STOP read after the images' line (ENC and its kinds), and
+/// before any request's, is for the images alone, and the answers under way go on (true: it goes no further). `enc_last` is the
+/// reader's: whether the images' line came after the last request's.
+template <class Flag>
+bool takes_image_stop(const std::string& line, Flag& enc_stop, bool& enc_last) {
+    if (line == "STOP") {
+        if (enc_last) enc_stop = true;
+        return enc_last;
+    }
+    const size_t at = !line.empty() && (line[0] == 'S' || line[0] == 'B') ? 1 : 0;
+    if (line.compare(at, 3, "GEN") == 0) enc_last = false;
+    else if (line.compare(0, 3, "ENC") == 0) {
+        enc_stop = false;
+        enc_last = true;
+    }
+    return false;
+}
+
 /// The request each slot holds now. A stop names its request: one for an earlier request of the slot does not match
 /// and ends nothing.
 class SlotRequests {

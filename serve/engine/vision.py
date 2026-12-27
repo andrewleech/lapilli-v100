@@ -14,6 +14,7 @@ import queue
 from pathlib import Path
 
 from serve.engine import lifeline, vision_debug as debug
+from serve.engine.errors import ClientGone
 from serve.engine.image_source import VIDEO, ImageSources, load_image
 from serve.engine.media_file import (DataUriHashCache, Media, MediaFile, MediaManifest, ReadMedia, VideoRows,
                                      _unlink_quietly, enc_path as _enc_path, image_keys, note_image_keys, read_cached_raw,
@@ -21,6 +22,7 @@ from serve.engine.media_file import (DataUriHashCache, Media, MediaFile, MediaMa
 from serve.engine.vision_env import (GPU_MODES, VISION_MODES, VISION_USAGE, check_gpu, child_env, engine_args,
                                      gpu_card_name, gpu_list, gpu_text, gpus_in_play, vision_card, vision_env,
                                      vision_item, vision_mode)
+from serve.util.client import check_client, client_left
 from serve.util.console import tagged
 
 # Reads of the encoder's pipe have a timeout: a read that never returns would hold the request turn for good.
@@ -508,6 +510,7 @@ class Vision:
 
     def _encode_video(self, data: bytes, opts: dict, pins: list[str], needed: bool = False) -> Media:
         """One video through ENCV, cached by its bytes and the sampling asked for."""
+        check_client()
         words = " ".join(f"{k}={opts[k]!r}" if isinstance(opts[k], float) else f"{k}={opts[k]}" for k in sorted(opts))
         # Hash separately to avoid copying the entire clip on each follow-up turn.
         digest = hashlib.sha256(data)
@@ -575,6 +578,7 @@ class Vision:
             raise
 
     def _encode_one(self, data: bytes, pins: list[str], needed: bool = False) -> Media:
+        check_client()
         rkey, remembered = image_keys(self, data)
         with self.lock:
             nkey = _normalized_key(getattr(self, "raw_keys", {}), rkey, remembered)
@@ -842,7 +846,10 @@ class EngineVision(Vision):
                 for (img, _), k in zip(jobs, todo):
                     img.write_bytes(datas[k])
                 register = self.media_cache and getattr(self.engine, "info", {}).get("media_cache") == 1
-                lines = self.engine.encode_images(jobs, register=True) if register else self.engine.encode_images(jobs)
+                more = {"register": True} if register else {}
+                if (left := client_left()) is not None:
+                    more["cancel"] = left
+                lines = self.engine.encode_images(jobs, **more)
                 for k, (_, part), line in zip(todo, jobs, lines):
                     info = debug.encoded(line)
                     out = directory / f"{k}.sve"
@@ -853,6 +860,8 @@ class EngineVision(Vision):
                     handle = next((w[6:] for w in line.split() if w.startswith("media=")), None)
                     if register and handle:
                         self._media_handles[k] = handle
+                if len(lines) < len(jobs):
+                    raise ClientGone
             finally:
                 for img, part in jobs:
                     _unlink_quietly(img)

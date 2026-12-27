@@ -287,7 +287,8 @@ bool SessionRuntime::next_batch_window() {
 }
 
 // ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms> [fit=WxH]` per image, or one `ENC ERR
-// <message>`. `fit` is the encoder's pixel canvas, independent of the embedding grid.
+// <message>`. `fit` is the encoder's pixel canvas, independent of the embedding grid. (Lapilli) A STOP read meanwhile ends it
+// before the next image: the lines of those that are done, then `ENC ERR stopped`.
 // ENCV <video> <out> [k=v ...] (a model that reads the shared preprocessor's patches): one `ENC OK <groups> <nx> <ny>
 // <ms> <time,time,...>`, the file holding one record per two-frame group.
 void SessionRuntime::enc_command(const std::string& cmd) {
@@ -295,6 +296,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
     const bool retain = cmd.rfind("ENCM ", 0) == 0;
     std::vector<std::string> replies;
     std::string fail;
+    bool stopped = false;
     std::vector<basalt::model::ModelSession::ImageKvHold> holds(sessions_.size());
     for (size_t b = 0; b < bs.size() && b < holds.size(); ++b) {
         const BSlot& sl = bs[b];
@@ -444,6 +446,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                               (handle.empty() ? "" : " media=" + handle));
         };
         for (size_t i = 0; i + 1 < words.size() && fail.empty();) {
+            if (stopped || (stopped = enc_stop.load())) break;
             basalt::core::progress_beat();
             std::vector<uint8_t> first_bytes;
             if (!read_image(i, first_bytes)) { fail = "cannot read the image " + words[i]; break; }
@@ -468,9 +471,10 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                         if (image.encoder_ms >= 0) start = Clock::now();
                         finish_image(i + n * 2, std::move(image), start);
                         start = Clock::now();
-                        return fail.empty();
+                        stopped = enc_stop.load();
+                        return fail.empty() && !stopped;
                     });
-                    if (!er.ok() && fail.empty()) fail = er.message.empty() ? "image encoding failed" : er.message;
+                    if (!er.ok() && fail.empty() && !stopped) fail = er.message.empty() ? "image encoding failed" : er.message;
                     i += files.size() * 2;
                     continue;
                 }
@@ -525,6 +529,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
     if (!fail.empty()) basalt::log::info("basalt serve", "the %s could not be read: %s", video ? "video" : "image", fail.c_str());
     if (!fail.empty()) std::printf("ENC ERR %s\n", fail.c_str());
     else for (const std::string& r : replies) std::printf("%s\n", r.c_str());
+    if (stopped) std::printf("ENC ERR stopped\n");
     std::fflush(stdout);
 }
 

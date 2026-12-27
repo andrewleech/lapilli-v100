@@ -1,7 +1,8 @@
 // tests/program/prepare_image_test.cpp - SessionRequest::prepare_image and prompt read over contiguous image pads
 // (CPU only): adjacent images without a separator token succeed in both legacy .sve and SVM1 manifest formats and
 // across mixed-image prefill, while pad-count mismatches, extra records, mixed pad types, and trailing pads fail; a
-// picture sent by its name alone is read from the conversation that holds it, and asked for where none does.
+// picture sent by its name alone is read from the conversation that holds it, and asked for where none does; (Lapilli)
+// a STOP ends an ENC between two pictures.
 #include "session_runtime.hpp"
 
 #include "basalt/core/checkpoint_regions.hpp"
@@ -64,6 +65,7 @@ struct FakeSession final : basalt::model::ModelSession {
     std::vector<std::string> read_order;
     int64_t grouped_text_pos = -1;
     bool grouped_stop_before = false;
+    SessionRuntime* stopped_in_second = nullptr;   // (Lapilli) whose input thread reads a STOP while the second picture is encoded
 
     int grid = 0;
     int64_t media_cut = -1;
@@ -167,6 +169,7 @@ struct FakeSession final : basalt::model::ModelSession {
     basalt::model::Result encode_image(const uint8_t*, size_t, std::vector<float>& rows, int& n_rows,
                                        basalt::model::ImageGrid& grid) override {
         ++image_encodes;
+        if (image_encodes == 2 && stopped_in_second) stopped_in_second->enc_stop = true;
         if (throw_image) throw ImageError{};
         rows.assign(kEmbd, 3.0f);
         n_rows = 1;
@@ -928,6 +931,30 @@ int main() {
         try { h.rt->enc_command("ENC"); }
         catch (const ImageError&) { threw = true; }
         CHECK(threw && h.sess->image_begins == 4 && h.sess->image_dones == 4 && h.sess->image_encodes == 2);
+    }
+
+    // (Lapilli) An ENC of four pictures whose client leaves during the second: that one is written, the others are not read, and the
+    // encoder's room is given back. The next ENC is read whole.
+    {
+        Harness h;
+        std::string line = "ENC";
+        std::vector<std::filesystem::path> rows;
+        for (int i = 0; i < 4; ++i) {
+            const auto picture = dir / ("picture" + std::to_string(i));
+            std::ofstream(picture) << i;
+            rows.push_back(dir / ("rows" + std::to_string(i)));
+            line += " \"" + picture.generic_string() + "\" \"" + rows.back().generic_string() + "\"";
+        }
+        h.sess->stopped_in_second = h.rt.get();
+        h.rt->enc_command(line);
+        CHECK(h.sess->image_encodes == 2 && h.sess->image_dones == 1);
+        CHECK(std::filesystem::exists(rows[1]) && !std::filesystem::exists(rows[2]));
+
+        h.sess->stopped_in_second = nullptr;
+        h.rt->enc_stop = false;   // the input thread reads the next one's line
+        h.rt->enc_command(line);
+        CHECK(h.sess->image_encodes == 6 && h.sess->image_dones == 2);
+        CHECK(std::filesystem::exists(rows[3]));
     }
 
     if (g_fail) {

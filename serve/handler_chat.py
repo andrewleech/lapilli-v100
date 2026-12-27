@@ -20,6 +20,7 @@ from serve.api.responses import ResponsesError
 from serve.prompt import ContextOverflow, primed
 from serve.service import _debug_req
 from serve.api.structured import anthropic_format, check_format
+from serve.util.client import asked_by
 from serve.util.text import stop_strings
 from serve.handler_body import _checked_max_tokens, _clean_log_token, _err_code, _err_type
 
@@ -59,7 +60,7 @@ class ChatRoutes:
         self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req, session)
         req[LOGPROBS_KEY] = checked_logprobs(req)         # and a bad logprobs / top_logprobs
         self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
-        with self._beating(req.get("stream"), messages):
+        with self._beating(req.get("stream"), messages), asked_by(self._client_cancel()):
             self.svc.load()
             req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
             self._lora_into(req, req)                                  # (Lapilli) and a bad lora
@@ -282,7 +283,7 @@ class ChatRoutes:
             self._lora_into(req, req)                              # (Lapilli) a bad lora is a 400 before streaming
         kw, commit = self._session_date_kw(kw, req, session)
         try:
-            with self._beating(req.get("stream"), messages):
+            with self._beating(req.get("stream"), messages), asked_by(self._client_cancel()):
                 ids, thinking, max_new = self.svc.prepare(messages, prompt_tools, kw, req.get("max_output_tokens") or 0, force=force,
                                                      image_access=self._image_access(), fit=req.get("fit_max_tokens") is True)
         except ResponsesError:
@@ -316,7 +317,7 @@ class ChatRoutes:
         stop_strings(req)                                 # likewise a bad stop
         self._open_live("msg_" + uuid.uuid4().hex[:24], req, session)
         self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
-        with self._beating(req.get("stream"), messages):
+        with self._beating(req.get("stream"), messages), asked_by(self._client_cancel()):
             self.svc.load()
             self._lora_into(req, req)                              # (Lapilli) a bad lora is a 400 before streaming
             kw, commit_date = self._session_date_kw(kw, req, session)

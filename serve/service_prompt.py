@@ -21,6 +21,7 @@ import os
 from serve.frontend import literal_matcher
 from serve.prompt import PromptIds, reply_head
 from serve.service_core import _cut_after, _encode_cut, _message_text, _open_text
+from serve.util.client import check_client
 from serve.util.text import control_literals
 
 
@@ -803,6 +804,7 @@ class ServicePrompt:
             try:
                 # encode under the fifo: the encoder and a running engine must not use the GPU together
                 with self.fifo:
+                    check_client()                      # it may have left while it waited for this turn
                     if getattr(self.vision, "in_engine", False) or self._vision_down():
                         self.ensure_loaded()
                     started = time.monotonic()
