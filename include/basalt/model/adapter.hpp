@@ -590,6 +590,10 @@ public:
     /// grows reaches the whole context while the pool has room. Backs the cells of `positions` positions: Refused, with
     /// nothing changed, when the pool is short. A session whose caches are its own, sized at start, has them already.
     virtual Result kv_back(int64_t positions) { (void) positions; return {}; }
+    /// Whether the last kv_back failed on a device allocation rather than the pool's logical budget.
+    virtual bool kv_device_oom() const { return false; }
+    /// Release a cached image encoder arena, if present. Only call while no encode is in flight.
+    virtual bool reclaim_image_encoder() { return false; }
     /// Gives the pool back the cells past `positions` (0: the conversation left the card).
     virtual void kv_trim(int64_t positions) { (void) positions; }
     /// The pool's figures for the log, empty without a pool: its bytes, what is free and what this session backs.

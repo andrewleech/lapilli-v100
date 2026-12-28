@@ -145,6 +145,12 @@ public:
     Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
 
     void images_done() override { m_.vision_detach(); }
+    bool reclaim_image_encoder() override {
+        if (!m_.enc_arena) return false;
+        const core::OnDevice on(m_.dev);
+        m_.vision_detach();
+        return true;
+    }
     Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid,
                               const model::PrefillCallbacks&) override;
 
@@ -175,6 +181,7 @@ public:
     size_t kv_layers() const;
     const SessionState& kv_state(size_t& i) const;
     Result kv_back(int64_t positions) override;
+    bool kv_device_oom() const override { return st_.pooled.out_of_memory(); }
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;

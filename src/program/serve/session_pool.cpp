@@ -330,10 +330,24 @@ bool SessionRuntime::release_partials(int b) {
 basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool solo, bool force_yield) {
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
     bool failed = false;
+    bool reclaimed = false;
+    const auto back = [&] {
+        basalt::model::Result r = s.kv_back(positions);
+        if (r.status == basalt::model::Status::Refused && s.kv_device_oom() && !encode_in_flight_ && !reclaimed &&
+            s.reclaim_image_encoder()) {
+            reclaimed = true;
+            basalt::log::info("basalt serve", "KV pool: reclaimed cached image encoder after device OOM; retrying slot %d", b);
+            r = s.kv_back(positions);
+        }
+        return r;
+    };
+    const auto encoder_blocked = [&](const basalt::model::Result& result) {
+        return result.status == basalt::model::Status::Refused && encode_in_flight_ && s.kv_device_oom();
+    };
     basalt::model::Result r;
     if (force_yield) {
-        r = s.kv_back(positions);
-        if (r.status != basalt::model::Status::Refused) return r;
+        r = back();
+        if (r.status != basalt::model::Status::Refused || encoder_blocked(r)) return r;
         const double now = busy_now();
         int parked = 0;
         for (const auto& it : pool_idle(b, solo)) {
@@ -343,8 +357,8 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
             if (pool_park(it.second, true, &beside_failed)) ++parked;
             failed = beside_failed;
             if (failed) return {basalt::model::Status::Error, kBesideFailed};
-            r = s.kv_back(positions);
-            if (r.status != basalt::model::Status::Refused) {
+            r = back();
+            if (r.status != basalt::model::Status::Refused || encoder_blocked(r)) {
                 if (r.ok() && parked > 0) s.kv_room_take();
                 if (parked > 0)
                     basalt::log::info("basalt serve", "KV pool: %d idle conversation%s left VRAM for a resume (%s)", parked,
@@ -356,15 +370,20 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
             basalt::log::info("basalt serve", "KV pool: %d idle conversation%s left VRAM for a resume (%s)", parked,
                               parked == 1 ? "" : "s", s.kv_pool_line().c_str());
     } else {
+        // An encoder may be holding the physical memory this back needs. Find that refusal before yielding idle KV.
+        if (encode_in_flight_) {
+            r = back();
+            if (encoder_blocked(r) || (r.status != basalt::model::Status::Refused && !r.ok())) return r;
+        }
         const bool yielded = pool_yield(b, positions, solo, failed);
         if (failed) return {basalt::model::Status::Error, kBesideFailed};
-        r = s.kv_back(positions);
+        r = back();
         if (r.ok() && yielded) s.kv_room_take();
-        if (r.status != basalt::model::Status::Refused) return r;
+        if (r.status != basalt::model::Status::Refused || encoder_blocked(r)) return r;
     }
     if (pool_trim_partials(b)) {
-        r = s.kv_back(positions);
-        if (r.status != basalt::model::Status::Refused) return r;
+        r = back();
+        if (r.status != basalt::model::Status::Refused || encoder_blocked(r)) return r;
     }
     bool noted = false;
     for (const auto& idle : pool_idle(b, solo)) {
@@ -377,8 +396,8 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
         bool beside_failed = false;
         pool_park(idle.second, false, &beside_failed);
         if (beside_failed) return {basalt::model::Status::Error, kBesideFailed};
-        r = s.kv_back(positions);
-        if (r.status != basalt::model::Status::Refused) {
+        r = back();
+        if (r.status != basalt::model::Status::Refused || encoder_blocked(r)) {
             if (r.ok()) s.kv_room_take();
             return r;
         }
@@ -390,8 +409,8 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
     const bool may_wait = (size_t) b < bs.size() && !bs[(size_t) b].active && std::any_of(bs.begin(), bs.end(), runs);
     for (const int paused : pool_paused(b)) {
         if (!pool_park(paused, may_wait)) continue;
-        r = s.kv_back(positions);
-        if (r.status != basalt::model::Status::Refused) return r;
+        r = back();
+        if (r.status != basalt::model::Status::Refused || encoder_blocked(r)) return r;
     }
     return r;
 }
@@ -402,7 +421,11 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
 /// VRAM like idle conversations: waiting for one could have two of them wait for each other.
 basalt::model::Result SessionRuntime::pool_admit(int b, int64_t positions) {
     basalt::model::Result r{basalt::model::Status::Refused, "running slots wait for room"};
-    if (pool_waiting() == 0) r = pool_back(b, positions, b != 0);
+    if (pool_waiting() == 0) {
+        r = pool_back(b, positions, b != 0);
+        if (r.status == basalt::model::Status::Refused && encode_in_flight_ &&
+            sessions_[(size_t) b]->kv_device_oom()) return r;
+    }
     if (r.status == basalt::model::Status::Refused) r = preempt_for(b, positions, r);
     if (r.status == basalt::model::Status::Refused && !batch_running() && release_partials(b)) r = pool_back(b, positions, b != 0);
     return r;

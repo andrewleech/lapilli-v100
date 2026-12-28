@@ -32,6 +32,8 @@ The engine alone needs `-DBASALT_MODELS=qwen35` ([building](../building.md)).
 
 With several cards, `--gpu 0,1 --gpu-mode pool` runs one engine per card ([request pooling](../configuration/gpus.md#request-pooling)). Image requests start with the same bytes, so the router fills one card's slots before using the next: set `--max-running` per card to about half the pages in flight.
 
+The encoder stays on the card between images while requests run. If a KV allocation runs out of device memory, the server releases the cached encoder after any in-flight encode finishes and tries the allocation again.
+
 ## Requests
 
 OpenAI chat, Responses and Anthropic requests with one image and the task prompt; the model card gives the prompts. [Image sources](../configuration/image-sources.md) says which URLs and paths a request may name. Use temperature 0 for OCR.

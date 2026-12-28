@@ -119,6 +119,7 @@ private:
     std::vector<uint64_t> cell_, fixed_;   // per array: its bytes a position, or (cell 0) its whole bytes
     int64_t backed_ = 0, stride_ = 0;
     uint64_t unmapped_ = 0;
+    bool out_of_memory_ = false;
 };
 
 }  // namespace basalt::core

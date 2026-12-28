@@ -123,6 +123,12 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(split_vision_test PROPERTIES TIMEOUT 1200 SKIP_RETURN_CODE 77)
 endif()
 
+# OvisOCR KV reclamation under device pressure; run only with an explicit pack.
+if(BASALT_ENCODER_RECOVERY_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME encoder_recovery_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/encoder_recovery_test.py $<TARGET_FILE:basalt> ${BASALT_ENCODER_RECOVERY_MODEL} -- ${BASALT_ENCODER_RECOVERY_ARGS})
+  set_tests_properties(encoder_recovery_test PROPERTIES TIMEOUT 1200 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+endif()
+
 # a sampled window queues its head sampling after the host serves its rings: with the stream's queue nearly full, a
 # launch before that blocked in the driver while the window waited for the host (#1806). The test's fill (FILL=1019) is
 # tuned to the ~1021-entry queue measured on Windows; BASALT_WINDOW_FILL sets another driver's
