@@ -202,10 +202,12 @@ private:
 
     std::optional<basalt::program::grammar::PackVocab> vocab_;
     std::vector<uint8_t> pool_ready_;   // per slot: whether it runs in this round (0: it waits for the KV pool)
+    std::vector<uint8_t> encoder_wait_; // slots deferred by an in-flight encoder's device OOM
     basalt::model::LoadedModel& model_;
     std::vector<std::unique_ptr<basalt::model::ModelSession>> sessions_;
     int active_ = 0;
     bool in_window_ = false;   ///< next_batch_window runs: a write from a session in it holds every slot (no window nests)
+    bool encode_in_flight_ = false;   // set until the encoder worker has joined
 };
 
 class SessionRequest final : public Request {

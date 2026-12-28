@@ -158,11 +158,21 @@ int main() {
         check(pk.add(gran, 64, err) != nullptr && pk.add(gran, 64, err) != nullptr, "two caches of a granule a position");
         left = 4;
         bool refused = false;
+        shared.pool.set_budget(0);
+        check(!pk.back(4, shared, nullptr, refused, err) && refused && !pk.out_of_memory(),
+              "a pool-budget refusal without a preceding allocation does not report device OOM");
+        shared.pool.set_budget(kBudget);
         check(!pk.back(4, shared, nullptr, refused, err) && refused, "the second cache cannot be mapped");
+        check(pk.out_of_memory(), "a device allocation failure reports out of memory");
+        shared.pool.set_budget(0);
+        check(!pk.back(4, shared, nullptr, refused, err) && refused, "the pool budget refuses the next back");
+        check(!pk.out_of_memory(), "a pool-budget refusal does not inherit a previous device OOM");
+        shared.pool.set_budget(kBudget);
         check(pk.backed() == 0 && pk.backing() == 0, "the first cache gave its pages back");
         check(shared.pool.free() == kBudget && shared.reservoir.owned_pages() == 0, "the pool and the reservoir count nothing");
         left = 1 << 20;
         check(pk.back(4, shared, nullptr, refused, err) && pk.backing() == 8 * gran, "the back succeeds once the pages come");
+        check(!pk.out_of_memory(), "a successful back clears the device OOM indication");
         check(pk.pages_growth(4) == 8 * gran && pk.pages_growth(6) == 12 * gran, "pages_growth counts from nothing");
         check(pk.growth(6) == 4 * gran, "growth counts from what is backed");
         pk.trim(0, shared);

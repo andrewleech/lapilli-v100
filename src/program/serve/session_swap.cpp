@@ -131,8 +131,10 @@ bool SessionRuntime::next_batch_window() {
         if (!swap_in(b)) break;
     }
     std::vector<uint8_t> was = std::move(pool_ready_);
+    encoder_wait_.resize(bs.size(), 0);
     pool_ready_.assign(bs.size(), 1);
     int ready = 0, newest = -1;
+    bool encoder_wait = false;
     for (const int b : order) {
         if (pipeline_slot_inflight(b)) {   // already backed before stage 0 and currently running on card 1
             ++ready;
@@ -147,21 +149,25 @@ bool SessionRuntime::next_batch_window() {
         const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_window(), o.max_context);
         basalt::model::Result r = pool_back(b, want, true);
         // swap preemption: the newest running slot (younger than this one) gives its pages back, until this one fits
-        for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && it != order.rend() && *it != b; ++it) {
+        for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused &&
+             !(encode_in_flight_ && sessions_[(size_t) b]->kv_device_oom()) && it != order.rend() && *it != b; ++it) {
             const BSlot& y = bs[(size_t) *it];
-            if (!y.active || y.swapped) continue;
+            if (!y.active || y.swapped || (encode_in_flight_ && encoder_wait_[(size_t) *it])) continue;
             // a job in flight on the split pipeline lands before a running slot gives its pages up: the job may hold that slot
             bool job_in_flight = false;
             for (int s = 0; s < (int) bs.size() && !job_in_flight; ++s) job_in_flight = pipeline_slot_inflight(s);
             if (!drain_split_pipeline()) return false;
             if (job_in_flight) {   // the landed job may have freed the room: ask again before a running slot is swapped out
                 r = pool_back(b, want, true);
-                if (r.status != basalt::model::Status::Refused) continue;
+                if (r.status != basalt::model::Status::Refused ||
+                    (encode_in_flight_ && sessions_[(size_t) b]->kv_device_oom())) continue;
             }
             if (!y.active || !swap_out(*it)) continue;   // the drain may have ended this slot
             r = pool_back(b, want, true);
         }
         const bool waited = (size_t) b < was.size() && !was[(size_t) b];
+        encoder_wait_[(size_t) b] = r.status == basalt::model::Status::Refused && encode_in_flight_ &&
+                                    sessions_[(size_t) b]->kv_device_oom();
         if (r.ok()) {
             if (waited) basalt::log::info("basalt serve", "KV pool: slot %d goes on at %lld positions", b, (long long) sl.p);
             ++ready;
@@ -176,9 +182,14 @@ bool SessionRuntime::next_batch_window() {
             continue;
         }
         pool_ready_[(size_t) b] = 0;
+        if (encoder_wait_[(size_t) b]) encoder_wait = true;
         newest = b;
         if (!waited) basalt::log::info("basalt serve", "KV pool: slot %d waits at %lld positions for room (%s)", b, (long long) sl.p,
                                        r.message.c_str());
+    }
+    if (ready == 0 && newest >= 0 && encoder_wait) {
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+        return true;
     }
     if (ready == 0 && newest >= 0 && disk.writing_here()) return true;   // beside a write: its end may make room
     if (ready == 0 && newest >= 0 && reading_) {   // (Lapilli) during a prompt read, whose room is backed already: its end makes room

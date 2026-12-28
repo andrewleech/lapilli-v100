@@ -281,9 +281,21 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
     bool failed = false;
     const bool yielded = pool_yield(b, positions, solo, failed);
     if (failed) return {basalt::model::Status::Error, kBesideFailed};
-    basalt::model::Result r = s.kv_back(positions);
+    bool reclaimed = false;
+    const auto back = [&] {
+        basalt::model::Result r = s.kv_back(positions);
+        if (r.status == basalt::model::Status::Refused && s.kv_device_oom() && !encode_in_flight_ && !reclaimed &&
+            s.reclaim_image_encoder()) {
+            reclaimed = true;
+            basalt::log::info("basalt serve", "KV pool: reclaimed cached image encoder after device OOM; retrying slot %d", b);
+            r = s.kv_back(positions);
+        }
+        return r;
+    };
+    basalt::model::Result r = back();
     if (r.ok() && yielded) s.kv_room_take();
     if (r.status != basalt::model::Status::Refused) return r;
+    if (encode_in_flight_ && s.kv_device_oom()) return r;
     bool noted = false;
     for (const auto& idle : pool_idle(b, solo)) {
         if (!noted) {
@@ -295,13 +307,13 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
         bool beside_failed = false;
         pool_park(idle.second, false, &beside_failed);
         if (beside_failed) return {basalt::model::Status::Error, kBesideFailed};
-        r = s.kv_back(positions);
-        if (r.status != basalt::model::Status::Refused) return r;
+        r = back();
+        if (r.status != basalt::model::Status::Refused || (encode_in_flight_ && s.kv_device_oom())) return r;
     }
     for (const int paused : pool_paused(b)) {   // (Lapilli) then the reads that gave way: each goes on from what it had read
         pool_park(paused, false);
-        r = s.kv_back(positions);
-        if (r.status != basalt::model::Status::Refused) return r;
+        r = back();
+        if (r.status != basalt::model::Status::Refused || (encode_in_flight_ && s.kv_device_oom())) return r;
     }
     return r;
 }
