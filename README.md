@@ -11,12 +11,14 @@
   <img src="https://img.shields.io/badge/CUDA-12.6%20to%2012.9-0b6bcb" alt="CUDA 12.6 to 12.9">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-57534e" alt="Platforms: Windows and Linux">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-57534e" alt="License: MIT"></a>
+  <a href="https://www.reddit.com/user/Fit-Blueberry-5390/"><img src="https://img.shields.io/badge/Reddit-Lapilli-ff4500?logo=reddit&logoColor=white" alt="Lapilli on Reddit"></a>
 </p>
 
 <p align="center">
   <b>Your V100 isn't done yet.</b><br>
   A port of <a href="https://github.com/jesdga95/basalt">Basalt</a> to Volta (compute capability 7.0), with a chat page,
-  a voice, images and video, and a live monitor.
+  a voice, images and video, and a live monitor.<br>
+  News, questions and your own figures: <a href="https://www.reddit.com/user/Fit-Blueberry-5390/"><b>Lapilli on Reddit</b></a>
 </p>
 
 <p align="center">
@@ -1910,6 +1912,8 @@ v0.10 had no release of its own: these changes ship with v0.11.
 - **Lapilli's own version**: the About tab and `/metrics` give Lapilli's number (0.6.0) beside Basalt's (0.5.6).
 
 ## Tested by the community
+
+**[Lapilli on Reddit](https://www.reddit.com/user/Fit-Blueberry-5390/)**: news of each version, your questions and your own figures.
 
 People tested Lapilli on their own machines and shared everything. Their figures, as they reported them:
 

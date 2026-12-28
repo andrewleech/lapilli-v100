@@ -11,12 +11,14 @@
   <img src="https://img.shields.io/badge/CUDA-12.6%20%C3%A0%2012.9-0b6bcb" alt="CUDA 12.6 à 12.9">
   <img src="https://img.shields.io/badge/syst%C3%A8me-Windows%20%7C%20Linux-57534e" alt="Systèmes : Windows et Linux">
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-57534e" alt="Licence : MIT"></a>
+  <a href="https://www.reddit.com/user/Fit-Blueberry-5390/"><img src="https://img.shields.io/badge/Reddit-Lapilli-ff4500?logo=reddit&logoColor=white" alt="Lapilli sur Reddit"></a>
 </p>
 
 <p align="center">
   <b>Votre V100 n'a pas dit son dernier mot.</b><br>
   Un portage de <a href="https://github.com/jesdga95/basalt">Basalt</a> pour Volta (compute capability 7.0), avec une page de
-  discussion, une voix, des images et des vidéos, et un moniteur en direct.
+  discussion, une voix, des images et des vidéos, et un moniteur en direct.<br>
+  Les nouvelles, vos questions et vos propres chiffres : <a href="https://www.reddit.com/user/Fit-Blueberry-5390/"><b>Lapilli sur Reddit</b></a>
 </p>
 
 <p align="center">
@@ -2014,6 +2016,8 @@ La v0.10 n'a pas eu de release à elle : ces changements arrivent avec la v0.11
 - **Le numéro de Lapilli** : l'onglet À propos et `/metrics` donnent celui de Lapilli (0.6.0) à côté de celui de Basalt (0.5.6).
 
 ## Essayé par la communauté
+
+**[Lapilli sur Reddit](https://www.reddit.com/user/Fit-Blueberry-5390/)** : les nouvelles de chaque version, vos questions et vos propres chiffres.
 
 Des utilisateurs ont essayé Lapilli sur leurs propres machines et ont tout partagé. Leurs chiffres, tels qu'ils les ont
 donnés :
