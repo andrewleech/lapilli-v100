@@ -49,27 +49,42 @@ the model and hear it answer ([The voice](docs/voice-overview.md#the-voice)).
 
 ## What makes it fast on a V100
 
-Each release is measured against the one before, for speed and for accuracy. What counts most, with figures from our two cards:
+**A port, not just a rebuild.** Basalt is written for Blackwell. A V100 has no FP4, FP8, INT8 or BF16 tensor cores, only FP16 ones, and 6 MB
+of L2 cache. The newer instructions Basalt uses have a correct equivalent here, or a kernel that does without them, and the kernels that set
+the speed have versions written for this card. On one V100, 217 of the 276 GPU parity tests pass, and none fails: the 59 others test kernels
+for newer cards and are skipped. Each release is measured against the one before, for speed and for accuracy, on our two cards.
 
-- **Prompts on the tensor cores.** Volta's FP16 tensor cores take a prompt's products, its experts and its attention: Qwen4-35B-A3B
-  reads a 4K prompt at 5,166 tokens/s on one card.
-- **Copies while it computes.** With Qwen3.8-Flash-Next on two cards, a long prompt goes through the layers as two halves, one step
-  apart: one computes while the data of the other is on its way. With the rest of v0.16, it read its prompts 2.0 to 2.3 times as fast
-  as with v0.14.
-- **CUDA graphs.** Decode windows replay captured graphs. With Qwen4-35B-A3B on one card, the card picks the experts itself, with no
-  round trip to the processor.
-- **Few launches.** When the Flash-Next reads a prompt, up to 192 experts of a layer are computed in one launch.
+**Compute**
+
+- **NVFP4 without FP4 cores.** The 4-bit weights are read as they are and decoded exactly, into FP16 for the tensor cores or into INT8 for
+  integer dot products.
+- **Prompts on the FP16 tensor cores**: products, experts and attention. Qwen4-35B-A3B reads a 4K prompt at 5,166 tokens/s on one card.
+- **Experts read once.** On a V100, reading an expert's weights is nearly the whole cost: the tokens of a window that chose the same expert
+  share one read. When the Flash-Next reads a prompt, up to 192 experts of a layer are computed in one launch.
+- **INT8 attention on the same cores.** With an INT8 cache, Inkling 2 Mini read its prompts about three times as fast once its attention ran
+  there (v0.13, Andrew Leech's work).
+- **The recurrent state, sixteen tokens at a time.** When a prompt is read, the Gated DeltaNet layers update their state with matrix
+  products for the tensor cores. With this and products that read the pack's own blocks, Qwen3.8-27B reads a message of 200 tokens in 215 ms
+  instead of 310.
 - **Kernels that stay in the cache.** Weights are read with a hint that makes them the first to leave the L2, so the code of the next
   kernels stays there. Inkling 2 Mini wrote a conversation 11% faster with it.
-- **Drafts that pay.** Each model has its drafter, and a chain of drafts stops when one more is not worth its time. Over eight prompts,
-  Qwen4-35B-A3B writes 146 tokens/s with its drafter and 98 without.
+
+**Memory and execution**
+
+- **Drafts that pay.** Each model has its drafter (MTP, DFlash 2, DSpark...), and a chain of drafts stops when one more is not worth its
+  time. Over eight prompts, Qwen4-35B-A3B writes 146 tokens/s with its drafter and 98 without. With the models of one card, the text is the
+  one written without drafts, letter for letter ([measured](docs/benchmarks.md#the-answers-dont-change)).
+- **CUDA graphs.** Decode windows replay captured graphs. With Qwen4-35B-A3B on one card, the card picks the experts itself, with no round
+  trip to the processor.
+- **Models larger than the cards.** Experts that do not fit stay in RAM, where the processor computes part of them, and a large token table
+  stays on the SSD. DeepSeek-V4.1-Flash Coder, a pack of 192 GB of which about 110 are that table, writes code at 103 tokens/s on two V100s.
+- **One card or several.** The other cards hold experts (`peer`), layers (`split`) or an engine each (`pool`). With the Flash-Next on two
+  cards, a long prompt goes through the layers as two halves, one step apart: one computes while the data of the other is on its way. With
+  the rest of v0.16, it read its prompts 2.0 to 2.3 times as fast as with v0.14.
 - **Several answers in one window**, when you ask for it (`--max-running`, or *Requests served at once* in the page). Qwen4-35B-A3B on one
   card: about 147 tokens/s for one answer, 220 in all for four. It reads a long prompt in pieces, between the windows of the others.
-- **Models larger than the cards.** Experts that do not fit stay in RAM, where the processor computes part of them, and a large token
-  table stays on the SSD. DeepSeek-V4.1-Flash Coder, a pack of 192 GB of which about 110 are that table, writes code at 103 tokens/s on
-  two V100s.
-- **The same text.** With the models of one card, an answer written with drafts is the one the model writes without them, letter for
-  letter ([measured](docs/benchmarks.md#the-answers-dont-change)).
+- **A K/V cache that grows with the conversations**, under Linux. Under Windows, a V100's driver has no virtual memory management: there,
+  each conversation being served has its whole context from the start.
 
 **What it does not do:** no tensor parallel, nothing made for NVLink, nothing tuned for four cards and more, and no card set aside for
 prompts. Our two V100s are on PCIe, without NVLink: we work on what we can measure.

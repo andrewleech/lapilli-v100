@@ -48,28 +48,48 @@ mêmes cartes. Et vous pouvez parler au modèle et l'entendre répondre ([La voi
 
 ## Ce qui le rend rapide sur une V100
 
-Chaque version est mesurée contre la précédente, en vitesse et en justesse. Ce qui compte le plus, avec les chiffres de nos deux cartes :
+**Un vrai portage, pas une simple recompilation.** Basalt est écrit pour Blackwell. Une V100 n'a de cœurs tensoriels ni en FP4, ni en FP8,
+ni en INT8, ni en BF16 : seulement en FP16, avec 6 Mo de cache L2. Les instructions récentes dont Basalt se sert ont ici un équivalent
+juste, ou un noyau qui s'en passe, et les noyaux qui font la vitesse ont une version écrite pour cette carte. Sur une V100, 217 des 276
+essais de parité passent et aucun n'échoue : les 59 autres visent des noyaux de cartes plus récentes, et sont sautés. Chaque version est
+mesurée contre la précédente, en vitesse et en justesse, sur nos deux cartes.
 
-- **Les messages lus par les cœurs tensoriels.** Les cœurs tensoriels FP16 de Volta prennent les produits d'un message, ses experts et son
-  attention : le Qwen4-35B-A3B lit un message de 4K à 5 166 jetons/s sur une carte.
-- **Les copies pendant les calculs.** Avec le Qwen3.8-Flash-Next sur deux cartes, un long message traverse les couches en deux moitiés,
-  décalées d'un pas : l'une calcule pendant que les données de l'autre arrivent. Avec le reste de la v0.16, il lisait 2,0 à 2,3 fois plus
-  vite qu'en v0.14.
-- **Les graphes CUDA.** Les fenêtres d'écriture rejouent des graphes enregistrés. Avec le Qwen4-35B-A3B sur une carte, c'est la carte qui
-  choisit les experts, sans aller-retour avec le processeur.
-- **Peu de lancements.** Quand le Flash-Next lit un message, jusqu'à 192 experts d'une couche sont calculés en un seul lancement.
+**Le calcul**
+
+- **Le NVFP4 sans cœurs FP4.** Les poids en 4 bits sont lus tels quels et décodés exactement, en FP16 pour les cœurs tensoriels ou en INT8
+  pour les produits entiers.
+- **Les messages lus par les cœurs tensoriels FP16** : produits, experts et attention. Le Qwen4-35B-A3B lit un message de 4K à
+  5 166 jetons/s sur une carte.
+- **Des experts lus une seule fois.** Sur une V100, lire les poids d'un expert est presque tout le coût : les jetons d'une fenêtre qui ont
+  choisi le même expert partagent une seule lecture. Quand le Flash-Next lit un message, jusqu'à 192 experts d'une couche sont calculés en
+  un seul lancement.
+- **L'attention INT8 sur ces mêmes cœurs.** Avec un cache en INT8, Inkling 2 Mini a lu ses messages environ trois fois plus vite une fois
+  son attention passée là (v0.13, le travail d'Andrew Leech).
+- **L'état récurrent, seize jetons à la fois.** Quand un message est lu, les couches Gated DeltaNet mettent leur état à jour par des
+  produits de matrices, pour les cœurs tensoriels. Avec cela et des produits qui lisent directement les blocs du paquet, le Qwen3.8-27B lit
+  un message de 200 jetons en 215 ms au lieu de 310.
 - **Des noyaux qui restent dans le cache.** Les poids sont lus avec une indication qui les fait sortir du L2 en premier : le code des noyaux
   suivants y reste. Inkling 2 Mini y a gagné 11 % sur une conversation.
-- **Des brouillons qui rapportent.** Chaque modèle a son brouillon, et une suite de mots devinés s'arrête quand un de plus ne vaut plus son
-  temps. Sur huit messages, le Qwen4-35B-A3B écrit 146 jetons/s avec son brouillon et 98 sans.
-- **Plusieurs réponses dans une même fenêtre**, si on le demande (`--max-running`, ou *Demandes servies à la fois* dans la page). Le
-  Qwen4-35B-A3B sur une carte : environ 147 jetons/s pour une réponse, 220 en tout pour quatre. Il lit un long message par morceaux, entre
-  les fenêtres des autres.
+
+**La mémoire et l'exécution**
+
+- **Des brouillons qui rapportent.** Chaque modèle a son brouillon (MTP, DFlash 2, DSpark...), et une suite de mots devinés s'arrête quand
+  un de plus ne vaut plus son temps. Sur huit messages, le Qwen4-35B-A3B écrit 146 jetons/s avec son brouillon et 98 sans. Avec les modèles
+  d'une carte, le texte est celui qu'ils écrivent sans brouillon, à la lettre près ([mesuré](docs/benchmarks.md#the-answers-dont-change), en
+  anglais).
+- **Les graphes CUDA.** Les fenêtres d'écriture rejouent des graphes enregistrés. Avec le Qwen4-35B-A3B sur une carte, c'est la carte qui
+  choisit les experts, sans aller-retour avec le processeur.
 - **Des modèles plus grands que les cartes.** Les experts qui ne tiennent pas restent en RAM, où le processeur en calcule une partie, et une
   grande table de jetons reste sur le SSD. Le DeepSeek-V4.1-Flash Coder, un paquet de 192 Go dont environ 110 pour cette table, écrit du
   code à 103 jetons/s sur deux V100.
-- **Le même texte.** Avec les modèles d'une carte, une réponse écrite avec des brouillons est celle que le modèle écrit sans eux, à la
-  lettre près ([mesuré](docs/benchmarks.md#the-answers-dont-change), en anglais).
+- **Une carte ou plusieurs.** Les autres cartes gardent des experts (`peer`), des couches (`split`) ou un moteur chacune (`pool`). Avec le
+  Flash-Next sur deux cartes, un long message traverse les couches en deux moitiés, décalées d'un pas : l'une calcule pendant que les
+  données de l'autre arrivent. Avec le reste de la v0.16, il lisait 2,0 à 2,3 fois plus vite qu'en v0.14.
+- **Plusieurs réponses dans une même fenêtre**, si on le demande (`--max-running`, ou *Demandes servies à la fois* dans la page). Le
+  Qwen4-35B-A3B sur une carte : environ 147 jetons/s pour une réponse, 220 en tout pour quatre. Il lit un long message par morceaux, entre
+  les fenêtres des autres.
+- **Un cache K/V qui grandit avec les conversations**, sous Linux. Sous Windows, le pilote d'une V100 ne gère pas la mémoire virtuelle :
+  chaque conversation servie y a tout son contexte dès le départ.
 
 **Ce qu'il ne fait pas :** pas de calcul d'une même couche partagé entre deux cartes, rien de propre à NVLink, rien de réglé pour quatre
 cartes et plus, et pas de carte réservée à la lecture. Nos deux V100 sont en PCIe, sans NVLink : on travaille sur ce qu'on peut mesurer.
