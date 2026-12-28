@@ -8,9 +8,12 @@
 #include "basalt/platform/system.hpp"
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -30,6 +33,13 @@ struct Shared {
     int room_take_calls = 0;
     int parks_needed = 0;
     int small_limit = 0;   // >0: kv_back fits only up to this many positions
+    bool image_test = false, fail_window = false, window_seen = false, non_oom = false;
+    int image_calls = 0;
+    int save_calls = 0, image_done_calls = 0;
+    bool active_reclaimable = false, beside = true;
+    uint64_t free = 0, reclaimable = 0;
+    std::mutex mu;
+    std::condition_variable cv;
     std::vector<int> restore_calls;
 };
 
@@ -41,6 +51,12 @@ struct FakeSession final : basalt::model::ModelSession {
     basalt::model::Result decode_window(const basalt::model::DecodeRequest&) override { return {}; }
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest&) override { return {}; }
     basalt::model::Result kv_back(int64_t positions) override {
+        if (sh->fail_window) {
+            std::lock_guard<std::mutex> lock(sh->mu);
+            sh->window_seen = true;
+            sh->cv.notify_one();
+            return {basalt::model::Status::Error, "window failed"};
+        }
         ++sh->kv_back_calls;
         if (sh->small_limit > 0)
             return positions <= sh->small_limit ? basalt::model::Result{}
@@ -49,12 +65,40 @@ struct FakeSession final : basalt::model::ModelSession {
                                             : basalt::model::Result{basalt::model::Status::Refused, "no room"};
     }
     void kv_trim(int64_t positions) override {
-        if (positions == 0) ++sh->parks;
+        if (positions == 0) {
+            ++sh->parks;
+            if (sh->image_test && slot == 1) {
+                sh->free += sh->reclaimable;
+                sh->reclaimable = 0;
+            }
+        }
     }
     void kv_room_take() override { ++sh->room_take_calls; }
     basalt::model::Result restore_cells(const std::vector<basalt::core::ConversationKv>&, int64_t) override {
         sh->restore_calls.push_back(slot);
         return {basalt::model::Status::Error, "test seam: stop before the device copy"};
+    }
+    bool encodes_beside() const override { return sh->image_test && sh->beside; }
+    uint64_t image_kv_reclaimable() const override { return slot == 1 ? sh->reclaimable : sh->active_reclaimable ? 64 : 0; }
+    bool image_device_free(uint64_t& bytes) const override { bytes = sh->free; return true; }
+    void images_done() override { ++sh->image_done_calls; }
+    basalt::model::Result running_state(int64_t, bool, basalt::core::RunningState&) override {
+        ++sh->save_calls;
+        return {basalt::model::Status::Error, "test session cannot save running state"};
+    }
+    basalt::model::Result encode_image(const uint8_t*, size_t, const basalt::vision::ImageSizing&,
+                                       std::vector<float>& rows, int& n, basalt::model::ImageGrid& grid) override {
+        ++sh->image_calls;
+        if (sh->fail_window) {
+            std::unique_lock<std::mutex> lock(sh->mu);
+            sh->cv.wait(lock, [&] { return sh->window_seen; });
+        }
+        if (sh->non_oom) return {basalt::model::Status::Error, "not an allocation failure"};
+        if (sh->free < 64) return {basalt::model::Status::ResourceExhausted, "encoder out of memory", 64};
+        rows = {1.0f, 2.0f};
+        n = 1;
+        grid = {1, 1, 32, 32};
+        return {};
     }
 };
 
@@ -281,6 +325,81 @@ void test_ended_swapped_slot_hands_the_park_it_pushes_out_to_the_disk() {
     std::filesystem::remove_all(std::filesystem::path(dir), ec);
 }
 
+void test_encoder_recovery() {
+    const auto dir = std::filesystem::path(basalt::platform::temp_dir()) /
+                     ("basalt-encoder-room-" + std::to_string((long long) basalt::platform::process_id()));
+    std::filesystem::create_directories(dir);
+    const auto image = dir / "image", output = dir / "rows";
+    { std::ofstream file(image); file << "image"; }
+    enum class EncoderCase {
+        BesideReclaim, BesideNoRoom, BesideNonOom, BesideCancelled, BesideWindowFailure, BesideShortReclaim,
+        InlineIdleReclaim, InlineIdleNonOom, InlineActiveReclaim, InlineActiveNoRoom
+    };
+    using C = EncoderCase;
+    for (const C test : {C::BesideReclaim, C::BesideNoRoom, C::BesideNonOom, C::BesideCancelled, C::BesideWindowFailure,
+                         C::BesideShortReclaim, C::InlineIdleReclaim, C::InlineIdleNonOom, C::InlineActiveReclaim,
+                         C::InlineActiveNoRoom}) {
+        const bool inline_idle = test == C::InlineIdleReclaim || test == C::InlineIdleNonOom;
+        const bool inline_active = test == C::InlineActiveReclaim || test == C::InlineActiveNoRoom;
+        const bool short_reclaim = test == C::BesideShortReclaim;
+        const bool parks = test == C::BesideReclaim || short_reclaim || test == C::InlineIdleReclaim || test == C::InlineActiveReclaim;
+        const bool succeeds = parks && !short_reclaim;
+        std::filesystem::remove(output);
+        Harness h(2);
+        h.sh->image_test = true;
+        h.sh->reclaimable = test == C::BesideNoRoom || test == C::InlineActiveNoRoom ? 0 : short_reclaim ? 32 : 64;
+        h.sh->non_oom = test == C::BesideNonOom || test == C::InlineIdleNonOom;
+        h.idle(1);
+        if (!inline_idle) h.swapped(0, 5);
+        if (test == C::BesideCancelled) h.rt->stop_req.store(true);
+        if (test == C::BesideWindowFailure) {
+            h.rt->bs[0].swapped = false;
+            h.sh->fail_window = true;
+            h.sh->free = 64;
+        }
+        if (inline_active) {
+            h.rt->bs[0].swapped = false;
+            h.sh->beside = false;
+            h.sh->active_reclaimable = true;
+        }
+        std::string command = "ENC " + image.string() + " " + output.string();
+        if (test == C::BesideWindowFailure) command += " " + image.string() + " " + (dir / "rows2").string();
+        const bool ok = h.rt->enc_command(command);
+        CHECK(ok == (test != C::BesideWindowFailure));
+        CHECK(h.sh->image_calls == (parks ? 2 : 1));
+        CHECK(h.sh->parks == (parks ? 1 : 0));
+        CHECK(std::filesystem::exists(output) == succeeds);
+        CHECK(h.rt->bs[0].active == !inline_idle);
+        if (!inline_idle) CHECK(h.rt->bs[0].p == 5);
+        CHECK(h.rt->bs[1].cached == !parks);
+        if (inline_idle || inline_active) CHECK(h.sh->image_done_calls == 1);
+        if (inline_active) CHECK(!h.rt->bs[0].swapped && h.sh->save_calls == 0);
+        if (succeeds) {
+            std::ifstream file(output, std::ios::binary);
+            int32_t hdr[5] = {};
+            float rows[2] = {};
+            file.read(reinterpret_cast<char*>(hdr), sizeof hdr);
+            file.read(reinterpret_cast<char*>(rows), sizeof rows);
+            CHECK(file && hdr[1] == 1 && hdr[2] == 1 && hdr[3] == 1 && hdr[4] == 2);
+            CHECK(rows[0] == 1.0f && rows[1] == 2.0f);
+        }
+    }
+    {
+        Harness h(2);
+        h.sh->image_test = true;
+        h.sh->active_reclaimable = true;
+        h.sh->reclaimable = 64;
+        h.rt->bs[0].active = true;
+        h.rt->bs[0].p = 5;
+        bool preempted = false, windows_failed = false;
+        CHECK(!h.rt->reclaim_image_room(h.rt->session(), 0, true, preempted, windows_failed));
+        CHECK(!preempted && !windows_failed && h.sh->save_calls == 0 && h.sh->parks == 0);
+        CHECK(h.rt->bs[0].active && !h.rt->bs[0].swapped && h.rt->bs[0].p == 5);
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -293,6 +412,7 @@ int main() {
     test_new_batch_gets_a_fresh_grace_after_the_previous_batch_drains();
     test_release_inside_the_grace_offers_the_swapped_slots_again();
     test_ended_swapped_slot_hands_the_park_it_pushes_out_to_the_disk();
+    test_encoder_recovery();
     if (g_fail) return 1;
     std::printf("resume_yield_test: ok\n");
     return 0;

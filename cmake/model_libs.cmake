@@ -514,6 +514,7 @@ add_library(model_qwen35 STATIC src/models/qwen35/adapter.cpp src/models/qwen35/
 target_include_directories(model_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
 target_link_libraries(model_qwen35 PUBLIC model tokenizer dense core ${_gpu_runtime_target})
 if(BUILD_TESTING)
+  target_compile_definitions(dense PRIVATE BASALT_ENCODER_TEST_BARRIER=1)
   # the session's running state through the shared checkpoint transfer and back (a 27B pack: argument or
   # BASALT_QWEN35_PACK; skipped without one)
   add_executable(qwen35_checkpoint_round_trip tests/models/qwen35/checkpoint_round_trip.cpp)

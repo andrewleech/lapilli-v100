@@ -1,4 +1,5 @@
 """A request's image size (min_pixels, max_pixels, do_resize), from each API's fields to the encoder's ENC line."""
+import base64
 import contextlib
 import io
 import shutil
@@ -7,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from serve.api.responses import input_messages
-from serve.engine.vision import EngineVision
+from serve.engine.vision import EngineVision, Vision
 from serve.frontend import anthropic_to_messages, media_of, openai_to_messages
 from serve.service_prompt import ServicePrompt, _sizing_words
 
@@ -75,6 +76,37 @@ class Cache(unittest.TestCase):
             for rows in (b"own", b"max_pixels=9000", b"resize=0"):
                 self.assertIn(rows, combined)
         self.assertEqual(sent, [[], ["max_pixels=9000"], ["resize=0"]])
+
+    def test_sidecar_separates_sizes_after_normalization(self):
+        from PIL import Image
+
+        source = io.BytesIO()
+        Image.new("RGB", (2, 3), (12, 34, 56)).save(source, format="TIFF")
+        raw = source.getvalue()
+        url = "data:image/tiff;base64," + base64.b64encode(raw).decode()
+        v = Vision({"vision_bin": "unused", "model": "unused"}, start=False)
+        self.addCleanup(v.close)
+        sent = []
+
+        def encode(img, out, sizing=""):
+            data = img.read_bytes()
+            sent.append((data, sizing))
+            out.write_bytes(b"embedding:" + sizing.encode())
+            return "OK 7 2 2 5"
+
+        v._enc = encode
+        for sizing, expected in (("", b"embedding:"), ("max_pixels=9000", b"embedding:max_pixels=9000"),
+                                 ("", b"embedding:"), ("max_pixels=9000", b"embedding:max_pixels=9000")):
+            data = v.read([url])[0]
+            combined, counts = v.encode_media([("image", data, sizing)])
+            payload = Path(combined).read_bytes()
+            self.assertIn(expected, payload)
+            if not sizing:
+                self.assertNotIn(b"max_pixels=9000", payload)
+            self.assertEqual(counts, [7])
+        self.assertEqual([size for _, size in sent], ["", "max_pixels=9000"])
+        self.assertTrue(all(data.startswith(b"\x89PNG\r\n\x1a\n") for data, _ in sent))
+        self.assertEqual(sent[0][0], sent[1][0])
 
 
 if __name__ == "__main__":

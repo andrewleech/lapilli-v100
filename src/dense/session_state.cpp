@@ -1,6 +1,7 @@
 // src/dense/session_state.cpp - a dense session's state out of the forward: the running state's checkpoints, the cells'
 // save and restore, and the KV pool's growth and trim.
 #include "session_internal.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 
 namespace basalt::dense {
 
@@ -102,6 +103,14 @@ Result Session::kv_back(int64_t positions) {
     if (st_.pooled.back(std::min<int64_t>(positions, m_.o.max_context), m_.kv_pool, m_.clear_stream, refused, err)) return {};
     return {refused ? Status::Refused : Status::Error, m_.o.arch + ": " + err};
 }
+bool Session::image_device_free(uint64_t& bytes) const {
+    const core::OnDevice on(m_.dev);
+    size_t free = 0, total = 0;
+    if (core::gpu_mem_info(&free, &total) != cudaSuccess) return false;
+    bytes = free;
+    return true;
+}
+
 
 // a slot that holds nothing gives back its own buffers and its window graphs (their memory is counted in the pool's)
 void Session::kv_trim(int64_t positions) {

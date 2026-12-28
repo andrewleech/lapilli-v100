@@ -50,6 +50,8 @@ public:
     uint64_t capacity() const { return reserved_; }
     /// The array is one whole allocation (no virtual memory management): backed and zeroed from open, never trimmed.
     bool plain() const { return plain_; }
+    /// Whether the current extents return to a shared reservoir rather than directly to the device.
+    bool reservoir_backed() const { return reservoir_ != nullptr; }
 
 private:
     bool ensure_paged(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir& reservoir);

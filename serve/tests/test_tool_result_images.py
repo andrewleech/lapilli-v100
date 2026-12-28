@@ -7,14 +7,17 @@ import contextlib
 import http.client
 import io
 import json
+import queue
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from serve.engine import image_source
 from serve.engine.mock import MockEngine
+from serve.engine.process import ProcessEngine
 from serve.engine.vision import Vision
 from serve.frontend import ChatTemplate, anthropic_to_messages, images_of, mark_think_literals, openai_to_messages
 from serve.handler import serve
@@ -86,6 +89,19 @@ class RefusingVision(RecordingVision):
         if PNG + b"BAD" in images:
             raise ValueError("the image could not be read: corrupt")
         return super().encode(images)
+
+class InEngineVision(RefusingVision):
+    in_engine = True
+
+
+class SizingVision(RecordingVision):
+    def encode_media(self, jobs):
+        return self.encode([data for _, data, _ in jobs])
+
+class SizingInEngineVision(SizingVision):
+    in_engine = True
+
+
 
 
 def text(t):
@@ -447,6 +463,88 @@ class History(Base):
                 self.assertLeftOut(dialect, engine, log, "RA", OMITTED_IMAGE, "NEXT", "[3]")
                 self.assertIn("the image could not be read: corrupt", log)
                 self.assertEqual(vision.got[-1], PNG + b"B")
+
+    def test_encoder_pressure_never_omits_a_history_image(self):
+        class BusyVision(RecordingVision):
+            def encode(self, images):
+                engine = ProcessEngine.__new__(ProcessEngine)
+                engine.lines, engine.batch, engine.ended, engine.unloaded = queue.Queue(), 0, False, False
+                engine.proc = SimpleNamespace(poll=lambda: None)
+                engine._send = lambda _: None
+                engine.lines.put(self.reply(images))
+                return engine.encode_images([("/tmp/image", "/tmp/rows")])
+
+            def reply(self, images):
+                return "ENC RESOURCE encoder out of device memory"
+
+        class BusyOnProbe(BusyVision):
+            def reply(self, images):
+                return "ENC ERR one image was refused" if len(images) > 1 else super().reply(images)
+
+        for vision_type in (BusyVision, BusyOnProbe):
+            for dialect, api, path, build in CASES:
+                with self.subTest(vision=vision_type.__name__, dialect=dialect.name, api=api):
+                    post, engine, _ = self.serve(dialect, vision_type)
+                    body = build({"a": [image(A)]}, user=[text("NEXT"), image(B)])
+                    status, raw, log = self.post_logged(post, path, body)
+                    self.assertEqual(status, 503, raw)
+                    self.assertIn("encoder out of device memory", raw)
+                    self.assertNotIn("was left out", log)
+                    self.assertEqual(engine.requests, [])
+
+    def test_unsupported_sizing_on_history_is_refused_not_omitted(self):
+        for dialect, api, path, build in CASES:
+            with self.subTest(dialect=dialect.name, api=api):
+                post, engine, _ = self.serve(dialect, InEngineVision)
+                engine.info = {"image_sizing": 0}
+                body = build({"a": [image(A)]}, user=[text("NEXT")])
+                for sizing in ({"max_pixels": 9000}, {"min_pixels": 1000}, {"do_resize": False}):
+                    with self.subTest(sizing=sizing):
+                        status, raw, log = self.post_logged(post, path, {**body, "mm_processor_kwargs": sizing})
+                        self.assertEqual(status, 400, raw)
+                        self.assertIn("this model takes no min_pixels", raw)
+                        self.assertNotIn("was left out", log)
+                        self.assertEqual(engine.requests, [])
+                status, raw, _ = self.post_logged(post, path, {**body, "mm_processor_kwargs": {"do_resize": True}})
+                self.assertEqual(status, 200, raw)
+                self.assertIn("[2]", self.view(dialect, engine.requests[-1][0]))
+
+                expired = build({"a": [image(BAD)]}, user=[text("NEXT")])
+                status, raw, log = self.post_logged(post, path, expired)
+                self.assertEqual(status, 200, raw)
+                self.assertLeftOut(dialect, engine, log, OMITTED_IMAGE, "NEXT")
+
+    def test_sidecar_accepts_request_sizing(self):
+        post, engine, _ = self.serve(Qwen, SizingVision)
+        body = openai_request({"a": [image(A)]}, user=[text("NEXT")])
+        status, raw, _ = self.post_logged(post, "/v1/chat/completions",
+                                          {**body, "mm_processor_kwargs": {"max_pixels": 9000}})
+        self.assertEqual(status, 200, raw)
+        self.assertIn("[2]", self.view(Qwen, engine.requests[-1][0]))
+
+    def test_capable_in_engine_encoder_accepts_request_sizing(self):
+        post, engine, _ = self.serve(Qwen, SizingInEngineVision)
+        engine.info = {"image_sizing": 1}
+        body = openai_request({"a": [image(A)]}, user=[text("NEXT")])
+        status, raw, _ = self.post_logged(post, "/v1/chat/completions",
+                                          {**body, "mm_processor_kwargs": {"max_pixels": 9000}})
+        self.assertEqual(status, 200, raw)
+        self.assertIn("[2]", self.view(Qwen, engine.requests[-1][0]))
+
+    def test_non_object_request_size_is_refused(self):
+        post, engine, _ = self.serve(Qwen)
+        body = openai_request({"a": [image(A)]}, user=[text("NEXT")])
+        for value in (False, 0, "", [], [1], "large"):
+            for nested in (False, True):
+                with self.subTest(value=value, nested=nested):
+                    kw = {"size": value}
+                    if nested:
+                        kw = {"images_kwargs": kw}
+                    status, raw, _ = self.post_logged(post, "/v1/chat/completions",
+                                                      {**body, "mm_processor_kwargs": kw})
+                    self.assertEqual(status, 400, raw)
+                    self.assertIn("size must be an object", raw)
+                    self.assertEqual(engine.requests, [])
 
     def test_an_earlier_picture_whose_file_is_gone_becomes_a_note(self):
         with tempfile.TemporaryDirectory() as d:

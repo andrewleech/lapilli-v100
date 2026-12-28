@@ -23,13 +23,19 @@ The engine alone needs `-DBASALT_MODELS=qwen35` ([building](../building.md)).
 
 | Flag | What it does |
 | --- | --- |
-| `--vision dynamic` | Required: `serve` starts with vision off. Of the other [vision modes](../running.md#vision---vision), a GPU number scales images to at most 4,096 tokens and `cpu` does not start with these models. |
+| `--vision dynamic` | The default for a pack with an image encoder, unless overridden. Of the other [vision modes](../running.md#vision---vision), a GPU number scales images to at most 4,096 tokens and `cpu` does not start with these models. |
 | `--reasoning-effort none` | Turns thinking off for requests that do not say. Without it the server thinks first, which doubled the output tokens on a test page. A request can send `"reasoning_effort": "none"` or `"chat_template_kwargs": {"enable_thinking": false}` instead. |
 | `--max-running N` | Pages read at once, 1 to 64, default 1 ([concurrent requests](../running.md#concurrent-requests)). |
-| `--max-context N` | Per request, image tokens and output together. The default 8,192 is too small for large pages. |
+| `--max-context N` | Per request, prompt, image and output tokens together. The default is the model's native context, capped at 65,536 tokens. |
 | `--kv` | `fp16` (default) is the one tested. |
 
 With several cards, `--gpu 0,1 --gpu-mode pool` runs one engine per card ([request pooling](../configuration/gpus.md#request-pooling)). Image requests start with the same bytes, so the router fills one card's slots before using the next: set `--max-running` per card to about half the pages in flight.
+
+The encoder stays on the card between images while requests run. If a KV allocation runs out of device memory, the server releases the cached encoder after any in-flight encode finishes and tries the allocation again. An encoder allocation that runs out of device memory can reclaim KV, temporarily swapping running slots if needed, and retry. If it cannot recover, the request receives HTTP 503, or an error event if its stream has already begun.
+
+## Precision
+
+The vision tower's BF16 weights are stored in the pack as supplied. BF16 matrix inputs and weights are rounded and clamped to FP16, with accumulation in FP32; native FP32 GEMMs remain FP32. The quality cost against a BF16 reference has not been measured ([precision](../precision/ovisocr.md)).
 
 ## Requests
 
@@ -55,11 +61,11 @@ Only the last one at 75 DPI differs from the server's filter by more than the pa
 
 ## Speed and accuracy
 
-OvisOCR3 on one V100-SXM2-16GB at a 195 W power limit. Lapilli used Q8_0 weights with `--kv fp16 --max-context 16384 --spec 0 --max-running 16`; 1Cat-vLLM used the BF16 checkpoint converted to FP16. All figures are pages per second. Lapilli figures are from one run; 1Cat-vLLM figures are medians of three. Single-page rates use 10 pages and exclude client gaps; batch rates use 16 concurrent requests, with 256 pages at 150 DPI and 32 at 300 DPI.
+OvisOCR3 on one V100-SXM2-16GB at a 195 W power limit. Lapilli used Q8_0 weights with `--kv fp16 --max-context 16384 --spec 0 --max-running 16`; 1Cat-vLLM used the BF16 checkpoint converted to FP16. All figures are pages per second. The 150 DPI batch figures are a matched comparison of one run per engine, separate from the runs behind the other figures. For those other figures Lapilli used one run and 1Cat-vLLM the median of three. Single-page rates use 10 pages and exclude client gaps; batch rates use 16 concurrent requests, with 256 pages at 150 DPI and 32 at 300 DPI.
 
 | Engine | 150 DPI single | 150 DPI batch | 300 DPI single | 300 DPI batch |
 | --- | ---: | ---: | ---: | ---: |
-| Lapilli Q8_0 | 0.369 | 1.593 | 0.225 | 0.467 |
-| 1Cat-vLLM | 0.245 | 1.605 | 0.156 | 0.369 |
+| Lapilli Q8_0 | 0.369 | 1.597 | 0.225 | 0.467 |
+| 1Cat-vLLM | 0.245 | 1.614 | 0.156 | 0.369 |
 
-Mean per-page recall and precision of words and numbers against the PDF text layer differed by at most 0.002 between the engines. This does not measure scans, handwriting or formulas. The runs were sequential by engine, not interleaved.
+Mean per-page recall and precision of words and numbers against the PDF text layer differed by at most 0.002 between the engines. This does not measure scans, handwriting or formulas. The runs, including the 150 DPI batch comparison, were sequential by engine, not interleaved.

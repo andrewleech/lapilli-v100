@@ -72,6 +72,26 @@ int main() {
             std::fprintf(stderr, "FAIL fit_size: a request's maximum past the model's, or below one token\n");
             ++failures;
         }
+        // Pixel bounds need not be whole merge-cell areas. The maximum is a hard cap; the minimum
+        // rounds up to cells unless the model maximum prevents it.
+        const Geometry bounded{16, 2, 0, 64};
+        struct Bound { int w, h; int64_t lo, hi; int ow, oh; };
+        const Bound bounds[] = {
+            {100, 100, 0, 7000, 64, 64},
+            {32, 32, 5000, 0, 96, 96},
+            {32, 32, 1000000, 0, 256, 256},
+            {32, 32, 5000, 6000, 64, 64},
+            {100, 100, 0, 1, 32, 32},
+            {1000, 1000, 0, 1000000, 256, 256},
+        };
+        for (const Bound& c : bounds) {
+            const Size got = fit_size(c.w, c.h, bounded, {c.lo, c.hi});
+            if (got.w != c.ow || got.h != c.oh) {
+                std::fprintf(stderr, "FAIL fit_size %dx%d within %lld..%lld pixels: %dx%d, want %dx%d\n",
+                             c.w, c.h, (long long) c.lo, (long long) c.hi, got.w, got.h, c.ow, c.oh);
+                ++failures;
+            }
+        }
         // the processor's fused rescale and normalise, (v - 127.5) / 127.5, with one-pixel patches
         Image px{2, 1, {0, 128, 255, 255, 1, 127}};
         std::vector<float> patches;

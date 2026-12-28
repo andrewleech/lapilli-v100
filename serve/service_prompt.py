@@ -455,6 +455,12 @@ class ServicePrompt:
         videos = [item for item in media if item["type"] == "video"]
         if images:
             self._check_images(messages, images)
+            if getattr(self.vision, "in_engine", False) and any(_sizing_words(item) for item in media if item["type"] == "image"):
+                with self.fifo:
+                    self.ensure_loaded()
+                    sizing_supported = self.engine.info.get("image_sizing")
+                if sizing_supported == 0:
+                    _refuse_images("this model takes no min_pixels, max_pixels or do_resize")
         if videos:
             self._check_videos(videos)
             if getattr(self.vision, "in_engine", False):   # the engine's encoder says whether it reads video
@@ -705,7 +711,7 @@ class ServicePrompt:
                 raise ModelBusy("too many images are waiting to be encoded; try again shortly")
             self.images_waiting += held
         try:
-            # encode under the fifo: the encoder and a running engine must not use the GPU together
+            # serialise the encoder's control commands with other service operations
             with self.fifo:
                 if getattr(self.vision, "in_engine", False) or self._vision_down():
                     self.ensure_loaded()

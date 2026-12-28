@@ -267,7 +267,7 @@ public:
     /// llama.cpp's MMQ readied for every product of the model (its kernels loaded for each format and height).
     bool ready_products(std::string& err);
     /// The image encoder placed in device memory for pictures of up to `tokens` merged tokens.
-    bool vision_attach(int tokens, std::string& err);
+    bool vision_attach(int tokens, std::string& err, bool& out_of_memory);
     /// Its memory goes back.
     void vision_detach();
 };

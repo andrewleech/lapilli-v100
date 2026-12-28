@@ -138,6 +138,8 @@ int SessionRuntime::init_after_input() {
     start_guard();
     // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches or its own
     if (o.vision_in_engine && (sessions_[0]->reads_patches() || sessions_[0]->reads_video())) std::printf("%s\n", basalt::vision::video_line().c_str());
+    // The shared patch encoder accepts per-image sizing; model-specific encoders do not.
+    if (o.vision_in_engine) std::printf("INFO image_sizing=%d\n", sessions_[0]->reads_patches() ? 1 : 0);
     std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
                 sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1 media_cache=1" : " media_cache=1");
     kv_ceiling_note();

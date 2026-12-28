@@ -9,7 +9,7 @@ import time
 
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine import suspend
-from serve.engine.errors import EngineDied, EngineSilent, WakeBlocked
+from serve.engine.errors import EngineDied, EngineSilent, GpuBusy, WakeBlocked
 from serve.util import vram
 from serve.engine.process_lines import WLOCK_S, request_err
 
@@ -521,6 +521,8 @@ class EngineControl:
                 if line is None:
                     raise EngineDied("the engine ended")
                 line = line.strip()
+                if line.startswith("ENC RESOURCE "):
+                    raise GpuBusy(line[len("ENC RESOURCE "):])
                 if line.startswith("ENC ERR"):
                     raise ValueError(f"the {what} could not be read: " + (line[8:].strip() or "the engine refused it"))
                 if line.startswith("ENC OK "):

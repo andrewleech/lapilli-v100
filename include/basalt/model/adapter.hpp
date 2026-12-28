@@ -92,12 +92,13 @@ struct TokenizerSpec {
 /// Outcome of a model operation.
 /// Refused: the request cannot run (no room for its positions or its prompt's workspaces) and the session holds what it
 /// held before it; the engine serves on: a batch admission beside running slots waits for room (BWAIT), any other request
-/// ends with ERR. Error: the session cannot go on.
-enum class Status { Ok, NotImplemented, Error, Refused };
+/// ends with ERR. Error: the session cannot go on. ResourceExhausted: an operation could not allocate device memory.
+enum class Status { Ok, NotImplemented, Error, Refused, ResourceExhausted };
 
 struct Result {
     Status status = Status::Ok;
     std::string message;
+    uint64_t resource_bytes = 0;   ///< needed device bytes, or 0 if unknown; dense image and patch encodes name their arena
     bool ok() const { return status == Status::Ok; }
 };
 
@@ -580,6 +581,14 @@ public:
     /// grows reaches the whole context while the pool has room. Backs the cells of `positions` positions: Refused, with
     /// nothing changed, when the pool is short. A session whose caches are its own, sized at start, has them already.
     virtual Result kv_back(int64_t positions) { (void) positions; return {}; }
+    /// Whether the last kv_back failed on a device allocation rather than the pool's logical budget.
+    virtual bool kv_device_oom() const { return false; }
+    /// Release a cached image encoder arena, if present. Only call while no encode is in flight.
+    virtual bool reclaim_image_encoder() { return false; }
+    /// Device bytes this session can return to the image encoder's card by trimming its KV.
+    virtual uint64_t image_kv_reclaimable() const { return 0; }
+    /// Free bytes on the image encoder's card, false when not known.
+    virtual bool image_device_free(uint64_t& bytes) const { (void) bytes; return false; }
     /// Gives the pool back the cells past `positions` (0: the conversation left the card).
     virtual void kv_trim(int64_t positions) { (void) positions; }
     /// The pool's figures for the log, empty without a pool: its bytes, what is free and what this session backs.

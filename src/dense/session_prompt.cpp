@@ -1,7 +1,32 @@
 // src/dense/session_prompt.cpp - a dense session's prompt: its chunks, an image's encoding and its rows.
 #include "session_internal.hpp"
+#ifdef BASALT_ENCODER_TEST_BARRIER
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
+#endif
 
 namespace basalt::dense {
+
+#ifdef BASALT_ENCODER_TEST_BARRIER
+// the test holds a prepared image while it measures this session's releasable physical KV.
+static void encoder_test_barrier(size_t need, const core::PooledKv& kv, const core::SharedKvPool& pool) {
+    const char* path = std::getenv("BASALT_TEST_ENCODER_BARRIER");
+    if (!path || !*path) return;
+    const std::string ready = std::string(path) + ".ready", temp = ready + ".tmp", go = std::string(path) + ".go";
+    if (std::FILE* f = std::fopen(go.c_str(), "r")) { std::fclose(f); return; }
+    if (std::FILE* f = std::fopen(temp.c_str(), "wx")) {
+        std::fprintf(f, "%zu %llu\n", need, (unsigned long long) kv.device_reclaimable(pool));
+        if (std::fclose(f) != 0 || std::rename(temp.c_str(), ready.c_str()) != 0) return;
+    } else return;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(300);
+    while (std::chrono::steady_clock::now() < until) {
+        if (std::FILE* f = std::fopen(go.c_str(), "r")) { std::fclose(f); return; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+#endif
 
 Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.n_tokens == 0) return {};
@@ -75,7 +100,15 @@ Result Session::encode_image(const uint8_t* data, size_t bytes, const vision::Im
 Result Session::encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) {
     if (!m_.encoder) return {Status::NotImplemented, m_.o.arch + ": started without --vision"};
     std::string err;
-    if (!m_.vision_attach((w / 16) * (h / 16) / 4, err)) return fail(err);
+    const int tokens = (w / 16) * (h / 16) / 4;
+#ifdef BASALT_ENCODER_TEST_BARRIER
+    const size_t need = m_.encoder->arena_bytes(tokens);
+    if (!m_.enc_arena || m_.enc_bytes < need) encoder_test_barrier(need, st_.pooled, m_.kv_pool);
+#endif
+    bool out_of_memory = false;
+    if (!m_.vision_attach(tokens, err, out_of_memory))
+        return {out_of_memory ? Status::ResourceExhausted : Status::Error, err,
+                out_of_memory ? m_.encoder->arena_bytes(tokens) : 0};
     if (!m_.encoder->encode(patches, vision::Size{w, h}, rows)) return fail("the vision encoder failed: " + m_.encoder->last_error());
     return {};
 }

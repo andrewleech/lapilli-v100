@@ -99,6 +99,8 @@ public:
     uint64_t unmapped() const { return unmapped_; }
     /// The bytes trim(0) gives back to the pool: mapped non-plain pages plus unmapped bytes while backed > 0.
     uint64_t pool_held() const;
+    /// The bytes trim(0) can return to the device, excluding retained floor pages and unmapped budget.
+    uint64_t device_reclaimable(const SharedKvPool& shared) const;
     /// Tri-state pool-fit check (kv_pool_fits_after) for backing `positions` once `freed` leaves via trim(0).
     int fits_after(int64_t positions, const SharedKvPool& shared, const PooledKv& freed) const;
     /// The device bytes back(1) maps from nothing: the fixed regions and one allocation step of every cache.
@@ -119,6 +121,7 @@ private:
     std::vector<uint64_t> cell_, fixed_;   // per array: its bytes a position, or (cell 0) its whole bytes
     int64_t backed_ = 0, stride_ = 0;
     uint64_t unmapped_ = 0;
+    bool out_of_memory_ = false;
 };
 
 }  // namespace basalt::core

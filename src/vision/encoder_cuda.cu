@@ -241,9 +241,8 @@ struct CudaEncoder::Impl {
                 up((N / 4 + (hy4 ? kNewlineRows : 0)) * (size_t) proj * 4), kBlasWorkspace};
     }
 
-    // Y[M][N] = X[M][K] . W[N][K]^T of bf16 X and W.  The V100's tensor cores take fp16 only, and every bf16 value in fp16's
-    // range is exact in fp16: W is converted once when staged (weights_to_f16), X here, in place (each X is a scratch
-    // buffer its product alone reads).
+    // Y[M][N] = X[M][K] . W[N][K]^T. BF16 W is clamped and rounded to FP16 once when staged; X is converted in place
+    // from its scratch buffer before the product.
     bool gemm_bf16(__nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K) {
         const float one = 1.f, zero = 0.f;
         launch_bf16_to_f16(X, (size_t) M * K, stream);

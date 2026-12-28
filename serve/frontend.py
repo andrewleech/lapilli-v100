@@ -202,10 +202,13 @@ def size_images(messages: list[dict], req: dict) -> None:
     kw = req.get("mm_processor_kwargs")
     if kw is None:
         return
-    if not isinstance(kw, dict) or not isinstance(kw.get("images_kwargs") or {}, dict):
+    if not isinstance(kw, dict) or (kw.get("images_kwargs") is not None and not isinstance(kw["images_kwargs"], dict)):
         raise ValueError("mm_processor_kwargs and its images_kwargs must be objects")
+    for options in (kw, kw.get("images_kwargs") or {}):
+        if options.get("size") is not None and not isinstance(options["size"], dict):
+            raise ValueError("mm_processor_kwargs.size must be an object")
     kw = {**kw, **(kw.get("images_kwargs") or {})}
-    size = kw.get("size") if isinstance(kw.get("size"), dict) else {}
+    size = kw.get("size") or {}
     asked = {"min_pixels": size.get("shortest_edge"), "max_pixels": size.get("longest_edge"),   # areas, whatever their name
              **{k: kw[k] for k in IMAGE_OPTIONS if kw.get(k) is not None}}
     asked = {k: v for k, v in asked.items() if v is not None}

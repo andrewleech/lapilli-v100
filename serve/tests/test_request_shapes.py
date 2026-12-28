@@ -393,6 +393,10 @@ class GpuChoice(unittest.TestCase):
         e.lines.put("ENC ERR cannot read the image /x\n")
         with self.assertRaisesRegex(ValueError, "cannot read the image /x"):
             e.encode_images([("/x", "/x.sve")])
+        from serve.engine.errors import GpuBusy
+        e.lines.put("ENC RESOURCE no device memory\n")
+        with self.assertRaisesRegex(GpuBusy, "no device memory"):
+            e.encode_images([("/x", "/x.sve")])
 
     def test_vision_startup_item(self):
         from serve.engine.vision import vision_item

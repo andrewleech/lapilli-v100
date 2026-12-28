@@ -181,6 +181,20 @@ void Runtime::stats_tick(bool force, bool with_map) {
     std::fflush(stdout);
 }
 
+bool Runtime::batch_window_step() {
+    const size_t active = (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; });
+    if (!next_batch_window()) return false;
+    if (park_pool_active()) shed_if_low();
+    // a slot that ended its request has its last figures out with its BDONE (the map's too)
+    const bool ended = active != (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; });
+    stats_tick(ended, ended);
+    if (!batch_on()) {
+        stats_peer_slots();
+        slot_session(0).between_requests();
+    }
+    return true;
+}
+
 Flow Runtime::dispatch() {
     if (batch_on()) {
         // another admission is on its way: its lines come before the next round (bounded, should the request go away)

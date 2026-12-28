@@ -545,7 +545,9 @@ With Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.6-35B-A3B and [OvisOC
 | `min_pixels` | Scales a smaller image up to this area. |
 | `do_resize: false` | No scaling: every pixel is read as sent. The right and bottom edges are repeated up to a whole cell; an image past the model's maximum is refused. |
 
-They go on the image part in every API, or in `image_url`. vLLM's `mm_processor_kwargs` (top level or `images_kwargs`, and `size` with `shortest_edge` and `longest_edge`) sets them for every image whose part has none of its own. `detail` is ignored.
+`min_pixels` and `max_pixels` must be positive integers below 2^63; when both are given, the minimum must not exceed the maximum. `do_resize` must be boolean, and `do_resize: false` cannot be combined with either limit. The effective maximum is clamped between one cell and the model's maximum token area; the minimum is capped at that maximum. Sizes are rounded to whole cells, so the resulting area need not equal a requested limit.
+
+They go on the image part in every API, or in `image_url`. vLLM's `mm_processor_kwargs` (top level or `images_kwargs`, and `size` with `shortest_edge` and `longest_edge`) sets them for every image whose part has none of its own. An image's options replace the request options as a set, not field by field. `detail` is ignored.
 
 ```json
 {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}, "max_pixels": 2000000}
