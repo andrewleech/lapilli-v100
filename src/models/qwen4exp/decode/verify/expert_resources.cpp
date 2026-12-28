@@ -3,6 +3,7 @@
 #include "common.hpp"
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/series.hpp"
+#include "../../serve/pipe_partial.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/diag.hpp"
@@ -85,9 +86,9 @@ bool Verifier::dm_init(std::string& err) {
     for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l) {
         const auto& f = lay.fmt[(size_t) l];
         if (!dec_moe_layer_ok(f, peers || split)) why = "an expert format the kernels do not cover";
-        // a split stage with no peer keeps the 640-wide tail; Q6_K (ggml type 14) also joins, as the partial pipeline
-        // needs it.
-        else if (split && !peers && f.n_ff != 640 && !(f.gu_type == 14 && f.d_type == 14))
+        // Q6_K joins the split tail when the partial pipeline needs it.
+        else if (split && !peers && f.n_ff != 640 &&
+                 !(basalt::models::qwen4exp::serve::partial_pipe() && f.gu_type == 14 && f.d_type == 14))
             why = "an expert format the kernels do not cover";
     }
     if (why != nullptr) {
