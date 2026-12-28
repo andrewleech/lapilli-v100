@@ -43,7 +43,7 @@ The report also gives another engine, ninfer-volta, on the 32 GB card at 180 W a
 same prompt, about 145 in writing.
 
 v0.16 has since made the Qwen4 read 1.6 to 2.3 times as fast on one V100, measured on ours
-([What's new in v0.16](../../README.md#whats-new-in-v016)). The figures above are v0.12's.
+([What's new in v0.16](../whats-new/v0.16.md#whats-new-in-v016)). The figures above are v0.12's.
 
 ## The report
 

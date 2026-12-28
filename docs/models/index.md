@@ -28,7 +28,7 @@ setups use (never above `maxContext`; a card that holds less takes less). An ent
 | Idle sleep, wake | yes (Linux); not with `gpu-mode split` | yes (Linux); a second-card sleep may be refused | yes (Linux) | yes (Linux); not with `gpu-mode split` | yes (Linux), not measured | yes (Linux) | yes (Linux) | yes (Linux); a second-card sleep may be refused | yes (Linux) | not measured | not measured | not measured |
 | `basalt-bench --quality` | yes | yes, one row per window | yes | yes | yes | yes | yes | yes | yes | no, and why ([parity](glm-5-3-flash.md#parity)) | yes | yes |
 | Guide | [guide](qwen38-flash-next.md) | [guide](deepseek41.md) | [guide](qwen38-27b.md) | [guide](qwen4-35b-a3b.md) | [guide](qwen36-35b-a3b.md) | [guide](hy4-flash.md) | [guide](inkling2.md) | [guide](ernie55.md) | [guide](gemma4.md) | [guide](glm-5-3-flash.md) | [guide](mistral5.md) | [guide](museglimmer.md) |
-| Precision | [precision](../precision/qwen38-flash-next.md) | [precision](../precision/deepseek41.md) | [precision](../precision/qwen38-27b.md) | [precision](../precision/qwen4-35b-a3b.md) | [precision](../precision/qwen36-35b-a3b.md) | [precision](../precision/hy4-flash.md) | [precision](../precision/inkling2.md) | [precision](../precision/ernie55.md) | [precision](../precision/gemma4.md) | [parity](../models/glm-5-3-flash.md#parity) | [precision](../precision/mistral5.md) | [precision](../precision/museglimmer.md) |
+| Precision | [precision](../precision/qwen38-flash-next.md) | [precision](../precision/deepseek41.md) | [precision](../precision/qwen38-27b.md) | [precision](../precision/qwen4-35b-a3b.md) | [precision](../precision/qwen36-35b-a3b.md) | [precision](../precision/hy4-flash.md) | [precision](../precision/inkling2.md) | [precision](../precision/ernie55.md) | [precision](../precision/gemma4.md) | [parity](glm-5-3-flash.md#parity) | [precision](../precision/mistral5.md) | [precision](../precision/museglimmer.md) |
 
 (Lapilli) The `--kv` row is Basalt's. On a V100 the engine accepts: the Flash-Next and Qwen4-35B-A3B `fp16`, `int8` and `k8v4`;
 Inkling 2 Mini `fp16`, `fp8` and `int8`; the 27B and Qwen3.6-35B-A3B `fp16`, `int8` and `nvfp4`; no model `k8v5`. A format it does
@@ -37,7 +37,7 @@ default of the DeepSeek Coder and of Mistral 5 Nano); the others are accepted th
 
 (Lapilli) The Packs row names Basalt's default packs, and a V100 does not take them all: it refuses the Qwen4-35B-A3B pack in its
 newest revision, the Gemma 4 31B's and Inkling 2 Mini's `MX8` at start. The packs measured on V100s, with the revision to
-download, are in the [README](../../README.md#recommended-models).
+download, are in the [README](../recommended-models.md#recommended-models).
 
 (Lapilli) The Context and Images rows give the engine's own defaults. `basalt serve` starts with a context of 65,536 tokens, or the
 model's length when it is shorter, and with `--vision dynamic` when the pack has an image encoder

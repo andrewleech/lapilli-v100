@@ -197,7 +197,7 @@ title says which model runs and how many more can be downloaded.
 
 ## Downloading models from the page
 
-Lapilli knows the packs this fork measured on V100s (the README's [Recommended models](../../README.md#recommended-models)),
+Lapilli knows the packs this fork measured on V100s (the README's [Recommended models](../recommended-models.md#recommended-models)),
 each at a fixed revision on Hugging Face, with its size and its SHA-256. About, **Models**, lists those the
 server does not have under **Available to download**, with what each was measured on (one or two 32 GB V100s, 96 GB of RAM), and
 a note when this server has less: the cards it sees are the engine's (`CUDA_VISIBLE_DEVICES` counts, as the engine reads it).

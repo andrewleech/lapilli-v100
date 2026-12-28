@@ -28,7 +28,7 @@ python3 tools/convert/convert.py --one-copy --splice HEAD.basalt --out Qwen4-35B
 
 (Lapilli) A V100 refuses the pack of these five steps at start: it does not read the int8 rows and the FP8 hyper-connections that
 steps 3 and 4 write. Convert without `--dense-i8`, `--head-i8` and `--hc-fp8`, or take a pack of the
-[README](../../README.md#qwen4-35b-a3b-on-one-v100), which also says how to build the GPTQ one.
+[README](../recommended-models.md#qwen4-35b-a3b-on-one-v100), which also says how to build the GPTQ one.
 
 To omit the checkpoint’s embedded MTP drafter, add `--no-checkpoint-mtp` to the standalone conversion in step 2.
 The pack’s `meta.sources` omits a separate draft-only file such as `draft.safetensors` and keeps any model shard

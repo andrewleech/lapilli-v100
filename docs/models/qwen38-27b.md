@@ -3,7 +3,7 @@
 A dense model. Runs with the same command as any model: `basalt serve PACK`. What it supports next to the others: [models](index.md). Rounding and quality: [precision](../precision/qwen38-27b.md).
 
 (Lapilli) The figures of this page are Basalt's, measured on Blackwell cards; a V100's are in the
-[README](../../README.md#measured-details).
+[README](../measured-details.md#measured-details).
 
 ## Pack
 

@@ -72,4 +72,4 @@ Then open <http://127.0.0.1:8080/>: Lapilli's page, where you can talk to the mo
 of its OpenAI-compatible client to `http://127.0.0.1:8080/v1` and its model to `qwen4`. Stop the server with Ctrl+C
 in the first terminal. Next time, reopen the same folder and run only the start command in step 3.
 
-Other models, each with its pack and its command: [Recommended models](../README.md#recommended-models).
+Other models, each with its pack and its command: [Recommended models](recommended-models.md#recommended-models).

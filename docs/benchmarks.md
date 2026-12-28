@@ -41,7 +41,7 @@ setting for each length).
 
 A mixture of experts of 35 billion parameters, 3 billion active, on one card. Two packs on the same engine: the official
 one (45.4 GB) and its GPTQ version, which carries the experts of Basalt's newer pack, calibrated by GPTQ
-([both, and how to build the second](../README.md#qwen4-35b-a3b-on-one-v100)).
+([both, and how to build the second](recommended-models.md#qwen4-35b-a3b-on-one-v100)).
 
 <!-- sum-qwen4 -->
 The GPTQ version writes and reads from 1% slower to 1% faster than the official pack, and is closer to the full model: over 417 conversations, a mean KLD of 0.0702 against 0.0892, and the same first token as the full model 93.68% of the time against 92.85%.
@@ -382,7 +382,7 @@ A turn should read what is new, not the conversation again. One message of about
 ## Against v0.17
 
 v0.18 against v0.17, measured the same days on the same machine by `basalt-bench` (the same tables as [What's new in
-v0.18](../README.md#whats-new-in-v018)); the note under them says in which order. One answer at a time:
+v0.18](whats-new/v0.18.md#whats-new-in-v018)); the note under them says in which order. One answer at a time:
 
 | Writing, tokens/s | KLD | conversation, v0.17 | v0.18 | structured, v0.17 | v0.18 | prose, v0.17 | v0.18 |
 |---|---|---|---|---|---|---|---|
@@ -447,7 +447,7 @@ Several answers at once on one V100, all the answers together, tokens per second
 ## Against v0.16
 
 v0.17 against v0.16, measured the same nights on the same machine, in both orders, by `basalt-bench` (the same tables as
-[What's new in v0.17](../README.md#whats-new-in-v017)). One answer at a time:
+[What's new in v0.17](whats-new/v0.17.md#whats-new-in-v017)). One answer at a time:
 
 | Writing, tokens/s | KLD | conversation, v0.16 | v0.17 | structured, v0.16 | v0.17 | prose, v0.16 | v0.17 |
 |---|---|---|---|---|---|---|---|

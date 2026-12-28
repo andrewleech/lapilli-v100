@@ -4,7 +4,7 @@ Thinking Machines Lab's Inkling 2 Mini (Apache-2.0). Runs with the same command 
 supports next to the others: [models](index.md). Rounding and quality: [precision](../precision/inkling2.md).
 
 (Lapilli) The figures of this page are Basalt's, measured on Blackwell cards. On a V100, take the pack
-`Inkling-2-Mini-NVFP4-DQ8.basalt` at the revision the [README](../../README.md#inkling-2-mini-on-one-v100) gives: it is the one
+`Inkling-2-Mini-NVFP4-DQ8.basalt` at the revision the [README](../recommended-models.md#inkling-2-mini-on-one-v100) gives: it is the one
 measured there. A V100 refuses the `MX8` pack below at start: a prompt's products of MXFP8 experts need FP8 tensor cores.
 
 ## Pack

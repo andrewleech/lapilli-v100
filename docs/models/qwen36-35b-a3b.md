@@ -6,7 +6,7 @@ A mixture-of-experts model built on the Qwen3.5/3.6 hybrid stack (`qwen35moe`). 
 
 One `.basalt` file (21.1 GiB) converted from the official BF16 checkpoint ([Qwen/Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B), Apache-2.0), with routed experts rounded to 4-bit NVFP4 on the GPU and the MTP drafter included:
 
-- Download: [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt) (`hf download jesdga/Qwen3.6-35B-A3B-Basalt Qwen3.6-35B-A3B-NVFP4.basalt --revision 6db0622af0e2027f6537c9e5d48ee537d429d63c --local-dir models`; (Lapilli) the revision measured on V100s, as the [README](../../README.md#qwen36-35b-a3b-on-one-v100) gives it).
+- Download: [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt) (`hf download jesdga/Qwen3.6-35B-A3B-Basalt Qwen3.6-35B-A3B-NVFP4.basalt --revision 6db0622af0e2027f6537c9e5d48ee537d429d63c --local-dir models`; (Lapilli) the revision measured on V100s, as the [README](../recommended-models.md#qwen36-35b-a3b-on-one-v100) gives it).
 - Build from a BF16 checkpoint: [model file](../model-file/qwen36-35b-a3b.md).
 
 ## Architecture
@@ -27,7 +27,7 @@ On by default with the pack's MTP drafter (`--spec` default 8; `--spec 0` turns 
 
 ## Speed
 
-(Lapilli) Basalt's measurements, on Blackwell; a V100's are in the [README](../../README.md#measured-details).
+(Lapilli) Basalt's measurements, on Blackwell; a V100's are in the [README](../measured-details.md#measured-details).
 
 `basalt-bench --seed 1 -r 2` on an RTX 5090 at 400 W, `--kv int8`, the pack's MTP drafter at its default:
 

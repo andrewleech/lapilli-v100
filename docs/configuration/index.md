@@ -5,7 +5,7 @@ Every setting: server options, engine flags, and the sampling fields. Effects on
 
 (Lapilli) Not in these tables: the options of the Images tab ([images](../images.md)), those of the voice and of https
 ([voice](../voice.md)), `models-dir` ([models](models.md#downloading-models-from-the-page)), `prefill-assistant`
-([sampling](sampling.md)) and `exact-resume` (the [README](../../README.md#measured-details)).
+([sampling](sampling.md)) and `exact-resume` (the [README](../measured-details.md#measured-details)).
 
 (Lapilli) Muse Glimmer 1.5 is left out of a V100 build (its kernels are not ported to it): what these tables say of it is
 Basalt's.

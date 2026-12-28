@@ -38,7 +38,7 @@ After 24K of context, each figure is the mean of two runs. On one card they gave
 row as plus or minus 10%.
 
 In a pool, one prompt is read by one card: that is where 1Cat-vLLM, which reads it on both, is ahead. v0.16 has since made
-that reading faster ([What's new in v0.16](../../README.md#whats-new-in-v016)); these figures are v0.14's.
+that reading faster ([What's new in v0.16](../whats-new/v0.16.md#whats-new-in-v016)); these figures are v0.14's.
 
 ## More answers at once
 

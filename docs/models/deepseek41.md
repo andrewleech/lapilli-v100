@@ -4,7 +4,7 @@ Runs with the same command as any model: `basalt serve PACK`. What it supports n
 quality: [precision](../precision/deepseek41.md).
 
 (Lapilli) The figures of this page are Basalt's, measured on Blackwell cards. The pack that two V100s run, how to build it and what
-it does there are in the [README](../../README.md#deepseek-v41-flash-coder-on-two-v100s).
+it does there are in the [README](../recommended-models.md#deepseek-v41-flash-coder-on-two-v100s).
 
 ## Pack
 
