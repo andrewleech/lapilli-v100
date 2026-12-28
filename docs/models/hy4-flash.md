@@ -3,8 +3,8 @@
 Tencent's Hy4-flash (`tencent/Hy4-flash`). Runs with the same command as any model: `basalt serve PACK`. What it supports next
 to the others: [models](index.md). Rounding and quality: [precision](../precision/hy4-flash.md).
 
-(Lapilli) The figures of this page are Basalt's, measured on Blackwell cards. What two V100s do with this model is in the
-[README](../recommended-models.md#hy4-flash-on-two-v100s).
+(Lapilli) The figures of this page are Basalt's, measured on Blackwell cards. What two V100s do with this model is in
+[Recommended models](../recommended-models.md#hy4-flash-on-two-v100s).
 
 ## Pack
 

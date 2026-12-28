@@ -4,8 +4,8 @@ Google's Gemma 4 (Apache-2.0) instruction models: the 26B A4B (routed experts), 
 runs every size; each runs with the same command as any model: `basalt serve PACK`. What it supports next to the others:
 [models](index.md).
 
-(Lapilli) The figures of this page are Basalt's, measured on Blackwell cards. The 26B A4B's on a V100 are in the
-[README](../recommended-models.md#gemma-4-26b-a4b-on-one-v100); the 12B has not been measured there. A V100 refuses the 31B's pack at start:
+(Lapilli) The figures of this page are Basalt's, measured on Blackwell cards. The 26B A4B's on a V100 are in
+[Recommended models](../recommended-models.md#gemma-4-26b-a4b-on-one-v100); the 12B has not been measured there. A V100 refuses the 31B's pack at start:
 its MLP is NVFP4 planes, a product of FP4 tensor cores. Without `--mlp-nvfp4` the 31B does not fit a 32 GB card.
 
 ## Pack

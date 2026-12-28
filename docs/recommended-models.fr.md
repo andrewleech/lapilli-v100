@@ -2,7 +2,7 @@
 
 [Lapilli](../README.fr.md) · [English](recommended-models.md)
 
-Les paquets avec lesquels tous les chiffres ci-dessus ont été mesurés, et où les télécharger. Chaque paquet a sa propre
+Les paquets avec lesquels tous les chiffres du [README](../README.fr.md#les-modèles) ont été mesurés, et où les télécharger. Chaque paquet a sa propre
 licence, sur sa page Hugging Face. La commande `hf`, plus bas, est l'outil de Hugging Face ; s'il n'est pas installé, écrivez
 `uv tool run --from huggingface-hub hf` à la place de `hf`.
 

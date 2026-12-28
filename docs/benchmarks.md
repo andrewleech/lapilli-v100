@@ -15,7 +15,7 @@ reads a message from 2% slower to 2.3 times as fast, measured the same nights in
 ([Against v0.14](#against-v014)).
 
 **v0.17.** The charts and their tables are v0.16's. v0.17 against v0.16, measured the same nights in both orders, is in
-[Against v0.16](#against-v016): the README's tables, without a chart (they are not in `benchmarks.json`). v0.18 against v0.17 is in
+[Against v0.16](#against-v016): the tables of [What's new in v0.17](whats-new/v0.17.md), without a chart (they are not in `benchmarks.json`). v0.18 against v0.17 is in
 [Against v0.17](#against-v017), the same way.
 
 **One setting per engine.** Each engine runs one configuration for every prompt of a chart (NInfer's hatched bars are the

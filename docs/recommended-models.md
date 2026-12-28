@@ -2,7 +2,7 @@
 
 [Lapilli](../README.md) · [Français](recommended-models.fr.md)
 
-The packs every figure above was measured with, and where to download them. Each pack has its own license on its Hugging
+The packs every figure of the [README](../README.md#the-models) was measured with, and where to download them. Each pack has its own license on its Hugging
 Face page. The `hf` command below is Hugging Face's own tool; where it is not installed, write
 `uv tool run --from huggingface-hub hf` in place of `hf`.
 

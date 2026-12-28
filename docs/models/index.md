@@ -37,7 +37,7 @@ default of the DeepSeek Coder and of Mistral 5 Nano); the others are accepted th
 
 (Lapilli) The Packs row names Basalt's default packs, and a V100 does not take them all: it refuses the Qwen4-35B-A3B pack in its
 newest revision, the Gemma 4 31B's and Inkling 2 Mini's `MX8` at start. The packs measured on V100s, with the revision to
-download, are in the [README](../recommended-models.md#recommended-models).
+download, are in [Recommended models](../recommended-models.md#recommended-models).
 
 (Lapilli) The Context and Images rows give the engine's own defaults. `basalt serve` starts with a context of 65,536 tokens, or the
 model's length when it is shorter, and with `--vision dynamic` when the pack has an image encoder

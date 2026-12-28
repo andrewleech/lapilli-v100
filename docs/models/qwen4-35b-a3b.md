@@ -10,9 +10,9 @@ One `.basalt` file, built from the official BF16 checkpoint ([Qwen/Qwen4-35B-A3B
 and RadixArk's DFlash 2 drafter:
 
 - Download: [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) (`hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --revision 48ac27498ea36dbcc56db55fe96eba6b4b05626a --local-dir models`;
-  (Lapilli) the revision a V100 reads, as the [README](../recommended-models.md#qwen4-35b-a3b-on-one-v100) gives it).
+  (Lapilli) the revision a V100 reads, as [Recommended models](../recommended-models.md#qwen4-35b-a3b-on-one-v100) gives it).
 - For cards with room for it (a 96 GB card holds every expert): `Qwen4-35B-A3B-MXFP8.basalt` in the same repository, MXFP8 experts and Q8_0 dense projections, closer to BF16 (KLD 0.0390 against 0.0711) and slower ([precision](../precision/qwen4-35b-a3b.md#8-bit-packs-on-one-ruler)).
-  (Lapilli) A V100 refuses it at start ([README](../whats-new/v0.16.md#upgrading-from-v014)).
+  (Lapilli) A V100 refuses it at start ([What's new in v0.16](../whats-new/v0.16.md#upgrading-from-v014)).
 - Build it: [model file](../model-file/qwen4-35b-a3b.md).
 
 Routed experts are NVFP4, rounded against statistics of the inputs each expert sees (weighted scales with error feedback); the
@@ -23,7 +23,7 @@ inside. Every stage and its quality cost: [precision](../precision/qwen4-35b-a3b
 
 (Lapilli) That is Basalt's newest revision, which a V100 refuses at start: its int8 dense rows, int8 head and FP8
 hyper-connections need newer tensor cores. Revision `48ac2749`, the download above, has none of them, nor the DFlash 2
-drafter, which About > Models adds ([README](../recommended-models.md#qwen4-35b-a3b-on-one-v100)).
+drafter, which About > Models adds ([Recommended models](../recommended-models.md#qwen4-35b-a3b-on-one-v100)).
 
 Other sources convert with `convert.py --checkpoint`: RadixArk's NVFP4 checkpoint
 ([RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), calibrated expert scales) keeps its expert codes
@@ -35,8 +35,8 @@ EXL3 packs are converted locally from ExLlamaV3's EXL3 quants and not published:
 ### From a GGUF
 
 llama.cpp's GGUFs of this model convert too, and keep the experts in the GGUF's own format. The drafter, its draft vocabulary and
-the vision tower come from a pack of the same model, the official one for instance (the revision that the
-[README](../recommended-models.md#qwen4-35b-a3b-on-one-v100) downloads):
+the vision tower come from a pack of the same model, the official one for instance (the revision that
+[Recommended models](../recommended-models.md#qwen4-35b-a3b-on-one-v100) downloads):
 
 ```sh
 python3 tools/convert/convert.py --gguf Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf --sections-from Qwen4-35B-A3B-NVFP4.basalt \

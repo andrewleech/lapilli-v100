@@ -160,7 +160,7 @@ Later requests can use other free slots, but cannot take that turn's place betwe
 
 ## On two V100s
 
-Three of the README's recommended packs on one server, each with the options of its own command line there. One runs at a
+Three of the [recommended packs](../recommended-models.md) on one server, each with the options of its own command line there. One runs at a
 time; the page switches between them (below).
 
 ```json
@@ -197,7 +197,7 @@ title says which model runs and how many more can be downloaded.
 
 ## Downloading models from the page
 
-Lapilli knows the packs this fork measured on V100s (the README's [Recommended models](../recommended-models.md#recommended-models)),
+Lapilli knows the packs this fork measured on V100s ([Recommended models](../recommended-models.md#recommended-models)),
 each at a fixed revision on Hugging Face, with its size and its SHA-256. About, **Models**, lists those the
 server does not have under **Available to download**, with what each was measured on (one or two 32 GB V100s, 96 GB of RAM), and
 a note when this server has less: the cards it sees are the engine's (`CUDA_VISIBLE_DEVICES` counts, as the engine reads it).

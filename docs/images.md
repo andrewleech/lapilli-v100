@@ -68,7 +68,7 @@ cmake --build build
   a V100 without any change.
 - `-DSD_CUDA_CUTLASS_PATH=` leaves CUTLASS out: it only speeds up INT8 and BF16 safetensors weights, and the large files below
   are GGUF.
-- `-DGGML_CUDA_NO_PEER_COPY=ON`: no direct copies between cards (see the README on peer access).
+- `-DGGML_CUDA_NO_PEER_COPY=ON`: no direct copies between cards (see [What changed from Basalt](changed-from-basalt.md) on peer access).
 - `-DSD_WEBP=OFF -DSD_WEBM=OFF`: `sd-server` then writes a video as AVI (MJPEG, with PCM sound for LTX-2.3), which the Lapilli
   server turns into an MP4 (H.264, AAC sound) with `ffmpeg` for the browser.
 - `-DSD_SERVER_BUILD_FRONTEND=OFF`: `sd-server`'s own web page is not needed.
@@ -147,7 +147,7 @@ are right). Licenses: LTX-2.3 is under the [LTX-2 Community License](https://git
 ### 4. Start the server with the Images tab
 
 With the Windows archive, nothing to add: `bin\sd-server.exe`, `models\images\` and the ffmpeg Install put there are the
-defaults. With your own build or folders, add three options to the model's usual command (see the README), for example
+defaults. With your own build or folders, add three options to the model's usual command (see [Recommended models](recommended-models.md)), for example
 with the 27B:
 
 ```bat
