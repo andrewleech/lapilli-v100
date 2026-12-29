@@ -99,6 +99,7 @@ struct CudaEncoder::Impl {
     float eps = 1e-6f;
     // the tower's width, MLP width, head width and its padded row in q, k and v, and the values of a patch row
     int E = 1152, F = 4304, D = 72, DP = 80, PV = 768, H = 16;
+    bool fp16_products = false;   // the 12-head tower uses FP16 products
     // A SigLIP2-derived tower (projector hy_v4_flash): one patch tap, an edge x edge position table resampled per grid, no rotation,
     // an RMS norm then a 2x2 merge product with an erf GELU, and a newline row after each merged row
     bool hy4 = false;
@@ -241,12 +242,12 @@ struct CudaEncoder::Impl {
                 up((N / 4 + (hy4 ? kNewlineRows : 0)) * (size_t) proj * 4), kBlasWorkspace};
     }
 
-    // Y[M][N] = X[M][K] . W[N][K]^T. BF16 W is clamped and rounded to FP16 once when staged; X is converted in place
-    // from its scratch buffer before the product.
+    // Y[M][N] = X[M][K] . W[N][K]^T; the 12-head tower converts the scratch buffer X to fp16 in place
     bool gemm_bf16(__nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K) {
         const float one = 1.f, zero = 0.f;
-        launch_bf16_to_f16(X, (size_t) M * K, stream);
-        CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, CUDA_R_16F, K, X, CUDA_R_16F, K, &zero, Y,
+        if (fp16_products) launch_bf16_to_f16(X, (size_t) M * K, stream);
+        const cudaDataType_t type = fp16_products ? CUDA_R_16F : CUDA_R_16BF;
+        CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, type, K, X, type, K, &zero, Y,
                         CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         return true;
     }
@@ -287,11 +288,11 @@ struct CudaEncoder::Impl {
 
     bool stage(const Mmproj& m, bool pinned, std::string& e) {
         if (!stage_tower(m, pinned, e)) return false;
-        weights_to_f16();
+        if (fp16_products) weights_to_f16();
         return true;
     }
 
-    // the matrices gemm_bf16 reads, bf16 in the staged image, as fp16 (clamped to its range)
+    // the plain 12-head tower's product matrices, bf16 in the staged image, as fp16 (clamped to its range)
     void weights_to_f16() {
         auto f16 = [&](size_t off, size_t count) {
             uint16_t* p = (uint16_t*) (image + off);
@@ -305,20 +306,18 @@ struct CudaEncoder::Impl {
         for (const LayerOff& y : LO) {
             f16(y.wqkv, 3 * e2);
             f16(y.wo, e2);
-            f16(y.wup, (size_t) (pool ? 2 : 1) * F * E);
+            f16(y.wup, (size_t) F * E);
             f16(y.wdown, (size_t) E * F);
         }
-        if (cls || pool) f16(o_wpatch16, (size_t) E * PV);
-        if (pool) {
-            f16(o_wm2, (size_t) E * proj);
-        } else {
-            f16(o_wm0, 16 * e2);
-            f16(o_wm2, (size_t) 4 * E * proj);
-        }
+        f16(o_wm0, 16 * e2);
+        f16(o_wm2, (size_t) 4 * E * proj);
     }
 
     bool stage_tower(const Mmproj& m, bool pinned, std::string& e) {
         const Hparams& h = m.hp();
+        E = 1152; F = 4304; D = 72; DP = 80; PV = 768; H = 16; patch = 16;
+        hy4 = false;
+        fp16_products = false;
         cls = m.find("v.class_embd") != nullptr;
         pool = m.find("mm.input_projection.weight") != nullptr;
         K = pool ? h.merge : 2;
@@ -341,6 +340,7 @@ struct CudaEncoder::Impl {
             e = "unexpected projector hyper-parameters";
             return false;
         }
+        fp16_products = H == 12;
         if (cls) return stage_cls(m, pinned, e);
         if (pool) return stage_pool(m, pinned, e);
         hy4 = m.projector() == "hy_v4_flash";

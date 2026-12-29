@@ -1,8 +1,8 @@
 // src/vision/vision_kernels.cuh - the encoder's device kernels (launchers on a stream).
 //
 // Activations: x is the fp32 residual stream [n][width]; `act` is bf16, the input of the next product; `g` is the fp32
-// output of a product.  q, k, v are fp16 [16 heads][n][padded head width]: [n][80] with columns 72..79 zero for the
-// 72-wide heads, [n][64] for the 64-wide ones.
+// output of a product. q, k, v are fp16 [heads][n][padded head width]: [n][80] with columns 72..79 zero for the
+// 72-wide heads, [n][64] for the 64-wide ones. The towers use 12 or 16 heads.
 #pragma once
 
 #include <cstdint>
