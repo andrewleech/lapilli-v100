@@ -229,6 +229,8 @@ int main() {
           "the pipeline's microbatches take 16 rows from 3 slots up");
     check(pipe_window_rows(2, 8) == 8 && pipe_window_rows(2, 8) <= floor_window_rows(2, 8),
           "two slots: a microbatch is one slot's window, no wider than the ordinary rows");
+    check(pipe_window_rows(2, 4) == 4 && pipe_window_rows(3, 4) == 8 && pipe_window_rows(2, 32) == 16,
+          "pipeline windows use each slot's configured width, capped at the segment limit");
     check(pipe_window_rows(1, 8) == 0 && pipe_window_rows(0, 8) == 0 && pipe_window_rows(8, 1) == 0 && pipe_window_rows(8, 0) == 0,
           "no widening without a second slot or without drafts");
     check(pipe_window_rows(64, 8) == 16, "a microbatch's rows stay at 16 for many slots");
