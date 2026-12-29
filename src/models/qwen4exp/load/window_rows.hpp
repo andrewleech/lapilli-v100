@@ -24,7 +24,7 @@ inline int floor_window_rows(int batch, int spec) {
 inline int pipe_window_rows(int batch, int spec) {
     using namespace basalt::kernels;
     if (batch < 2 || spec < 2) return 0;
-    return std::min(kPipeWindowRows, basalt::model::batch_window_rows((batch + 1) / 2, kVerifySegMaxT, kVerifyMaxT));
+    return std::min(kPipeWindowRows, basalt::model::batch_window_rows((batch + 1) / 2, std::min(spec, kSegMaxT), kVerifyMaxT));
 }
 
 /// The layer cut's allowance on each card for the pipeline's wider windows: both chains' verifiers grow with the rows,
