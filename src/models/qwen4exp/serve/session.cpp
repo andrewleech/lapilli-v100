@@ -77,7 +77,7 @@ int Session::round_rows(int slots) const {
         return b > 0 && want >= 2 * b ? want / b * b : b;
     }
     const int packed = batch_rows();
-    return packed > 0 ? round_draft_rows(slots, e_.ver.dm_rows(), e_.ver.max_t()) : 0;
+    return packed > 0 ? round_draft_rows(slots, e_.ver.dm_rows(), e_.serial_rows()) : 0;
 }
 
 // the batch windows' bucketed row counts captured at the start (Verifier::batch_graph_bucket): trim speculative
