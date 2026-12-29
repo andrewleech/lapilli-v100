@@ -92,6 +92,11 @@ namespace basalt::models::inkling2 {
 
 void attention_decode_int8_init() { (void) mma_device(opt_in_device()); }
 
+// The V100 tensor-core reader uses the same device constant as the combine kernel.
+const int* attention_decode_int8_slices_device() {
+    return static_cast<const int*>(mma_device(opt_in_device()).slices_device);
+}
+
 // Only full-cache INT8 has an MMA reader. Its cutoff is a property of the row, not the padded launch bound.
 static bool mma_decode(const AttnArgs& a, int rows, int64_t max_keys) {
     const int limit = (a.seg.at.n > 0 || a.seg.at_d != nullptr) ? kBatchRows : kDecodeRows;
@@ -124,7 +129,20 @@ static bool launch_attention_decode(const AttnArgs& a, int rows, int64_t max_key
     const bool use_mma = !a.int8 && !volta;
     const int mma_z = a.window > 0 ? kWindowMmaSplits : z;
     if (volta) {
-        if (rows >= 2 && a.window == 0 && a.seg.at.n == 0 && a.seg.at_d == nullptr && !a.int8 && rows_on()) {   // a window's rows share each tile's loads (fp16, E4M3)
+        // (Lapilli) the tensor cores take the rows of at least tmin keys, the scalar kernels the shallower ones (by each row's own depth)
+        AttnArgs sa = a;
+        bool scalar = true;
+        if (attention_decode_v70_applies(a, rows)) {
+            const int64_t tmin = decode_v70_min_keys();
+            if (max_keys >= tmin) {
+                attention_decode_partials_v70(a, rows, z, tmin, part_ml, part_acc, stream);
+                if (a.min_full_keys >= tmin) scalar = false;   // every row is deep
+                else sa.tensor_min_keys = tmin;
+            }
+        }
+        if (!scalar) {
+            // the slices' partials are written; the combine below merges them
+        } else if (rows >= 2 && a.window == 0 && a.seg.at.n == 0 && a.seg.at_d == nullptr && !a.int8 && rows_on()) {   // a window's rows share each tile's loads (fp16, E4M3)
             static bool attr_rows[kOptInDevices] = {};
             if (bool& set = attr_rows[opt_in_device()]; !set) {   // a block an SM, its shared memory past the default 48 KB
                 cudaFuncSetAttribute(attn_rows_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(SmemRows));
@@ -139,10 +157,10 @@ static bool launch_attention_decode(const AttnArgs& a, int rows, int64_t max_key
             check("attention_decode (rows)");
         } else {
             const dim3 grid((unsigned) rows, kKvHeads, (unsigned) z);
-            if (a.nvfp4) bk::launch_pdl(attn_split_kernel<false, false, false, true>, grid, dim3(kWarps * 32), sizeof(Smem), s, a, z, part_ml, part_acc);
-            else if (a.int8) bk::launch_pdl(attn_split_kernel<false, true>, grid, dim3(kWarps * 32), sizeof(Smem), s, a, z, part_ml, part_acc);
-            else if (a.fp8) bk::launch_pdl(attn_split_kernel<true, false>, grid, dim3(kWarps * 32), sizeof(Smem), s, a, z, part_ml, part_acc);
-            else bk::launch_pdl(attn_split_kernel<false, false>, grid, dim3(kWarps * 32), sizeof(Smem), s, a, z, part_ml, part_acc);
+            if (a.nvfp4) bk::launch_pdl(attn_split_kernel<false, false, false, true>, grid, dim3(kWarps * 32), sizeof(Smem), s, sa, z, part_ml, part_acc);
+            else if (a.int8) bk::launch_pdl(attn_split_kernel<false, true>, grid, dim3(kWarps * 32), sizeof(Smem), s, sa, z, part_ml, part_acc);
+            else if (a.fp8) bk::launch_pdl(attn_split_kernel<true, false>, grid, dim3(kWarps * 32), sizeof(Smem), s, sa, z, part_ml, part_acc);
+            else bk::launch_pdl(attn_split_kernel<false, false>, grid, dim3(kWarps * 32), sizeof(Smem), s, sa, z, part_ml, part_acc);
         }
     } else
     if (use_mma) {
