@@ -138,6 +138,11 @@ Q8_0 one (20.3 GiB). KLD 0.0316 with the checkpoint's, 0.0360 with IQ4_NL and 0.
 speed without drafting; with DFlash 2 the checkpoint's is 3-8% slower from a short prompt
 ([precision](../precision/qwen4-35b-a3b.md#exl3-packs)).
 
+A GGUF that carries its next-n draft layer (`blk.40.nextn.*`, block_count 41; Unsloth's and bartowski's do) converted without
+`--sections-from` keeps it: the layer's Q8_0 projections go to `mtp/dense` as stored, its norms, routers and hyper-connection
+matrices are written in the forms the official pack uses, and its routed experts are rounded to Q2_0 blobs (a Q8_0 GGUF's
+values, not the BF16 checkpoint's). The shipped Qwen4 draft vocabulary is added when the GGUF's vocabulary matches it.
+With `--sections-from` the drafter is BASE's, as above.
 - Leave `cal_trace.safetensors` (calibration input ids) out of the download: the converter refuses a non-shard file that is
   not a model file.
 - The published pack names the unused ids 248077 and up `<|reserved_token_n|>` and lists every split of each `tiktoken.model`
