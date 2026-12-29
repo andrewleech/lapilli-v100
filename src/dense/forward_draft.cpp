@@ -85,7 +85,7 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
         cudaMemcpyAsync(b.bounds, hb, sizeof hb, cudaMemcpyHostToDevice, s);
     }
     const int64_t nv = draft_vocab(m);
-    const void* hq = wnorm(m, skip0 ? b.x + (size_t) H : b.x, bd.norm, head_wg ? nullptr : b.xn, m.w.head.type, H, Rh, bd.eps, s);
+    const void* hq = wnorm(m, skip0 ? b.x + (size_t) H : b.x, bd.norm, head_wg ? nullptr : b.xn, m.w.head, Rh, bd.eps, s);
     if (nv < g.n_vocab && !on_wg(m.w.head.type)) {
         Linear first = m.w.head;   // (Lapilli, V100) a Q8_0 head on MMQ: its first nv rows lead, a matrix of their own
         first.rows = nv;
@@ -198,7 +198,7 @@ void mtp_body(Model& m, SessionState& st, const float* hid, const int32_t* tok, 
     kernels::PdlScope pdl(true, true);   // as a decode window's (its first launch follows the uploads)
     kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, tok, n, H, b.tmp, s);
     mtp_input(m, b.tmp, hid, b.cat, n, s);
-    prod(m, d.fc, wact(m, b.cat, d.fc.type, 2 * H, n, s), b.tmp, n, s);
+    prod(m, d.fc, wact(m, b.cat, d.fc, n, s), b.tmp, n, s);
     kernels::to_bf16(b.tmp, b.x, (int64_t) n * H, s);
     if (!out) {
         win_cells(m, d.layer, st.mtp_kc, st.mtp_vc, n, c0, s, mtp_cells(st));
@@ -207,8 +207,10 @@ void mtp_body(Model& m, SessionState& st, const float* hid, const int32_t* tok, 
     win_attn(m, d.layer, st.mtp_kc, st.mtp_vc, n, c0, s, mtp_cells(st));
     {
         win_ffn(m, d.layer, n, s);
-        if (m.head_ix.blocks > 0 && n == 1 && route(m.w.head.type, H, 1) == Route::Dense) {   // (Lapilli, V100) the pick from the head's index
-            const void* hq = wnorm(m, b.x, d.norm, b.xn, m.w.head.type, H, 1, g.eps, s);
+        // (Lapilli, V100) the pick from the head's index, which reads q8_1 blocks whatever the window's FP16 products do
+        if (m.head_ix.blocks > 0 && n == 1 && q8_route(m.w.head.type, H, 1) == Route::Dense) {
+            kernels::dense_norm_quantize(b.x, d.norm, b.xn, g.eps, 1, H, b.x8, s);
+            const void* hq = b.x8;
             kernels::head_index_pick(m.head_ix, hq, lp_row, host, s);
             cudaMemcpyAsync(out, b.xn, (size_t) H * sizeof(float), cudaMemcpyDeviceToDevice, s);
             return;
@@ -216,7 +218,7 @@ void mtp_body(Model& m, SessionState& st, const float* hid, const int32_t* tok, 
         // the head's first rows (scaled), of which the last is read: the drafter's pick is a proposal, so it scores fewer rows
         const int64_t nv = mtp_vocab(m);
         const Linear& hd = m.mtp_head.w ? m.mtp_head : m.w.head;   // (its NVFP4 copy has the nv rows alone)
-        const void* hq = wnorm(m, b.x, d.norm, b.xn, hd.type, H, n, g.eps, s);
+        const void* hq = wnorm(m, b.x, d.norm, b.xn, hd, n, g.eps, s);
         if (hd.type == kTypeNvfp4Planes && nv < hd.rows) {   // NVFP4 planes keep one scale plane behind all the rows
             wg::Call c = wcall(hd);
             c.m[0] = wmat(hd, b.hl);
@@ -300,19 +302,20 @@ bool mtp_batch(Model& m, const MtpRow* rows, int S, cudaStream_t s, std::string&
         kernels::PdlScope pdl(true, true);
         kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, b.tok, S, H, b.tmp, s);
         mtp_input(m, b.tmp, b.y, b.cat, S, s);
-        prod(m, d.fc, wact(m, b.cat, d.fc.type, 2 * H, S, s), b.tmp, S, s);
+        prod(m, d.fc, wact(m, b.cat, d.fc, S, s), b.tmp, S, s);
         kernels::to_bf16(b.tmp, b.x, (int64_t) S * H, s);
         batch_attn(m, d.layer, -1, S, shape, s);
         win_ffn(m, d.layer, S, s);
-        if (m.head_ix.blocks > 0 && route(m.w.head.type, H, 1) == Route::Dense) {
+        if (m.head_ix.blocks > 0 && q8_route(m.w.head.type, H, 1) == Route::Dense) {
             for (int i = 0; i < S; ++i) {   // (Lapilli, V100) each row's pick from the head's index, as mtp_body takes a lone one
-                const void* hq = wnorm(m, b.x + (size_t) i * H, d.norm, b.xn + (size_t) i * H, m.w.head.type, H, 1, g.eps, s);
+                kernels::dense_norm_quantize(b.x + (size_t) i * H, d.norm, b.xn + (size_t) i * H, g.eps, 1, H, b.x8, s);
+                const void* hq = b.x8;
                 kernels::head_index_pick(m.head_ix, hq, b.lp + (size_t) i * kernels::kLogprobStride, nullptr, s);
             }
         } else {
             const int64_t nv = mtp_vocab(m);
             const Linear& hd = m.mtp_head.w ? m.mtp_head : m.w.head;
-            const void* hq = wnorm(m, b.x, d.norm, b.xn, hd.type, H, S, g.eps, s);
+            const void* hq = wnorm(m, b.x, d.norm, b.xn, hd, S, g.eps, s);
             if (hd.type == kTypeNvfp4Planes && nv < hd.rows) {
                 wg::Call c = wcall(hd);
                 c.m[0] = wmat(hd, b.hl);
@@ -377,7 +380,7 @@ bool mtp_history_batch(Model& m, const MtpHist* hs, int S, cudaStream_t s, std::
         kernels::PdlScope pdl(true, true);
         kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, b.tok, rows, H, b.tmp, s);
         mtp_input(m, b.tmp, b.y, b.cat, rows, s);
-        prod(m, d.fc, wact(m, b.cat, d.fc.type, 2 * H, rows, s), b.tmp, rows, s);
+        prod(m, d.fc, wact(m, b.cat, d.fc, rows, s), b.tmp, rows, s);
         kernels::to_bf16(b.tmp, b.x, (int64_t) rows * H, s);
         batch_attn(m, d.layer, -1, rows, shape, s);
     }

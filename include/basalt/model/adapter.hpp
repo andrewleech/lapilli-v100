@@ -10,6 +10,7 @@
 #include "basalt/core/decode_host_timing.hpp"
 #include "basalt/core/window_parts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/window_segs.hpp"
 #include "basalt/kernels/lora.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/kv_formats.hpp"
@@ -51,6 +52,9 @@ struct CommonOptions;
 namespace basalt::lora {
 struct Model;
 struct Fitted;
+}
+namespace basalt::vision {
+struct ImageSizing;
 }
 
 namespace basalt::model {
@@ -131,6 +135,7 @@ struct LoadRequest {
     RopeFlags rope;                   ///< the rope scaling flags, for a model that takes them (rope_flags.hpp)
     RouteFlags route;                 ///< the lossy routing flags, for a model that takes them (route_flags.hpp)
     int64_t kv_resident = 0;          ///< --kv-resident: K/V cells per attention layer kept in VRAM (0: all)
+    bool fp16_weights = false;        ///< --fp16-weights: int8 weights' products on FP16 copies (the dense stack)
     int64_t kv_floor = 0;             ///< --kv-pool: the KV held from start as a floor, in tokens (core::kKvFloorFull: all of it); 0: none, the pool is elastic
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
     bool exact_resume = false;        ///< (Lapilli) --exact-resume: a prompt read on the model's grid (prompt_grid)
@@ -247,6 +252,14 @@ public:
     /// The rows one batch window may hold: what decode_batch accepts. A model whose packing cap (batch_rows) can move between
     /// a round's planning and its window returns the larger one here.
     virtual int batch_capacity() const { return batch_rows(); }
+    /// The rows one batch window of a round of `slots` running windows packs at most.
+    virtual int round_batch_rows(int slots) const {
+        (void) slots;
+        return batch_rows();
+    }
+    /// The segments one batch window holds at most.  Past kWindowSegsMax the model's kernels and tables must take them
+    /// (BatchWindow::device_segs does not).
+    virtual int batch_segs() const { return kernels::kWindowSegsMax; }
     /// The rows a round of `slots` running windows fills at most: a model whose rows cost more than drafts return when many
     /// slots run returns fewer (with one row a slot, no slot drafts). Past batch_rows() the round runs several windows of at
     /// most batch_rows() rows each.
@@ -584,6 +597,10 @@ public:
     /// Admits a cold prompt read in one piece and its first window: as kv_back, but a model may check that all `positions` fit and
     /// back them as its prompt reads on (prefill_chunk), so a long prompt does not take its whole KV before the first chunk.
     virtual Result kv_admit(int64_t positions) { return kv_back(positions); }
+    /// Whether the last kv_back failed on a device allocation rather than the pool's logical budget.
+    virtual bool kv_device_oom() const { return false; }
+    /// Release a cached image encoder arena, if present. Only call while no encode is in flight.
+    virtual bool reclaim_image_encoder() { return false; }
     /// Gives the pool back the cells past `positions` (0: the conversation left the card).
     virtual void kv_trim(int64_t positions) { (void) positions; }
     /// The pool's figures for the log, empty without a pool: its bytes, what is free and what this session backs.
@@ -620,8 +637,10 @@ public:
     virtual std::string take_vram_line() { return {}; }
     /// An encoded picture: `n_rows` embedding rows of the model's width (the encoder's whole block), and its grid of
     /// merged tokens when the model places rows by it (else {0, 0}). Rows with no vision support leave the default.
-    virtual Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, ImageGrid& grid) {
-        (void) data; (void) bytes; (void) rows; (void) n_rows; (void) grid;
+    /// `sizing` is standard() unless the model reads_patches().
+    virtual Result encode_image(const uint8_t* data, size_t bytes, const vision::ImageSizing& sizing, std::vector<float>& rows, int& n_rows,
+                                ImageGrid& grid) {
+        (void) data; (void) bytes; (void) sizing; (void) rows; (void) n_rows; (void) grid;
         return {Status::NotImplemented, "this model takes no images"};
     }
     /// For a model whose encoder reads the shared preprocessor's patches (basalt/vision/preprocess.hpp and video.hpp):
@@ -647,6 +666,9 @@ public:
     /// backing; active sessions also keep room for their next window.
     struct ImageKvHold { int64_t positions = 0; bool active = false; };
     virtual void images_begin(const std::vector<ImageKvHold>& holds) { (void) holds; }
+    /// encode_image reads and changes nothing that a decode window uses (no memory lent by the model, no session state), so it
+    /// may run on another thread while the batch slots decode.
+    virtual bool encodes_beside() const { return false; }
     /// A request's pictures are encoded: the encoder gives its memory back.
     virtual void images_done() {}
     /// Feeds `n_rows` embedding rows (from encode_image) at positions pos.. instead of token embeddings; `grid` as

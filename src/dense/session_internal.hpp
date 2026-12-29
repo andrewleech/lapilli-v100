@@ -87,7 +87,21 @@ public:
 
     // (Lapilli, V100) the rows dense_mmvq takes in one product: past them a window's products go to iq_mmvq, which reads its
     // activations again for every row (the 27B's gate, 17,408 x 5,120: 142 us for 16 rows on dense_mmvq, 447 on iq_mmvq).
-    int batch_rows() const override { return fp4_hardware() ? m_.rows : std::min(m_.rows, kernels::kDenseMaxRows); }
+    // With FP16 copies of its matrices (f16_window.hpp) a window holds kBatchSegsMax rows and as many segments.
+    bool f16_wide() const {
+        // the routed experts have not run past 16 rows
+        return !fp4_hardware() && g_.moe_experts == 0 && f16_window_rows(m_, kernels::kBatchSegsMax);
+    }
+    int batch_rows() const override {
+        if (fp4_hardware()) return m_.rows;
+        return std::min(m_.rows, f16_wide() ? kernels::kBatchSegsMax : kernels::kDenseMaxRows);
+    }
+    // up to kDenseMaxRows running slots, a round packs as with 16-row windows
+    int round_batch_rows(int slots) const override {
+        if (!fp4_hardware() && slots <= kernels::kDenseMaxRows) return std::min(m_.rows, kernels::kDenseMaxRows);
+        return batch_rows();
+    }
+    int batch_segs() const override { return f16_wide() ? kernels::kBatchSegsMax : kernels::kWindowSegsMax; }
     Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override;
     int round_rows(int slots) const override;
 
@@ -112,6 +126,9 @@ protected:
     bool batch_forward(const model::BatchView& v, std::string& err) override;
     void batch_take(const model::BatchView& v, int i) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override;
+    // session_batch_pick.cpp
+    bool batch_draw_together(const model::BatchView&) override { return batch_tables(); }
+    bool batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) override;
 
 public:
     int prefill_window_rows() const override { return m_.split || m_.prompt_split ? 0 : kChunk; }
@@ -122,10 +139,18 @@ public:
     Result prefill_chunk(const model::PrefillRequest& r) override;
 
     bool reads_patches() const override { return m_.encoder != nullptr; }
-    Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override;
+    bool encodes_beside() const override { return true; }   // the encoder has its own stream, product handle and arena
+    Result encode_image(const uint8_t* data, size_t bytes, const vision::ImageSizing& sizing, std::vector<float>& rows, int& n_rows,
+                        model::ImageGrid& grid) override;
     Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
 
     void images_done() override { m_.vision_detach(); }
+    bool reclaim_image_encoder() override {
+        if (!m_.enc_arena) return false;
+        const core::OnDevice on(m_.dev);
+        m_.vision_detach();
+        return true;
+    }
     Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid,
                               const model::PrefillCallbacks&) override;
 
@@ -156,6 +181,7 @@ public:
     size_t kv_layers() const;
     const SessionState& kv_state(size_t& i) const;
     Result kv_back(int64_t positions) override;
+    bool kv_device_oom() const override { return st_.pooled.out_of_memory(); }
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
@@ -190,7 +216,12 @@ private:
     }
     bool join_commit();
     Result settle(int64_t pos, bool defer = false);
-    Result commit_rows(int n, int T);
+    Result commit_rows(int n, int T, CommitJob* batched = nullptr);
+    // session_batch_pick.cpp
+    bool batch_tables();
+    bool plain_greedy() const;
+    void launch_commit(int n, bool conv_only);
+    static void commit_due(Session* const* due, const CommitJob* jobs, int k);
     core::HeadRows head_rows() const { return {st_.logits, st_.stream, d_hist_, history_len_, output_row_}; }
     bool lp_buffers(std::string& err);
     bool prepare_draw(const model::DecodeRequest& r, std::string& err);
@@ -239,6 +270,12 @@ private:
     size_t d_hist_cap_ = 0;
     std::vector<int> lp_scratch_;
     std::vector<std::unique_ptr<void, DevFree>> owned_;
+    // the tables of the batches this session leads (batch_tables)
+    kernels::GdnCommitRow* d_commit_ = nullptr;
+    const float** d_pick_rows_ = nullptr;
+    int32_t* d_batch_picks_ = nullptr;
+    int32_t* h_batch_picks_ = nullptr;
+    std::vector<const float*> pick_rows_;
 };
 
 }  // namespace basalt::dense

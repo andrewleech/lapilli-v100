@@ -469,18 +469,16 @@ bool Engine::vis_encode(const std::vector<float>& patches, basalt::vision::Size 
 
 bool Session::reads_patches() const { return e_.o.vision_in_engine; }
 
-Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, basalt::model::ImageGrid& grid) {
+Result Session::encode_image(const uint8_t* data, size_t bytes, const basalt::vision::ImageSizing& sizing, std::vector<float>& rows,
+                             int& n_rows, basalt::model::ImageGrid& grid) {
     if (!e_.o.vision_in_engine) return {Status::NotImplemented, "qwen4exp: started without --vision"};
-    basalt::vision::Image img;
-    std::vector<uint8_t> alpha;
-    std::string err;
-    if (!basalt::vision::decode_image(data, bytes, img, err, basalt::vision::kMaxImagePixels, &alpha)) return {Status::Error, err};
-    basalt::vision::over_white(img, alpha);
     const basalt::vision::Geometry geo = vision_geometry();
-    const basalt::vision::Size sz = basalt::vision::fit_size(img.w, img.h, geo);
-    std::vector<float> planar, patches;
-    basalt::vision::normalize_planar(basalt::vision::to_canvas(img, sz), planar);
-    basalt::vision::patchify(planar, sz, geo, patches);
+    basalt::vision::Image canvas;
+    std::string err;
+    if (!basalt::vision::read_canvas(data, bytes, geo, sizing, canvas, err)) return {Status::Error, err};
+    const basalt::vision::Size sz{canvas.w, canvas.h};
+    std::vector<float> patches;
+    basalt::vision::patchify(canvas, geo, patches);
     if (Result r = encode_patches(patches, sz.w, sz.h, rows); !r.ok()) return r;
     n_rows = (int) (rows.size() / (size_t) e_.g.n_embd);
     grid = {sz.w / (geo.patch * geo.merge), sz.h / (geo.patch * geo.merge), sz.w, sz.h};

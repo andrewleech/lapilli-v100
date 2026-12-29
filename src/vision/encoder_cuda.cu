@@ -71,7 +71,7 @@ void* current_context() {
 }
 
 namespace {
-constexpr int H = 16;   // heads, every tower
+// (a tower's head count is Impl::H)
 
 constexpr size_t kAlign = 256;
 // the product library's scratch: a fixed size, so the algorithm choice never depends on where the arena sits
@@ -98,7 +98,7 @@ struct CudaEncoder::Impl {
     int layers = 0, proj = 0, nmax = 0;
     float eps = 1e-6f;
     // the tower's width, MLP width, head width and its padded row in q, k and v, and the values of a patch row
-    int E = 1152, F = 4304, D = 72, DP = 80, PV = 768;
+    int E = 1152, F = 4304, D = 72, DP = 80, PV = 768, H = 16;
     // A SigLIP2-derived tower (projector hy_v4_flash): one patch tap, an edge x edge position table resampled per grid, no rotation,
     // an RMS norm then a 2x2 merge product with an erf GELU, and a newline row after each merged row
     bool hy4 = false;
@@ -241,10 +241,13 @@ struct CudaEncoder::Impl {
                 up((N / 4 + (hy4 ? kNewlineRows : 0)) * (size_t) proj * 4), kBlasWorkspace};
     }
 
-    // Y[M][N] = X[M][K] . W[N][K]^T
-    bool gemm_bf16(const __nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K) {
+    // Y[M][N] = X[M][K] . W[N][K]^T of bf16 X and W.  The V100's tensor cores take fp16 only, and every bf16 value in fp16's
+    // range is exact in fp16: W is converted once when staged (weights_to_f16), X here, in place (each X is a scratch
+    // buffer its product alone reads).
+    bool gemm_bf16(__nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K) {
         const float one = 1.f, zero = 0.f;
-        CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, CUDA_R_16BF, K, X, CUDA_R_16BF, K, &zero, Y,
+        launch_bf16_to_f16(X, (size_t) M * K, stream);
+        CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, CUDA_R_16F, K, X, CUDA_R_16F, K, &zero, Y,
                         CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         return true;
     }
@@ -284,6 +287,38 @@ struct CudaEncoder::Impl {
     }
 
     bool stage(const Mmproj& m, bool pinned, std::string& e) {
+        if (!stage_tower(m, pinned, e)) return false;
+        weights_to_f16();
+        return true;
+    }
+
+    // the matrices gemm_bf16 reads, bf16 in the staged image, as fp16 (clamped to its range)
+    void weights_to_f16() {
+        auto f16 = [&](size_t off, size_t count) {
+            uint16_t* p = (uint16_t*) (image + off);
+            for (size_t i = 0; i < count; ++i) {
+                const float v = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(p + i));
+                const __half h = __float2half_rn(std::fmin(std::fmax(v, -65504.f), 65504.f));
+                std::memcpy(p + i, &h, sizeof h);
+            }
+        };
+        const size_t e2 = (size_t) E * E;
+        for (const LayerOff& y : LO) {
+            f16(y.wqkv, 3 * e2);
+            f16(y.wo, e2);
+            f16(y.wup, (size_t) (pool ? 2 : 1) * F * E);
+            f16(y.wdown, (size_t) E * F);
+        }
+        if (cls || pool) f16(o_wpatch16, (size_t) E * PV);
+        if (pool) {
+            f16(o_wm2, (size_t) E * proj);
+        } else {
+            f16(o_wm0, 16 * e2);
+            f16(o_wm2, (size_t) 4 * E * proj);
+        }
+    }
+
+    bool stage_tower(const Mmproj& m, bool pinned, std::string& e) {
         const Hparams& h = m.hp();
         cls = m.find("v.class_embd") != nullptr;
         pool = m.find("mm.input_projection.weight") != nullptr;
@@ -300,6 +335,8 @@ struct CudaEncoder::Impl {
                 norm.mean[c] = h.mean[c];
                 norm.std[c] = h.std[c];
             }
+        } else if (!pool && m.projector() != "hy_v4_flash" && h.embd == 768) {   // Qwen3.5-0.8B's tower
+            E = 768; F = 3072; H = 12; D = 64; DP = 64;
         }
         if (h.embd != E || h.heads != H || h.ffn != F || h.patch != patch || h.merge != K || h.layers < 1) {
             e = "unexpected projector hyper-parameters";
@@ -708,8 +745,8 @@ struct CudaEncoder::Impl {
         CK(cudaMemcpyAsync(in, patches.data(), patches.size() * 4, cudaMemcpyHostToDevice, stream));
         if (!gemm_f32(in, pair ? wpatch2 : wpatch, x, n, E, pair ? 1536 : 768)) return false;
         if (hy4) launch_embed_finish_interp(x, bpatch, pos, n, gx, gy, edge, stream);
-        else launch_embed_finish(x, bpatch, pos, n, gx, gy, stream);
-        if (!hy4) launch_rope_table(rope, n, gx, stream);
+        else launch_embed_finish(x, bpatch, pos, n, gx, gy, stream, E);
+        if (!hy4) launch_rope_table(rope, n, gx, stream, D / 2);
         if (!host_tap("embed", x, (size_t) n * E, false)) return false;
         const float scale_log2 = (1.0f / sqrtf((float) D)) * 1.4426950408889634f;
         for (int l = 0; l < layers; ++l) {
@@ -717,8 +754,8 @@ struct CudaEncoder::Impl {
             launch_layernorm(x, y.ln1w, y.ln1b, act, n, E, eps, stream);
             if (!gemm_bf16(act, y.wqkv, g, n, 3 * E, E)) return false;
             if (hy4) launch_qkv_plain(g, y.bqkv, qh, kh, vh, n, stream);
-            else launch_qkv_epilogue(g, y.bqkv, rope, qh, kh, vh, n, stream);
-            launch_attention(qh, kh, vh, act, n, 0, n, D, scale_log2, stream);
+            else launch_qkv_epilogue(g, y.bqkv, rope, qh, kh, vh, n, stream, E);
+            launch_attention(qh, kh, vh, act, n, 0, n, D, scale_log2, stream, H);
             if (!gemm_bf16(act, y.wo, g, n, E, E)) return false;
             launch_bias_residual(x, g, y.bo, n, E, stream);
             if (!host_tap("ffn_inp." + std::to_string(l), x, (size_t) n * E, false)) return false;

@@ -171,9 +171,10 @@ Result Session::decode_window(const model::DecodeRequest& r) {
 // (no drafts, and a one-row window writes its state in place, so no state commit either); (Lapilli) on a V100 from the
 // slots whose shares of its rows would hold one draft each, behind a whole block of the drafter's
 int Session::round_rows(int slots) const {
-    const int one_row = fp4_hardware() ? kOneRowSlots : batch_rows() / 2;
-    if (g_.moe_experts == 0) return slots >= one_row ? slots : std::min(batch_rows(), kRoundRows);
-    return std::min(batch_rows(), std::max(kRoundRows, 2 * slots));   // past 32 slots two rows a slot (a draft each)
+    const int cap = round_batch_rows(slots);
+    const int one_row = fp4_hardware() ? kOneRowSlots : cap / 2;
+    if (g_.moe_experts == 0) return slots >= one_row ? slots : std::min(cap, kRoundRows);
+    return std::min(cap, std::max(kRoundRows, 2 * slots));   // past 32 slots two rows a slot (a draft each)
 }
 
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
@@ -235,9 +236,9 @@ void Session::batch_pack(const model::BatchView& v, std::vector<BatchSeg>& segs,
 }
 
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) {
-    if (v.n < 1 || v.n > kernels::kWindowSegsMax) {
-        err = "dense batch window of " + std::to_string(v.n) + " segments exceeds kWindowSegsMax (" +
-              std::to_string(kernels::kWindowSegsMax) + ")";
+    if (v.n < 1 || v.n > kernels::kBatchSegsMax) {
+        err = "dense batch window of " + std::to_string(v.n) + " segments exceeds kBatchSegsMax (" +
+              std::to_string(kernels::kBatchSegsMax) + ")";
         return false;
     }
     for (int i = 0; i < v.n; ++i) {
@@ -436,14 +437,36 @@ bool Session::join_commit() {
 // The rows a window keeps go into its session's recurrent state as soon as they are known: they wait for it in the window
 // scratch, where the next window of any session writes its own.
 Result Session::decode_kept(model::ModelSession* const* sessions, const int* kept, int n) {
+    Session* due[kernels::kBatchSegsMax];   // the sessions whose commits go out in one launch
+    CommitJob jobs[kernels::kBatchSegsMax];
+    int k = 0;
+    const auto flush = [&] {
+        if (k > 0) commit_due(due, jobs, k);
+        k = 0;
+    };
     for (int i = 0; i < n; ++i) {
         Session* s = dynamic_cast<Session*>(sessions[i]);
-        if (!s || &s->m_ != &m_) return fail(m_.o.arch + ": the rows of a session of another model");
+        if (!s || &s->m_ != &m_) {
+            flush();
+            return fail(m_.o.arch + ": the rows of a session of another model");
+        }
         if (s->pend_T_ == 0 || s->committed_ >= 0) continue;   // no window since the last commit
-        if (kept[i] < 0 || kept[i] > s->pend_T_) return fail(m_.o.arch + ": a window does not hold the rows it keeps");
-        if (Result r = s->commit_rows(kept[i], s->pend_T_); !r.ok()) return r;
+        if (kept[i] < 0 || kept[i] > s->pend_T_) {
+            flush();
+            return fail(m_.o.arch + ": a window does not hold the rows it keeps");
+        }
+        CommitJob job;
+        if (Result r = s->commit_rows(kept[i], s->pend_T_, n > 1 ? &job : nullptr); !r.ok()) {
+            flush();
+            return r;
+        }
         s->committed_ = kept[i];
+        if (job.st == nullptr) continue;
+        due[k] = s;
+        jobs[k++] = job;
+        if (k == kernels::kBatchSegsMax) flush();
     }
+    flush();
     return {};
 }
 
@@ -519,7 +542,8 @@ Result Session::settle(int64_t pos, bool defer) {
 }
 
 // The first n of the last window's T rows into the recurrent state, on the side streams (join_commit joins them).
-Result Session::commit_rows(int n, int T) {
+// With `batched`, this card's launch is left to the caller (commit_due) when no later card holds layers.
+Result Session::commit_rows(int n, int T, CommitJob* batched) {
     // a one-row window wrote the state after the row into the other buffer; keeping the row swaps it in
     const bool keep_row = T == 1 && n == 1;
     const auto take_row = [&](SessionState& s) {
@@ -535,11 +559,8 @@ Result Session::commit_rows(int n, int T) {
     st_.state_written = false;
     if (written && n != 1) return fail(m_.o.arch + ": a one-row window's state was written in place and its row is not kept");
     if (n > 0 && !swapped && m_.n_gdn) {
-        cudaEventRecord(st_.fork, st_.stream);
-        cudaStreamWaitEvent(st_.side, st_.fork, 0);
-        commit_window(m_, st_, n, st_.side, written);
-        cudaEventRecord(st_.join, st_.side);
-        commit_pending_ = true;
+        if (batched && m_.split_model == nullptr) *batched = {&st_, n, written};
+        else launch_commit(n, written);
     }
     if (!each_later_card([&](Model& card, SessionState& ss, int dev) {
         const core::OnDevice on(dev);

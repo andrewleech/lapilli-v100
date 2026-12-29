@@ -80,6 +80,9 @@ kv-disk.flag = {value = "DIR", type = "string", models = ["qwen4exp"], by_hand =
 kv-disk.help = "Basalt's disk-backed INT8 KV streaming: not in Lapilli, whose prompt reads\ntake the streamed K/V from its copy in RAM (--kv-resident N); the start stops"
 kv-disk.doc = {type = "directory", default = "none (off)", text = "(Lapilli) Not in Lapilli: the start stops with a message, since a prompt's read takes the streamed K/V from its copy in RAM (`kv-resident`). In Basalt, for Qwen3.8-Flash-Next and Qwen4-35B-A3B: back streamed INT8 K/V blocks on disk in `DIR` (unbuffered `DirectFile` I/O), keeping only VRAM resident slots, compact scales, and a small staging ring in RAM. Requires `--kv int8`, an explicit positive `--kv-resident N` (min 20,480; from 10 verify rows, 2,056 cells a row), and a single active conversation."}
 serve.flag = {by_hand = true}
+fp16-weights.flag = {models = ["qwen35", "qwen35moe"]}
+fp16-weights.help = "qwen35, V100: run the Q8_0 matrices from FP16 copies on the tensor cores.\nFaster with many slots, more VRAM; output differs slightly from int8 and\ncan vary with the number of requests in flight"
+fp16-weights.doc = {type = "switch", default = "off", text = "(Lapilli) Qwen3.8-27B, Qwen3.6-35B-A3B and [OvisOCR](../models/ovisocr.md#fp16-weights) on a V100. Run the Q8_0 matrices from FP16 copies on the tensor cores: faster with many slots, more VRAM; output differs slightly from int8 and can vary with the number of requests in flight. The start fails when the copies cannot be made. One card."}
 serve.help = "stay resident and take requests on stdin (the server's mode)"
 exp.flag = {value = "NAME=VALUE[,...]", type = "custom", by_hand = true}
 exp.help = "diagnostics; concur9_logit_hash=1 prints a hash of each accepted row's\nlogits on stderr; beside_loan=1 makes a prompt read beside decoding slots\nlend cache slots even when the card has room for its buffers"

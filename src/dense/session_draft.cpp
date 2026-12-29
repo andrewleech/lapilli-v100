@@ -308,9 +308,11 @@ Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* an
     std::string err;
     const int n_act = (int) act_ss.size();
     const cudaStream_t s0 = act_sts[0]->stream;
+    const int pass_rows = round_batch_rows(count);
     for (int i = 0; i < n_act;) {
         int k = 1, rows = act_width[(size_t) i];
-        while (i + k < n_act && rows + act_width[(size_t) (i + k)] <= batch_rows()) rows += act_width[(size_t) (i + k++)];
+        while (i + k < n_act && k < kernels::kWindowSegsMax && rows + act_width[(size_t) (i + k)] <= pass_rows)
+            rows += act_width[(size_t) (i + k++)];
         if (!block_draft_batch(m_, act_sts.data() + i, act_anchors.data() + i, act_pos.data() + i, act_width.data() + i, k, err, s0)) {
             (void) cudaStreamSynchronize(s0);
             (void) cudaGetLastError();

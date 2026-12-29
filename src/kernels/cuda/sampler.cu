@@ -70,7 +70,8 @@ bool sampler_wide_reserve(int n_vocab, void* stream) {
     return n_vocab > 0 && wide_buffers(stream, n_vocab, w);
 }
 
-bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream) {
+bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream,
+                           const float* const* rows) {
     if (n_tokens <= 0 || n_vocab <= 0) return true;
     if (n_tokens > 65535) return false;
     // Per device (a layer split runs on several): 1 the cluster kernel runs here, 2 it does not - thread-block clusters, code built
@@ -105,7 +106,7 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
     }
     if (ok[dev] != 1) return false;
     cfg.gridDim = dim3(kAmCtas, (unsigned) n_tokens, 1);
-    const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_cluster_kernel, logits, n_vocab, out);
+    const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_cluster_kernel, logits, n_vocab, out, rows);
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "sample_tokens cluster launch: %s", cudaGetErrorString(e));
         std::exit(1);
@@ -155,6 +156,18 @@ bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, cons
         std::exit(1);
     }
     return true;
+}
+
+void sample_greedy_rows(const float* const* rows, int n_rows, int n_vocab, int* out, void* stream) {
+    if (n_rows <= 0 || n_vocab <= 0) return;
+    if (sample_greedy_cluster(nullptr, n_rows, n_vocab, out, stream, rows)) return;
+    sampler_greedy_kernel<<<(unsigned) n_rows, 1024, 0, (cudaStream_t) stream>>>(nullptr, n_vocab, nullptr, 0,
+                                                                                SamplerParams{}, 0, 0, out, rows);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "sample_greedy_rows launch: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
 }
 
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
@@ -208,7 +221,7 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
         if (!(shmem == 0 && p.logit_bias == nullptr && p.allow_mask == nullptr && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream))) {
             ensure_dynamic_smem((const void*) sampler_greedy_kernel, 0, shmem);
             sampler_greedy_kernel<<<(unsigned) n_tokens, gthreads, shmem, cs>>>(
-                logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
+                logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out, nullptr);
         }
     } else {
         // The split top_k over 4,096-logit blocks (61 per row for 248,320 logits).  The one-block kernel when the

@@ -237,6 +237,11 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
                           req.gpus.mode == program::GpuMode::Split ? "a layer split"
                           : o.kv_resident != 0               ? "--kv-resident"
                                                              : "no virtual memory management on this card");
+    o.fp16_weights = req.fp16_weights;
+    if (o.fp16_weights && req.gpus.cards.size() > 1) {
+        err = "qwen35: --fp16-weights takes one card";
+        return false;
+    }
     if (both_fit(gg, g, o, req)) o.drafter = dense::Drafter::Both;   // (Lapilli, V100)
     const bool want_block = dense::has_block(o.drafter), want_mtp = dense::has_mtp(o.drafter);
     if (moe_ && (req.gpus.cards.size() > 1 || want_block)) {

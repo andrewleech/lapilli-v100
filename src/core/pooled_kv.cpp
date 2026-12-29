@@ -133,6 +133,7 @@ uint64_t want_bytes(uint64_t per_cell, uint64_t fixed, int64_t positions, uint64
 }  // namespace
 
 bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err, uint64_t keep_free) {
+    out_of_memory_ = false;
     refused = false;
     if (arrays_.empty() || positions <= backed_) return true;
     const std::lock_guard<std::mutex> lk(shared.mu);
@@ -156,6 +157,7 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     }
     if (got + extra < grow) shared.pool.give(grow - got - extra);
     if (!ok) {
+        out_of_memory_ = arrays_[done]->out_of_memory();
         // the caches this call grew give their new pages back, so every cache backs `backed_` positions again (a failed
         // first back keeps nothing a trim would not reach)
         uint64_t undone = 0;
@@ -245,11 +247,7 @@ bool PooledKv::usable() const {
     return true;
 }
 
-bool PooledKv::out_of_memory() const {
-    for (const auto& a : arrays_)
-        if (a->out_of_memory()) return true;
-    return false;
-}
+bool PooledKv::out_of_memory() const { return out_of_memory_ && usable(); }
 
 uint64_t PooledKv::position_bytes() const {
     uint64_t n = 0;

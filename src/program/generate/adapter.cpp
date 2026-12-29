@@ -23,6 +23,7 @@
 #include "basalt/program/options.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/protocol.hpp"
+#include "basalt/vision/preprocess.hpp"
 #include <cuda_runtime.h>
 #include <chrono>
 #include <cstdio>
@@ -238,7 +239,7 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
         const auto te = Clock::now();
         const basalt::model::Result er = bytes.empty()
             ? basalt::model::Result{basalt::model::Status::Error, "cannot read the image"}
-            : sess->encode_image(bytes.data(), bytes.size(), blocks[i].rows, blocks[i].n_rows, blocks[i].grid);
+            : sess->encode_image(bytes.data(), bytes.size(), {}, blocks[i].rows, blocks[i].n_rows, blocks[i].grid);
         if (!er.ok()) {
             basalt::log::error("basalt generate", "%s: %s", images[i].c_str(), er.message.c_str());
             return 1;
@@ -450,6 +451,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.rope = o.rope;
     lreq.route = o.route;
     lreq.kv_resident = o.kv_resident;
+    lreq.fp16_weights = o.fp16_weights;
     lreq.kv_floor = o.kv_floor;
     lreq.diag_rows = o.diag_rows;
     lreq.exact_resume = o.exact_resume;   // (Lapilli)

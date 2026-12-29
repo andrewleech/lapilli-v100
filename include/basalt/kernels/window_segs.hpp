@@ -21,6 +21,8 @@ constexpr int kWindowSegsMax = 16;   ///< segments one call holds at most
 #else
 constexpr int kWindowSegsMax = 64;   ///< segments one call holds at most
 #endif
+/// Segments of a batch window in device-resident and host-side tables, which are not kernel arguments.
+constexpr int kBatchSegsMax = 64;
 
 /// Segment i is rows row0[i] .. row0[i + 1] - 1 of the call, at consecutive positions of one conversation. n = 0: the call
 /// is one conversation's (row0 unused), as before batching.
