@@ -220,18 +220,22 @@ a note when this server has less: the cards it sees are the engine's (`CUDA_VISI
   resumed), the build when the pack is made here, the check. Each says its speed and the time left, measured as it goes (a
   build's or a check's time left once a whole minute is measured): a hard disk builds and checks several times slower than an
   NVMe SSD (in November, the DeepSeek Coder took 77 and 29 minutes on one). The model joins the list at the end, without a restart.
-- **Built here**: DaisyRose-27B, the DeepSeek Coder, Tinfield-1, Inkling 2 Mini with its DFlash 2 drafter, the GPTQ version of
-  Qwen4-35B-A3B and Qwen4-35B-A3B with RadixArk's DFlash 2 drafter have no ready pack;
+- **Built here**: DaisyRose-27B, the DeepSeek Coder, Tinfield-1, Inkling 2 Mini with its DFlash 2 drafter, the GPTQ 1207 version
+  of Qwen4-35B-A3B and Qwen4-35B-A3B with RadixArk's DFlash 2 drafter have no ready pack;
   the server downloads their published files, builds the pack with `tools/convert/convert.py` (the very command that made the pack measured, at low priority; on Windows each
   of its processes has a hard cap of 6 GB of working set, and the build stops if the machine's available RAM falls under 4 GB),
   then compares it, byte for byte, with the pack the catalog names, and removes the files it was built from. That is the pack
   measured, as this converter writes it: the DeepSeek Coder's was made before the converter wrote the same meta in another key
   order (the engine reads it by name), so its SHA-256 is that of the measured pack with this converter's meta. Tinfield is built from the
   Flash-Next pack, Inkling 2 Mini with DFlash 2 from the Inkling pack (its drafter added as one section, in a few seconds), the Qwen4's
-  GPTQ version from the official Qwen4 pack and three parts of Basalt's newer one (18.1 GB: its header, its experts and its
-  metadata), and the Qwen4 with DFlash 2 from a copy of the official Qwen4 pack and RadixArk's four files (its drafter added as one
-  section; it starts with `--drafter dflash2`): for both, the download brings the official Qwen4 pack first when the folder does not
-  have it, and it joins the list too.
+  GPTQ 1207 version from the official Qwen4 pack, three parts of Basalt's newer one (18.1 GB: its header, its experts and its
+  metadata) and three parts of the pack with the newer drafter (0.3 GB), and the Qwen4 with DFlash 2 from a copy of the official
+  Qwen4 pack and RadixArk's four files (its drafter added as one section; it starts with `--drafter dflash2`): for both, the
+  download brings the official Qwen4 pack first when this server does not have it, and it joins the list too.
+- **The GPTQ version of v0.12 to v0.18** (`qwen4-35b-a3b-gptq`) is served as before to who has its pack, under the same name and
+  with the same settings; the page no longer offers it to the others. With that pack here, the 1207 version is made from it, with
+  0.3 GB to download: the same file, byte for byte.
+- A pack that a build uses is read where it is: in the model folder, or where your config file or command line names it.
 - **Room**: the disk must hold the peak (for a built pack, its files and the pack at once) and 8 GB more before anything starts.
 - **Stop the download** (**Stop the build**, **Stop the check**, by the step) keeps what was downloaded: **Resume** goes on from there
   (the part already there is checked first); **Remove** deletes it.
@@ -248,7 +252,7 @@ it does not know, or none, with the model in service, as a server of one model d
 names. With a config file, an unknown name gets a 404, as before.
 
 The API: `GET /api/models` (the catalog, what each model needs, the download and what a stop kept; each row's `removable` and
-`remove_why`), `POST /api/models/install` with `{"model": "<name>", "accept": true}`, `POST /api/models/install/cancel`,
+`remove_why`; `replaced_by` on an older version, which has a row only where its pack is), `POST /api/models/install` with `{"model": "<name>", "accept": true}`, `POST /api/models/install/cancel`,
 `POST /api/models/install/clear` with `{"model": "<name>"}` to delete what a stop kept, and `POST /api/models/remove` with
 `{"model": "<name>"}` to delete a pack (`{"removed", "label", "freed"}`, the bytes freed). The four POSTs come from the server's own
 page only.
