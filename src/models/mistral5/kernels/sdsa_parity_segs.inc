@@ -1,6 +1,9 @@
 // The batch indexer against independent decode calls and a CPU oracle with exactly representable dots.
 void test_idx_segs(cudaStream_t st, bool bench) {
     constexpr int H = 4, K = 2048;
+    // (Lapilli) a V100 scores and selects a segment at a time, each in the same tile (idx_select_segs): the tile keeps the last one's
+    // scores alone. The selected IDs are checked against the separate calls' there, and those calls' scores against the oracle.
+    const bool v100 = basalt::volta::card();
     struct Slot { int rows, visible, keys; };
     const auto run = [&](const std::vector<Slot>& slots, bool reorder, bool tiled) {
         const int count = (int) slots.size();
@@ -89,7 +92,7 @@ void test_idx_segs(cudaStream_t st, bool bench) {
             if (order) std::reverse(caches.begin(), caches.end());   // equal shape, different slot identity
             size_t a = 0, b = 0;
             auto ref = capture(false, a), batch = capture(true, b);
-            expect(b < a, "fewer captured score/select kernels for the same segments");
+            expect(v100 ? b == a : b < a, "fewer captured score/select kernels for the same segments");
             for (int back : {0, 1}) {
                 auto live = pos;
                 for (auto& p : live) p -= back;
@@ -107,13 +110,13 @@ void test_idx_segs(cudaStream_t st, bool bench) {
                 const auto sc = host(scores, cap), old = host(reference, cap);
                 for (int i = 0; i < count; ++i) for (int j = 0; j < segs[i].rows; ++j) {
                     const int r = segs[i].row0 + j, n = live[r] + 1;
-                    const float* row = sc.data() + (size_t) r * ld;
+                    const float* row = (v100 ? old : sc).data() + (size_t) r * ld;
                     if (n <= K) {
-                        expect(std::isnan(row[0]) && got[r * K] == -1, "short rows not scored or selected");
+                        expect((v100 || std::isnan(row[0])) && got[r * K] == -1, "short rows not scored or selected");
                         continue;
                     }
                     expect(std::memcmp(row, old.data() + (size_t) r * ld, n * sizeof(float)) == 0, "segmented score bits");
-                    if (n < ld) expect(std::isnan(row[n]), "no score beyond causal end");
+                    if (n < ld && !v100) expect(std::isnan(row[n]), "no score beyond causal end");
                     double dot = 0;
                     for (int h = r * H; h < (r + 1) * H; ++h) dot += (double) q[h * kIdxDim] * weights[h];
                     const auto& v = values[order ? count - 1 - i : i];

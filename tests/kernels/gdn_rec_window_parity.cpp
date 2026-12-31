@@ -74,7 +74,9 @@ int main() {
     // the widths dec_gdn_rec is built for, with the value heads each of them is used with
     const Geo geos[] = {{2048, 16, 32}, {2560, 16, 32}, {3072, 16, 64}, {5120, 16, 48}};
     // a window of kSegMaxT rows against a window of more rows: the rows both hold must match bitwise
-    const int short_rows = kSegMaxT, long_rows = kSegMaxT + 4;
+    // (Lapilli) a V100 has the two launches (dec_gdn_rec_split), of kSegMaxT rows at most: there half a window against a whole one
+    const bool v100 = basalt::volta::card();
+    const int short_rows = v100 ? kSegMaxT / 2 : kSegMaxT, long_rows = v100 ? kSegMaxT : kSegMaxT + 4;
     for (const Geo& g : geos) {
         const int SS = 128, C = 2 * g.h_k * SS + g.h_v * SS, VD = g.h_v * SS, E = g.n_embd;
         const size_t sf = (size_t) SS * g.h_v * SS + (size_t) C * 3;
@@ -109,7 +111,7 @@ int main() {
         for (int p = 0; p < 2; ++p) {
             const int rows = p == 0 ? short_rows : long_rows;
             a.h = h[p]; a.gate = gate[p]; a.beta = beta[p]; a.y = y[p]; a.y16 = y16[p]; a.yq = yq[p];
-            if (basalt::volta::card()) a.o = o[p];
+            if (v100) a.o = o[p];
             dec_gdn_rec(a, rows, S0);
         }
         bool ok = cudaStreamSynchronize(S0) == cudaSuccess;

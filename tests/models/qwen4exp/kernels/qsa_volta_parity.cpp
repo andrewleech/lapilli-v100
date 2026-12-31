@@ -42,7 +42,7 @@ enum Pattern { Normal, Ragged, Ties, Exceptional };
 bool compare(int cells, int n, Pattern pattern, int reps) {
     auto s = k::qsa_real_shapes();
     s.n_head = 16;
-    const int blocks = cells / 4, stride = blocks + 7, cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int blocks = cells / 4, stride = blocks + 7, cap = (int) k::qsa_selection_capacity(s);
     const int start = pattern == Ragged ? 3 : 0;
     std::mt19937 rng(712 + cells);
     std::normal_distribution<float> draw;
