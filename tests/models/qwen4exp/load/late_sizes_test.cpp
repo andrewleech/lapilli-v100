@@ -200,7 +200,8 @@ int main() {
 
     // A graph budget below the floor is topped up on first use. Above it only
     // the excess can go back to the expert cache. The extra ring is charged once.
-    {
+    // (Lapilli) not on a V100: tensor mode is refused there, and its floor is already the whole capture budget
+    if (core::kCudaCC != 70) {
         constexpr uint64_t mib = 1ull << 20;
         auto tp = la;
         tp.window_slots = 2;
