@@ -22,7 +22,6 @@ import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import tempfile
 import threading
@@ -35,7 +34,7 @@ from pathlib import Path
 from serve.engine import lifeline
 from serve.engine.errors import GpuBusy, QueueFull, QueueTimeout, ServerPaused, ServerStarting
 from serve.engine.vision import Vision
-from serve.images_cards import on_lent_cards, with_room
+from serve.images_cards import on_lent_cards, port_taken, with_room
 from serve.images_install import Installer, ffmpeg_path, sd_cli_next_to
 
 # The models the page and the API can ask for, in the order the page shows them. Each one: sd-server's recipe,
@@ -940,16 +939,6 @@ class Images:
             self.queue.clear()
             self.wake.notify_all()
         self.stop()
-
-
-def port_taken(port: int) -> bool:
-    """Whether a program listens on this port of this machine. A port just given back is free, although the system keeps its last connections
-    for a moment: they do not stop sd-server."""
-    try:
-        socket.create_connection(("127.0.0.1", port), timeout=0.2).close()       # Windows tries a closed port again for two seconds
-        return True
-    except OSError:
-        return False
 
 
 def _remote_error(obj) -> str | None:

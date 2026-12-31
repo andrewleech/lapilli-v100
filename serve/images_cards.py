@@ -5,6 +5,7 @@ for a job of the image server, through the router (on_lent_cards). give_cards is
 from __future__ import annotations
 
 import argparse
+import socket
 import subprocess
 import sys
 import time
@@ -24,6 +25,16 @@ def image_cards(v: str) -> str:
 def server_cards(images) -> frozenset:
     """The cards of the image server, one or several (--images-card)."""
     return frozenset(int(c) for c in str(images.cfg.card).split(","))
+
+
+def port_taken(port: int) -> bool:
+    """Whether a program listens on this port of this machine. A port just given back is free, although the system keeps its last connections
+    for a moment: they do not stop sd-server."""
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=0.2).close()       # Windows tries a closed port again for two seconds
+        return True
+    except OSError:
+        return False
 
 
 def on_lent_cards(images, job) -> None:
