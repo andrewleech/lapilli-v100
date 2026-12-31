@@ -52,7 +52,6 @@ struct TierLandTestAccess {   // (the name ExpertTier and PeerExperts befriend)
     static size_t free_events(const ExpertTier& t) { return t.free_events_.size(); }
     static size_t peer_move_count(const ExpertTier& t) { return t.peer_moves_.size(); }
     static void land(ExpertTier& t, int layer) { t.land(layer); }
-    static void land_all(ExpertTier& t) { t.land_all(); }
 };
 }  // namespace basalt::core
 
@@ -95,16 +94,6 @@ int main() {
         check(TierLandTestAccess::pending_count(t) == 1, "land: the failed pending is kept");
         check(TierLandTestAccess::free_events(t) == 0, "land: the event is not recycled");
     }
-    {   // land_all(): the copy's event will not synchronize
-        ExpertTier t(basalt::core::ExpertTierSpec{});
-        TierLandTestAccess::setup(t, 1, 8, 2);
-        TierLandTestAccess::set_ram(t, 1, 3);
-        TierLandTestAccess::home_pending(t, 0, 4, 0, 1, 7);
-        TierLandTestAccess::land_all(t);
-        check(t.tier_failed(), "land_all: a failed sync sets tier_failed_");
-        check(t.residency_table()[4] == -1, "land_all: the incoming expert stays unmapped");
-        check(t.ram_table()[1] == 3, "land_all: the home keeps its RAM place");
-    }
     {   // land(): the peer read will not wait (a null mark)
         ExpertTier t(basalt::core::ExpertTierSpec{});
         TierLandTestAccess::setup(t, 1, 8, 2);
@@ -120,9 +109,9 @@ int main() {
         check(raw->residency()[4] == -1, "land: a failed peer read does not admit the incoming expert");
         check(TierLandTestAccess::peer_move_count(t) == 1, "land: the failed peer move is kept");
     }
-    // land_all()'s read_wait is not exercised: it synchronizes the peer's refill stream, and this driver
-    // returns success for a stream sync with a latched error and segfaults on a destroyed stream, so no bad
-    // stream fails it cleanly.  The guard there is the same one line as land()'s read_until, tested above.
+    // land_all() is not exercised: it waits for whole streams, not for the copies' events, and Basalt's own code gives the
+    // slots and the places back when one fails.  This driver returns success for a stream sync with a latched error and
+    // segfaults on a destroyed stream, so no bad stream fails it cleanly.
     {   // the good path: a real event recorded on a real stream lands, swaps the home and frees the slot
         ExpertTier t(basalt::core::ExpertTierSpec{});
         TierLandTestAccess::setup(t, 1, 8, 2);

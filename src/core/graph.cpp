@@ -12,9 +12,12 @@ namespace basalt::core {
 namespace {
 
 /// Fills `err` from the CUDA runtime, naming the call that failed.  A bare "invalid argument" with no call
-/// site is the least useful error this API can produce and the easiest to avoid.
+/// site is the least useful error this API can produce and the easiest to avoid.  (Lapilli) Told here, it does not stay with
+/// the thread: the next record() would take it for its own body's.  A driver may find a body's error only as it ends the
+/// capture, or as it makes the graph.
 bool fail(std::string& err, const char* what, cudaError_t e) {
     err = std::string(what) + ": " + cudaGetErrorString(e);
+    (void) cudaGetLastError();
     return false;
 }
 
@@ -68,12 +71,7 @@ bool CapturedGraph::begin(void* stream, std::string& err) {
 bool CapturedGraph::end(void* stream, std::string& err, Priority priority) {
     capturing_ = false;   // ended, well or not
     cudaError_t e = cudaStreamEndCapture((cudaStream_t) stream, &graph_);
-    if (e != cudaSuccess) {
-        (void) cudaGetLastError();   // else the next record() takes it for its own body's
-        graph_ = nullptr;
-        status_ = e;
-        return fail(err, "cudaStreamEndCapture", e);
-    }
+    if (e != cudaSuccess) { graph_ = nullptr; status_ = e; return fail(err, "cudaStreamEndCapture", e); }
 
     nodes_ = 0;
     e = cudaGraphGetNodes(graph_, nullptr, &nodes_);
