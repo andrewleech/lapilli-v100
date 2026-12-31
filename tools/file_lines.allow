@@ -33,10 +33,11 @@
 1002 tests/core/expert_tier_test.cpp
 #
 # Past the limit since the merge of Basalt 0.12.0 (Lapilli v0.19): its files with the V100's lines, or the tests of both
-1086 cmake/tests_runs_kernels.cmake
+1092 cmake/tests_runs_kernels.cmake
 1071 src/models/gemma4/model.cpp
 1056 serve/config.py
 1042 src/ngram/ple_reader.cpp
 1015 src/models/deepseek41/model.cpp
 1013 tests/core/conversation_cache_slots_test.cpp
 1006 src/models/hy4flash/kernels/kernels_parity_mla.cpp
+1019 tests/program/batch_plan_test.cpp
