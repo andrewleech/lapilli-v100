@@ -297,6 +297,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
     std::vector<std::string> replies;
     std::string fail;
     bool stopped = false;
+    size_t asked = 1;   // pictures, or the video
     std::vector<basalt::model::ModelSession::ImageKvHold> holds(sessions_.size());
     for (size_t b = 0; b < bs.size() && b < holds.size(); ++b) {
         const BSlot& sl = bs[b];
@@ -409,6 +410,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             words.push_back(word);
         }
         if (words.empty() || words.size() % 2 != 0) fail = usage;
+        asked = words.size() / 2;
         const auto read_image = [&](size_t i, std::vector<uint8_t>& bytes) {
             if (std::FILE* fi = basalt::platform::open_file_utf8(words[i], "rb")) {
                 uint8_t buf[16384];
@@ -529,9 +531,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
     images_done.finish();
     // the server raises the refusal to the client; the engine log keeps it beside the cache and KV lines that explain it
     if (!fail.empty()) basalt::log::info("basalt serve", "the %s could not be read: %s", video ? "video" : "image", fail.c_str());
-    if (!fail.empty()) std::printf("ENC ERR %s\n", fail.c_str());
-    else for (const std::string& r : replies) std::printf("%s\n", r.c_str());
-    if (stopped) std::printf("ENC ERR stopped\n");
+    for (const std::string& r : enc_answer(std::move(replies), asked, fail, stopped)) std::printf("%s\n", r.c_str());
     std::fflush(stdout);
 }
 

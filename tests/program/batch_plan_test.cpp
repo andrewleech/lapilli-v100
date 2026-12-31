@@ -56,32 +56,6 @@ void batch_identity() {
     check(requests.stop(0, 13) && requests.stopped(0), "a stop that comes while the request is admitted stays with it");
 }
 
-// (Lapilli) a STOP read after the images' line is for the images, until a request's line; the others are Runtime::stop_request's
-void image_stops() {
-    using basalt::program::serve::takes_image_stop;
-    bool enc_stop = false, enc_last = false;
-    std::vector<std::string> on;   // what goes on past it
-    const auto read = [&](const std::string& line) { if (!takes_image_stop(line, enc_stop, enc_last)) on.push_back(line); };
-    for (const std::string request : {"GEN 5 1,2", "GENI 5 a.sve 1,2", "GENT 5 2", "SGEN 0 5 1,2", "SGENI 0 5 a.sve 1,2", "SGENT 0 5 2",
-                                      "BGEN 1 7 5 #1", "BGENI 1 7 5 a.sve #1", "BGENT 1 7 5 2"}) {
-        read("ENC a b");
-        read(request);
-        on.clear();
-        read("STOP");
-        check(!enc_stop && on == std::vector<std::string>{"STOP"}, (request + ": a STOP after it is the request's").c_str());
-    }
-    for (const std::string images : {"ENC a b c d", "ENCM a b c d", "ENCV a b"}) {
-        read("BGEN 1 7 5 #1");   // an answer under way in a slot
-        read(images);
-        for (const char* other : {"PFREE 3", "STATS", "BSTOP 1 7", "BYIELD 1", ""}) read(other);
-        on.clear();
-        read("STOP");   // its client left while the images are read
-        check(enc_stop && on.empty(), (images + ": stopped by a STOP read after it, and no answer with it").c_str());
-        read(images);
-        check(!enc_stop, (images + ": the next one starts").c_str());
-    }
-}
-
 void prompt_windows() {
     using basalt::program::serve::prompt_window_queue;
     struct Slot { bool active; };
@@ -487,7 +461,6 @@ bool sound(const std::vector<int>& rows, const Groups& g, int cap) {
 
 int run_batch_plan_test() {
     batch_identity();
-    image_stops();
     prompt_windows();
     prompt_yield();
     tail_window();

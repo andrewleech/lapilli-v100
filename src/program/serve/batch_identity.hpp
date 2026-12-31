@@ -42,6 +42,15 @@ bool takes_image_stop(const std::string& line, Flag& enc_stop, bool& enc_last) {
     return false;
 }
 
+/// (Lapilli) The lines that answer an ENC of `asked` pictures (an ENCV asks for one): the refusal alone, or a line for each picture that was
+/// read (`lines`), then "ENC ERR stopped" when a STOP left some out. The server reads no further than the last line it waits for: one more, of a STOP
+/// seen after the last picture, would answer its next ENC.
+inline std::vector<std::string> enc_answer(std::vector<std::string> lines, size_t asked, const std::string& refused, bool stopped) {
+    if (!refused.empty()) return {"ENC ERR " + refused};
+    if (stopped && lines.size() < asked) lines.push_back("ENC ERR stopped");
+    return lines;
+}
+
 /// The request each slot holds now. A stop names its request: one for an earlier request of the slot does not match
 /// and ends nothing.
 class SlotRequests {
