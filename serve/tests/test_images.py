@@ -153,7 +153,8 @@ class CardComputeCap(unittest.TestCase):
             self.assertIsNone(self.run_with(**kw)[0], kw)
 
 
-class Switch(unittest.TestCase):
+class Bench(unittest.TestCase):
+    """A chat model, the images beside it and the fake sd-server; no test of its own, so that none runs once in each class."""
     CARD = 1
 
     def setUp(self):
@@ -195,6 +196,8 @@ class Switch(unittest.TestCase):
         self.assertTrue(self.images.wait(job, 60), job.view(with_images=False))
         return job
 
+
+class Switch(Bench):
     def test_lapilli_starts_the_image_server_on_a_v100_only(self):
         # (Lapilli) a card that reports another compute capability is refused before sd-server starts; a V100 starts it
         with mock.patch.object(images_mod, "card_compute_cap", return_value="8.9") as asked:
@@ -549,17 +552,16 @@ class Switch(unittest.TestCase):
 
 
 
-class TwoCards(unittest.TestCase):
+class TwoCards(Bench):
     """--images-card 0,1: an sd-server on each card, batches shared, queued jobs side by side."""
     CARD = "0,1"
-    tearDown, notes, run_job = Switch.tearDown, Switch.notes, Switch.run_job
 
     def setUp(self):
         for what in (mock.patch.object(images_mod, "card_compute_cap", return_value="7.0"),      # whatever this machine's cards are
                      mock.patch("serve.util.vram.free_mib", return_value=32_000)):
             what.start()
             self.addCleanup(what.stop)
-        Switch.setUp(self)
+        super().setUp()
         for lane in self.images.lanes:                  # the port after a free one may be another test's
             lane.port = free_port()
 
@@ -713,7 +715,7 @@ class TwoCards(unittest.TestCase):
         self.assertEqual((job.progress["pass"], job.progress["completed"]), (2, 5))
 
 
-class Routes(Switch):
+class Routes(Bench):
     def setUp(self):
         super().setUp()
         self.router.images = self.images
