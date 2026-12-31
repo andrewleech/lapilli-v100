@@ -106,8 +106,9 @@ class Full(unittest.TestCase):
           await ask("long" + "x".repeat(5000));                              // the conversation "two" goes on, too long to be kept
           const grown = here();
           run("nouvelleConv()"); await ask("three");
-          return {grown, then: here(), said};""")
-        self.assertEqual(got, {"grown": {"shown": ["two 4", "one 2"], "kept": ["two 2", "one 2"]},
+          return {grown, then: here(), said, reload: run("memoire.rechargee(Partage)")};""")
+        self.assertEqual(got, {"reload": "Browser storage is full: reloading loses what it could not keep.",      # said also when the others were kept
+                               "grown": {"shown": ["two 4", "one 2"], "kept": ["two 2", "one 2"]},
                                "then": {"shown": ["three 2", "two 4", "one 2"], "kept": ["three 2", "two 2", "one 2"]},
                                "said": ["Browser storage full"], "broken": []})
 

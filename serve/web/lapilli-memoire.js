@@ -46,7 +46,7 @@ const memoire = {
     if (serveur.manque()) return tr("Your last changes are not on the server: reloading loses them.",
       "Tes derniers changements ne sont pas sur le serveur\u00a0: en rechargeant, tu les perds.");
     if (serveur.actif() || serveur.attente()) return tr("Your conversations are kept by the server.", "Tes conversations sont gardées par le serveur.");
-    return this.pleine ? tr("Browser storage is full: reloading loses what it could not keep.",
+    return this.pleine || convs.some((c) => tropGrandes.has(c)) ? tr("Browser storage is full: reloading loses what it could not keep.",
       "Stockage du navigateur plein\u00a0: en rechargeant, tu perds ce qu'il n'a pas pu garder.")
       : this.bloquee ? tr("This browser blocks storage: reloading loses the conversations of this page.",
         "Ce navigateur bloque le stockage\u00a0: en rechargeant, tu perds les conversations de cette page.")
