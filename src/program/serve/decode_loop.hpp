@@ -1,7 +1,8 @@
-// src/program/serve/decode_loop.hpp - the window loop of a request, one instance per model backend.
+// src/program/serve/decode_loop.hpp - the window loop of a request.
 //
-// `B` is the model's request class: every call on it is inline, so a window pays no indirect call.  `B::kSpeculates`
-// adds drafted windows, prompt lookup and pipelined windows; without it every window holds one token.
+// `B` is the request class, and SessionRequest (session_runtime.hpp) the only one: calls on it are direct, and a window's own goes
+// through the model session's interface.  `B::kSpeculates` adds drafted windows, prompt lookup and pipelined windows; without it
+// every window holds one token.
 #pragma once
 
 #include "request.hpp"

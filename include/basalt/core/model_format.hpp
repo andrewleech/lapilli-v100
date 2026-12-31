@@ -45,8 +45,8 @@
 namespace basalt::core {
 
 constexpr char kModelMagic[8] = {'B', 'A', 'S', 'A', 'L', 'T', 'M', 'F'};
-constexpr uint32_t kModelVersion = 3;         ///< what a writer writes, one file or parts
-constexpr uint32_t kModelVersionV2 = 2;       ///< read too: a pack of one file, never parts
+constexpr uint32_t kModelVersion = 3;         ///< what a writer writes for a pack in parts; read for one file too
+constexpr uint32_t kModelVersionV2 = 2;       ///< what a writer writes for a pack of one file (tools/model_file.py), never parts
 constexpr uint64_t kSectionAlign = 2ull << 20;
 constexpr uint64_t kHeaderBytes = 64ull << 10;
 constexpr uint64_t kTensorAlign = 4096;

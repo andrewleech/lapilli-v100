@@ -12,9 +12,9 @@ check that its expert count ("peer GPU 1: N experts" in both logs) matches.
 
 --slots: one build, one engine with batch slots. Each prompt runs alone as a solo request, then alone in every slot, then
 all prompts together with the prompt-to-slot order rotated through every slot; each run is compared token by token with
-the solo one. A slot reads its prompt through the batched prompt path, so BASE_SLOTS sets `--short-read 0` (for the models
-that take it) and the solo request reads it that way too (a short read through the decode windows is a different computation, see
-docs/precision/qwen38-flash-next.md#prefill).
+the solo one. BASE_SLOTS sets `--short-read 0` (for the models that take it), so that every prompt goes through the batched
+prompt path, alone or in a slot: a short read goes through the decode windows, a different computation, and those of a lone
+request are not those of a slot (see docs/precision/qwen38-flash-next.md#prefill).
 
 Prints "GREEDY IDENTICAL" (exit 0) or "GREEDY DIFFERS" with the first difference (exit 1); exit 2 when an engine fails.
 """

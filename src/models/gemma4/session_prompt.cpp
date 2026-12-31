@@ -24,9 +24,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
     if (r.beside && cudaStreamSynchronize(stream_) != cudaSuccess)
         return {model::Status::Error, "gemma4: the session stream failed"};
-    // (Lapilli, V100) the prompt path runs on every card (on a V100: its projections on MMQ, its experts on the decode
-    // path's grouped kernels, PromptPath::v70_experts); BASALT_GEMMA4_PROMPT_WINDOWS=1 reads every prompt by decode
-    // windows instead, the same rows through the decode kernels: the prompt path's check
+    // (Lapilli, V100) the prompt path runs on every card (on a V100: its projections on the FP16 tensor cores,
+    // PromptPath::v70_products, and its NVFP4 experts too, v70_experts_f16, those of a short chunk or of another format on the
+    // decode path's grouped kernels, v70_experts); BASALT_GEMMA4_PROMPT_WINDOWS=1 reads every prompt by decode windows instead,
+    // the same rows through the decode kernels: the prompt path's check
     static const bool windows_only = [] {
         const char* e = std::getenv("BASALT_GEMMA4_PROMPT_WINDOWS");
         return e != nullptr && e[0] == '1';

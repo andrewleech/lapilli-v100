@@ -208,9 +208,9 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
         ~Others() { f = false; }
     } others{read_others_};
     read_others_ = r.others;
-    // a short part (the new message of a chat that continues from a checkpoint, the assistant header) goes through the verify
-    // windows, S tokens at a time: the batched path has a high fixed cost per run however few tokens it has, and lends slots it must
-    // refill after. A part with picture rows needs the batched path, and so does one read while other slots decode in batch windows.
+    // a short part (the new message of a chat that continues from a checkpoint, the assistant header) goes through the session's
+    // windows (read_windows), alone or beside the other slots': the batched path has a high fixed cost per run however few tokens it
+    // has, and lends slots it must refill after. A part with picture rows needs the batched path.
     const bool window = self != nullptr && !has_mixed_images && r.n_tokens <= o.short_read &&
                         read_windows_ok(r.pos, r.pos + r.n_tokens);
     if (!mrope_host.empty() && vis_slot[(size_t) b].range != 0 &&
