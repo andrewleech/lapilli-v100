@@ -32,8 +32,10 @@
 #ifndef __device__
 #define __device__
 #endif
+#ifndef __VECTOR_TYPES_H__   // CUDA's own, when the build's precompiled header brings them
 struct uint2 { unsigned x, y; };
 struct alignas(16) uint4 { unsigned x, y, z, w; };
+#endif
 #endif
 
 #if defined(__CUDA_ARCH__)
