@@ -205,7 +205,7 @@ SplitCut split_cut(const GpuCards& c, const SplitSpec& s) {
                          : c.main_first && sh.from != "gpu-share" ? std::string(" with the cards before it full")
                                                                   : " at share " + share_text(sh.of[i])) +
                         " and needs " + gib(cut.need[i]) + ", " + gib(room(i)) +
-                        " free; lower its gpu-share, max-context or parallel";
+                        " free; lower its gpu-share, max-context or max-running";
             return cut;
         }
     return cut;

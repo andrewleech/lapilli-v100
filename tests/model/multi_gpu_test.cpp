@@ -157,7 +157,7 @@ int main() {
         CHECK(cut.error.empty() && cut.first[1] == 20 && cut.need[0] == 12 * GiB);
         s.room = {12 * GiB, 4 * GiB};
         CHECK_EQ(split_cut(c, s).error, "gpu-mode split: GPU 1 (RTX 5060 Ti) takes layers 20-47 with the cards before it full and "
-                                        "needs 15.0 GiB, 4.0 GiB free; lower its gpu-share, max-context or parallel");
+                                        "needs 15.0 GiB, 4.0 GiB free; lower its gpu-share, max-context or max-running");
         CHECK_EQ(gpu_start_line(c), "gpus: split; RTX 5090 (nvidia-smi 0) main; RTX 5060 Ti (nvidia-smi 1) split (main card first)");
         c.given = {0.5, 0.5};
         s.room = spec.room;
@@ -182,7 +182,7 @@ int main() {
         GpuCards c = two(GpuMode::Split);
         c.given = {0.4, 0.6};
         CHECK_EQ(split_cut(c, spec).error, "gpu-mode split: GPU 1 (RTX 5060 Ti) takes layers 18-47 at share 0.60 and needs 16.0 GiB, "
-                                           "14.0 GiB free; lower its gpu-share, max-context or parallel");
+                                           "14.0 GiB free; lower its gpu-share, max-context or max-running");
     }
     {
         // a big main card and a small peer: with free-VRAM shares a third
@@ -522,7 +522,7 @@ int main() {
         d.given = {0.5, 0.5};
         CHECK(!big.split_open(d, err) && !big.placed &&
               err == "gpu-mode split: GPU 1 (RTX 5060 Ti) takes layers 24-47 at share 0.50 and needs 24.0 GiB, 14.0 GiB free; lower "
-                     "its gpu-share, max-context or parallel");
+                     "its gpu-share, max-context or max-running");
         // not split mode: nothing happens
         FakeSplit idle;
         idle.spec = f.spec;
