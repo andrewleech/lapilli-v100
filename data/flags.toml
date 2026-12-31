@@ -155,7 +155,7 @@ temperature.flag = {value = "F", type = "custom", default = 1.0}
 temperature.help_in = "top-k"
 dump-residual.flag = {value = "PATH", type = "string", models = ["qwen4exp"], by_hand = true}
 dump-residual.help = "write the final R (hc x n_embd, f32) for head bisection"
-dump-residual.doc = {binary = "CLI", text = "Write residual or head inputs as f32, for bisecting."}
+dump-residual.doc = {binary = "CLI", text = "Write residual or head inputs as f32, for bisecting. `--dump-final-r` writes nothing today."}
 dump-routing.flag = {value = "PATH", type = "string", models = ["qwen4exp"], by_hand = true}
 dump-routing.help = "write the routed expert ids and weights per layer per position"
 dump-routing.doc = {binary = "CLI", text = "Routed expert ids and weights per layer and position."}
@@ -292,7 +292,7 @@ dump-mixed.flag = {value = "PATH", type = "string", models = ["qwen4exp"], by_ha
 dump-mixed.help = "write the post-attention residual (n_embd, f32)"
 dump-mixed.doc_in = "dump-residual"
 dump-final-r.flag = {value = "FILE", type = "string", models = ["qwen4exp"], by_hand = true}
-dump-final-r.help = "append the residual after the last layer (hc x n_embd, f32; the MTP head's input)\nafter every position"
+dump-final-r.help = "no effect today: the file is not written (--dump-residual writes the last\nposition's)"
 dump-final-r.doc_in = "dump-residual"
 stage-timing.flag = {models = ["qwen4exp"], by_hand = true}
 stage-timing.help = "per-stage KERNEL-COUNT shares.  NOT a time profile: an uncaptured\nevent interval includes host gaps, so run with --gpu-only-full first"
@@ -435,7 +435,7 @@ diag-rows.doc = {binary = "CLI", text = "Hy4-flash and ERNIE-5.5-Flash: read the
 diag-serial-prompt.flag = {by_hand = true}
 diag-serial-prompt.doc = {binary = "CLI", text = "Run the prompt one token a step through the decode path."}
 diag-teacher.flag = {models = ["deepseek41", "hy4flash", "glm5next"], by_hand = true}
-diag-teacher.doc = {binary = "CLI", text = "DeepSeek with `--spec-oracle`: teacher-forces the file's tokens and counts differing picks."}
+diag-teacher.doc = {binary = "CLI", text = "DeepSeek, Hy4-flash and GLM-5.3-Flash with `--spec-oracle`: teacher-forces the file's tokens and counts differing picks."}
 diag-tensor-link.flag = {value = "host|p2p", type = "choice", choices = ["host", "p2p"], error = "--diag-tensor-link: host or p2p", models = ["qwen4exp", "mistral5"], by_hand = true}
 diag-tensor-link.doc = {binary = "CLI, serve", default = "p2p when the cards have peer access both ways, else host", text = "With `gpu-mode tensor`: the link the two cards' all-reduces and logit hand-off use. `p2p` writes into the other card's memory (and fails if CUDA reports no peer access); `host` goes through pinned host memory, which every pair of cards has. For comparing the two on one box."}
 diag-tier-frozen.flag = {by_hand = true}

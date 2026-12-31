@@ -84,8 +84,7 @@ struct Options : CommonOptions {
     /// so the logits of positions >= P - which depend on the batched state - can be scored against the oracle at many
     /// positions.  0 = the whole prompt but the last position.
     int64_t prefill_until = model::flag_default::prefill_until;
-    /// After every processed position, append the residual after the last layer (hc x n_embd floats, the MTP draft
-    /// head's input) to this file.  Token path only.
+    /// Read from the command line and used by nothing: dump_residual writes the last position's.
     std::string dump_final_r;
     /// --relaxed-drafting [P] (the flag alone = kRelaxedDraftingDefault): read and checked, then used by nothing since these
     /// models run on the shared server, as a request's relax=P key: docs/precision/qwen38-flash-next.md#relaxed-drafting.
