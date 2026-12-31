@@ -130,6 +130,10 @@ def parse_args(description):
                          "(default) or to NVFP4")
     ap.add_argument("--mlp-nvfp4", action="store_true",
                     help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")
+    ap.add_argument("--mtp-from", metavar="NEWER",
+                    help="with --sections-from BASE and --out, replace mtp/dense and mtp/experts together, "
+                         "keeping BASE's draft vocabulary. NEWER is a compatible pack or a directory with "
+                         "header.bin, mtp-dense.bin and mtp-experts.bin")
     ap.add_argument("--experts-from", metavar="NEWER",
                     help="with --sections-from BASE (Lapilli, tools/convert/experts_graft.py): BASE with the experts of NEWER, "
                          "a newer pack of the same model or the directory of its pieces (header.bin, experts.section, meta.section)")

@@ -25,6 +25,10 @@ inside. Every stage and its quality cost: [precision](../precision/qwen4-35b-a3b
 hyper-connections need newer tensor cores. Revision `48ac2749`, the download above, has none of them, nor the DFlash 2
 drafter, which About > Models adds ([Recommended models](../recommended-models.md#qwen4-35b-a3b-on-one-v100)).
 
+(Lapilli) The MTP drafter of a newer pack can take the place of the one in the pack you have, without a new download of the
+whole model: `convert.py --sections-from BASE --mtp-from NEWER` writes that pack. The answers do not change, only how often a
+draft is accepted, so how fast they are written: [Updating the Qwen4 MTP drafter](../mtp-graft.md).
+
 Other sources convert with `convert.py --checkpoint`: RadixArk's NVFP4 checkpoint
 ([RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), calibrated expert scales) keeps its expert codes
 and scales, and Qwen's FP8 checkpoint ([Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8), block FP8 experts)

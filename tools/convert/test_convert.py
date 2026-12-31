@@ -825,6 +825,8 @@ class DryRunCliGuardTest(unittest.TestCase):
             ("sections-from-checkpoint", ["--sections-from", p, "--checkpoint", c, "--out", o, "--force", "--dry-run"]),
             ("sections-from-dflash2", ["--sections-from", p, "--dflash2", c, "--out", o, "--force", "--dry-run"]),   # (Lapilli)
             ("experts-from", ["--sections-from", p, "--experts-from", p, "--out", o, "--force", "--dry-run"]),       # (Lapilli)
+            ("mtp-from", ["--sections-from", p, "--mtp-from", p, "--out", o, "--force", "--dry-run"]),               # (Lapilli)
+            ("mtp-from-trunk", ["--sections-from", p, "--mtp-from", p, "--trunk", "bf16", "--out", o, "--force"]),
             ("checkpoint", ["--checkpoint", c, "--out", o, "--force", "--dry-run"]),
             ("inkling2-gguf", ["--gguf", ig, "--out", o, "--force", "--dry-run"]),
         ]
