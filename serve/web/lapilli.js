@@ -1878,6 +1878,7 @@ const Partage = (() => {
   let etat = null;               // /metrics conversations: {shared, period, rev}; null on a server without them
   let actif = false, attente = partageAttendu, periode = null, rev = null, occupe = false, enVol = false, echec = false;
   let revVu = 0;                 // the newest revision this page has seen (a reading older than it is dropped)
+  let absent = false, avisEnvoi = null;   // (v0.19) a send met no server: it goes when the server answers again; the toast that said so
   // the toasts of the last change of mode (on, its refusals; off): replaced by the next change, never two that contradict
   // each other (a phone showed "kept on the server", 5 s old, under "kept in each browser": seen on the real test)
   let annoncesMode = [];
@@ -2031,6 +2032,7 @@ const Partage = (() => {
     }
     if (aLire.length && (await charger(aLire)) && aLire.includes(courante)) dessinerFil();
     if (perdue) { perdue = false; garderConvs(); } dessinerConvs();
+    if (absent) Partage.envoyer(true);
   }
   async function suivre(f) {
     occupe = true;
@@ -2058,30 +2060,38 @@ const Partage = (() => {
       if (etat.shared && (!actif || etat.period !== periode)) suivre(() => entrer(etat));
       else if (!etat.shared && (actif || attente)) sortir();
       else if (actif && etat.rev !== rev) suivre(relire);
+      else if (actif && absent) this.envoyer(true);
     },
-    // garderConvs: what changed goes to the server (the open conversation too: some of its changes keep their time)
-    envoyer() {
+    // garderConvs: what changed goes to the server (the open conversation too: some of its changes keep their time).
+    // `retour` (v0.19): the server is back and gets what it could not take; a copy another device wrote there since stays (merge)
+    envoyer(retour = false) {
       const ecr = ecrite(), ouverte = convCourante();
+      if (retour) absent = false;
       for (const c of convs) {
         if (c.partielle) continue;
         const t = tenus.get(c.id);
-        if (t && t.modifie === c.modifie && c !== ecr && c !== ouverte) continue;
+        if (t && t.modifie === c.modifie && (retour || (c !== ecr && c !== ouverte))) continue;
         const deja = envois.get(c.id);
         if (deja) { deja.encore = true; continue; }
         const job = {encore: false};
         envois.set(c.id, job);
         (async () => {
           try {
+            let fusion = retour;
             do {
               job.encore = false;
               const quand = c.modifie;
-              const r = await api("put", {conversation: c});
+              const r = await api("put", {conversation: c, ...(fusion ? {merge: true} : {})});
+              if (r.kept !== "page" && !job.encore) break;
+              fusion = false;
               tenus.set(c.id, {modifie: quand, empreinte: r.empreinte || null});
               derniers.set(c.id, performance.now());
             } while (actif && convs.includes(c) && (job.encore || tenus.get(c.id).modifie !== c.modifie));
             echec = false;
+            if (avisEnvoi) { avisEnvoi.remove(); avisEnvoi = null; }
           } catch (e) {
-            if (!echec) { echec = true; annonce("erreur", tr("Conversation not saved on the server", "Conversation non enregistrée sur le serveur"), detail(e), 9000); }
+            absent ||= !e.statut || e.statut >= 502;      // no answer, or a proxy's that found none behind it
+            if (!echec) { echec = true; avisEnvoi = annonce("erreur", tr("Conversation not saved on the server", "Conversation non enregistrée sur le serveur"), detail(e), 9000); }
           } finally { envois.delete(c.id); }
         })();
       }

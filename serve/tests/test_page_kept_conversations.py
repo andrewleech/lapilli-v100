@@ -71,6 +71,60 @@ NOT_THERE = r"""
   return {before, after: await reading(20), sent: sent.map((c) => c.messages.length), said};
 """
 
+AWAY = r"""
+  const server = {x1: OLD}, copy = (o) => JSON.parse(JSON.stringify(o)), print = (c) => String(JSON.stringify(c).length), merges = [];
+  let away = false, rev = 11, chat = null;
+  const serve = async () => {
+    for (let k = 0; k < 8; k++) {
+      for (const d of asked.splice(0)) {
+        const route = (/api\/conversations\/(\w+)/.exec(d.url) || [])[1], c = d.body && d.body.conversation;
+        if (/chat\/completions/.test(d.url)) chat = d;
+        else if (!route) continue;
+        else if (away) d.ok(Promise.reject(new TypeError("Failed to fetch")));
+        else if (route === "list") d.ok(json({shared: true, period: "p1", rev, deleted: [],
+          conversations: Object.values(server).map((x) => ({id: x.id, titre: x.titre, modifie: x.modifie, empreinte: print(x)}))}));
+        else if (route === "get") d.ok(json({conversations: [server.x1], empreintes: {x1: print(server.x1)}, rev}));
+        else if (route === "put") {                                         // as serve/page_conversations.py: put()
+          merges.push(!!d.body.merge);
+          if (d.body.merge && server[c.id].modifie >= c.modifie) d.ok(json({kept: "server", rev}));
+          else { server[c.id] = copy(c); d.ok(json({kept: "page", rev: ++rev, empreinte: print(c)})); }
+        }
+      }
+      await wait(5);
+    }
+  };
+  const reading = async () => { run(`Partage.mesures({shared: true, period: "p1", rev: ${rev}})`); await serve(); };
+  run(`sante = {model: "m", max_context: 8192}; santeLue = true;`);
+  await reading();
+  await send("hello"); await serve();
+  away = true;
+  chat.ok(answer("The answer.")); await wait(); await serve();
+  const lost = server.x1.messages.map((m) => m.texte).includes("The answer.");
+  away = false; merges.length = 0;
+  MEANWHILE;
+  await reading(); await reading();                                          // it answers again; the next reading has nothing left to do
+  return {lost, merges, server: server.x1.messages.at(-1).texte, page: run("convs[0].messages.at(-1).texte")};
+"""
+
+
+@unittest.skipUnless(NODE, "node is not installed")
+class TheServerIsAwayWhenAnAnswerEnds(unittest.TestCase):
+    def go(self, meanwhile: str) -> dict:
+        got = play(AWAY.replace("OLD", json.dumps(OLD), 1).replace("MEANWHILE", meanwhile), {"partage-actif": True, "partage-periode": "p1", "courante": "x1"})
+        self.assertEqual((got.pop("broken"), got.pop("lost")), ([], False))
+        return got
+
+    def test_the_answer_goes_when_it_is_back(self):
+        """(v0.19) Restarted while an answer ended, the server never got it, unless something else changed in the conversation: another
+        device, or this browser once closed, had the question alone."""
+        for meanwhile in ("", "rev = 40"):                                  # the same server, or one that has started again
+            with self.subTest(meanwhile):
+                self.assertEqual(self.go(meanwhile), {"merges": [True], "server": "The answer.", "page": "The answer."})
+
+    def test_what_another_device_wrote_since_is_not_written_over(self):
+        there = 'server.x1.modifie = Date.now() + 9999; server.x1.messages.push({role: "user", texte: "from the phone", temps: 1}); rev = 40'
+        self.assertEqual(self.go(there), {"merges": [True], "server": "from the phone", "page": "The answer."})
+
 
 @unittest.skipUnless(NODE, "node is not installed")
 class OpenHereAndNoLongerThere(unittest.TestCase):
