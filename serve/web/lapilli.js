@@ -358,7 +358,7 @@ function loraFichiers(L) {
   return (L && L.files) || [];
 }
 // a long name in a list (which cannot go to the line): its start to a dash, then "…", then its end from a dash; the whole name in its title
-function nomCourt(n, max = 30) {
+function nomCourt(n, max = matchMedia("(max-width: 400px)").matches ? 24 : 30) {
   n = String(n || "");
   if (n.length <= max) return n;
   const tete = n.slice(0, Math.floor(max / 2)), queue = n.slice(-Math.floor(max / 2));
@@ -677,7 +677,8 @@ function dessinerReglagesMoteur() {
   else if (v.source === "command line") phraseDrapeaux($("m-vision-note"), tr("Set on the server's command line (", "Ce réglage vient de la ligne de commande du serveur ("), "--vision", tr("): change it there.", ")\u00a0: change-le là-bas."));
   else dire($("m-vision-note"), v.value === "on" ? tr(`Images can be attached in the chat: ${encodeur}`, `Tu peux joindre des images dans la discussion\u00a0: ${encodeur}`)
     : tr(`Images cannot be attached in the chat. Turned on, ${encodeur}`, `Tu ne peux pas joindre d'images dans la discussion. Une fois la lecture des images activée, ${encodeur}`));
-  // (v0.13) the drafts: rule "C", the same answers with or without them; off writes one token at a time
+  // (v0.13) the drafts: rule "C", they never choose a word; off writes one token at a time. (v0.19) Not "the same answers as without": with
+  // experts in RAM they stand elsewhere, and the processor and a card do not round alike
   const bb = $("m-brouillon");
   const brouillonLibre = !!b.available && b.source !== "command line";
   bb.setAttribute("aria-checked", String(!!b.available && voulu.drafts === "on"));
@@ -685,9 +686,9 @@ function dessinerReglagesMoteur() {
   if (!b.available) dire($("m-brouillon-note"), tr("This model writes one token at a time (no drafter).", "Ce modèle écrit un jeton à la fois (pas de brouillon)."));
   else if (b.source === "command line") phraseDrapeaux($("m-brouillon-note"), tr("Set on the server's command line or in its config file (", "Ce réglage vient de la ligne de commande ou du fichier de config du serveur ("), "--spec", tr("): change it there.", ")\u00a0: change-le là-bas."));
   else dire($("m-brouillon-note"), b.value === "on"
-    ? tr(`The model drafts several tokens at a time${b.window ? ` (up to ${nf(b.window)})` : ""} and keeps the ones it would have written: the answers are the same as without, only faster.`,
-         `Le modèle prépare plusieurs jetons à la fois${b.window ? ` (jusqu'à ${nf(b.window)})` : ""} et garde ceux qu'il aurait écrits\u00a0: les réponses sont les mêmes que sans, seulement plus rapides.`)
-    : tr("The model writes one token at a time: the same answers, written more slowly.", "Le modèle écrit un jeton à la fois\u00a0: les mêmes réponses, écrites plus lentement."));
+    ? tr(`The model drafts several tokens at a time${b.window ? ` (up to ${nf(b.window)})` : ""} and keeps the ones it would have written: the answers stay its own, only faster.`,
+         `Le modèle prépare plusieurs jetons à la fois${b.window ? ` (jusqu'à ${nf(b.window)})` : ""} et garde ceux qu'il aurait écrits\u00a0: les réponses restent les siennes, seulement plus rapides.`)
+    : tr("The model writes one token at a time: the answers stay its own, written more slowly.", "Le modèle écrit un jeton à la fois\u00a0: les réponses restent les siennes, écrites plus lentement."));
   let autre = false;                                   // (v0.14) a choice among those only some models have
   for (const [k, q] of Object.entries(CHOIX_MOTEUR)) {
     const o = m[k];
@@ -1372,14 +1373,20 @@ async function relever() {
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) relever(); });
 
-function poserPastille(etat, texte, court = texte) {
+function poserPastille(etat, texte, court = texte, serres = []) {
   Object.assign($("pastille").dataset, {etat, dit: texte});     // the whole phrase, for the About window that opens later
   identiteApropos(etat, texte);
   // its first word in a piece of its own that does not shrink: on a narrow header the rest gives way ("Thinking ·…"),
   // never the word ("Thinki…"). A no-break space joins two words into one ("Au repos" in French: never "Au…"). `court`: what a
-  // phone's header says of a state whose first word says nothing alone ("Unreachable", not "Server unrea…")
-  const el = $("pastille-texte"), t = String(matchMedia("(max-width: 560px)").matches ? court : texte), i = t.search(/[ ·]/);
-  if (el.textContent === t) return;
+  // phone's header says of a state whose first word says nothing alone ("Unreachable", not "Server unrea…"). `serres` (v0.19): shorter
+  // ways to say it, tried in turn where the header has no room for it (five tabs on a phone)
+  const el = $("pastille-texte"), t = String(matchMedia("(max-width: 560px)").matches ? court : texte);
+  if (el._dit === t && el._large === innerWidth) return;
+  el._dit = t; el._large = innerWidth;
+  for (const x of [t, ...serres]) if (ecrirePastille(el, x)) return;
+}
+function ecrirePastille(el, t) {                    // whether all of it shows
+  const i = t.search(/[ ·]/);
   el.textContent = "";
   const mot = document.createElement("span");
   mot.className = "pastille__mot";
@@ -1390,7 +1397,9 @@ function poserPastille(etat, texte, court = texte) {
     reste.className = "pastille__reste";
     reste.textContent = t.slice(i);
     el.appendChild(reste);
+    return !(reste.scrollWidth > reste.clientWidth);
   }
+  return true;
 }
 // the share of the message already read, estimated: elapsed time times the mean speed of this read
 function partLue(live) {
@@ -1444,7 +1453,8 @@ function dessinerPastille(m) {
   if (live.queued > 0 && e !== "attente") t += tr(` · ${nf(live.queued)} waiting`, ` · ${nf(live.queued)} en attente`);
   const im = m.images, enAttente = im ? (im.job ? 1 : 0) + (im.queued || 0) : 0;   // images waiting for the GPUs
   if (enAttente) t += tr(` · ${nf(enAttente)} ${enAttente > 1 ? "images" : "image"} waiting`, ` · ${nf(enAttente)} ${enAttente > 1 ? "images" : "image"} en attente`);
-  poserPastille(e, t, !pret ? t : pret === "video" ? tr("Video model", "Mode vidéo") : tr("Image model", "Mode images"));
+  const mot = t.split(" · ")[0], serres = live.tok_s && t !== mot ? [`${mot} · ${nf(live.tok_s)}/s`, mot] : [];   // "Writing · 73.1 tok…" said neither
+  poserPastille(e, t, !pret ? t : pret === "video" ? tr("Video model", "Mode vidéo") : tr("Image model", "Mode images"), serres);
 }
 /** (v0.16) Beside the pill, the cards the model runs on: each one's VRAM in use with its bar, its power and its load, from the
  *  reading the page already takes each second (GET /metrics: hardware.gpus, the server's one-second sampler; engine.gpu_indices,

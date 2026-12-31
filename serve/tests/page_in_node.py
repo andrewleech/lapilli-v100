@@ -36,7 +36,7 @@ const base = (me) => ({document, console, navigator: {language: "en-US"}, locati
   requestAnimationFrame: (f) => setTimeout(f, 0), cancelAnimationFrame: clearTimeout, ResizeObserver: observer, MutationObserver: observer,
   addEventListener(k, f) { if (me === live) (listeners[k] ??= []).push(f); },
   getComputedStyle: () => stub(), performance, HTMLElement: function () {}, AbortController, TextDecoder, history: {replaceState() {}},
-  innerHeight: 800, URL, Blob, Response, AbortSignal, atob,
+  innerHeight: 800, innerWidth: 1280, URL, Blob, Response, AbortSignal, atob,
   XMLHttpRequest: function () {
     if (me === live) asked.push(Object.assign(this, {open(how, url) { this.url = url; }, setRequestHeader() {}, send() {}, abort() {}}));
   }});

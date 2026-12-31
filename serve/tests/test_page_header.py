@@ -60,6 +60,16 @@ class TheStatusOfAPhone(unittest.TestCase):
                 with self.subTest(state=english, phone=phone):
                     self.assertEqual(self.said(shown({"live": live}), phone, False), english)
 
+    def test_the_speed_gives_way_where_there_is_no_room(self):
+        """(v0.19) Beside five tabs on a phone, "Writing · 73.1 tok…" said neither the speed nor its unit."""
+        writing = shown({"live": {"state": "generating", "tok_s": 88.4}})
+        for room, english, french in ((20, "Writing · 88.4 tokens/s", "Écriture · 88,4\u00a0jetons/s"), (10, "Writing · 88/s", "Écriture · 88/s"),
+                                      (4, "Writing", "Écriture")):
+            narrow = f"ctx.document.createElement = () => ({{textContent: '', clientWidth: {room}, get scrollWidth() {{ return this.textContent.length; }}}});\n"
+            for spoken in (english, french):
+                with self.subTest(room=room, said=spoken):
+                    self.assertEqual(self.said(narrow + writing, True, spoken == french), spoken)
+
 
 if __name__ == "__main__":
     unittest.main()

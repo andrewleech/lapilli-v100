@@ -1393,6 +1393,7 @@ div.outil__cle { margin: 0 0 6px; }
   /* on a phone, "Stop" and the settings summary keep only their icon (their name stays in the tooltip) */
   #btn-arreter { width: 40px; padding: 0; }
   #btn-arreter .btn__texte { display: none; }
+  #btn-arreter:not([hidden]) + #btn-voix { display: none; }      /* (v0.19) while an answer is written: beside "Stop" it pushed Send off the screen */
   .reglage-puce { width: 36px; padding: 0; justify-content: center; flex: none; }
   .reglage-puce span { display: none; }
   .entete { gap: 2px; padding: 0 4px; }
