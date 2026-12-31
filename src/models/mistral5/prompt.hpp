@@ -137,6 +137,13 @@ public:
     Work& work() { return *w_; }
     /// (Lapilli) On a V100, the chunk's products and routed experts (prompt_v70.hpp), whose inputs are fp16 rows; else null.
     PromptV70* v70() const { return v70_.get(); }
+    /// (Lapilli) Its steps' hold on the copies of an open chunk: whether it has any, where an expert lies on the card for it, the first layer's
+    /// sent, a layer's landed, a layer's read and the next one's sent.
+    bool v70_stages() const { return staging_ != nullptr; }
+    const uint8_t* v70_expert(int l, int e) const;
+    void v70_first(int rows, cudaStream_t st);
+    void v70_wait(int l, cudaStream_t st);
+    void v70_done(int l, int rows, cudaStream_t st);
 
     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);

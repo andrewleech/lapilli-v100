@@ -201,7 +201,8 @@ bool Session::prompt_end(std::string& err, bool defer_peer) {
 int Session::grid_rows(bool alone) const {
     if (m_.slots() <= 1) return 0;
     const PromptV70* const v70 = chunk_from() < INT_MAX ? prompt_->v70() : nullptr;
-    return grid_rows_v70(v70 && v70->ready(), PromptV70::widest(), kRows, alone);
+    // (one V100 that copies experts in: a short piece costs the slots that write as long a wait as a wide one)
+    return grid_rows_v70(v70 && v70->ready(), PromptV70::widest(), kRows, alone || (v70 && v70->stages()));
 }
 
 int Session::prefill_window_rows() const {
@@ -225,12 +226,13 @@ int Session::prefill_alone_min_rows() const {
 int Session::prefill_window_min_rows() const { return basalt::volta::card() ? prefill_alone_min_rows() : 0; }
 
 // Keep the prompt path stable across placement changes. Chunks and windows round differently.
-// (Lapilli) A V100 copies no expert in (prompt_v70.hpp): it reads in chunks from a few windows on, while its experts are on the cards; another
-// number, or windows always, by --exp prompt_chunks_v70. An adapter's steps are in its windows only.
+// (Lapilli) A V100 with its experts on the cards reads in chunks from a few windows on; one that copies some in from RAM, once the copies pay for
+// themselves. Another number, or windows always, by --exp prompt_chunks_v70. An adapter's steps are in its windows only.
 int Session::chunk_from() const {
     if (basalt::volta::card()) {
-        static const int from = chunk_from_v70((int) core::exp_flag("prompt_chunks_v70", kChunkWindowsV70 * kRows), kRows);
-        return adapter_ >= 0 ? INT_MAX : from;
+        static const int asked = (int) core::exp_flag("prompt_chunks_v70", -1);
+        if (adapter_ >= 0) return INT_MAX;
+        return asked >= 0 ? chunk_from_v70(asked, kRows) : chunk_from_v70(kChunkWindowsV70 * kRows, kRows, prompt_->v70()->stages());
     }
     return prompt_chunk_from(m_.tp2() && !m_.experts_off(), m_.prompt_peer_windows(), kRows);
 }
@@ -259,9 +261,10 @@ uint64_t PromptPath::room_shortfall(int64_t tokens, uint64_t free_bytes, uint64_
         kHomeChunk, (std::max<int64_t>(tokens, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     const uint64_t own = work_bytes(want) + kMargin;
     // Slots beside homes count as free below, so their experts count as off the card: the homes alone stay for sure.
-    // (Lapilli) A V100 stages none.
-    int most = v70_ || tier->partial_lend() ? 0 : tier->most_off_without_ext(g.n_moe);
-    for (int l = 0; l < g.n_moe && !v70_ && tier->partial_lend(); ++l) {
+    // (Lapilli) Two V100s stage none.
+    const bool v100s = v70_ && !tier->peers().empty();
+    int most = v100s || tier->partial_lend() ? 0 : tier->most_off_without_ext(g.n_moe);
+    for (int l = 0; l < g.n_moe && !v100s && tier->partial_lend(); ++l) {
         int off = 0;
         for (int e = 0; e < g.n_expert; ++e) off += tier->locate(l, e).dev == nullptr;
         most = std::max(most, off);

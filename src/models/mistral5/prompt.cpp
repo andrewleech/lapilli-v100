@@ -169,7 +169,7 @@ bool PromptPath::init(std::string& err) {
         return false;
     }
     if (basalt::volta::card()) {   // (Lapilli) no cuBLAS, and no staging: each card computes the experts it holds
-        v70_ = std::make_unique<PromptV70>(m_);
+        v70_ = std::make_unique<PromptV70>(m_, this);
         return v70_->init(kHomeChunk, err);
     }
     cublasHandle_t h = nullptr;
@@ -346,11 +346,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (!began_) fit_ = v70_ ? PromptV70::widest() : kMaxChunk;   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     const int total_rows = pass_chunks > 1 ? pass_chunks * want : rows;
-    // ((Lapilli) a V100's path keeps no table of its experts: windows between two chunks do not close it)
-    if (began_ && (!aged_ || v70_) && rows_ >= want && (pass_chunks <= 1 || pass_cap() >= pass_chunks) &&
+    // ((Lapilli) a V100's path that copies no expert in keeps no table of them: windows between two chunks do not close it)
+    if (began_ && (!aged_ || (v70_ && !staging_)) && rows_ >= want && (pass_chunks <= 1 || pass_cap() >= pass_chunks) &&
         tier_epoch_ == m_.tier()->backing_epoch() && take_open(st, total_rows)) return true;
     if (began_ && !end(st, err)) return false;
-    if (v70_ && !v70_->ready()) {   // (Lapilli) experts in RAM: read in windows, as upstream does when it has no room
+    if (v70_ && !v70_->ready()) {   // (Lapilli) two V100s and experts in RAM: read in windows, as upstream does when it has no room
         windows = true;
         return true;
     }
@@ -619,16 +619,17 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     pass_streams_.assign(1, w_->streams);
     pass_io_.assign(1, w_->io);
-    if (v70_) {   // (Lapilli) the pairs' lists in the sort's place, and no table of staged experts
-        began_ = v70_->open(*w_, act_, out_act_, eb_.tok, eb_.dst);
-        if (began_) {
+    if (v70_) {   // (Lapilli) the pairs' lists in the sort's place, and no table of the experts unless some are copied in
+        if (!v70_->open(*w_, act_, out_act_, eb_.tok, eb_.dst)) {
+            free_all();
+            err = "the prompt's buffers are not laid out for a V100's rows";
+            return false;
+        }
+        if (stage_n_ == 0) {
             ext_guard.active = false;
             tier_epoch_ = tier->backing_epoch();
-            return true;
+            return began_ = true;
         }
-        free_all();
-        err = "the prompt's buffers are not laid out for a V100's rows";
-        return false;
     }
     for (int s = 1; s < pass; ++s) {
         bool ok = true;
@@ -684,8 +685,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         }
     }
     uint64_t untouched = 0;
-    if (!alloc_scan_fork(protect, protect ? loan : bufs_.left, kMargin, untouched, err)) return false;
-    if (!alloc_gdp_tc_buf(protect, untouched, kMargin, untouched, err)) return false;
+    if (v70_) {   // (Lapilli) its scan and its products take neither of the two
+        untouched = protect ? loan : bufs_.left;
+    } else {
+        if (!alloc_scan_fork(protect, protect ? loan : bufs_.left, kMargin, untouched, err)) return false;
+        if (!alloc_gdp_tc_buf(protect, untouched, kMargin, untouched, err)) return false;
+    }
     int reused = 0, ready = 0, files = 0;
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);

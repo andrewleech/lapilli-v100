@@ -15,6 +15,7 @@ using basalt::models::mistral5::chunk_take_v70;
 using basalt::models::mistral5::grid_lead;
 using basalt::models::mistral5::grid_rows_v70;
 using basalt::models::mistral5::kBetweenRowsV70;
+using basalt::models::mistral5::kChunkStagedWindowsV70;
 using basalt::models::mistral5::kChunkWindowsV70;
 using basalt::models::mistral5::pass_chunks;
 using basalt::models::mistral5::pass_serves;
@@ -315,11 +316,15 @@ int main() {
         expect_mib(prompt_room_shortfall(1500, 3500, 32, 3800, 512, frozen_homes.ext_bytes, frozen_homes.arena_bytes), 1200,
                    "frozen tier reports shortfall without assuming ext/arena loans");
     }
-    // (Lapilli) where a V100 starts to read in chunks: never under a window, never at all when 0 is asked
+    // (Lapilli) where a V100 starts to read in chunks: never under a window, never at all when 0 is asked, and only once the copies of the
+    // experts in RAM pay for themselves
     expect(chunk_from_v70(kChunkWindowsV70 * W, W), 48, "a V100's chunks past three windows");
     expect(chunk_from_v70(3, W), W, "no chunk narrower than a window");
     expect(chunk_from_v70(2048, W), 2048, "the number asked for");
     expect(chunk_from_v70(0, W), INT_MAX, "windows always (--exp prompt_chunks_v70=0)");
+    expect(chunk_from_v70(kChunkWindowsV70 * W, W, true), kChunkStagedWindowsV70 * W, "one V100 with experts in RAM: past the copies' worth of windows");
+    expect(chunk_from_v70(4096, W, true), 4096, "... a wider number stays");
+    expect(chunk_from_v70(0, W, true), INT_MAX, "... and 0 too");
     // (Lapilli) a V100's grid: one chunk where it reads in chunks, else 32 windows; a piece is never more windows than that, and only a read
     // that starts off the grid gets one more window than it would have alone
     expect(grid_rows_v70(true, 8192, W, true), 8192, "a V100 that reads in chunks, no slot writing: one of the widest");

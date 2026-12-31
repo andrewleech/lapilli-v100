@@ -97,9 +97,10 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
   int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
   as decode windows.
-  (Lapilli) A V100 reads more than 48 rows in chunks of up to 8,192: no expert is copied for them, each card computes the rows that chose
-  its own, so every expert has to be on a card. Fewer rows, or a prompt read while an expert is in RAM, go 16 at a time as decode windows
-  ([flags](../configuration/diagnostics.md#mistral-5-nano-flags-lapilli-v100)). As on Basalt's cards, a chunk and a window round differently in the
+  (Lapilli) V100s read more than 48 rows in chunks of up to 8,192 while the cards hold every expert, each card computing the rows that
+  chose its own. One V100 with experts in RAM does so from 1,280 rows on: a pass copies them in, a layer ahead of the one that runs, where
+  copies of the most used lie while it writes. Fewer rows, or a prompt two V100s read while an expert is in RAM, go 16 at a time as decode
+  windows ([flags](../configuration/diagnostics.md#mistral-5-nano-flags-lapilli-v100)). As on Basalt's cards, a chunk and a window round differently in the
   last places; the width of a chunk, or of a window, changes no bit. No piece of a longer read is as short as those, wherever it is cut:
   a text gives the same bits read alone and beside other requests.
   Beside replies being written its chunks are 2,048 rows: on two V100s, a document of 17,000 tokens stops three replies for 0.6 s at a time

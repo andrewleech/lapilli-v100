@@ -6,9 +6,10 @@
 // each array whole when a session opens, after the tier has taken its slots: what the tier leaves has to hold every slot's whole
 // context and state, or the start ends out of memory at its second slot.
 //
-// On V100s no expert is copied in for a prompt chunk: nothing is left free for the staging of those off the main card, and with two of them
-// the second one computes the rows of its own, through buffers that come before its slots (share_prompt). The main card's buffers of a chunk
-// are kept only while the cards hold every expert. With --vision the room of a picture always is: its encode finds it free or is refused.
+// One V100 copies the experts it lacks in for a prompt chunk and is sized as any other card. On two of them none is copied in: nothing is left
+// free for the staging of those off the main card, and the second one computes the rows of its own, through buffers that come before its slots
+// (share_prompt). Their main card's buffers of a chunk are kept only while the cards hold every expert. With --vision the room of a picture
+// always is: its encode finds it free or is refused.
 //
 // The bytes are the published pack's (its geometry below), worked out by hand from the caches' rows and the state's arrays. The
 // shared scratch follows the card's multiprocessors: read from the model (batch_bytes), not written here.
@@ -114,13 +115,20 @@ void run(const Geometry& g, const Row& r, int slots, program::GpuMode mode, bool
     for (const bool v100 : {false, true}) {
         const Sizing s = sized(g, r.mtp, drafts, r.context, req, vmm, v100);
         const core::ExpertTier::Reserve k = tier_reserve(s);
+        const bool one = mode == program::GpuMode::One, v100s = v100 && !one;   // two V100s copy no expert in for a chunk
         same("the same need on any card", s.need, z.need);
         same("free beside copies", k.copies, z.need - tail);
-        // (one card's lone text session on another card keeps no room for a chunk when the staging cannot fit beside it)
-        same("free beside homes", k.homes, z.need + (v100 ? PromptPath::reserve_bytes(g, r.context) : s.prompt_room));
-        same("staging of an expert off the card", k.per_off, v100 || !s.prompt_room ? 0 : 2 * kSlot);
-        same("kept while every expert is on a card", k.whole, v100 ? k.homes - k.copies - tail : 0);
-        if (v100) same("free beside a short prompt", k.beside_homes, k.homes - kModules);
+        // (one card's lone text session keeps no room for a chunk when the staging cannot fit beside it)
+        same("free beside homes", k.homes, z.need + (v100s ? PromptPath::reserve_bytes(g, r.context) : s.prompt_room));
+        same("staging of an expert off the card", k.per_off, v100s || !s.prompt_room ? 0 : 2 * kSlot);
+        same("kept while every expert is on a card", k.whole, v100s ? k.homes - k.copies - tail : 0);
+        // copies of the experts in RAM fill one card's idle room for a prompt, whose read closes them; beside a second card it stays free
+        same("free beside a short prompt", k.beside_homes, (one ? k.copies : k.homes) - kModules);
+    }
+    if (mode == program::GpuMode::One) {   // one V100 is sized as any other card
+        const core::ExpertTier::Reserve other = tier_reserve(sized(g, r.mtp, drafts, r.context, req, vmm, false));
+        check(res.copies == other.copies && res.homes == other.homes && res.per_off == other.per_off && res.whole == other.whole &&
+                  res.beside_homes == other.beside_homes, "one V100 against another card", res.homes, other.homes);
     }
 
     // the sessions' own cudaMallocs without virtual memory (Session::init: the cells of every position, then the fixed region)

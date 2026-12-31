@@ -302,11 +302,14 @@ On the models of one card (Qwen3.8-27B, DaisyRose-27B, Qwen3.6-35B-A3B), `BASALT
 
 ## Mistral 5 Nano flags (Lapilli, V100)
 
-- `--exp prompt_chunks_v70=N`: a prompt of more than N tokens (48 by default) is read in chunks of up to 8,192, each V100 computing the
-  experts it holds. With 0, or while an expert is on no card, a prompt is read 16 tokens at a time.
+- `--exp prompt_chunks_v70=N`: a prompt of more than N tokens is read in chunks of up to 8,192. By default 48 while the cards hold every
+  expert, and 1,280 on one V100 with experts in RAM, which copies them in for each pass. With 0, or on two V100s while an expert is on no
+  card, a prompt is read 16 tokens at a time.
 - `--exp prompt_chunk_rows_v70=M`: those chunks have at most M tokens (in steps of 512).
 - `--exp m5_peer_solo_rows=1`: with two cards and one slot drafting three tokens, a window verifies up to 32 rows, as on one card. By default
   a V100 keeps 16 there, and leaves the room of the wider window's buffers to the experts. The replies do not change.
+- `--exp m5_sparse_homes=1`: one V100 stores its experts' second matrix by columns, as Basalt does on other cards since 0.12.0. By default it keeps
+  the pack's order, the only one its prompt chunks read: with this flag a prompt is read 16 tokens at a time.
 - `--exp m5_peer_overlap=1`: with two cards, a sparse-attention layer collects its experts while its shared MLP runs, as with one card. Off: two
   V100s write structured text 1% slower with it, conversation and prose up to 1% faster.
 - `--exp image_f16_v70=0`: the image encoder's rows and weights stay in BF16, as on other cards. A V100's tensor cores multiply no BF16, so it is

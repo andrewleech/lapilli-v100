@@ -175,9 +175,15 @@ inline PromptBorrowable prompt_borrowable_bytes(bool frozen, bool copies_only, b
 
 /// (Lapilli, V100) The rows from which a read runs as a chunk rather than windows of `window_rows`, no expert being copied in for it. Two V100s read
 /// 53 rows in 70 ms as a chunk and in 87 as four windows, about 20 ms a window: at three the two are a tie. `asked`: --exp prompt_chunks_v70, 0
-/// for windows always.
+/// for windows always. `staged`: one V100 with experts in RAM, whose chunks copy each layer's in once a pass, about 2 s for them all, while its
+/// windows take 1.3 to 2.1 ms a row: a read of about that many rows or fewer stays in windows.
 constexpr int kChunkWindowsV70 = 3;
-inline int chunk_from_v70(int asked, int window_rows) { return asked > 0 ? std::max(asked, window_rows) : INT_MAX; }
+constexpr int kChunkStagedWindowsV70 = 80;
+inline int chunk_from_v70(int asked, int window_rows, bool staged = false) {
+    if (asked <= 0) return INT_MAX;
+    const int from = std::max(asked, window_rows);
+    return staged ? std::max(from, kChunkStagedWindowsV70 * window_rows) : from;
+}
 
 /// (Lapilli, V100) The prompt grid of a session with other slots (kGridRows on upstream's cards, one chunk of theirs). A piece of a read is how
 /// long the slots that write wait, since none reads beside their windows: where the card reads in chunks, one of kBetweenRowsV70 rows, or of

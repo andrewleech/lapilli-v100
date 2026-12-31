@@ -15,9 +15,10 @@ namespace basalt::models::mistral5 {
 /// slot takes the whole context's cells and its own state when its session opens: `cells`, `pool`, `kv_per_token` and `need` count them
 /// all, and nothing is lendable. The same bytes both ways for one slot, `lendable` aside.
 ///
-/// With `v100`, no expert is copied in for a prompt chunk: each card computes the ones it holds, so tier_reserve leaves nothing free for the
-/// staging of those off the card (`per_off` 0), and a chunk's buffers always have their room beside the homes, which lend none. With an expert
-/// in RAM its prompts are read in decode windows (PromptV70::ready): that room is kept only while the cards hold them all (`whole`: chunk_idle).
+/// `v100`: one V100 copies the experts it lacks in for a prompt chunk, as every other card does, and the same rules size it. Beside a second one
+/// none is copied in: each card computes the ones it holds, so tier_reserve leaves nothing free for the staging of those off the card (`per_off`
+/// 0), and a chunk's buffers always have their room beside the homes, which lend none. With an expert in RAM their prompts are read in decode
+/// windows (PromptV70::ready): that room is kept only while the cards hold them all (`whole`: chunk_idle).
 Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req,
                   const std::vector<ExpertLayer>& layers, uint64_t free_b, bool vmm, bool v100);
 
@@ -25,7 +26,7 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
 /// Without, every slot's whole context is taken at the start (size_start): any floor is held already, and the start goes on, as Gemma 4's.
 inline bool refuses_floor(int64_t kv_floor, bool vmm) { return vmm && kv_floor != 0; }
 
-/// Of the buffers kept for a prompt chunk, what a V100's homes take when an expert is on no card: all of them, or with --vision all but the
+/// Of the buffers kept for a prompt chunk, what the homes of two V100s take when an expert is on no card: all of them, or with --vision all but the
 /// room of a picture: its encode is refused without ImageEncoder::region_bytes free above the VRAM reserve (Session::encode_image), and homes
 /// lend none. That room holds the kernel modules' a second time: on newer cards a start takes some 80 MiB past the first (memory_plan.cpp,
 /// kRuntimeBytes), and what cuBLAS loads for one picture stays on the card for the next.

@@ -132,12 +132,12 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
         one_each += aligned;
     }
     // One text session budgets the full KV beside homes. The image encoder can borrow copies, never fixed homes.
-    if (v100 || req.vision || z.slots > 1 || req.gpus.cards.size() > 1 ||
-        core::policy::staging_possible(free_b, one_each, 2 * z.slot, g.n_expert))
+    const bool one = req.gpus.cards.size() <= 1;
+    z.v100s = v100 && !one;
+    if (req.vision || z.slots > 1 || !one || core::policy::staging_possible(free_b, one_each, 2 * z.slot, g.n_expert))
         z.prompt_room = PromptPath::reserve_bytes(g, context);
-    z.fill_prompt_room = !v100 && req.gpus.cards.size() <= 1;
-    z.v100 = v100;
-    z.whole = v100 ? chunk_idle(g, context, req.vision) : 0;
+    z.fill_prompt_room = one;
+    z.whole = z.v100s ? chunk_idle(g, context, req.vision) : 0;
     return z;
 }
 
@@ -152,8 +152,8 @@ core::ExpertTier::Reserve tier_reserve(const Sizing& sizing) {
     res.copies = sizing.need - sizing.lendable;
     // Prompt buffers for at least an 8K-row chunk and staging for a layer's two-ahead copies of off-card experts.
     res.homes = sizing.need + sizing.prompt_room;
-    // (Lapilli) a V100 stages none, and reads a prompt in windows, without those buffers, when an expert is on no card
-    res.per_off = sizing.prompt_room && !sizing.v100 ? 2 * sizing.slot : 0;
+    // (Lapilli) two V100s stage none, and read a prompt in windows, without those buffers, when an expert is on no card
+    res.per_off = sizing.prompt_room && !sizing.v100s ? 2 * sizing.slot : 0;
     res.whole = sizing.whole;
     // Elastic ext_ copy slots live inside the idle prompt workspace during decode and are shrunk on demand by
     // PromptPath::begin(), so beside_homes reserves only the session/KV/scratch room (not the 8K prompt chunk). Beside a
@@ -866,10 +866,11 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     // has no home on the card: a prompt drops the copies beside the homes first and stages their experts too.
     if (tier_->main_card_homes() == 0) prompt_reserve_bytes_ = 0;
     if (prompt_reserve_bytes_ > 0) {
-        // (Lapilli) a V100 stages none, as in tier_reserve, nor keeps buffers for prompts it reads in windows
-        const int max_off = basalt::volta::card() ? 0 : tier_->most_off_without_ext((int) pack_.experts.size());
+        // (Lapilli) two V100s stage none, as in tier_reserve, nor keep buffers for prompts they read in windows
+        const bool v100s = basalt::volta::card() && !tier_->peers().empty();
+        const int max_off = v100s ? 0 : tier_->most_off_without_ext((int) pack_.experts.size());
         prompt_reserve_bytes_ += 2ull * (uint64_t) max_off * stage_slot_;
-        if (basalt::volta::card())
+        if (v100s)
             prompt_reserve_bytes_ -= core::policy::idle_beside_homes(chunk_idle(pack_.geo, ctx_, req.vision), tier_->main_card_homes(),
                                                                      tier_->peer_homes(), pack_.geo.n_expert);
         basalt::log::info("basalt mistral5", "prompt reserve: %.0f MiB free above the VRAM reserve (%d expert%s a layer staged)",

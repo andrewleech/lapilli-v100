@@ -383,8 +383,8 @@ struct Sizing {
     uint64_t kv_per_token = 0, kv_host_bytes = 0;
     uint64_t slot = 0, prompt_room = 0;
     bool fill_prompt_room = false;   // copies beside the homes fill the idle prompt room
-    bool v100 = false;               // (Lapilli) the main card stages no expert for a prompt (sizing.hpp)
-    uint64_t whole = 0;              // (Lapilli, V100) of prompt_room, what serves only while the cards hold every expert (chunk_idle)
+    bool v100s = false;              // (Lapilli) two V100s: the main card stages no expert for a prompt (sizing.hpp)
+    uint64_t whole = 0;              // (Lapilli) two V100s: of prompt_room, what serves only while the cards hold every expert (chunk_idle)
 };
 int verify_window_rows(const model::LoadRequest& req, int drafts);
 Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req,
