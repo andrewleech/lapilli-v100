@@ -8,6 +8,14 @@ target_link_libraries(adapter_files PUBLIC artifact json platform warnings)
 add_library(adapter_bank STATIC src/adapter/bank.cpp src/adapter/apply.cpp)
 target_include_directories(adapter_bank PRIVATE ${_gpu_include_directories})
 target_link_libraries(adapter_bank PUBLIC adapter_files kernels core ${_gpu_runtime_target})
+if(BUILD_TESTING)
+  # (Lapilli) what each card of a start must hold of the adapters (GPU, synthetic)
+  add_executable(adapter_bank_test tests/adapter/bank_test.cpp)
+  target_link_libraries(adapter_bank_test PRIVATE adapter_bank)
+  basalt_embed_manifest(adapter_bank_test)
+  basalt_gpu_test(NAME adapter_bank_test COMMAND adapter_bank_test)
+  set_tests_properties(adapter_bank_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+endif()
 
 # ---- model adapters ---------------------------------------------------
 # `model` is the registry and the adapter interface (shared code may use it). Each model is its own library under

@@ -34,6 +34,9 @@ public:
     /// Whether the current device holds every adapter's factors for layers [first, last) and outside the layers, the routed experts' too
     /// with `experts`; false with a line naming the card and the first place it lacks. For a start, once every card has its layers.
     bool holds(int64_t first, int64_t last, bool experts, std::string& err) const;
+    /// (Lapilli) The same of the routed experts' factors alone, all that a card which only runs experts reads: nothing is missing
+    /// when no adapter has any (Basalt #5223: such a start was refused).
+    bool holds_experts(int64_t first, int64_t last, std::string& err) const;
 
     /// The adapter of a request that names `name` (empty: names none).
     int find(const std::string& name) const;
@@ -66,6 +69,7 @@ private:
         std::vector<void*> owned;
     };
     bool place(Card& card, int device, bool experts, int64_t first, int64_t last, std::string& err);
+    bool lacks_none(int64_t first, int64_t last, bool dense, bool experts, std::string& err) const;
     Places places_;
     std::vector<std::string> names_;
     std::vector<Adapter> adapters_;

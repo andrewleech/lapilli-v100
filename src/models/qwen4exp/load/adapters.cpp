@@ -60,7 +60,10 @@ bool adapters_placed(const Context& context, std::string& err) {
     bool ok = on(0, 0, *context.multi_gpu ? (*context.split_at)[0] : layers, true);
     for (const auto& st : *context.stages) ok = ok && on(st->dev, st->lb, st->le, true);
     for (const auto& st : *context.pstages) ok = ok && on(st->dev, st->lo, st->hi, false);   // (such a prompt keeps to the main card)
-    if (context.peer->valid()) ok = ok && on(context.peer->device(), 0, layers, true);
+    if (context.peer->valid()) {   // (Lapilli) it runs routed experts, and no projection beside them
+        const core::OnDevice here(context.peer->device());
+        ok = ok && bank->holds_experts(0, layers, err);
+    }
     return ok;
 }
 

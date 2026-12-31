@@ -218,14 +218,17 @@ int Bank::by_id(uint64_t id) const {
     return kUnknown;
 }
 
-bool Bank::holds(int64_t first, int64_t last, bool experts, std::string& err) const {
+bool Bank::holds(int64_t first, int64_t last, bool experts, std::string& err) const { return lacks_none(first, last, true, experts, err); }
+bool Bank::holds_experts(int64_t first, int64_t last, std::string& err) const { return lacks_none(first, last, false, true, err); }
+
+bool Bank::lacks_none(int64_t first, int64_t last, bool dense, bool experts, std::string& err) const {
     int device = 0;
     if (cudaGetDevice(&device) != cudaSuccess) { err = "adapters: no current device"; return false; }
     const auto it = cards_.find(device);
     for (size_t a = 0; a < adapters_.size(); ++a)
         for (const Factors& f : adapters_[a].at) {
             const Place& at = places_.list[(size_t) f.place];
-            if ((at.experts > 0 && !experts) || (at.layer >= 0 && (at.layer < first || at.layer >= last))) continue;
+            if (!(at.experts > 0 ? experts : dense) || (at.layer >= 0 && (at.layer < first || at.layer >= last))) continue;
             const bool there = it != cards_.end() && it->second.table != nullptr;
             const kernels::adapter::Factors row = there ? it->second.rows[a * places_.list.size() + (size_t) f.place] : kernels::adapter::Factors{};
             if (row.rank == f.rank && (row.bias != nullptr) == !f.bias.empty()) continue;
