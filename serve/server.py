@@ -763,7 +763,7 @@ def catalog_models(ap, folder, settings, cfgs, known, refused, config) -> list[t
         name, file = (cfg or {}).get("model_name") or m.alias or Path(m.model).name, Path(m.model).name
         k = folder.match(m.model)
         if k:
-            folder.configured[k] = name
+            folder.configure(k, name, m.model)
         taken |= {name, file}
     out = []
     for k in folder.present():

@@ -1109,8 +1109,8 @@ function ligneModele(l, enService) {
     const id = l.row.id;
     const charge = enService && enService !== id && l.serviceCharge;   // (v0.8) the model in service holds the cards (a lazy server's: none)
     q.textContent = l.conf === "use" && l.plusieurs ? phrasePlusieurs(id, l.e.cle) : l.conf === "remove"
-      ? tr(`Remove ${id}? Its file (${go(l.s && l.s.taille)}\u00a0GB) is deleted from the model folder; you can download it again below.`,
-        `Supprimer ${id}\u00a0? Son fichier (${go(l.s && l.s.taille)}\u00a0Go) est effacé du dossier des modèles\u00a0; tu pourras le retélécharger plus bas.`)
+      ? tr(`Remove ${id}? Its file (${go(l.s && l.s.taille)}\u00a0GB) is deleted from the model folder; ${l.s && l.s.suite}.`,
+        `Supprimer ${id}\u00a0? Son fichier (${go(l.s && l.s.taille)}\u00a0Go) est effacé du dossier des modèles\u00a0; ${l.s && l.s.suite}.`)
       : l.conf === "unload"
       ? tr(`Unload ${id}? Its memory on the GPUs is freed; the next message loads it again.`, `Décharger ${id}\u00a0? Sa mémoire sur les cartes est libérée\u00a0; le prochain message le recharge.`)
       : charge ? tr(`Switch to ${id}? The server unloads ${enService}, then loads ${id}; requests wait meanwhile.`, `Passer à ${id}\u00a0? Le serveur décharge ${enService}, puis charge ${id}\u00a0; les demandes attendent pendant ce temps.`)
@@ -1155,7 +1155,7 @@ function dessinerModeles(m) {
     // model in service
     const sup = Catalogue.suppression(row.id);
     const tient = actuel && ["loaded", "asleep", "loading"].includes(e.cle);
-    const s = !sup ? null : {taille: sup.size, interdit: bloque || tient || !sup.ok,
+    const s = !sup ? null : {taille: sup.size, suite: sup.suite, interdit: bloque || tient || !sup.ok,
       titre: pourquoi || (tient ? tr(`${row.id} is the model in service: switch to another model, or unload it, first.`,
         `Le modèle ${row.id} est celui en service\u00a0: passe à un autre modèle, ou décharge-le, d'abord.`)
         : !sup.ok ? Catalogue.raison(sup.why, [row.id, sup.label]) : tr(`Remove ${row.id} from the disk`, `Supprimer ${row.id} du disque`))};
@@ -1167,7 +1167,7 @@ function dessinerModeles(m) {
   for (const l of lignes) { l.serviceCharge = serviceCharge; l.plusieurs = !!m.loaded_models; }
   const boite = $("modeles-liste");
   const cle = LANGUE + JSON.stringify([enService, lignes.map((l) => [l.row.id, l.e.cle, l.e.texte, l.e.erreur || "", l.actuel, l.conf,
-    l.b && [l.b.quoi, l.b.interdit, l.b.titre], l.s && [l.s.interdit, l.s.titre, l.s.taille], (l.row.meta || {}).n_ctx, modalites(l.row)])]);
+    l.b && [l.b.quoi, l.b.interdit, l.b.titre], l.s && [l.s.interdit, l.s.titre, l.s.taille, l.s.suite], (l.row.meta || {}).n_ctx, modalites(l.row)])]);
   if (boite.dataset.cle !== cle) {
     const ouvre = confirmation && !boite.querySelector(".modele__confirmer");
     boite.dataset.cle = cle;
@@ -1239,8 +1239,8 @@ async function supprimerModele(nom) {
   try {
     const j = await Catalogue.demanderSuppression(s.id);
     ok = true;
-    texte = tr(`${nom} was removed: its file (${go(j.freed)}\u00a0GB) was deleted from the model folder. You can download it again below.`,
-      `${nom} est supprimé\u00a0: son fichier (${go(j.freed)}\u00a0Go) a été effacé du dossier des modèles. Tu peux le retélécharger plus bas.`);
+    texte = tr(`${nom} was removed: its file (${go(j.freed)}\u00a0GB) was deleted from the model folder.${s.offert ? " You can download it again below." : ""}`,
+      `${nom} est supprimé\u00a0: son fichier (${go(j.freed)}\u00a0Go) a été effacé du dossier des modèles.${s.offert ? " Tu peux le retélécharger plus bas." : ""}`);
   } catch (e) {
     texte = tr(`${nom} was not removed. ${Catalogue.raison(e.detail || e.message, [nom, s.label])}`, `${nom} n'a pas été supprimé. ${Catalogue.raison(e.detail || e.message, [nom, s.label])}`);
   }

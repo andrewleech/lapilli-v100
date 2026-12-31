@@ -262,6 +262,7 @@ class PackInstaller(Installer):
         self.root = Path(root)
         self.python = python or sys.executable
         self.job_object: _Job | None = None
+        self.elsewhere: dict[str, Path] = {}               # a pack of the catalog the user's config names out of the folder
 
     # ----------------------------------------------------------------------------------------------- what is needed
     def converter(self) -> Path:
@@ -272,6 +273,20 @@ class PackInstaller(Installer):
 
     def installed(self, model: str) -> bool:
         return size_of(self.pack_path(model)) == C.MODELS[model]["pack"]["size"]
+
+    def pack_at(self, model: str) -> Path | None:
+        """Where this server has a model's pack, for a build that reads it: in the folder, or where the user's config names it."""
+        there = self.elsewhere.get(model)
+        if self.installed(model):
+            return self.pack_path(model)
+        return there if there is not None and size_of(there) == C.MODELS[model]["pack"]["size"] else None
+
+    def recipe(self, model: str) -> dict | None:
+        """How a model is built here now: its "lighter" recipe when this server has every pack that one uses, else its "build"
+        (None: a ready pack). Both make the same pack."""
+        spec = C.MODELS[model]
+        light = spec.get("lighter")
+        return light if light and all(self.pack_at(u) for u in light["uses"]) else spec.get("build")
 
     def work(self, model: str) -> Path:
         """A model's own folder under .install/ (its sources, its build): fixed, whatever folder the part being downloaded
@@ -285,10 +300,10 @@ class PackInstaller(Installer):
         if spec is None or spec["pack"] is None:
             return None
         files: list[tuple] = []                # (model it belongs to, catalog file, where it goes)
-        uses = [u for u in spec.get("build", {}).get("uses", ()) if not self.installed(u)]
+        build = self.recipe(model)
+        uses = [u for u in (build or {}).get("uses", ()) if self.pack_at(u) is None]
         for u in uses:
             files.append((u, C.MODELS[u]["source"], self.pack_path(u)))
-        build = spec.get("build")
         if build:
             for e in build["sources"]:
                 files.append((model, e, self.work(model) / e["dir"] / file_name(e)))
@@ -317,7 +332,7 @@ class PackInstaller(Installer):
         return {"files": len(files), "steps": steps, "download": download, "kept": have, "disk": need, "margin": MARGIN, "free": free,
                 "licenses": [{"name": C.LICENSES[k][0], "url": C.LICENSES[k][1]} for k in spec["licenses"]],
                 "uses": [{"model": u, "label": C.MODELS[u]["label"], "size": C.MODELS[u]["pack"]["size"]} for u in uses],
-                "build": bool(build), "blocked": why, "_files": files}
+                "build": bool(build), "blocked": why, "_files": files, "_recipe": build}
 
     # ----------------------------------------------------------------------------------------------- the install
     def start(self, model: str, label: str, plan: dict, accept: bool, done=None) -> dict:
@@ -385,9 +400,8 @@ class PackInstaller(Installer):
                 if ready and owner != model and done:      # a pack the model uses (the Flash-Next for Tinfield): served now
                     done(owner)
             self.parts_for(None)
-            build = spec.get("build")
-            if build:
-                self._build(model, spec, build)
+            if plan["_recipe"]:                            # the one its files were downloaded for
+                self._build(model, spec, plan["_recipe"])
             # the model into the router's list before the job says done: the page's next reading finds it there, with its name
             self._set(state="adding", stage="ready", file=None, speed=None, left_s=0, check=None, build=None)
             print(f"[models] installed: {self.job['label']}", flush=True)
@@ -466,7 +480,7 @@ class PackInstaller(Installer):
         if a == "{undo}":
             return str(undo)
         if a.startswith("{pack:"):
-            return str(self.pack_path(a[6:-1]))
+            return str(self.pack_at(a[6:-1]) or self.pack_path(a[6:-1]))
         if a.startswith("{src:"):
             return str(work / a[5:-1])
         return a
@@ -700,6 +714,11 @@ class ModelsFolder:
         """Why the catalog's `model` cannot run here with its measured settings (short_of_cards), before the engine is asked."""
         return short_of_cards(C.MODELS[model], machine())
 
+    def configure(self, model: str, name: str, path: str) -> None:
+        """The user's config (or command line) serves `model` from `path`, as `name`: a build that uses its pack reads it there."""
+        self.configured[model] = name
+        self.installer.elsewhere[model] = Path(path).absolute()
+
     def match(self, path: str) -> str | None:
         """The catalog model a configured file is (same name and size), if any."""
         p = Path(path)
@@ -723,19 +742,27 @@ class ModelsFolder:
                 state = "installed"
             else:
                 state = "absent"
+            if state == "absent" and "replaced_by" in m and not self._left(k, job):
+                continue                                  # a newer model takes its place: no longer offered to who does not have it
             plan = self.installer.plan(k) if state == "absent" else None
-            rows.append({"id": k, "label": m["label"], "description": m["description"],
+            text = (plan and (plan["_recipe"] or {}).get("description")) or m["description"]
+            rows.append({"id": k, "label": m["label"], "description": text,
                          "name": self.configured.get(k) or self.served.get(k), "state": state,
                          "unavailable": self.unavailable.get(k) if state == "installed" else None,
                          "size": m["pack"]["size"] if m["pack"] else None, "needs": m["needs"], "fits": fits(m, mach),
                          "build": "build" in m,
                          "install": None if plan is None else {x: y for x, y in plan.items() if not x.startswith("_")},
                          "measured": m["pack"] is not None,
+                         **({"replaced_by": m["replaced_by"]} if "replaced_by" in m else {}),
                          # (Lapilli) About > Models' "Remove": whether the page may delete its pack, else why not
                          **self._remove_view(k, state)})
         return {"folder": str(self.folder), "free": shutil.disk_usage(self.installer._existing(self.folder)).free,
                 "machine": {"gpus": len(mach["gpus"]), "ram_total": mach["ram_total"]},
                 "models": rows, "install_job": job, "kept": self.installer.kept(), "now": time.time()}
+
+    def _left(self, model: str, job: dict | None) -> bool:
+        """Whether a download of `model` left something here, or is the last one the page shows: its row keeps Resume and Remove."""
+        return self.installer.work(model).is_dir() or bool(job and job["model"] == model)
 
     def install(self, model: str, accept) -> dict:
         if model not in C.MODELS:
