@@ -149,8 +149,8 @@ skipped, which is most of the build time for DeepSeek.
 
 (Lapilli) `all` is the eight model families Lapilli runs on a V100. It leaves out ERNIE-5.5-Flash (`ernie55`), which does not
 compile for a V100 ([issue 47](https://github.com/chris83-dev/lapilli-v100/issues/47)), GLM-5.3-Flash (`glm5next`), never tried
-on one, and Muse Glimmer 1.5 (`museglimmer`), whose kernels use instructions a V100 does not have. One named in the list is
-built all the same.
+on one, and Muse Glimmer 1.5 (`museglimmer`), whose kernels use instructions a V100 does not have. One named in the list stops
+the configure, with the reason; `-DBASALT_UNPORTED_MODELS=ON` builds it as it is, for whoever ports it.
 
 | Model | Id |
 | --- | --- |

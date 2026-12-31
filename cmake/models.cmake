@@ -25,7 +25,7 @@ if(BASALT_MODELS STREQUAL "all")
   # (Lapilli) For a V100, `all` is the models Lapilli runs there, the Qwen3.6-35B-A3B (qwen35moe, which Basalt 0.12.0 left out of
   # its default build) included. Left out: ernie55, which does not compile for one (a kernel of mla_dsa_indexer.cuh that the
   # host compiler never sees, issue 47); glm5next, never tried on one; museglimmer, whose kernels are Blackwell's (attn_mma.cu,
-  # attn_prompt.cu, vision/kernels.cu: instructions a V100 does not have, not ported yet). Naming one in the list still builds it.
+  # attn_prompt.cu, vision/kernels.cu: instructions a V100 does not have, not ported yet). Naming one takes BASALT_UNPORTED_MODELS.
   if(BASALT_CUDA_CC EQUAL 70)
     list(REMOVE_ITEM BASALT_MODELS ernie55 glm5next museglimmer)
   else()
@@ -33,10 +33,22 @@ if(BASALT_MODELS STREQUAL "all")
   endif()
 endif()
 
+# (Lapilli) Why a model that `all` leaves out does not run on a V100. Naming one stops here, with its reason, rather than halfway
+# through the build with an error of the compiler; whoever ports it adds the option.
+set(BASALT_NO_V100_ernie55 "it does not compile for one (issue 47)")
+set(BASALT_NO_V100_glm5next "it was never tried on one")
+set(BASALT_NO_V100_museglimmer "its kernels use instructions that a V100 does not have")
+option(BASALT_UNPORTED_MODELS "(Lapilli) Build the models named in BASALT_MODELS even when no V100 runs them: to port one" OFF)
+
 list(REMOVE_DUPLICATES BASALT_MODELS)
 foreach(_m IN LISTS BASALT_MODELS)
   if(NOT _m IN_LIST BASALT_BUILTIN_MODELS)
     message(FATAL_ERROR "BASALT_MODELS names '${_m}', which is not a Basalt model. Valid: all, ${_basalt_valid}")
+  endif()
+  if(BASALT_CUDA_CC EQUAL 70 AND DEFINED BASALT_NO_V100_${_m} AND NOT BASALT_UNPORTED_MODELS)
+    message(FATAL_ERROR "BASALT_MODELS names '${_m}', a model of Basalt that Lapilli does not run on a V100 yet: ${BASALT_NO_V100_${_m}}. "
+                        "Give -DBASALT_MODELS=all to build every model it runs there, or a list without '${_m}'. "
+                        "To port it, add -DBASALT_UNPORTED_MODELS=ON.")
   endif()
 endforeach()
 
