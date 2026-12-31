@@ -11,6 +11,7 @@
 #include "attn_v70.hpp"
 
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -18,8 +19,6 @@
 
 #include <cmath>
 #include <cstdlib>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::gemma4 {
 namespace {
@@ -32,9 +31,13 @@ constexpr float kNeg = -1e30f;   // a row's maximum before its first key (finite
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("gemma4 ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("gemma4 %s: %s", what, cudaGetErrorString(e));
 }
 
+// Head `h`'s first element in cell `cell` of an fp16 cache: kernels.hpp's kv_row_off, in elements
+__device__ __forceinline__ int64_t kv_elem(int64_t cs, int64_t cell, int n_kv, int h, int hd) {
+    return cs ? cell * (cs / 2) + (int64_t) h * hd : (cell * n_kv + h) * hd;
+}
 __device__ __forceinline__ int acc_row(int lane) { return (lane & 1) + 8 * ((lane >> 2) & 1) + 4 * ((lane >> 4) & 1); }
 __device__ __forceinline__ int acc_col(int lane, int e) { return 8 * ((lane >> 3) & 1) + 4 * (e >> 2) + (lane & 2) + (e & 1); }
 __device__ __forceinline__ float row_max(float v) {   // over the four lanes of a row
@@ -114,7 +117,7 @@ __global__ void __launch_bounds__(PromptCfg<HD>::NTH, 1) prompt_v70_kernel(Promp
             const int key = ti * KT + cell_t + CSTEP * u;
             uint4 w = make_uint4(0, 0, 0, 0);
             if (key >= kmin && key <= kmax) {
-                if constexpr (POOL) w = *reinterpret_cast<const uint4*>(base + kv_elem(v_too ? p.vcs : p.cs, key % cap, a.n_kv, kvh, HD, 2) + d8);
+                if constexpr (POOL) w = *reinterpret_cast<const uint4*>(base + kv_elem(v_too ? p.vcs : p.cs, key % cap, a.n_kv, kvh, HD) + d8);
                 else w = *reinterpret_cast<const uint4*>(base + ((size_t) (key % cap) * a.n_kv + kvh) * HD + d8);   // the v0.12 read
             }
             if (v_too) fv[u] = w;
@@ -347,7 +350,7 @@ __global__ void __launch_bounds__(DecCfg<HD, ONE>::NTH) decode_v70_kernel(Decode
                 fv[2 * u] = fv[2 * u + 1] = make_uint4(0, 0, 0, 0);
                 if (key >= kmin && key <= kmax) {
                     // (v0.13) with the KV pool its cells' stride; without it the v0.12 read
-                    const __half* src = POOL ? a.k + kv_elem(p.cs, key % cap, a.n_kv, kvh, HD, 2) + 8 * pp
+                    const __half* src = POOL ? a.k + kv_elem(p.cs, key % cap, a.n_kv, kvh, HD) + 8 * pp
                                              : a.k + ((size_t) (key % cap) * a.n_kv + kvh) * HD + 8 * pp;
                     fv[2 * u] = *reinterpret_cast<const uint4*>(src);
                     fv[2 * u + 1] = *reinterpret_cast<const uint4*>(src + H);
@@ -360,8 +363,8 @@ __global__ void __launch_bounds__(DecCfg<HD, ONE>::NTH) decode_v70_kernel(Decode
                 fk[u] = fv[u] = make_uint4(0, 0, 0, 0);
                 if (key >= kmin && key <= kmax) {
                     if constexpr (POOL) {   // (v0.13) K and V each through kv_elem: with the KV pool their cells sit cs / vcs bytes apart
-                        fk[u] = *reinterpret_cast<const uint4*>(a.k + kv_elem(p.cs, key % cap, a.n_kv, kvh, HD, 2) + d8);
-                        fv[u] = *reinterpret_cast<const uint4*>(a.v + kv_elem(p.vcs, key % cap, a.n_kv, kvh, HD, 2) + d8);
+                        fk[u] = *reinterpret_cast<const uint4*>(a.k + kv_elem(p.cs, key % cap, a.n_kv, kvh, HD) + d8);
+                        fv[u] = *reinterpret_cast<const uint4*>(a.v + kv_elem(p.vcs, key % cap, a.n_kv, kvh, HD) + d8);
                     } else {   // the v0.12 reads
                         const size_t at = ((size_t) (key % cap) * a.n_kv + kvh) * HD + d8;
                         fk[u] = *reinterpret_cast<const uint4*>(a.k + at);

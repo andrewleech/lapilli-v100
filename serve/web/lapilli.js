@@ -410,10 +410,9 @@ function dessinerLora(L, occupe) {
          `Aucun adaptateur dans ${chemin} pour l'instant\u00a0: mets-y un fichier GGUF ou un dossier PEFT, puis ferme «\u00a0À propos\u00a0» et rouvre-le.`));
   const verrou = $("m-lora-verrou");
   verrou.hidden = !fixe;
-  if (fixe) {
-    if (/gpu-mode pool/.test(L.locked)) phraseDrapeaux(verrou, tr("A model on several engines (", "Un modèle sur plusieurs moteurs ("), "--gpu-mode", tr(" pool) takes its adapters from the command line.", " pool) prend ses adaptateurs de la ligne de commande."));
-    else phraseDrapeaux(verrou, tr("Set on the server's command line or in its config file (", "Ce réglage vient de la ligne de commande ou du fichier de config du serveur ("), "--lora", tr("): change it there.", ")\u00a0: change-le là-bas."));
-  }
+  if (fixe && /gpu-mode pool/.test(L.locked)) phraseDrapeaux(verrou, tr("A model on several engines (", "Un modèle sur plusieurs moteurs ("), "--gpu-mode", tr(" pool) takes its adapters from the command line.", " pool) prend ses adaptateurs de la ligne de commande."));
+  else if (fixe && / its --adapter:/.test(L.locked)) phraseDrapeaux(verrou, tr("Every request of this model runs with the adapter of its ", "Chaque demande de ce modèle passe par l'adaptateur de son option "), "--adapter", tr(": it takes no other.", "\u00a0: il n'en prend pas d'autre."));
+  else if (fixe) phraseDrapeaux(verrou, tr("Set on the server's command line or in its config file (", "Ce réglage vient de la ligne de commande ou du fichier de config du serveur ("), "--lora", tr("): change it there.", ")\u00a0: change-le là-bas."));
   // the adapters
   const liste = $("m-lora-liste"), lang = document.documentElement.lang;
   const cleA = JSON.stringify([fixe ? 0 : b.adapters.length, fichiers.map((f) => [f.file, f.kind, f.refused]), b.adapters.map((a) => a.file), lang, gele]);

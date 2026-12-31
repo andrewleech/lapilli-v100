@@ -28,7 +28,7 @@ constexpr int TILE = 128, KS = 32, STAGE = 2 * TILE * KS * 2;   // a stage: the 
 constexpr int SMEM = 2 * STAGE;
 // The hidden rows are carried 64 times smaller: they hold up to four million. The weights are SCALE times their values
 // (moe_v70_rows.cuh); both are powers of two, so nothing is rounded by them.
-constexpr float HIDDEN = 0.015625f;
+constexpr float HIDDEN = kHiddenScale;
 // Those of experts without a gate are squares, cap^2 = 256 at most for the one model that has them: carried 128 times larger, to
 // keep the small ones.
 constexpr float HIDDEN_ALONE = 128.0f;

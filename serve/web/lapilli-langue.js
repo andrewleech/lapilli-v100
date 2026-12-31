@@ -234,6 +234,8 @@ const SERVEUR_FR = [
    () => "les adaptateurs viennent de la ligne de commande du serveur ou de son fichier de config (--lora)\u00a0: change-les là"],
   [/^lora: the adapters of a model on several engines \(--gpu-mode pool\) are set on its command line$/,
    () => "les adaptateurs d'un modèle sur plusieurs moteurs (--gpu-mode pool) se donnent sur sa ligne de commande"],
+  [/^lora: every request of this model runs with the adapter of its --adapter: it takes no other$/,
+   () => "chaque demande de ce modèle passe par l'adaptateur de son option --adapter\u00a0: il n'en prend pas d'autre"],
   [/^lora: what this model takes is known once it has loaded: load it first$/,
    () => "les adaptateurs que ce modèle accepte se sauront quand il aura chargé\u00a0: charge-le d'abord"],
   [/^lora: this model takes no adapters$/, () => "ce modèle ne prend pas d'adaptateurs"],

@@ -48,8 +48,12 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
         if (!wg || !wu || !wd) return false;
         if (!native_proj(m.gemm, wg, m.mixed_h, m.sgate, T, v.name("ffn_gate.weight"), err)) return false;
         if (!native_proj(m.gemm, wu, m.mixed_h, m.sup, T, v.name("ffn_up.weight"), err)) return false;
+        using basalt::models::qwen4exp::Proj;
+        adapt(l, {{Proj::Gate, m.sgate, g.n_ff}, {Proj::Up, m.sup, g.n_ff}}, m.mixed_h);
         swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs, g.n_ff);
-        return native_proj(m.gemm, wd, m.sh_h, m.bo, T, v.name("ffn_down.weight"), err);
+        if (!native_proj(m.gemm, wd, m.sh_h, m.bo, T, v.name("ffn_down.weight"), err)) return false;
+        adapt(l, {{Proj::Down, m.bo, N}}, m.sh_h);
+        return true;
     }
     const core::WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
                           *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);

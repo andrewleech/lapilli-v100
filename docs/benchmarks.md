@@ -1,4 +1,4 @@
-# Benchmarks
+# Benchmarks: how fast Lapilli is on one V100 card and on two
 
 What Lapilli v0.16 does on one Tesla V100 32 GB, model by model, against the other engines that run these models on the same
 card, and against Lapilli v0.14. Every figure of a chart is in the table under it, and every figure comes from

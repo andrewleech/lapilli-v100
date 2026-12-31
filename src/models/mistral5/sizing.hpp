@@ -1,48 +1,39 @@
 // src/models/mistral5/sizing.hpp - (Lapilli, V100) size_start (model.hpp) told whether the main card has the driver's virtual memory
-// management, so that a CPU test reads both answers on any machine. The start and its dry run ask the card (core::vmm::supported).
-// tier_reserve and share_prompt likewise: told whether the cards are V100s, or asking them. chunk_idle: what the start and its dry run keep there
-// for a picture. context_refusal: their words when the context does not fit.
+// management and whether it is a V100, so that a CPU test reads every answer on any machine. The start and its dry run ask the card
+// (core::vmm::supported, volta::card). share_prompt likewise: told whether the cards are V100s, or asking them. chunk_idle: what the start and
+// its dry run keep there for a picture.
 #pragma once
 
 #include "models/mistral5/model.hpp"
 
 #include <cstdint>
-#include <string>
 
 namespace basalt::models::mistral5 {
 
 /// With `vmm`, a slot's cells are backed as its conversation grows: the pool holds one whole context, a tier that learns keeps one
 /// slot's state free, and one card's copies may use the context's unbacked tail (`lendable`). Without (a V100 under Windows), every
-/// slot takes the whole context's cells and its own state when its session opens: `cells`, `pool` and `need` count them all, and
-/// nothing is lendable. The same bytes both ways for one slot, `lendable` aside.
-Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req, bool vmm);
+/// slot takes the whole context's cells and its own state when its session opens: `cells`, `pool`, `kv_per_token` and `need` count them
+/// all, and nothing is lendable. The same bytes both ways for one slot, `lendable` aside.
+///
+/// With `v100`, no expert is copied in for a prompt chunk: each card computes the ones it holds, so tier_reserve leaves nothing free for the
+/// staging of those off the card (`per_off` 0), and a chunk's buffers always have their room beside the homes, which lend none. With an expert
+/// in RAM its prompts are read in decode windows (PromptV70::ready): that room is kept only while the cards hold them all (`whole`: chunk_idle).
+Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req,
+                  const std::vector<ExpertLayer>& layers, uint64_t free_b, bool vmm, bool v100);
 
 /// Whether a start refuses --kv-pool N|full (`kv_floor`): with `vmm` the pool holds one whole context and the slots' state, and no floor.
 /// Without, every slot's whole context is taken at the start (size_start): any floor is held already, and the start goes on, as Gemma 4's.
 inline bool refuses_floor(int64_t kv_floor, bool vmm) { return vmm && kv_floor != 0; }
 
-/// tier_reserve (model.hpp) told whether the main card is a V100: no expert is copied in for a prompt chunk there, each card computes the
-/// ones it holds, so nothing is left free for the staging of those off the card (`per_off` 0). With an expert in RAM its prompts are read in
-/// decode windows (PromptV70::ready): the chunk's buffers are kept only while the cards hold them all (`whole`: chunk_idle).
-core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, int64_t context, uint64_t slot, bool v100);
-
 /// Of the buffers kept for a prompt chunk, what a V100's homes take when an expert is on no card: all of them, or with --vision all but the
-/// room of a picture: its encode is refused without encoder_bytes free above the VRAM reserve (Session::encode_image), and homes lend none.
-/// That room holds the kernel modules' a second time: on newer cards a start takes some 80 MiB past the first (memory_plan.cpp, kRuntimeBytes),
-/// and what cuBLAS loads for one picture stays on the card for the next.
+/// room of a picture: its encode is refused without ImageEncoder::region_bytes free above the VRAM reserve (Session::encode_image), and homes
+/// lend none. That room holds the kernel modules' a second time: on newer cards a start takes some 80 MiB past the first (memory_plan.cpp,
+/// kRuntimeBytes), and what cuBLAS loads for one picture stays on the card for the next.
 uint64_t chunk_idle(const Geometry& g, int64_t context, bool images);
-/// The device bytes an encode of the largest picture takes: ImageEncoder::region_bytes for the dry run, which stages no encoder. The start
-/// checks that they agree.
-uint64_t encoder_bytes(const Geometry& g);
 
-/// The refusal of a context the main card cannot hold, the same words for the start and its dry run: `need` bytes and the VRAM `reserve` to
-/// keep free, against the `free` ones the weights leave. Its way out names no other --kv: a position takes as many bytes in int8 as in fp8
-/// (kv_row_bytes).
-inline std::string context_refusal(int64_t context, uint64_t need, uint64_t reserve, uint64_t free, int slots) {
-    return "--max-context " + std::to_string(context) + " needs " + std::to_string((need + reserve) >> 20) + " MiB (" +
-           std::to_string(reserve >> 20) + " MiB of it VRAM reserve), " + std::to_string(free >> 20) + " MiB available; lower --max-context" +
-           (slots > 1 ? " or --max-running" : "");
-}
+/// What the refusal of a context the main card cannot hold adds to a lower --max-context (context_room_refusal): without virtual memory
+/// management every slot holds its whole context, so fewer slots are a way out too.
+inline const char* refusal_way_out(int slots, bool vmm) { return slots > 1 && !vmm ? " or --max-running" : ""; }
 
 /// On two V100s in gpu-mode peer, each card computes the rows of a prompt chunk that choose its own experts: fills `s` with what the
 /// tier opens the second card's share by (its `share_` fields, and the experts' shape: core::ExpertTier::share_dims). On any other

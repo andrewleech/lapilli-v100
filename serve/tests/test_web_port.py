@@ -118,7 +118,7 @@ class Table(unittest.TestCase):
 
     def test_the_scripts_call_each_route_on_its_side(self):
         """The page's own routes where the page is, the API's at window.BT_API_ORIGIN (Api.vers in Lapilli's scripts)."""
-        variables = {("chat.js", "url"), ("monitor.js", "path"), ("topbar.js", "path"), ("topbar.js", "path()"),       # whose addresses are
+        variables = {("app.js", "path"), ("chat.js", "url"), ("monitor.js", "path"), ("topbar.js", "path"), ("topbar.js", "path()"),       # whose addresses are
                      ("lapilli-voix-carte.js", "chemin"), ("lapilli.js", "f")}                 # api/... strings, read below, or the page's files
         read = 0
         for f in sorted(WEB.glob("*.js")):

@@ -116,8 +116,10 @@ class Base(unittest.TestCase):
             with e:
                 return e.code, json.loads(e.read())
 
-    def offered(self):
-        return "search the web" in self.tok.decode(self.engine.prompts[0])
+    def check_tools(self, disabled):
+        prompt = self.tok.decode(self.engine.prompts[0])
+        self.assertIn("search the web", prompt)
+        self.assertEqual("Do not call tools" in prompt, disabled)
 
     def opening(self, name):
         return "<tool_call>\n" + (f"<function={name}>\n" if name else "")
@@ -196,7 +198,7 @@ class OpenAI(Base):
                 for later in self.engine.prompts[1:]:
                     self.assertEqual(later[:len(first)], first)
                     self.assertNotIn("<tool_call>", self.tok.decode(later[len(first):]))
-                self.assertEqual(self.offered(), extra.get("tool_choice") != "none")
+                self.check_tools(extra.get("tool_choice") == "none")
 
     def test_a_call_written_under_none_is_the_answers_text(self):
         self.engine.ANSWER = call = self.opening("search") + ARGS
@@ -217,9 +219,13 @@ class OpenAI(Base):
             for asked, want in ((True, ("tool_calls", [("search", {"q": "2+2"})])), (False, ("stop", [])), ("yes", ("stop", []))):
                 for stream in (False, True):
                     with self.subTest(tools=tools, asked=asked, stream=stream):
+                        self.engine.prompts = []
                         out = self.chat(calls_without_tools=asked, stream=stream, **tools)
                         self.assertEqual(self.call_of(*out, stream)[:2], want)
-                        self.assertFalse(self.offered())
+                        if "tool_choice" in tools:
+                            self.check_tools(True)                  # declared all the same, and forbidden
+                        else:
+                            self.assertNotIn("search the web", self.tok.decode(self.engine.prompts[0]))
         self.assertIn("calls_without_tools: true", (ROOT / "serve/web/lapilli.js").read_text(encoding="utf-8"))
 
     def test_flat_shape_names_a_function(self):
@@ -314,7 +320,7 @@ class Anthropic(Base):
                 code, b = self.msg(**extra)
                 self.assertEqual(code, 200, b)
                 self.assertEqual(b["stop_reason"], "end_turn")
-                self.assertEqual(self.offered(), (choice or {}).get("type") != "none")
+                self.check_tools((choice or {}).get("type") == "none")
 
     def test_disable_parallel_tool_use_reaches_the_engine_grammar(self):
         self.svc.grammar = True
@@ -377,7 +383,7 @@ class Responses(Base):
                 self.engine.prompts = []
                 code, b = self.resp(tool_choice=choice)
                 self.assertEqual(self.calls(code, b), [])
-                self.assertEqual(self.offered(), choice == "auto")
+                self.check_tools(choice == "none")
 
     def test_invalid_choices_are_400s(self):
         for choice in ({"type": "function", "name": "nope"}, "sometimes", {"type": "web_search"}):

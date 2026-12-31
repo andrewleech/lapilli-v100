@@ -27,6 +27,7 @@
 
 #pragma once
 
+#include "native_mmvq_files.hpp"
 #include "native_mmvq_q6k.cuh"
 #include "native_mmvq_small.cuh"
 
@@ -39,6 +40,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 namespace basalt::kernels {
 namespace {
@@ -259,22 +261,12 @@ struct SmallTraits {
     __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int k) { return small_q8_dot(r.w, x, k); }
 };
 
-// NW warps per block and ROWS rows per block. The EXACT layout (NW = 4, ROWS = 1, or 4 for small K) is the
-// ncols = 1 layout and keeps every column bitwise equal to a single-column call. The UPSTREAM layout is
-// llama.cpp's generic multi-column table (ncols 2-4: 4 warps; 5-8: 2 warps; always 2 rows per block): faster,
-// equal to ncols = 1 only to float rounding (the cross-warp reduction groups partial sums differently).
-// BASALT_MULTI_EXACT (read once at start, Lapilli, V100): 0 takes the upstream layout for ncols > 1; unset or any
-// other value keeps the exact layout. Tests still set it with native_mmvq_set_multi_exact.
-static bool multi_exact_from_env() {
-    const char* e = std::getenv("BASALT_MULTI_EXACT");
-    return !(e != nullptr && e[0] == '0' && e[1] == 0);
-}
-bool g_multi_exact = multi_exact_from_env();   // the upstream layout is not the default
-
-template<typename F, int NCOLS, int NW, int ROWS>
+// WARPS warps per block and ROWS rows per block (1, or 2 for a small K): the ncols = 1 layout, which keeps every column
+// bitwise equal to a single-column call.
+template<typename F, int NCOLS, int ROWS>
 __device__ __forceinline__ void mmvq_multi_body(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
                                                 float* __restrict__ y, int n_in, int n_out, int bx) {
-    constexpr int BPI = F::BPI * NW / WARPS;           // blocks per iteration scale with the warp count
+    constexpr int BPI = F::BPI;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * bx;
     const int blocks_per_row = n_in / F::DIV;
@@ -295,7 +287,7 @@ __device__ __forceinline__ void mmvq_multi_body(const typename F::Block* __restr
             }
         }
     }
-    __shared__ float partial[NW - 1 > 0 ? NW - 1 : 1][NCOLS][ROWS][WARP];
+    __shared__ float partial[WARPS - 1][NCOLS][ROWS][WARP];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int j = 0; j < NCOLS; ++j)
@@ -309,29 +301,29 @@ __device__ __forceinline__ void mmvq_multi_body(const typename F::Block* __restr
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) {
 #pragma unroll
-            for (int l = 0; l < NW - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
+            for (int l = 0; l < WARPS - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
             tmp[j][i] = warp_sum(tmp[j][i]);
             if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
         }
     }
 }
 
-template<typename F, int NCOLS, int NW, int ROWS>
-__launch_bounds__(NW * WARP, (ROWS <= 2 ? 4 : 1))
+template<typename F, int NCOLS, int ROWS>
+__launch_bounds__(WARPS * WARP, (ROWS <= 2 ? 4 : 1))
 __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w,
                                          const Q81Block* __restrict__ x,
                                          float* __restrict__ y, int n_in, int n_out) {
-    mmvq_multi_body<F, NCOLS, NW, ROWS>(w, x, y, n_in, n_out, int(blockIdx.x));
+    mmvq_multi_body<F, NCOLS, ROWS>(w, x, y, n_in, n_out, int(blockIdx.x));
 }
 
-// Tiles of MAX_NCOLS columns side by side (blockIdx.y: tile): each tile is native_mmvq_multi_kernel's exact layout on
+// Tiles of MAX_NCOLS columns side by side (blockIdx.y: tile): each tile is native_mmvq_multi_kernel's layout on
 // its columns, so every column keeps a single-column call's bits; ROWS rows a block read each column once per block.
 template<typename F, int ROWS>
 __launch_bounds__(WARPS * WARP, (ROWS <= 2 ? 4 : 1))
 __global__ void native_mmvq_tiles_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
                                          float* __restrict__ y, int n_in, int n_out) {
     const std::size_t tile = blockIdx.y;
-    mmvq_multi_body<F, MAX_NCOLS, WARPS, ROWS>(w, x + tile * MAX_NCOLS * (n_in / Q8K), y + tile * MAX_NCOLS * n_out,
+    mmvq_multi_body<F, MAX_NCOLS, ROWS>(w, x + tile * MAX_NCOLS * (n_in / Q8K), y + tile * MAX_NCOLS * n_out,
                                                n_in, n_out, int(blockIdx.x));
 }
 
@@ -339,7 +331,7 @@ template<typename F, int NCOLS>
 __launch_bounds__(WARPS * WARP, 4)   // native_mmvq_multi_kernel's bound at one row a block
 __global__ void native_mmvq_multi_seg_kernel(const typename F::Block* __restrict__ w, SegArgs a, int n_in) {
     const SegPick p = seg_pick(a, int(blockIdx.x));
-    mmvq_multi_body<F, NCOLS, WARPS, 1>(w + std::size_t(p.row0) * (n_in / F::DIV), p.x, p.y, n_in, p.n_out, p.bx);
+    mmvq_multi_body<F, NCOLS, 1>(w + std::size_t(p.row0) * (n_in / F::DIV), p.x, p.y, n_in, p.n_out, p.bx);
 }
 
 // ---------------------------------------------------------------- V100 (Lapilli): Q5_K columns, R rows a warp
@@ -354,18 +346,12 @@ __global__ void native_mmvq_multi_seg_kernel(const typename F::Block* __restrict
 // columns its call holds (dec_gdn_parity and q5k_head_parity check that a column is the same at every width), so a
 // drafter's verify window could change the text. One model turns it on at load (native_mmvq_default_multi_v70):
 // its text already depends on where its experts live, and the layout writes its code ~7 % faster with the drafter.
-int g_multi_v70 = [] {   // 0: off (the default); -1: the device decides (on for compute capability 7.x)
-    const char* e = std::getenv("BASALT_MULTI_V70");
-    if (e == nullptr || *e == 0) return 0;
-    if (e[0] == 'a' && e[1] == 'u' && e[2] == 't' && e[3] == 'o' && e[4] == 0) return -1;
-    const int r = std::atoi(e);
-    return (r == 1 || r == 2 || r == 4) ? r : 0;
-}();
+// (mmvq_files::multi_v70, one value for native_mmvq.cu and native_mmvq_kquant.cu)
 
 // The rows a warp for an NCOLS-column call on the current device, or 0 for the other layouts.
 template<int NCOLS>
 int multi_v70_rows() {
-    if (g_multi_v70 >= 0) return g_multi_v70;
+    if (mmvq_files::multi_v70 >= 0) return mmvq_files::multi_v70;
     static int major[64] = {};   // per device, 0 = not read yet, -1 = unreadable
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {

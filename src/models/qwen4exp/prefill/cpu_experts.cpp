@@ -11,8 +11,8 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <memory>

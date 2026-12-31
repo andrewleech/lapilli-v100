@@ -1,8 +1,10 @@
 // src/models/inkling2/kernels/prompt_ops.cu - the prompt path's small kernels: the staged sliding-window keys moved into
 // the window rings, the rows' positions, the experts' remap and combine.
+#include "basalt/kernels/volta_card.hpp"
 #include "basalt/kernels/volta_compat.cuh"
 #include "basalt/models/inkling2/prompt_kernels.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -10,15 +12,13 @@
 #include <algorithm>
 #include <atomic>   // (Lapilli) ctrl_up_blend_prompt_mode
 #include <cstdlib>  // (Lapilli) BASALT_INK_CTRL_F32
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::inkling2 {
 namespace {
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + cudaGetErrorString(e));
+    if (e != cudaSuccess) basalt::throw_runtime("inkling2 %s: %s", what, cudaGetErrorString(e));
 }
 
 // One 16-byte piece of one position's cell (its key or value rows of every head): x = position, y = (value).
@@ -540,7 +540,7 @@ bool ctrl_f32_on() {
         const char* e = std::getenv("BASALT_INK_CTRL_F32");
         return !(e != nullptr && e[0] == '0' && e[1] == 0);
     }();
-    return env_on && volta_device();
+    return env_on && basalt::volta::card();
 }
 
 std::atomic<int> g_ctrl_up_mode{0};   // ctrl_up_blend_prompt_mode
@@ -552,7 +552,7 @@ void ctrl_prompt_f32_mode(int mode) { g_ctrl_f32_mode.store(mode, std::memory_or
 
 void ctrl_down_prompt(const float* dest, const float* msg, const uint16_t* w_down, int rows, int rank, float* hid, void* stream) {
     if (rows <= 0) return;
-    if (rank <= 0 || rank % 16 != 0) throw std::runtime_error("inkling2 ctrl_down_prompt: rank");
+    if (rank <= 0 || rank % 16 != 0) basalt::throw_runtime("inkling2 ctrl_down_prompt: rank");
     if (ctrl_f32_on()) {   // (Lapilli) a V100: plain FP32 (ctrl_down_prompt_f32_kernel)
         const dim3 grid((unsigned) ((rows + kCfRows - 1) / kCfRows), (unsigned) ((rank + kCfN - 1) / kCfN));
         ctrl_down_prompt_f32_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(dest, msg, w_down, hid, rows, rank);
@@ -567,12 +567,12 @@ void ctrl_down_prompt(const float* dest, const float* msg, const uint16_t* w_dow
 void ctrl_up_blend_prompt(const float* dest, const float* msg, const float* hid, const uint16_t* w_gf, int rows, int rank,
                           float* out, void* stream) {
     if (rows <= 0) return;
-    if (rank <= 0 || rank % 8 != 0) throw std::runtime_error("inkling2 ctrl_up_blend_prompt: rank");
+    if (rank <= 0 || rank % 8 != 0) basalt::throw_runtime("inkling2 ctrl_up_blend_prompt: rank");
     const int mode = g_ctrl_up_mode.load(std::memory_order_relaxed);
     if (mode == 0 && ctrl_f32_on()) {   // (Lapilli) a V100: plain FP32 (ctrl_up_blend_prompt_f32_kernel)
         const dim3 grid((unsigned) ((rows + kCgRows - 1) / kCgRows), (unsigned) (kWidth / kCgC));
         ctrl_up_blend_prompt_f32_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(dest, msg, hid, w_gf, out, rows, rank);
-    } else if (mode == 2 || (mode == 0 && volta_device())) {   // (Lapilli) a V100: v0.7's tiling, the same bits
+    } else if (mode == 2 || (mode == 0 && basalt::volta::card())) {   // (Lapilli) a V100: v0.7's tiling, the same bits
         const dim3 grid((unsigned) ((rows + kCuT - 1) / kCuT), (unsigned) (kWidth / kCuC70));
         ctrl_up_blend_prompt_v70_kernel<<<grid, 32 * kCuW70, 0, (cudaStream_t) stream>>>(dest, msg, hid, w_gf, out, rows, rank);
     } else {
@@ -587,7 +587,7 @@ namespace {
 // Matches block_q8_1_mmq (MMQ_Q8_1_DS_LAYOUT_D4): 4 float scales + 128 int8 codes = 144 bytes per 128 values.
 // Writes 4 floats of a 32-value block (8 consecutive lanes -> 32 values) into prefill::q8 planes:
 // int8 codes [rows][cols] and coalesced fp32 scales [cols / 32][sc_ld] (sc_ld = act_scale_ld(rows)).
-__device__ __forceinline__ void emit_q8_planes_sub32(float4 v, int col, int r, int cols, int64_t sc_ld,
+__device__ __forceinline__ void emit_q8_planes_sub32(float4 v, int col, int r, int rows, int cols, int64_t sc_ld,
                                                      int8_t* __restrict__ codes, float* __restrict__ scales) {
     float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
 #pragma unroll
@@ -599,7 +599,7 @@ __device__ __forceinline__ void emit_q8_planes_sub32(float4 v, int col, int r, i
     const uint32_t q2 = (uint32_t) (uint8_t) (int8_t) __float2int_rn(v.z * id);
     const uint32_t q3 = (uint32_t) (uint8_t) (int8_t) __float2int_rn(v.w * id);
     *reinterpret_cast<uint32_t*>(codes + (size_t) r * cols + col) = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
-    if ((threadIdx.x & 7) == 0) scales[(int64_t) (col >> 5) * sc_ld + r] = d;
+    basalt::prefill::q8::store_act_scale<8>(scales + (int64_t) (col >> 5) * sc_ld, r, rows, sc_ld, d);
 }
 
 constexpr int kNormQ8Threads = 288;   // 288 * 8 floats = kWidth (2304); 2 float4s per thread, 8 threads per 32-block
@@ -638,7 +638,7 @@ __global__ void __launch_bounds__(kNormQ8Threads)
         const float4 wv = w4[c4];
         const float4 nv = make_float4(xv[j].x * inv * wv.x, xv[j].y * inv * wv.y,
                                       xv[j].z * inv * wv.z, xv[j].w * inv * wv.w);
-        emit_q8_planes_sub32(nv, c4 * 4, r, kWidth, sc_ld, codes, scales);
+        emit_q8_planes_sub32(nv, c4 * 4, r, rows, kWidth, sc_ld, codes, scales);
     }
 }
 
@@ -655,7 +655,7 @@ __global__ void __launch_bounds__(kGateQ8Threads)
     const float4 g = *reinterpret_cast<const float4*>(yq + (size_t) r * yq_ld + kOffGate + col);
     const float4 v = make_float4(a.x / (1.f + expf(-g.x)), a.y / (1.f + expf(-g.y)),
                                  a.z / (1.f + expf(-g.z)), a.w / (1.f + expf(-g.w)));
-    emit_q8_planes_sub32(v, col, r, kHeads * kHeadDim, sc_ld, codes, scales);
+    emit_q8_planes_sub32(v, col, r, rows, kHeads * kHeadDim, sc_ld, codes, scales);
 }
 
 }  // namespace
@@ -717,7 +717,7 @@ __global__ void __launch_bounds__(kCombF16Threads)
 
 void moe_combine_f16(const uint16_t* out, const float* w, int rows, int k, float* y, void* stream, const int32_t* ids) {
     if (rows <= 0) return;
-    if (k <= 0 || k > 32) throw std::runtime_error("inkling2 moe_combine_f16: k");
+    if (k <= 0 || k > 32) basalt::throw_runtime("inkling2 moe_combine_f16: k");
     moe_combine_f16_kernel<<<(unsigned) rows, kCombF16Threads, 0, (cudaStream_t) stream>>>(out, w, k, y, ids);
     check("moe_combine_f16");
 }

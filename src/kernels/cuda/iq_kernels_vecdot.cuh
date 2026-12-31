@@ -5,6 +5,7 @@
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/mxfp4_scale.hpp"
 #include "basalt/kernels/packed_byte.hpp"
+#include "basalt/kernels/weight_load.cuh"
 #include "basalt/log.hpp"
 
 #include <cuda_fp16.h>

@@ -21,7 +21,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from serve.api.lora import (LOCKED_COMMAND_LINE, LOCKED_POOL, REQUEST_KEY, Adapters, LoraError, check_page,
+from serve.api.lora import (ALWAYS_ADAPTED, LOCKED_ADAPTED, LOCKED_COMMAND_LINE, LOCKED_POOL, REQUEST_KEY, Adapters, LoraError, check_page,
                             folder_entries, refused_file)
 from serve.api.lora_size import mib, need_bytes, size_of
 from serve.engine import settings as page
@@ -540,7 +540,7 @@ class Start(unittest.TestCase):
                 mock.patch.object(server, "pool_plans", side_effect=lambda *a: [{"devices": str(i), "cards": [{"smi": i}]}
                                                                                for i in (0, 1)]), \
                 mock.patch.object(server, "flag_refused", side_effect=lambda *a: False), \
-                mock.patch.object(server, "engine_flags_of", return_value={"--lora-vram-mib", "--max-context"}), \
+                mock.patch.object(server, "engine_flags_of", return_value={"--lora-vram-mib", "--max-context", "--adapter"}), \
                 mock.patch.object(server, "Registry", Spy), mock.patch.object(server.threading, "Thread", thread), \
                 mock.patch.object(server.time, "sleep", sleep), \
                 mock.patch.object(server, "serve", side_effect=lambda *a, **k: mock.MagicMock()):
@@ -669,6 +669,24 @@ class Start(unittest.TestCase):
             lp = svc.page_settings["lora"]
             self.assertEqual((lp["source"], lp["pool"], lp["kept"]["names"]), ("none", True, {"m-lora": {"hotdogs": 1.0}}))
             self.assertEqual(svc.page_lora_view()["locked"], LOCKED_POOL)
+
+    def test_a_model_whose_every_request_has_an_adapter_of_basalts_takes_none(self):
+        # an entry's "adapter" (--adapter FILE, without a name) is every request's: the page's stay kept, unused, and the page
+        # says why; the entry's own "lora" stops the model's start
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            adapters_folder(root)
+            (root / "pi.gguf").write_bytes((root / "lora" / "hotdogs.gguf").read_bytes())
+            kept = {"lora": block(names={"m-lora": {"hotdogs": 1.0}})}
+            slot, said = self.start({"adapter": "pi.gguf"}, kept, root)
+            self.assertEqual(slot.state, "ready", (said, slot.error))
+            self.assertIn("--adapter", slot.svc.engine.spawn[1])
+            self.assertIsNone(slot.svc.lora)
+            self.assertNotIn("m-lora", slot.svc.served_names())
+            self.assertEqual(slot.svc.page_settings["lora"]["kept"]["names"], {"m-lora": {"hotdogs": 1.0}})
+            self.assertEqual(slot.svc.page_lora_view()["locked"], LOCKED_ADAPTED)
+            slot, said = self.start({"adapter": "pi.gguf", "lora": {"domain": "lora/hotdogs.gguf"}}, None, root)
+            self.assertEqual((slot.state, slot.error), ("failed", ALWAYS_ADAPTED), said)
 
     def test_a_name_another_model_has_is_left_out(self):
         from serve.server import drop_taken_page_names

@@ -1,7 +1,19 @@
 // src/program/serve/session_engine.cpp - the session server's start: its model and slots, the info lines, the memory
 // commands, and run_session.
+#include "prompt_window.hpp"
 #include "session_runtime.hpp"
 #include "basalt/core/vmm.hpp"   // (Lapilli) INFO vmm=
+#include "basalt/platform/clock.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace basalt::program::serve {
 
@@ -17,18 +29,20 @@ int SessionRuntime::init_before_input() {
     const int lookup = session().max_lookup_window();
     // --reproducible prices the windows by the prior shape alone, so the picks follow the drafts' outcomes
     const bool timed = prior.timed && session().timed_windows() && !o.reproducible;
-    const bool stabilize = o.gpus.cards.size() == 1 && sessions_.size() == 1 && session().max_window() == 4 &&
+    const bool wide_solo = o.gpus.cards.size() == 1 && sessions_.size() == 1 && session().max_window() == 4 &&
                            lookup >= basalt::spec::DraftPolicy::kMaxT &&
                            session().measured_rounds() && session().copy_drafts();
+    lookup_prompt_rows = wide_solo && !o.reproducible;
+    lookup_full_series = session().full_series_only();
     if (session().max_window() > 1)
         basalt::log::info("basalt serve", "draft prior: %s, off-card share %.3f, round times %s",
                           prior.v100_shape ? "the V100's shape" : prior.spilled_shape ? "the CPU-spilled shape" : "Basalt's blend",
                           off_card, prior.timed ? "read" : "not read");
     // (Lapilli) two bools side by side: stabilize_width (Basalt's) comes before v100_shape (draft_policy.hpp)
-    policy.emplace(lookup, 0.03, timed, off_card, stabilize, prior.v100_shape);
-    bpolicy.emplace(lookup, 0.03, timed, off_card, stabilize, prior.v100_shape);
+    policy.emplace(lookup, 0.03, timed, off_card, wide_solo, prior.v100_shape);
+    bpolicy.emplace(lookup, 0.03, timed, off_card, wide_solo, prior.v100_shape);
     if (session().drafters() > 1) {   // a second drafter: its own costs and rates, and which of the two drafts
-        policy2.emplace(lookup, 0.03, timed, off_card, stabilize, prior.v100_shape);
+        policy2.emplace(lookup, 0.03, timed, off_card, wide_solo, prior.v100_shape);
         choice.emplace();
     }
     if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096, lookup_fill_cap());
@@ -38,6 +52,10 @@ int SessionRuntime::init_before_input() {
     }
     conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots,
                           o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value);
+    conversations->on_drop([](const basalt::core::SavedConversation& gone, basalt::core::ConversationDrop cause) {
+        basalt::log::info("basalt serve", "conversation cache: dropped a parked conversation of %zu tokens (%.0f MiB): %s",
+                          gone.live.ids.size(), (double) gone.bytes() / 1048576.0, basalt::core::conversation_drop_text(cause));
+    });
     if (o.conversation_cache_mib > 0 && o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value)
         basalt::log::info("basalt serve", "conversation cache: value eviction, the least expected prefill saved per MiB leaves first");
     // Parked conversations are the one host region here nothing else pins, so left alone the OS compresses them
@@ -138,8 +156,10 @@ int SessionRuntime::init_after_input() {
     start_guard();
     // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches or its own
     if (o.vision_in_engine && (sessions_[0]->reads_patches() || sessions_[0]->reads_video())) std::printf("%s\n", basalt::vision::video_line().c_str());
+    const bool yield_media = prefill_yields_media(sessions_[0]->prefill_yieldable(), o.batch, o.prompt_cache,
+                                                  sessions_[0]->prefill_window_rows(), sessions_[0]->prefill_alone_rows());
     std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
-                sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1 media_cache=1" : " media_cache=1");
+                yield_media ? " prefill_yield_media=1 media_cache=1 media_references=1" : " media_cache=1 media_references=1");
     kv_ceiling_note();
     // (Lapilli) --exact-resume on a model without a prompt grid (two cards, a read that widens, experts placed by use):
     // it changes nothing there, and says so
@@ -168,6 +188,7 @@ void SessionRuntime::print_info() {
     std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=%d lookup=%d%s%s engine=" BASALT_VERSION "\n",
                 (long long) n_vocab, (long long) o.max_context, o.spec, o.mtp_max_t, lookup_on() ? o.suffix_draft : 0,
                 slots.c_str(), resident.c_str());
+    std::printf("INFO prefix_min=%lld%s\n", (long long) prefix_min(), o.batch > 0 ? " left=1" : "");
     // (Lapilli) adapters (lora_book.hpp): how many the engine holds at once, 0 when the model takes none; an engine of
     // before says nothing, and the server tells the two apart
     basalt::lora::Model lm;
@@ -179,21 +200,28 @@ void SessionRuntime::print_info() {
     std::printf("INFO vmm=%d\n", basalt::core::vmm::supported() ? 1 : 0);
 }
 
-/// (Lapilli) Whether a stop, or RAM critical now, holds the slots' windows back. Asking it stops no request, as halted() does.
-static bool windows_held(const Runtime& r) {
-    return r.stop_req.load() || r.stdin_lost.load() ||
-           basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Critical;
+/// (Lapilli) Whether a lost server, or RAM critical now, holds the slots' windows back. Asking it stops no request, as
+/// halted() does.
+static bool slots_held(const Runtime& r) {
+    return r.stdin_lost.load() || basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Critical;
 }
 
 bool SessionRuntime::prompt_window_ready() {
-    if (windows_held(*this) || !batch_on()) return false;
+    if (stop_req.load() || slots_held(*this) || !batch_on()) return false;
     std::lock_guard<std::mutex> lk(in_mu);
     return prompt_window_queue(in_lines, bs, [this](const std::string& l) { batch_stop(l); }, [this](int b) { return stopped(b); });
 }
 
 /// A window during a prompt read, beside a chunk or between two (prompt_read_queue).
 bool SessionRuntime::read_window_ready() {
-    if (windows_held(*this) || !batch_on()) return false;
+    if (stop_req.load() || slots_held(*this) || !batch_on()) return false;
+    answer_left();
+    std::lock_guard<std::mutex> lk(in_mu);
+    return prompt_read_queue(in_lines, bs, [this](const std::string& l) { batch_stop(l); }, [this](int b) { return stopped(b); });
+}
+
+bool SessionRuntime::beside_window_ready() {
+    if (slots_held(*this) || !batch_on()) return false;
     std::lock_guard<std::mutex> lk(in_mu);
     return prompt_read_queue(in_lines, bs, [this](const std::string& l) { batch_stop(l); }, [this](int b) { return stopped(b); });
 }

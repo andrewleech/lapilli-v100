@@ -63,6 +63,12 @@ public:
         /// (Lapilli) The activations leave on a stream of the main card's highest priority. On a default stream, the lowest, each of
         /// their kernels waits for a pause in the caller's own products, and a caller that holds all of its experts makes none
         bool x_first = false;
+        /// (Basalt 0.12.0's, for its own share: a staging ring smaller than a launch, a reduction on the second card, a size chosen again after
+        /// the start.  Unread here, so that its callers' Dims compile; tunable() is false.)
+        int stage_experts = 0;
+        bool fused_act = false, reduce_primary = false;
+        int reduce_tokens = 0;
+        size_t peer_reserve_bytes = 0;
     };
     /// Device bytes on each card, and pinned host bytes, `open` takes.
     static uint64_t main_bytes(const Dims& d);
@@ -151,7 +157,14 @@ public:
     /// With 0 the expert tier keeps v0.16's share plan (peer_take, measured on two V100s) and that model the order of the
     /// 0.8.0 and 0.9.0 steps (twelve RAM experts in front; v0.16 staged in id order); `prepare` still stages up to
     /// Dims::stage_bufs groups.
-    int stage_capacity() const { return 0; }
+    int stage_capacity(int n_tokens = 0) const { (void) n_tokens; return 0; }
+    /// (Lapilli) false: ExpertTier::tune_share leaves this share at the size share_dims() asked
+    bool tunable() const;
+    const Dims& dims() const;   ///< as opened
+    /// (Lapilli) Basalt 0.12.0's: the event of the last run's way back, which a model holds its next copies behind (null: it does not), and
+    /// copies from one card straight to the other's memory, which two V100s must never make (their bytes come out wrong)
+    void* done_event() const { return nullptr; }
+    bool p2p_active() const { return false; }
     bool run(const Layer& L, const void* x, int n_tokens, const std::vector<Expert>& experts, float* dst, void* main_stream,
              std::string& err, Reduce* reduce = nullptr, void* input_ready_event = nullptr);
     /// `stream` (main card) waits for the rows of the last `run`. The host waits only until the second card's calls are

@@ -7,10 +7,10 @@
 #include "basalt/kernels/head_index_build.hpp"   // (Lapilli, V100)
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <algorithm>
 #include <cstdlib>
-#include <chrono>
 #include <functional>
 #include <initializer_list>
 #include <string>

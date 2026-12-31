@@ -25,7 +25,6 @@ namespace v70 = basalt::prefill::v70;
 
 namespace {
 
-constexpr int kTypeMxfp4 = 39;
 
 [[noreturn]] void failed(const std::string& what) { throw std::runtime_error("mistral5 prompt (V100): " + what); }
 void ck(cudaError_t e, const char* what) {

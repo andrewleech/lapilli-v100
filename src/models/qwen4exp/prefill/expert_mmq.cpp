@@ -125,6 +125,12 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     dn.ids = m.ids_identity; dn.total_rows = nr; dn.max_rows = maxr; dn.dst = m.Dm + r0 * N;
     dn.ld_dst = N;
     m.mmq_ctx->run(dn, m.cs);
+    if (experts.chunk.expert_steps) {
+        const float* scale[MMQ_GROUP] = {};
+        if (scaled)
+            for (int i = 0; i < ngx; ++i) scale[i] = grp_scales(m.grp_d) + 4 * i + 2;   // s_down, which the SwiGLU folded into H
+        experts.chunk.adapt_experts(l, order.data() + j0, ngx, nr, dn.bounds, m.H + r0 * FF, basalt::adapter::Num::F32, 0, m.Dm + r0 * N, scale);
+    }
     return true;
 
 }

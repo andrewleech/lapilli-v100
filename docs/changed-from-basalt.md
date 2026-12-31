@@ -26,6 +26,7 @@
   the Flash-Next, the Qwen4 and Inkling 2 Mini, and `k8v5`.
 - **Drafting**: the Qwen4-35B-A3B's MTP stays the default beside its DFlash 2 drafter, as in v0.16, and the DFlash 2 drafter
   does not run with a layer split (Lapilli's prefill does not keep the taps it reads there).
+- **Qwen3.6-35B-A3B stays in the default build** and in the release: Basalt 0.12.0 deprecates it and leaves it out of both.
 - **The converter keeps the DFlash 2 drafter in Q8_0**, as v0.16 wrote it: Basalt 0.10.0 stores its projections as NVFP4,
   which the drafter refuses on a V100.
 - **Without the driver's virtual memory** (a V100 under Windows): each slot holds its whole context from the start, one
@@ -62,7 +63,8 @@
   message continues it; the page's engine settings (`/api/engine-settings`), with the default answers of the requests that
   set none, the drafts switch, the requests served at once and the LoRA adapters; LoRA adapters on Gemma 4, and on the output head of
   Qwen4-35B-A3B, the Flash-Next and Tinfield-1, with llama.cpp's options
-  and request field and vLLM's routes ([docs/lora.md](lora.md)); once a day, a look for a newer Lapilli release (`--no-update-check` turns it off); images
+  and request field and vLLM's routes ([docs/lora.md](lora.md)), beside Basalt's own adapters
+  ([docs/configuration/adapters.md](configuration/adapters.md)): a request runs with one kind or the other; once a day, a look for a newer Lapilli release (`--no-update-check` turns it off); images
   and videos through `sd-server` (`/api/images`, and `POST /v1/images/generations`); the voice (`/api/voice`, and OpenAI's
   `/v1/audio/transcriptions` and `/v1/audio/speech`), and https at the same address (`--https`).
 - **The Lapilli page** at `/`, with its Images tab; Basalt's dashboard at `/dashboard`.

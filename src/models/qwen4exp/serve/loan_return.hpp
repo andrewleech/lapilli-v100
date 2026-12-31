@@ -71,6 +71,10 @@ public:
     /// first `least` batches are waited for, and none from `most` on is taken.  Returns how many experts came back once the
     /// return is over - all of them, or those that landed before a copy failed (`error`) - and nothing while it goes on.
     std::optional<size_t> take(size_t least, size_t most, std::vector<int32_t>& residency);
+    /// Around a window, on the serving thread: of the experts whose copy the thread has yet to queue, those the window routed (their
+    /// entry in `usage` grew) come back first (Basalt 73561cd6e).
+    void begin_window(const std::vector<float>& usage) { state_.begin_window(usage); }
+    void end_window(const std::vector<float>& usage) { state_.end_window(usage); }
     /// What stopped the return that `take` ended; empty: every expert is back.
     const std::string& error() const { return error_; }
 
@@ -79,7 +83,7 @@ public:
 
 private:
     struct Share;
-    void copy_all(const std::vector<const uint8_t*>& blobs);
+    void copy_all(const std::vector<const uint8_t*>& blobs);   // by expert: a window may change the order of those still to come
 
     LoanReturnState state_;
     LoanCopies* copies_ = nullptr;

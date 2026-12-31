@@ -46,6 +46,7 @@ struct Prefill::Impl {
     float* bo = nullptr;
     // GDN
     float *qkv = nullptr, *z = nullptr, *ab = nullptr, *gate = nullptr, *beta = nullptr, *y = nullptr;
+    float* ad_z = nullptr;    // the adapter kernels' scratch; null without adapters
     uint8_t* gdn_work = nullptr;   // gdn_recurrence's scratch
     uint16_t* y_h = nullptr;
     // QSA
@@ -170,9 +171,10 @@ struct Prefill::Impl {
     // KV streaming: one layer's whole K/V, staged from the host copy per layer and chunk (identity layout)
     basalt::kernels::KvHostPools stage;
     int32_t* ident_table = nullptr;
-    // layer split: the device, and the hand-off to the next stage (two pinned chunk buffers, used in turn)
+    // layer split: the device, and the hand-off to the next stage (two chunk buffers, pinned when possible)
     int device = -1;
     float* hand[2] = {};
+    bool hand_pinned[2] = {};
     int64_t hand_rows = 0;                   // the rows each hand-off buffer holds
     // the chunk's token ids on the device, for one batched embedding gather
     int32_t* tok_dev = nullptr;

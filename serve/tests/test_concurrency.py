@@ -336,19 +336,23 @@ class Admission(unittest.TestCase):
         self.assertFalse(q.may_go(other_session, set()))
         q.leave(pinned)
         self.assertTrue(q.may_go(same_session, set()))
-        urgent = q.join(-1, "A")
+        urgent = q.join("A", priority=-1)
         self.assertFalse(q.may_go(urgent, busy), "a lower priority value does not free its session's slot")
         self.assertTrue(q.may_go(urgent, set()))
 
     def test_a_prompt_behind_a_read_that_gave_way_leaves_the_slot_and_keeps_its_place(self):
         q = AdmissionQueue()
+        left = 9000
         waiting = False
-        long_one, short, next_short = q.join(blocked=lambda: waiting), q.join(), q.join()
+        long_one, short, next_short = q.join(blocked=lambda: waiting and left > 4000), q.join(), q.join()
         self.assertFalse(q.may_go(short), "nothing gave way: the oldest goes first")
         waiting = True
         self.assertFalse(q.may_go(long_one))
         self.assertTrue(q.may_go(short))
         self.assertFalse(q.may_go(next_short), "short ones keep their order")
+        left = 100
+        self.assertTrue(q.may_go(long_one), "a cached prefix leaves the oldest little enough to read")
+        left = 9000
         waiting = False
         self.assertTrue(q.may_go(long_one), "the read ended: the long one is still first")
 
@@ -361,7 +365,7 @@ class Admission(unittest.TestCase):
 
     def test_a_lower_priority_value_goes_first(self):
         q = AdmissionQueue()
-        old, urgent, later = q.join(), q.join(-5), q.join(-5)
+        old, urgent, later = q.join(), q.join(priority=-5), q.join(priority=-5)
         self.assertEqual([q.may_go(w) for w in (old, urgent, later)], [False, True, False])
         q.leave(urgent)
         self.assertEqual([q.may_go(w) for w in (old, later)], [False, True])

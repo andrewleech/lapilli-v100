@@ -1,5 +1,6 @@
 #include "state.hpp"
 #include "layout.hpp"
+#include "basalt/kernels/adapter.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
@@ -39,9 +40,10 @@ bool g_peer_alike = false;
 bool g_lanes = false;
 int g_ring_depth = kPrefillRingDeep;
 double g_pinned_share = 1.0;
+bool g_adapted_experts = false;
 // Whether the fused experts' buffers apply: a streamed chunk of a pack the fused kernels cover.
 bool fused_ring() {
-    if (!fused::enabled()) return false;
+    if (!fused::enabled() || g_adapted_experts) return false;   // (an adapted chunk's layers run MMQ: Experts::fused_nat)
     const basalt::kernels::cpu::ExpertLayout& lay = basalt::kernels::cpu::expert_layout();
     if (!lay.native) return true;
     // EVERY layer: fused_layout() shrinks the MoE buffers to the fused path's needs, so a layer the native kernels do
@@ -90,6 +92,10 @@ basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, co
 // of the largest holds them all.  That is a large part of what a prompt token costs, which is what lets a chunk
 // grow (every expert is streamed once per chunk, so a bigger chunk streams fewer bytes per token).  The sizes are
 // counted with the same `take` sequence `init` uses; a mismatch makes `init` fail with "do not fit", never overlap.
+size_t adapter_floats(const core::ModelGeometry& g, size_t T) {
+    using basalt::kernels::adapter::scratch_floats;   // three projections of one input, or every residual stream
+    return std::max(scratch_floats(3, (int64_t) T, g.adapter_rank), scratch_floats(1, (int64_t) T * g.hc, g.adapter_rank));
+}
 uint64_t gdn_set_bytes(size_t T) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * C, ok); a.take<float>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
@@ -356,11 +362,12 @@ bool Prefill::carve(size_t chunk, void* alloc) {
         if (m.lanes == 2) m.w = o.take<float>(T * K, ok);
     }
     m.use_lane(0);
+    if (g.adapter_rank > 0) m.ad_z = o.take<float>(adapter_floats(g, T), ok);
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
-    m.cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
+    m.cap = basalt::kernels::qsa_selection_capacity(s);
     m.max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
     {
         // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
@@ -480,6 +487,7 @@ int64_t Prefill::chunk() const { return impl_->T; }
 
 void Prefill::set_pinned_share(double share) { g_pinned_share = share; }
 void Prefill::set_stream_all_min(int64_t tokens) { g_stream_all_min = tokens; }
+void Prefill::set_adapted_experts(bool on) { g_adapted_experts = on; }
 void Prefill::set_peer_alike(bool alike) { g_peer_alike = alike; }
 void Prefill::set_lanes(bool on) { g_lanes = on; }
 bool Prefill::two_lanes(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk) {
@@ -513,11 +521,12 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
         o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
         if (lanes == 2) f(T * K);
     }
+    if (g.adapter_rank > 0) f(adapter_floats(g, T));
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
-    const int64_t cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
+    const int64_t cap = basalt::kernels::qsa_selection_capacity(s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
@@ -565,5 +574,6 @@ int64_t Prefill::ring_slots_for(int64_t chunk) { return ring_slots((size_t) chun
 int64_t Prefill::ring_slots_for(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk) {
     return two_lanes(g, ss, chunk) ? lane_ring() : ring_slots((size_t) chunk);
 }
+bool Prefill::uses_fused_fp4(int64_t rows) const { return fp4_fused_layout((size_t) rows, impl_->src != nullptr); }
 
 }  // namespace basalt::prefill

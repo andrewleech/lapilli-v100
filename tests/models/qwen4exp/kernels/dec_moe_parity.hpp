@@ -3,17 +3,18 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "dec_moe_peer_math.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -21,7 +22,6 @@
 #include <functional>
 #include <memory>
 #include <random>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -31,8 +31,8 @@ namespace K = basalt::kernels;
 namespace dec_moe_parity_test {
 
 inline int g_fail = 0;
-// (Lapilli) dec_moe_vram's kind 1, the TMA kernel, is built for compute capability 9.0 and up only (dec_moe.cuh,
-// dm_vram_tma_kernel): below, the call finds no kernel and stops the process. Set by main from the card, read by window_checks.
+// (Lapilli) the TMA kernels of moe_tile.cu (gate_up_tile, down_tile) have a body for compute capability 9.0 and up only.
+// Set by main from the card, read by window_checks.
 inline bool tma_vram = false;
 inline int64_t H = 2560, FF = 640, NE = 512, KK = 10, MT = 8;   // --a3b: 2048, 512, 256, 8, 32
 
@@ -225,8 +225,6 @@ struct LayerCase {
     float*& d_parts;
     float*& d_hit;
     unsigned int*& d_ctr;
-    void*& d_vscr;
-    unsigned int*& d_vsync;
     K::DmRing*& h_rings;
     float*& h_x;
     uint8_t*& h_xq;
@@ -239,5 +237,7 @@ struct LayerCase {
 
 void window_checks(LayerCase& c, int T);
 void two_card_checks(LayerCase& c);
+// --a3b-exl3: the peer's EXL3/STQ product at the real geometries against native_expert_grouped and a CPU double reference
+void exl3_peer_checks(bool bench);
 
 }  // namespace dec_moe_parity_test

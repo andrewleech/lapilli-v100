@@ -63,10 +63,11 @@ class Clock:
 
 class Lines(unittest.TestCase):
     def test_xslot_and_xmap_as_the_engine_writes_them(self):
-        b, c = parse_xslot("XSLOT 1 12 30 300 400 80 40 9/10,5/10,1/6\n")
+        b, c = parse_xslot("XSLOT 1 12 30 300 400 80 40 9/10,5/10,1/6 60\n")
         self.assertEqual(b, 1)
-        self.assertEqual(c, {"windows": 12, "tokens": 30, "hits": 300, "lookups": 400, "offloaded": 80, "files": 40,
+        self.assertEqual(c, {"windows": 12, "tokens": 30, "hits": 300, "lookups": 400, "offloaded": 80, "files": 40, "peer": 60,
                              "accept": [(9, 10), (5, 10), (1, 6)]})
+        self.assertEqual(parse_xslot("XSLOT 1 12 30 300 400 80 40 -")[1]["peer"], 0)        # an engine up to v0.18
         self.assertEqual(parse_xslot("XSLOT 0 0 0 0 0 0 0 -")[1]["accept"], [])     # before any draft
         self.assertEqual(parse_xmap("XMAP experts 7680 0123 5,0,1,2\n"), ("experts", 7680, [0, 1, 2, 3], [5, 0, 1, 2]))
         self.assertIsNone(parse_xmap("XMAP experts 7680 0123 5,0,1"))                       # one count per expert or nothing
@@ -77,16 +78,16 @@ class Lines(unittest.TestCase):
         clk = Clock()
         con = ConsoleLines(clock=clk)
         self.assertEqual(con.slot(0), {"accept_pos": None, "accept_hist": None, "hit": None})
-        con.feed("XSLOT 0 1 2 30 40 8 4 1/2")
+        con.feed("XSLOT 0 1 2 30 40 8 4 1/2 6")
         clk.t += 1.0
-        con.feed("XSLOT 0 3 8 90 120 24 12 3/4,1/2")
+        con.feed("XSLOT 0 3 8 90 120 24 12 3/4,1/2 18")
         s = con.slot(0)
-        # routed = lookups + offloaded = 144: VRAM 90, the other card 24, the CPU 30
+        # routed = lookups + offloaded = 144: VRAM 90, the other card 18, copied over a bus 6, the CPU 30
         self.assertEqual(s["hit"]["vram"], round(90 / 144, 3))
-        self.assertEqual(s["hit"]["peer"], round(24 / 144, 3))
+        self.assertEqual((s["hit"]["peer"], s["hit"]["bus"]), (round(18 / 144, 3), round(6 / 144, 3)))
         self.assertEqual(s["hit"]["cpu"], round(30 / 144, 3))
         self.assertEqual(s["hit"]["lookups_s"], 80 + 16)          # the second line's deltas over the second between them
-        self.assertEqual(s["hit"]["peer_s"], 16)
+        self.assertEqual((s["hit"]["peer_s"], s["hit"]["bus_s"]), (12, 4))
         self.assertEqual(s["hit"]["ram_s"], 20)
         self.assertEqual(s["accept_pos"], [0.75, 0.5])
         self.assertEqual((s["drafts_accepted"], s["drafts_offered"]), (4, 6))

@@ -53,7 +53,9 @@ void activations(const void* q8, int64_t rows, int64_t cols, uint16_t* out, void
 void rows_f16(const float* x, uint16_t* h, int64_t n, void* stream);
 
 /// For the rows of `g`: h = silu(gate x) * (up x), or up's squared ReLU alone, then out[row] = down h (fp32, [row, embd]).
-/// `x`: the chunk's activations [token, embd] (above); `src`: a row's token; `h`: scratch, [rows of the group, ff] fp16.
+/// `x`: the chunk's activations [token, embd] (above); `src`: a row's token; `h`: scratch, [rows of the group, ff] fp16,
+/// left holding the experts' hidden rows one after the other, times kHiddenScale (128 without a gate).
+constexpr float kHiddenScale = 0.015625f;
 void experts(const Group& g, const uint16_t* x, const int32_t* src, uint16_t* h, float* out, void* stream);
 
 }  // namespace basalt::prefill::v70

@@ -7,7 +7,7 @@
 #pragma once
 
 #include "iq_kernels_down.cuh"
-#include "basalt/kernels/volta_compat.cuh"   // (Lapilli, V100) cp.async
+#include "basalt/kernels/ptx_async.cuh"
 
 #include <cstdint>
 #include <type_traits>
@@ -15,16 +15,16 @@
 namespace basalt::kernels {
 namespace {
 
-// (Lapilli, V100) through volta_compat.cuh: the same cp.async words from compute capability 8.0, a synchronous copy below
-// (a V100 never takes this path: iq_kernels.cu keeps mxfp4_cpasync for the cards that run the stream kernels)
 __device__ __forceinline__ void mxfp4_cp_async_ca_16(void* smem_ptr, const void* glob_ptr) {
-    basalt::volta::cp_async_ca<16>(static_cast<unsigned>(__cvta_generic_to_shared(smem_ptr)), glob_ptr);
+    ptx::cp_async_ca_16(smem_ptr, glob_ptr);
 }
 
-__device__ __forceinline__ void mxfp4_cp_async_commit() { basalt::volta::cp_async_commit(); }
+__device__ __forceinline__ void mxfp4_cp_async_commit() { ptx::cp_async_commit(); }
 
 template<int N>
-__device__ __forceinline__ void mxfp4_cp_async_wait() { basalt::volta::cp_async_wait<N>(); }
+__device__ __forceinline__ void mxfp4_cp_async_wait() {
+    ptx::cp_async_wait<N>();
+}
 
 struct Mxfp4Q8Half {
     int q0, q1, q4, q5;

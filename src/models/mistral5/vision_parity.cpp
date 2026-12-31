@@ -1,12 +1,12 @@
 // src/models/mistral5/vision_parity.cpp - the image encoder's rows for picture files, with the planar input they came from,
 // as .npy files for tools/mistral5_vision_parity.py to hold against the torch reference: vision_parity PACK OUT_DIR IMAGE...
 // (Lapilli) `--exp NAME=V` before the pack: the engine's switch.  Each picture's time is printed; the first one's includes the start of the card.
-#include "basalt/core/diag.hpp"
+#include "basalt/core/diag_names.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/vision.hpp"
 
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -40,7 +40,7 @@ int main(int argc, char** argv) {
     if (argc > 2 && std::string(argv[1]) == "--exp") {
         const std::string e = argv[2];
         const size_t eq = e.find('=');
-        basalt::core::diagnostics().exp[e.substr(0, eq)] = eq == std::string::npos ? 1.0 : std::atof(e.c_str() + eq + 1);
+        basalt::core::diagnostic_names().exp[e.substr(0, eq)] = eq == std::string::npos ? 1.0 : std::atof(e.c_str() + eq + 1);
         argc -= 2, argv += 2;
     }
     if (argc < 4) {

@@ -42,7 +42,7 @@ class Scripts(HTMLParser):
         if tag == "script":
             src = dict(attrs).get("src")
             self.reading = src is None
-            (self.written if self.reading else self.files).append(src or "")
+            (self.written if self.reading else self.files).append((src or "").partition("?v=")[0])       # web_files.page's version
 
     def handle_data(self, data):
         if self.reading:

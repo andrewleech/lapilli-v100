@@ -8,6 +8,7 @@
 // --rows N ...: only the Flash-Next's shapes, 64 experts of N rows a launch, as a prompt's, twenty launches each
 // --gateless N ...: the same for Mistral 5's
 #include "basalt/ggml/ggml.h"
+#include "basalt/platform/clock.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_v70.hpp"
 #include "mmq_random_blocks.hpp"
@@ -15,7 +16,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>

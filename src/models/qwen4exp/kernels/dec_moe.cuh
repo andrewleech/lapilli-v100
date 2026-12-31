@@ -2,6 +2,7 @@
 // kernel templates, with no kernel of its own in it, so a TU that includes it compiles only the kernels it names.  The kernels
 // are in dec_moe_kernels.cuh and dec_moe_peer.cuh, the launchers in dec_moe_host.cuh.
 #pragma once
+#include "basalt/kernels/host_wait.cuh"
 #include "basalt/kernels/volta_compat.cuh"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -15,4 +16,3 @@
 #include "dec_moe_rows.cuh"     // the grouped rows, one work item at a time
 #include "dec_moe_experts.cuh"  // the grouped experts and the format dispatch
 #include "dec_moe_ring.cuh"     // between rings: arrivals, barrier, router, mixer rows
-#include "dec_moe_share.cuh"    // CUDA0's VRAM share

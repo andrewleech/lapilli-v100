@@ -818,7 +818,7 @@ class Names(unittest.TestCase):
 
     def test_the_names_are_known_while_the_model_starts(self):
         from serve.startup import Registry
-        reg = Registry([("m", "m.basalt", 4096, [("m-lora", ["domain"])])])
+        reg = Registry([("m", "m.basalt", 4096, [], [("m-lora", ["domain"])])])
         self.assertIs(reg.slot_for("m-lora"), reg.slots[0])
         rows = [reg.placeholder(reg.slots[0], 0), *reg.alias_placeholders(reg.slots[0], 0)]
         self.assertEqual([(r["id"], r.get("parent"), r.get("root"), r["status"]["value"]) for r in rows],

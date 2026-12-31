@@ -15,23 +15,32 @@ using namespace detail;
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     err.clear();
     Run run(*this, tokens, n, pos0, err);
-    const bool ok = run.execute();
-    if (!ok) {
-        // (Lapilli) as upstream: an early return skips Run::finish(); Chunk has already unwound and joined the
-        // issuer thread while Run's OnDevice guard is still active. Drain all prefill streams so callers can safely
-        // refill borrowed cache slots, preserving the first error. Both lanes queue on these same streams.
-        auto drain = [&](cudaStream_t stream) {
-            const cudaError_t st = cudaStreamSynchronize(stream);
-            if (st != cudaSuccess) {
-                if (err.empty()) err = std::string("prefill: ") + cudaGetErrorString(st);
-                (void) cudaGetLastError();
-            }
-        };
-        drain(run.m.cs);
-        if (run.m.copy != nullptr) drain(run.m.copy);
-        if (run.m.cpu_s != nullptr) drain(run.m.cpu_s);
-        if (run.m.dq_s != nullptr) drain(run.m.dq_s);
-    }
+    bool ok = false;
+    // Early return or exception skips Run::finish(); Chunk has already unwound and joined the issuer thread while Run's
+    // OnDevice guard is still active. Drain all prefill streams so callers can safely refill borrowed cache slots,
+    // preserving the first error.  (Lapilli) Both lanes queue on these same streams.
+    struct FailDrain {
+        Run& run;
+        bool& ok;
+        ~FailDrain() noexcept {
+            if (ok) return;
+            auto drain = [&](cudaStream_t stream) noexcept {
+                const cudaError_t st = cudaStreamSynchronize(stream);
+                if (st != cudaSuccess) {
+                    try {
+                        if (run.err.empty()) run.err = std::string("prefill: ") + cudaGetErrorString(st);
+                    } catch (...) {}
+                    (void) cudaGetLastError();
+                }
+            };
+            drain(run.m.cs);
+            if (run.m.copy != nullptr) drain(run.m.copy);
+            if (run.m.cpu_s != nullptr) drain(run.m.cpu_s);
+            if (run.m.dq_s != nullptr) drain(run.m.dq_s);
+            run.m.use_lane(0);   // (Lapilli) an exception leaves the lane it was thrown in
+        }
+    } fail_drain{run, ok};
+    ok = run.execute();
     return ok;
 }
 

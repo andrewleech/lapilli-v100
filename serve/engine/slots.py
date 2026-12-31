@@ -7,11 +7,13 @@ import itertools
 from collections.abc import Callable, Set
 
 class Waiter:
-    __slots__ = ("ticket", "priority", "pinned_session", "blocked")
+    __slots__ = ("ticket", "pinned_session", "blocked", "priority")
 
-    def __init__(self, ticket: int, priority: int = 0, pinned_session: str | None = None,
-                 blocked: Callable[[], bool] | None = None):
-        self.ticket, self.priority, self.pinned_session, self.blocked = ticket, priority, pinned_session, blocked
+    def __init__(self, ticket: int, pinned_session: str | None, blocked: Callable[[], bool] | None = None, priority: int = 0):
+        self.ticket = ticket
+        self.pinned_session = pinned_session
+        self.blocked = blocked
+        self.priority = priority
 
 
 class RoomWaiter:
@@ -31,10 +33,10 @@ class AdmissionQueue:
         self.waiters, self._tickets = [], itertools.count()
         self.room, self._arrivals = [], itertools.count()
 
-    def join(self, priority: int = 0, pinned_session: str | None = None,
-             blocked: Callable[[], bool] | None = None) -> Waiter:
-        w = Waiter(next(self._tickets), priority, pinned_session, blocked)
-        self.waiters.append(w)
+    def join(self, pinned_session: str | None = None, blocked: Callable[[], bool] | None = None, priority: int = 0) -> Waiter:
+        w = Waiter(next(self._tickets), pinned_session, blocked, priority)
+        self.waiters.append(w)                              # in line: by priority value, then by arrival
+        self.waiters.sort(key=lambda x: x.priority)
         return w
 
     def leave(self, w: Waiter) -> None:
@@ -44,11 +46,12 @@ class AdmissionQueue:
     def may_go(self, w: Waiter, busy_sessions: Set[str] = frozenset()) -> bool:
         """Whether `w` may take a free slot now: no waiter that could take one is ahead of it. Waiters pinned to a session
         whose slot is busy keep their place without blocking the free slots, and so do those whose prompt waits for a read
-        that gave way."""
+        that gave way. Recheck eligibility as cached prefix lengths change."""
         if not self.waiters:
             return True
-        eligible = [x for x in self.waiters if x.pinned_session not in busy_sessions and not (x.blocked and x.blocked())]
-        return bool(eligible) and min(eligible, key=lambda x: (x.priority, x.ticket)) is w
+        first = next((waiter for waiter in self.waiters if waiter.pinned_session not in busy_sessions and
+                      not (waiter.blocked and waiter.blocked())), None)
+        return first is w
 
     def arrive(self, priority: int = 0) -> RoomWaiter:
         """A request's place for KV room, fixed for its life: by priority, then older requests first."""

@@ -58,6 +58,18 @@ def cannot_apply(info) -> str | None:
     return None
 
 
+ALWAYS_ADAPTED = ("lora: every request of this model runs with the adapter of its --adapter, and a request takes that one or a mix "
+                  "of --lora adapters, never both: start the model with one of the two")
+
+
+def always_adapted(words) -> bool:
+    """Whether an engine's words give every request an adapter of Basalt's (--adapter FILE, a model entry's "adapter": without
+    a name; a named one is a model name of its own, serve/adapted.py). The engine then refuses each request that has a mix."""
+    words = words if isinstance(words, (list, tuple)) else []
+    return any(w == "--adapter" and i + 1 < len(words) and ",name=" not in str(words[i + 1]) or
+               str(w).startswith("--adapter=") and ",name=" not in str(w) for i, w in enumerate(words))
+
+
 def _within(path: str, base: str) -> bool:
     """Whether a real path is `base` or inside it."""
     try:
@@ -226,13 +238,18 @@ class Adapter:
     size_read: bool = False
 
 
+def engine_words(engine) -> list | None:
+    """The words an engine is started with; None for one the server did not start with flags (the tests' scripted engine)."""
+    spawn = getattr(engine, "spawn", None)
+    return spawn[1] if isinstance(spawn, tuple) and len(spawn) > 1 and isinstance(spawn[1], list) else None
+
+
 def kept_mib(engine) -> int | None:
     """The VRAM an engine keeps for adapters (its --lora-vram-mib, 0 without one); None for an engine the server did not
     start with flags (the scripted engine of the tests): nothing to hold a load against."""
-    spawn = getattr(engine, "spawn", None)
-    if not isinstance(spawn, tuple) or len(spawn) < 2 or not isinstance(spawn[1], list):
+    words = engine_words(engine)
+    if words is None:
         return None
-    words = spawn[1]
     at = max((i for i, w in enumerate(words) if w == "--lora-vram-mib"), default=None)
     try:
         return max(int(words[at + 1]), 0) if at is not None and at + 1 < len(words) else 0
@@ -670,6 +687,7 @@ PICKLE_NAMES = (".bin", ".pt", ".pth", ".ckpt", ".pkl", ".pickle")
 LIST_MOST = 256                       # the entries of an adapters folder the page lists, at most
 LOCKED_COMMAND_LINE = "the adapters are set on the server's command line or in its config file (--lora): change it there"
 LOCKED_POOL = "the adapters of a model on several engines (--gpu-mode pool) are set on its command line"
+LOCKED_ADAPTED = "every request of this model runs with the adapter of its --adapter: it takes no other"
 _JUDGED: dict[tuple, dict] = {}       # a file's verdict by (path, size, time, family): the page reads the folder often
 _JUDGED_LOCK = threading.Lock()
 

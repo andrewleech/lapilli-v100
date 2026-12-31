@@ -638,7 +638,7 @@ const Moniteur = (() => {
       graphe($(`cr-dl-${i}`), {titre: tr("Tokens written per verify window, by second", "Jetons écrits par fenêtre de vérification, seconde par seconde"), series: [{nom: tr("Tokens per window", "Jetons par fenêtre"), c: C.ecriture, v: s.accept_hist || []}],
         hauteur: 92, bande: 22, basTexte: 5, plancher: 2, unite: tr("tokens", "jetons")});   // the drafts' columns beside it: 92 px, base 70, labels 87
       const hh = s.hit;
-      const parts = hh ? [[tr("GPU 0", "Carte\u00a00"), C.gpu0, hh.vram], [tr("GPU 1 or PCIe", "Carte\u00a01 ou PCIe"), C.gpu1, hh.peer], [tr("CPU", "Processeur"), C.ram, hh.cpu]] : null;
+      const parts = hh ? [[tr("GPU 0", "Carte\u00a00"), C.gpu0, hh.vram], [tr("GPU 1 or PCIe", "Carte\u00a01 ou PCIe"), C.gpu1, (hh.peer || 0) + (hh.bus || 0)], [tr("CPU", "Processeur"), C.ram, hh.cpu]] : null;
       $(`cr-ex-${i}`).innerHTML = parts ? partsBarre(parts) : "";
       $(`cr-ex-l-${i}`).innerHTML = parts ? legende(parts) : `<span class="doux">${tr("No expert counts yet", "Pas encore de comptage des experts")}</span>`;
       // a rate only while the slot works (the server keeps its last one 2.5 s after the end: never "Idle" beside 18k/s)

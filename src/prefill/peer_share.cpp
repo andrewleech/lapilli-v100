@@ -1132,6 +1132,11 @@ bool PeerShare::run_pieces(const Layer& L, const float* x, int n_tokens, const s
 }
 
 bool PeerShare::combines() const { return m_ != nullptr && m_->d.combine; }
+bool PeerShare::tunable() const { return false; }
+const PeerShare::Dims& PeerShare::dims() const {
+    static const Dims none;
+    return m_ == nullptr ? none : m_->d;
+}
 int PeerShare::longest_run() const { return m_ == nullptr ? 0 : m_->d.max_tokens * std::max(1, m_->d.pieces); }
 
 void PeerShare::wait_activations(void* stream) const {

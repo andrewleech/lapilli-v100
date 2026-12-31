@@ -37,7 +37,7 @@ struct Prefill::Run::Chunk::Experts {
     bool finish();
     void wait_issued(size_t k) { chunk.wait_issued(k); }
     void give_back(size_t upto) { chunk.give_back(upto); }
-    void copy_ahead(int64_t L) { chunk.copy_ahead(L); }
+    bool copy_ahead(int64_t L) { return chunk.copy_ahead(L); }
     const uint8_t* remote_blob(int64_t l, int32_t e) { return chunk.remote_blob(l,e); }
     Chunk& chunk;
     decltype(Chunk::run)& run = chunk.run;
@@ -109,8 +109,9 @@ struct Prefill::Run::Chunk::Experts {
     // them (fp4_pack): elsewhere MMQ, as below FP4_MIN_TOKENS
     const bool fp4_l = fp4_pack() && use_mmq && lay.native && mmq_gt == GGML_TYPE_NVFP4 && mmq_dt == GGML_TYPE_NVFP4 &&
                        lay.fmt[(size_t) l].tail != 0 && T >= FP4_MIN_TOKENS;
-    const bool fused_nat = use_mmq && stream_all && lay.native && fused::native_supported(mmq_gt, mmq_dt, mmq_ut);
-    const bool fused_l = (use_mmq && stream_all && !lay.native && fused::enabled()) || fused_nat;
+    // (the fused int8 kernels keep no FP32 input of the down product: a run whose adapter needs it takes MMQ)
+    const bool fused_nat = use_mmq && stream_all && !chunk.expert_steps && lay.native && fused::native_supported(mmq_gt, mmq_dt, mmq_ut);
+    const bool fused_l = (use_mmq && stream_all && !lay.native && !chunk.expert_steps && fused::enabled()) || fused_nat;
     // GPU-grouped host-sync-free flat NVFP4 path: eliminates per-layer cudaStreamSynchronize and CPU scatter.
     const bool fp4_fused_l = fp4_l && stream_all && !fused_l && !ppc &&
                              fp4_fused_layout((size_t) m.T, m.src != nullptr);
@@ -233,7 +234,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     int32_t* ids_h = grp_mapped ? m.grp_host : m.ids_host.data();
     int32_t* slot_h = grp_mapped ? m.grp_host + m.grp_tk : m.slot_host.data();
     int32_t* src_h = grp_mapped ? m.grp_host + 2 * m.grp_tk : m.src_host.data();
-    const bool cpu_maybe = owner.cpu_pool_ != nullptr && !stream_all && m.src != nullptr && lay.native &&
+    const bool cpu_maybe = owner.cpu_pool_ != nullptr && !chunk.expert_steps && !stream_all && m.src != nullptr && lay.native &&
                            owner.next_ == nullptr && owner.stage_lb_ == 0;
     const bool pre_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
     std::vector<char> on_peer;
@@ -257,6 +258,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     int gg_slots[std::max(MMQ_GROUP, v70::kMaxExperts)];
     int gg_nslots = 0;   // ring slots gathered by the next flush
     v70::Group vg;   // (Lapilli, V100) the open launch of walk_v70; its ring slots are gg_slots
+    int32_t vg_e[v70::kMaxExperts];   // and its experts
     // the FP4 path's open group: its experts' blobs (read in place until the down product is done)
     const uint8_t* fp4_blob[MMQ_GROUP];
     size_t fp4_j0 = 0;

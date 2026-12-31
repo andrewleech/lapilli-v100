@@ -41,8 +41,9 @@ _BGEN_IDS = itertools.count(1)   # (Lapilli) a request's identity on the BGEN li
 
 
 def fixture_ids(fixtures: Path, name: str) -> str:
-    line = (fixtures / f"{name}.ids").read_text().splitlines()[0].strip()
-    return ",".join(t.strip() for t in line.split(",") if t.strip())
+    # A prefill fixture has three lines (before, body, after) forming one prompt.
+    text = (fixtures / f"{name}.ids").read_text()
+    return ",".join(text.replace(",", " ").split())
 
 
 class Engine:
@@ -79,15 +80,15 @@ def drafts_kept(drafts: list[tuple[int, int]]) -> str:
     return f"{100 * kept / offered:.0f} % of {offered}" if offered else "none offered"
 
 
-def ram_experts(log: Path) -> int:
+def ram_experts(log: Path) -> int | None:
     """The experts the engine's start put in RAM: its "experts: N of M in RAM" line, or the expert tier's "expert homes of
-    N per layer: ... RAM R" line (R, a layer's); none: every one on the card."""
+    N per layer: ... RAM R" line (R, a layer's). Rounded GiB alone cannot give an expert count."""
     text = log.read_text(errors="replace")
     m = re.search(r"experts: (\d+) of \d+ in RAM", text)
     if m:
         return int(m.group(1))
     m = re.search(r"expert homes of \d+ per layer: .*?RAM (\d+)", text)
-    return int(m.group(1)) if m else 0
+    return int(m.group(1)) if m else None
 
 
 class SlotEngine(Protocol):
@@ -270,7 +271,8 @@ def main() -> int:
         ram = ram_experts(log)
         if ram != ref_ram:
             print(f"note: {ref_ram} experts in RAM in the one-slot engine, {ram} here: differing placement can flip a near tie")
-        print(f"{n} slots: {total} tokens in {wall:.2f} s = {rate:.1f} tok/s together, {ram} experts in RAM; " +
+        placement = f"{ram} experts in RAM" if ram is not None else "RAM expert count unknown"
+        print(f"{n} slots: {total} tokens in {wall:.2f} s = {rate:.1f} tok/s together, {placement}; " +
               ", ".join(f"slot {b} {PROMPTS[b % len(PROMPTS)]} {'IDENTICAL' if s else 'DIFFERS'}" for b, s in enumerate(same)))
         print(f"   drafts kept: {drafts_kept(drafts)} alone, {drafts_kept([eng.drafts.get(b, (0, 0)) for b in together])} together")
         report["slots"][str(n)] = {"tok_s": rate, "tokens": total, "wall_s": wall, "ram_experts": ram,

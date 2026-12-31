@@ -41,6 +41,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err)) return false;
     if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err)) return false;
+    using basalt::models::qwen4exp::Proj;
+    const int64_t KVW = s.n_head_kv * s.head_dim;
+    adapt(v.layer(), {{Proj::Q, m.Qf, 2 * ZV}, {Proj::K, m.Kc, KVW}, {Proj::V, m.Vc, KVW}}, m.mixed_h);
     norm_rope(m.Kc, 512, 256, m.Kc, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0, basalt::kernels::rope_scaling(),
               m.cs);
     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
@@ -205,6 +208,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
     }
     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
+    adapt(v.layer(), {{Proj::O, m.bo, N}}, m.attn_h);
     ++qsa_index;
     return true;
 }

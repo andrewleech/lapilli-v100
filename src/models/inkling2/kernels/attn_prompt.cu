@@ -12,6 +12,7 @@
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/volta_compat.cuh"
 #include "basalt/models/inkling2/prompt_kernels.hpp"
+#include "basalt/throw.hpp"
 #include "attn_mma.cuh"
 
 #include <cuda_fp16.h>
@@ -21,8 +22,6 @@
 
 #include <cmath>
 #include <cstdlib>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::inkling2 {
 namespace {
@@ -84,7 +83,7 @@ union Smem<KvKind::F16> {
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + cudaGetErrorString(e));
+    if (e != cudaSuccess) basalt::throw_runtime("inkling2 %s: %s", what, cudaGetErrorString(e));
 }
 
 using attn_mma::ldsm_x2;

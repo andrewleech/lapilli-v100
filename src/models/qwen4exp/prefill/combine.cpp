@@ -27,7 +27,7 @@ bool Prefill::Run::Chunk::Experts::finish() {
         owner.stats_.cpu_share = m.cpu_share_now;
     }
     if (peer_now && !ppc->share->join(m.cs, err)) return false;   // multi-GPU: the peer's rows are in Dm
-    if (!(l == 0 && ple_on)) copy_ahead(l + 1);   // layer 1's upload of its PLE rows goes first
+    if (!(l == 0 && ple_on) && !copy_ahead(l + 1)) return false;   // layer 1's upload of its PLE rows goes first
     if (peer_now && peer_sum)   // (Lapilli) the peer's rows are its sums, already in bo
         moe_combine_peer(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, K, peer_sum_row0, peer_sum_row0 + peer_sum_rows, m.cs);
     else

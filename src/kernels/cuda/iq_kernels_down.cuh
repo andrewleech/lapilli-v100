@@ -1,8 +1,9 @@
-// src/kernels/cuda/iq_kernels_down.cuh - the SwiGLU entries kernel and the native down kernels of iq_kernels.cu
-// (single entry, the entries a group at a time, and the eight-lane sub-warp rows).
+// src/kernels/cuda/iq_kernels_down.cuh - the native down kernels of iq_grouped_down.cu (single entry, the entries a
+// group at a time, and the eight-lane sub-warp rows).
 #pragma once
 
 #include "iq_kernels_multi.cuh"
+#include "iq_kernels_v100.hpp"
 
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -17,14 +18,6 @@
 
 namespace basalt::kernels {
 namespace {
-
-__global__ void swiglu_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ h,
-                                      long long n) {
-    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const float g = gate[i];
-    h[i] = (g / (1.0f + __expf(-g))) * up[i];
-}
 
 template<int TD>
 __global__ void __launch_bounds__(256) native_down_kernel(const unsigned long long* __restrict__ grp_ptr,
@@ -543,36 +536,24 @@ __global__ void __launch_bounds__(kEv70Warps * 32, 3) native_experts_v70_kernel(
         }
     }
 }
-// Whether the kernel above takes a call's NVFP4 experts: a V100's, of 2304 values a gate row and 1152 a down row (or 2816 and 704:
-// a MoE of 26B with 128 experts a layer), from
-// kEv70Entries entries (three rows of eight experts; in a decode window, a layer's gate and up then down, us, before it / with it: 3 rows
-// 86 + 55 / 83 + 49, 4: 107 + 68 / 99 + 59, 6: 147 + 92 / 133 + 80; at 1 and 2 rows 39 + 25 / 43 + 25 and 62 + 37 / 64 + 37).
-// BASALT_EXPERTS_V70=0 (read once): never; native_grouped_set_experts_v70 (tests): 1 never, 2 always, 0 as the environment says
-constexpr int kEv70Entries = 24;
-constexpr int kEv70EntriesNarrow = 8;   // 2816 and 704: from one row (us, the gate, up and down rows, before it / with it: 66 / 62 at 1
-                                        // row, 110 / 100 at 2, 163 / 143 at 3, 271 / 235 at 7, 487 / 373 at 16)
-int g_experts_v70 = 0;
-bool ev70_takes(const NativeExpertLayout& L, int64_t cap_entries) {
-    static const bool env_on = [] { const char* e = std::getenv("BASALT_EXPERTS_V70"); return !(e && e[0] == '0' && e[1] == 0); }();
-    if (L.gu_type != 40 || L.up_type != 40 || L.d_type != 40) return false;
-    if (!(L.n_embd == 2304 && L.n_ff == 1152) && !(L.n_embd == 2816 && L.n_ff == 704)) return false;
-    if (g_experts_v70 != 0) return g_experts_v70 == 2;
-    if (!env_on || cap_entries < (L.n_ff == 704 ? kEv70EntriesNarrow : kEv70Entries)) return false;
-    static std::atomic<int> major[64];
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
-        (void) cudaGetLastError();
+// The rows native_down_sub8_kernel takes: kDownSub8Calls calls of a split format that native_down_multi_kernel runs
+// through its generic path (not the n_ff 640 paths): n_ff 2304 of 256-value blocks, or NVFP4 at n_ff 1152 or 512.
+template<int TD>
+bool down_sub8(const NativeExpertLayout& L) {
+    if constexpr (TD == 40) return L.n_ff == 1152 || L.n_ff == 512;
+    else if constexpr (TD == 8 || TD == 46) return L.n_ff == 1152 && L.n_embd == 2304;   // Q8_0 at 1152 x 2304: 144 calls
+    else if constexpr (kDown40<TD> || TD == 42) return false;
+    else return L.n_ff % Fmt<TD>::qk == 0 && (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb == kDownSub8Calls;
+}
+
+// (Lapilli) the down rows at n_ff 1536 on the unrolled row (NVFP4 96 calls, Q8_0 192), as the gate/up rows at n_embd 1536
+template<int TD> inline constexpr int down_u1536_calls = TD == 40 ? 96 : TD == 8 ? 192 : 0;
+template<int TD> bool down_u1536_ok(const NativeExpertLayout& L) {
+    if constexpr (down_u1536_calls<TD> != 0) {
+        return L.n_ff == 1536 && (int) (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb == down_u1536_calls<TD> && iq_files::unroll1536_on();
+    } else {
         return false;
     }
-    int m = major[dev].load(std::memory_order_relaxed);
-    if (m == 0) {
-        if (cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || m <= 0) {
-            (void) cudaGetLastError();
-            m = -1;
-        }
-        major[dev].store(m, std::memory_order_relaxed);
-    }
-    return m == 7;
 }
 
 }  // namespace

@@ -45,9 +45,11 @@ bool LoanReturn::start(std::vector<LentEntry> entries, std::vector<const uint8_t
     copy_error_.clear();
     marked_ = 0;
     done_ = false;
+    std::vector<const uint8_t*> from(n_experts, nullptr);
+    for (size_t i = 0; i < entries.size(); ++i) from[(size_t) entries[i].first] = blobs[i];
     state_.begin(std::move(entries), n_experts);
     try {
-        worker_ = std::thread([this, from = std::move(blobs)] { copy_all(from); });
+        worker_ = std::thread([this, from = std::move(from)] { copy_all(from); });
     } catch (const std::system_error&) {
         state_.clear();
         return false;
@@ -56,14 +58,13 @@ bool LoanReturn::start(std::vector<LentEntry> entries, std::vector<const uint8_t
 }
 
 void LoanReturn::copy_all(const std::vector<const uint8_t*>& blobs) {
-    const std::vector<LentEntry>& entries = state_.entries;   // not changed before the thread is joined
+    const size_t all = batches();   // their number does not change before the thread is joined
     std::string err;
     bool ok = copies_->attach(err);
     size_t batch = 0;
-    for (size_t first = 0; ok && first < entries.size(); ++batch) {
-        const size_t last = loan_return_batch_end(first, entries.size());
-        for (; ok && first < last; ++first) ok = copies_->copy(entries[first], blobs[first], err);
-        ok = ok && copies_->mark(batch, err);
+    const auto copy = [&](int32_t expert, int32_t slot, const uint8_t* blob) { return copies_->copy({expert, slot}, blob, err); };
+    for (; ok && batch < all; ++batch) {
+        ok = state_.copy_batch(blobs, copy) && copies_->mark(batch, err);
         if (!ok) break;
         {
             std::lock_guard<std::mutex> lock(mu_);

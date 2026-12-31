@@ -16,6 +16,7 @@ expert cache's contents: give such a model a cache that keeps them (`--expert-ca
 from __future__ import annotations
 
 import argparse
+import itertools
 import re
 import subprocess
 import sys
@@ -89,9 +90,12 @@ class Engine:
             self.log.close()
 
 
+RIDS = itertools.count(1)   # (Lapilli) each request's own number, after its slot on the BGEN line
+
+
 def turn(eng: Engine, ids: list[int]) -> tuple[list[int], int]:
     """BGEN into slot 0 until its BDONE: the tokens it wrote and the prompt tokens it reused."""
-    eng.send(f"BGEN 0 {TOKENS} {','.join(map(str, ids))}")
+    eng.send(f"BGEN 0 {next(RIDS)} {TOKENS} {','.join(map(str, ids))}")
     toks: list[int] = []
     reused = -1
     while True:

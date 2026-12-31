@@ -82,6 +82,11 @@ promotions from peers) and evictions back to RAM, not refills of the peer cache.
 shared verify timings and the engine's adaptive totals while the slot was active. These may include
 other slots' work and must not be summed across slots.
 
+When a decoding slot makes room for its KV by moving idle conversations out of VRAM, its timing report
+also gives the count and total wall time of completed parks. The time includes any overlapping work and
+is already part of the requesting slot's elapsed decode time. Parks during prompt admission and refused
+moves are excluded.
+
 Each request pass also prints `basalt serve: to the first token`, ahead of its `prompt` line: the time from the
 engine taking the request to the first token it writes, from the request's own loop or the batch slot it moves to.
 The phases sum to the total: `wait` (a save the previous request left), `match` (prefix matching), `ram` (the RAM
@@ -98,13 +103,14 @@ match can keep different token cuts of the same rendered text. Markers without b
 A changed reply, an image boundary or insufficient context can rule out a continuation. The prompt read
 line gives actual reuse, which can still include a shorter shared prefix. The check logs counts only.
 
-If reuse drops on a final turn, check `tool_choice`. Switching from `"auto"` to `"none"` removes the
-tool declarations from the prompt even when the client sends the same `tools` list. A template that
-puts them near the start can leave very little of the previous prompt to reuse.
+For a final turn without tool calls, keep sending the same `tools` list and set `tool_choice` to
+`"none"`. Basalt keeps the tool declarations in the prompt and adds a short instruction at the end
+of the history. The reply parser treats tool markup as text. Omitting the list instead can change
+the start of the prompt and leave very little to reuse.
 
 For chat completions, send the same `messages` and `tools` to `POST /apply-template` twice, once with
 `"tool_choice": "auto"` and once with `"tool_choice": "none"`. Compare the returned `prompt` strings
-to find the first difference. Keep `"none"` when the turn must forbid tool calls.
+to find the first difference. The engine's prompt read line reports how many tokens it reused.
 
 ## Dumps and speculation tests
 
@@ -147,7 +153,7 @@ including text and any interleaved work. Reusing cached embeddings skips the enc
 
 ### CPU expert pool measurements
 
-On a hybrid CPU, look in the engine log for `expert pool: comparing`. The comparison counts
+On a hybrid CPU, an SMT CPU or a WSL2 guest comparing two counts, look in the engine log for `expert pool: comparing`. The comparison counts
 CPU decode batches that have work. A generated token can account for several batches or none.
 The final `active workers` line names the chosen count. If the pool shuts down early, the log
 gives the batch count reached. Qwen4's `pool_workers` in the startup information counts created
@@ -187,10 +193,10 @@ To inspect the engine command before a run, use `bin/basalt-bench --config basal
 | `--lora FILE`, `--lora-scale F` | | (Lapilli) A LoRA adapter every engine places once started; every request runs it at `--lora-scale`. |
 | `--engine PATH`, `--fixtures DIR` | `basalt` beside the bench, `data/bench` | Binary and fixtures. |
 | `-o md` or `json` | md | Output format. |
-| `--power-label W` | read from the GPU | The power limit to print. |
+| `--power-label W` | read from the GPU | The power limit to print. With `--community`, supply the system limit in watts for an [integrated GPU](../arm64.md). Discrete cards require the limit read by NVML. |
 | `--logs DIR`, `--no-windows`, `--print-command` | | Logs, window stats, command printing. |
 | `--hardware` | | Measure CPU, RAM and each GPU's link, then exit. |
-| `--community`, `--submitter NAME`, `--community-dir DIR` | | The community preset and its row, which names the model ([community runs](../community.md)). |
+| `--community`, `--submitter NAME`, `--notes TEXT`, `--community-dir DIR` | | The community preset and its row, which names the model ([community runs](../community.md)). |
 
 `basalt-device` (the build folder, or an unpacked release's `bin/`): `--max-context N`, `--list-devices`, `--link-rates`, `--integrated`, `--selftest`.
 
@@ -253,7 +259,6 @@ key takes the other way (`1` Basalt 0.11.0's, `0` Lapilli 0.17's). The replies d
   up to 2,048 tokens: two of them read 200 tokens 9% faster, 300 7%, 1,000 to 1,500 4% and 2,600 the same, but 4,000 5% slower.
 - `--exp df2_host_taps=1`: the rows a prompt leaves for the DFlash 2 drafter are kept in RAM instead of on the card (about 130 MiB of VRAM), and
   taken back 256 at a time.
-- `--exp df2_solo_graph=1`: under Windows, a lone conversation's DFlash 2 draft is launched as one recorded graph.
 - `--exp ple_async=1`: a lone conversation's window whose experts are not all on the main card has its n-gram rows collected by a thread of
   their own, beside the first layer's experts, instead of before them.
 - `--exp ar_drain=1`: with every expert on the main card, a lone conversation's window waits for the end of the previous window's commit instead
@@ -263,6 +268,15 @@ key takes the other way (`1` Basalt 0.11.0's, `0` Lapilli 0.17's). The replies d
   holds experts of its own that RAM does not.
 - `--exp page_cache_load=1`: a load of 1 GiB or more reads the pack through the system's file cache when 32 GiB of RAM stay free beside it, and
   leaves it there, instead of reading the drive around that cache.
+
+Basalt 0.12.0 brings these. The first is off on a V100 until it is measured there; the others are on, and `0` goes back to the way of
+Lapilli 0.18, to compare. The replies do not change.
+
+- `--exp gdn_fold=1`: with two slots or more on one card, the MTP drafter, `--spec` 2 to 8 and no image input, a window leaves the rows it
+  keeps to the slot's next one, whose recurrence takes them up first, instead of launching them on their own.
+- `--exp router_5120=0`: the router of a model 5,120 wide (DeepSeek 4.1) reads its gate in a decode window with the general kernel.
+- `BASALT_HC_STREAM=0`: the hyper-connections of a decode window run on the kernel used up to v0.18.
+- `BASALT_KQ_ROWS=0`: the products of a decode window by Q4_K and Q5_K matrices run on the layout used up to v0.18.
 
 Three are Lapilli's own:
 
@@ -291,8 +305,8 @@ On the models of one card (Qwen3.8-27B, DaisyRose-27B, Qwen3.6-35B-A3B), `BASALT
 - `--exp prompt_chunks_v70=N`: a prompt of more than N tokens (48 by default) is read in chunks of up to 8,192, each V100 computing the
   experts it holds. With 0, or while an expert is on no card, a prompt is read 16 tokens at a time.
 - `--exp prompt_chunk_rows_v70=M`: those chunks have at most M tokens (in steps of 512).
-- `--exp m5_mixer_first=0`: with two cards, the experts' kernels go before the mixer's on the first card. By default the mixer goes first, as
-  with one card: two V100s write 5% to 6% faster, two replies at once 8% faster, and read a prompt as fast. No value changes.
+- `--exp m5_peer_solo_rows=1`: with two cards and one slot drafting three tokens, a window verifies up to 32 rows, as on one card. By default
+  a V100 keeps 16 there, and leaves the room of the wider window's buffers to the experts. The replies do not change.
 - `--exp m5_peer_overlap=1`: with two cards, a sparse-attention layer collects its experts while its shared MLP runs, as with one card. Off: two
   V100s write structured text 1% slower with it, conversation and prose up to 1% faster.
 - `--exp image_f16_v70=0`: the image encoder's rows and weights stay in BF16, as on other cards. A V100's tensor cores multiply no BF16, so it is
@@ -315,15 +329,18 @@ after the fixed costs. It starts no engine and reads no card.
 
 On a terminal, the [server log](../running.md#the-console-log) highlights loading, prompt reading and generation.
 Green marks `ready`, `loaded` and `end=stop`. Yellow marks warnings and `end=length`. Red marks errors.
-Redirected output stays plain, as does output with `TERM=dumb`.
+Redirected output stays plain, as does output with `TERM=dumb` or a nonempty `NO_COLOR`.
+Pass `--log-colors {auto,on,off}` (CLI or config) or set `BASALT_LOG_COLORS` (`auto`, `on`, or `off`) to override the default `auto` mode; `--log-colors` takes precedence over `BASALT_LOG_COLORS`. `on` always wraps the console stream in ANSI colors even when redirected or with `TERM=dumb` or `NO_COLOR`; `off` disables color. The browser's log buffer stays plain.
 
 ## Environment variables
 
 | Variable | What it does |
 | --- | --- |
 | `CUDA_VISIBLE_DEVICES` | Narrows the cards the engine sees; `gpu` numbers count within its list ([GPUs](gpus.md)). |
-| `CUBLAS_WORKSPACE_CONFIG` | When unset, adapters that supply their own cuBLAS workspaces (currently `qwen4exp`) set `:16:8` for the default pool. An explicit value takes precedence; other adapters leave it unchanged. |
-| `NO_COLOR` | Set to any nonempty value (such as `1`) to disable all [console colors](#console-colors) in the server. |
+| `CUDA_BINARY_LOADER_THREAD_COUNT` | When Basalt selects eager CUDA loading for concurrent prompt reads, it uses up to eight available physical CPU cores to prepare device code at startup. Setting this variable or `CUDA_MODULE_LOADING` explicitly leaves the loader thread count under your control. |
+| `CUBLAS_WORKSPACE_CONFIG` | When unset, adapters that supply their own cuBLAS workspaces (currently `qwen4exp` and `mistral5`) set `:16:8` for the default pool. An explicit value takes precedence; other adapters leave it unchanged. |
+| `NO_COLOR` | Set to any nonempty value (such as `1`) to disable [console colors](#console-colors) in the server when using `auto` mode. |
+| `BASALT_LOG_COLORS` | [Console color](#console-colors) mode when `--log-colors` is not passed: `auto` (default, also when unset or empty), `on`, or `off`. Any other nonempty value fails at startup when selected. |
 | `BASALT_I8_RASTER` | The int8 prompt GEMM's raster group in token tiles: `0` tokens fastest, N that many tiles a group. Unset: tokens fastest below 64 MB of L2, 4 tiles above. |
 | `BASALT_GEMMA4_WIDE_WINDOWS` | `1`: (Lapilli) Gemma 4 26B-A4B's batch windows up to 64 rows on a card without the driver's virtual memory management (a V100 under Windows), where Lapilli keeps v0.16's 16 rows: with eight answers at once, the wide windows gave each three drafts a round instead of one, and the eight wrote 11.5% slower on a V100. `0`: 16 rows on any card. A pack without experts always runs the wide windows. |
 | `BASALT_QSA_UNION_CAP` | Qwen4-35B-A3B and Flash-Next prompt reads: cap of the sparse-attention union kernel in blocks, 1 up to its limit. For sweeps; the output is deterministic for a cap. |

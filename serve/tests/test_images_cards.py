@@ -204,6 +204,7 @@ class OneModelOfSlots(Beside):
     def test_every_answer_under_way_ends_first(self):
         for n, slots in (("1", 2), ("2", 1)):           # one slot: what Linux gives without --max-running
             with self.subTest(slots=slots):
+                self.wait_until(self.idle)              # the round before is over for the router too
                 self.router.unload(self.svcs["A"])
                 self.engines["A"].slots = slots
                 self.fresh("A")
@@ -330,6 +331,7 @@ class TwoCards(Beside):
     def test_a_running_answer_ends_first(self):
         for n, slots in (("1", 0), ("2", 2)):           # an engine of several slots takes no fifo for an answer
             with self.subTest(slots=slots):
+                self.wait_until(self.idle)              # the round before is over for the router too
                 self.router.unload(self.svcs["A"])
                 self.engines["A"].slots = slots
                 self.assertEqual((self.chat("B")[0], self.chat("A")[0], self.engines["A"].batch), (200, 200, slots))

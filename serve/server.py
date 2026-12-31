@@ -50,6 +50,7 @@ from serve.config_text import ConfigText
 from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.engine.vision import (EngineVision, Vision, check_gpu, child_env, engine_args, flag_refused, gpu_card_name,  # noqa: E402
                                  VIDEO_MAX_TOKENS, gpu_text, gpus_in_play, model_plan, vision_card, vision_env, vision_item)
+from serve.adapted import adapted_services  # noqa: E402
 from serve.models import dialect_for  # noqa: E402
 from serve.handler import Server, listen_socket, serve  # noqa: E402
 from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file, api_key_of,  # noqa: E402
@@ -57,7 +58,8 @@ from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file,
 from serve.router import Router  # noqa: E402
 from serve.startup import Registry, Shared  # noqa: E402
 from serve.images_cards import give_cards  # noqa: E402
-from serve.api.lora import FOLDER as LORA_FOLDER, Adapters, LoraError, parse_alias, start_room  # noqa: E402
+from serve.api.lora import (ALWAYS_ADAPTED, FOLDER as LORA_FOLDER, Adapters, LoraError, always_adapted, parse_alias,  # noqa: E402
+                            start_room)
 from serve.service_sleep import meminfo_mib  # noqa: E402
 from serve.service import Service  # noqa: E402
 from serve.engine.progress import load_progress                             # noqa: E402
@@ -274,11 +276,14 @@ def page_settings_for(a, file_engine: list[str], cli_engine: list[str]) -> tuple
     lora_given = bool(getattr(a, "lora", None) or getattr(a, "lora_alias", None)
                       or getattr(a, "lora_init_without_apply", False) is True or getattr(a, "lora_text_only", False) is True)
     # a model on several engines (--gpu-mode pool) takes its adapters from its command line only: what the page kept for it
-    # before stays kept, unused, until it runs on one engine again (the page says so: LOCKED_POOL)
+    # before stays kept, unused, until it runs on one engine again (the page says so: LOCKED_POOL). So for a model whose every
+    # request runs with an adapter of --adapter (LOCKED_ADAPTED): a request takes that one or a mix, never both
     pool = gpu_text(getattr(a, "gpu_mode", None)) == "pool"
-    lora = {"source": "command line" if lora_given else "page" if saved.get("lora") is not None and not pool else "none",
+    adapted = always_adapted(list(file_engine) + list(cli_engine))
+    page_may = saved.get("lora") is not None and not pool and not adapted
+    lora = {"source": "command line" if lora_given else "page" if page_may else "none",
             "folder": str(Path(a.model).resolve().parent / LORA_FOLDER), "kept": None if lora_given else saved.get("lora"),
-            "places": saved.get("lora_places"), "pool": pool, "left_out": []}
+            "places": saved.get("lora_places"), "pool": pool, "adapted": adapted, "left_out": []}
     return mode, {"path": str(store), "native_context": native, "context_source": context_source,
                   "arch": arch, "choices": choices,
                   "vision_source": vision_source, "vision_available": has_projector,
@@ -322,10 +327,10 @@ def drop_taken_page_names(s, others, configured) -> None:
 def names_of_others(m, models) -> list[str]:
     """(Lapilli, v0.16) The names the models served beside `m` take, from their checked settings (model, cfg): the name each
     one serves (cfg's model_name: a pack without --alias serves the name its file's meta gives, not its file's name), its
-    alias and its file's name."""
+    alias and its file's name; and the names of the adapter entries, those of `m` too."""
     return [n for c, cfg in models if c is not m and c.model
             for n in ((cfg or {}).get("model_name") or c.alias or Path(c.model).name, c.alias or Path(c.model).name,
-                      Path(c.model).name)]
+                      Path(c.model).name)] + [e.alias for c, _ in models for e, _ in getattr(c, "adapters", [])]
 
 
 def print_gpu_plan(settings) -> int:
@@ -422,7 +427,10 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
             if lp is not None:                         # (v0.16) what the page's Apply sizes the room again with
                 lp["room_given"], lp["room_flag"] = given, known is None or "--lora-vram-mib" in known
             try:
-                words, said = start_room(start_adapters(a, cfg.get("page_settings")), given, known)
+                placed = start_adapters(a, cfg.get("page_settings"))
+                if placed is not None and placed.adapters() and always_adapted(list(file_engine) + list(cli_engine)):
+                    raise LoraError(ALWAYS_ADAPTED)
+                words, said = start_room(placed, given, known)
             except LoraError as e:
                 if lp is None or lp.get("source") != "page":
                     raise ModelError(str(e)) from None
@@ -502,7 +510,9 @@ def drop_sidecar_vision(cfg: dict) -> None:
 
 def engine_echo(engine):
     """The tail callback that repeats the engine log's warnings and errors (and the indented lines of an error's
-    report) in the server window once the engine is ready; what it wrote while loading is the load bars' business."""
+    report) in the server window once the engine is ready; what it wrote while loading is the load bars' business.
+    `engine` may be a callable returning the engines that currently own the log: several model entries can share one
+    log file while the one tail thread keeps following it."""
     level = LevelReader()
     in_err_block = False
 
@@ -517,7 +527,13 @@ def engine_echo(engine):
         else:
             in_err_block = False
             echo = lvl == WARN
-        if echo and getattr(engine, "known_ctx", 0) > 0 and not engine.loading and end_pos > getattr(engine, "log_ready_pos", 0):
+        if not echo:
+            return
+        current = engine() if callable(engine) else engine
+        engines = current if isinstance(current, tuple) else (current,)
+        # known_ctx survives an unload, so an old writer can otherwise echo the next writer's startup lines.
+        if any(getattr(e, "known_ctx", 0) > 0 and not getattr(e, "loading", False)
+               and not getattr(e, "unloaded", False) and end_pos > getattr(e, "log_ready_pos", 0) for e in engines):
             out = getattr(sys.stdout, "_stream", sys.stdout)
             out.write(text.rstrip() + "\n")
             out.flush()
@@ -539,6 +555,26 @@ def debug_trace_words(debug: bool, known, margs: list[str]) -> list[str]:
     if not debug or known is None or "--trace-ring" not in known:
         return []
     return [] if any(w == "--trace-ring" or w.startswith("--trace-ring=") for w in margs) else ["--trace-ring"]
+
+
+# log files already followed by a tail thread, and the engines currently owning each; several model entries can
+# share one model log file
+_TAILED_LOGS: set = set()
+_LOG_ENGINES: dict = {}
+_LOG_LOCK = threading.Lock()
+
+
+def _log_key(path: str) -> str:
+    # log paths come from one cache_root per server process; stay lexical so a symlink retarget does not look like a
+    # new log to the tail while it is already following the same path
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _track_log_engine(key: str, engine) -> None:
+    """Record `engine` as a writer of the log at `key`. The tuple is replaced whole under the lock, so the tail
+    thread's snapshot never changes under it and concurrent builds cannot drop the other's engine."""
+    with _LOG_LOCK:
+        _LOG_ENGINES[key] = tuple(e for e in _LOG_ENGINES.get(key, ()) if e is not engine) + (engine,)
 
 
 def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
@@ -617,11 +653,17 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         # always built unloaded: the load itself is the lazy path's, started by the caller instead of by a request
         engine = ProcessEngine(cfg["engine_bin"], margs + gwords + gwarn_words, log=cfg.get("log"), env=env, lazy=True)
         if cfg.get("log"):                              # follow the engine's log file
-            print(f"[server] engine log: {cfg['log']}", flush=True)
-            echo_engine_line = engine_echo(engine)
-            threading.Thread(target=tail_file, args=(logs, cfg["log"], "eng"),
-                             kwargs={"on_line": echo_engine_line,
-                                     "skip": lambda line: load_progress(line) is not None}, daemon=True).start()
+            log_key = _log_key(cfg["log"])
+            with _LOG_LOCK:
+                follow = log_key not in _TAILED_LOGS  # entries may share one model log: follow it once
+                if follow:
+                    _TAILED_LOGS.add(log_key)
+            if follow:
+                print(f"[server] engine log: {cfg['log']}", flush=True)
+                echo_engine_line = engine_echo(lambda key=log_key: _LOG_ENGINES.get(key, ()))
+                threading.Thread(target=tail_file, args=(logs, cfg["log"], "eng"),
+                                 kwargs={"on_line": echo_engine_line,
+                                         "skip": lambda line: load_progress(line) is not None}, daemon=True).start()
         else:
             ProcessEngine.stderr_sink = lambda line: logs.add("eng", line)
         if isinstance(vision, EngineVision):
@@ -662,6 +704,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.reasoning_wrap_up_mode = a.reasoning_wrap_up
     svc.answer_room = a.answer_room
     svc.apply_answer_defaults()                       # sampling_defaults, reasoning_effort, reasoning_budget_tokens
+    svc.terse = a.terse
     svc.thinking_loop_tokens = a.thinking_loop_tokens
     svc.thinking_max_codeblocks = a.thinking_max_codeblocks
     svc.force_call_on_reopen = a.force_call_on_reopen
@@ -679,6 +722,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                                   "video": vision is not None and bool(dialect.video_pad)}.items() if v}   # reads video, known before a load
     if multi:
         svc.start_tries = SWAP_START_TRIES
+    if not a.mock_engine and cfg.get("log"):
+        _track_log_engine(_log_key(cfg["log"]), engine)
     return svc
 
 
@@ -906,9 +951,12 @@ def main() -> int:
     a = settings[0][0]                                  # the options every model shares read the same in each
     multi = len(settings) > 1
     service.DEBUG, engine_process.REQUEST_LINES = a.debug, a.request_lines
+    color_mode = a.log_colors or os.environ.get("BASALT_LOG_COLORS") or "auto"
+    if color_mode not in ("auto", "on", "off"):
+        fail(f"BASALT_LOG_COLORS: expected auto, on, or off, got {color_mode!r}")
     logs = LogBuffer()                                  # this process's and the engine's output
-    sys.stdout, sys.stderr = (TeeStream(ColorStream.wrap(sys.stdout), logs, "srv"),
-                              TeeStream(ColorStream.wrap(sys.stderr), logs, "srv"))
+    sys.stdout, sys.stderr = (TeeStream(ColorStream.wrap(sys.stdout, mode=color_mode), logs, "srv"),
+                              TeeStream(ColorStream.wrap(sys.stderr, mode=color_mode), logs, "srv"))
     print(tagged("legend", LEGEND), flush=True)          # first line, so the key precedes every value
     problems = model_file_problems(settings)
     for line in problems:
@@ -931,11 +979,11 @@ def main() -> int:
                                for alias, mix in (parse_alias(x) for x in (m.lora_alias or []))])
         except LoraError as e:
             fail(str(e))
-    taken = aliases + [Path(m[0].model).name for m in settings if m[0].model]
+    taken = aliases + [Path(m[0].model).name for m in settings if m[0].model] + [e.alias for m in settings for e, _ in m[0].adapters]
     for names in lora_names:
         for alias, _ in names:
             if alias in taken:
-                fail(f"lora: --lora-alias {alias}: the name is taken by a model, its file or another alias")
+                fail(f"lora: --lora-alias {alias}: the name is taken by a model, its file, an adapter entry or another alias")
             taken.append(alias)
     if (a.image_url_host or a.image_dir) and not a.mock_engine and all(m[0].vision == "off" for m in settings):
         fail("--image-url-host and --image-dir need --vision (image input is off)")
@@ -1007,21 +1055,21 @@ def main() -> int:
         print(tagged("images", f"from other machines{' and this one' if image_sources.remote_only else ''}: "
                                f"url-hosts={','.join(a.image_url_host) or '-'} "
                                f"dirs={','.join(image_sources.dirs) or '-'}"), flush=True)
-    registry = Registry([(m.alias or (Path(m.model).name if m.model else "basalt"),
-                          Path(m.model).name if m.model else "basalt",
-                          configured_max_context(cli_engine, file_engine),
-                          names)
+    registry = Registry([(m.alias, Path(m.model).name if m.model else "basalt",
+                          configured_max_context(cli_engine, file_engine), [e.alias for e, _ in m.adapters], names)
                          for (m, _, file_engine, cli_engine), names in zip(settings, lora_names)])
     shared.config_editor = ConfigEditor(a.config, sys.argv[1:], engine_bin, lambda: [(s.name, s.file) for s in registry.slots],
                                         cards=list if a.mock_engine else machine_cards)
     shared.config_text = ConfigText(shared.config_editor)
+    from serve.engine import modelfile
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
-                    queue_timeout=a.queue_timeout, pool_spread=a.pool_spread)
+                    queue_timeout=a.queue_timeout, pool_spread=a.pool_spread,
+                    session_dates_path=modelfile.cache_root() / "session-dates.json")
     router.lenient = not a.config                    # (Lapilli) one model named on the command line: see Router.lenient
     # (Lapilli) a newer Lapilli published? Asked once a day (serve/update_check.py); never with the scripted engine (tests)
     from serve import LAPILLI_VERSION
     from serve.update_check import UpdateCheck
-    from serve.engine.modelfile import cache_root
+    cache_root = modelfile.cache_root
     router.update_check = UpdateCheck(bool(getattr(a, "update_check", True)) and not getattr(a, "mock_engine", False),
                                       LAPILLI_VERSION, kept=cache_root() / "lapilli-page" / "updates.json")
     # (Lapilli) the packs of the models catalog the model folder holds (serve/models_install.py), served after the models the
@@ -1051,7 +1099,6 @@ def main() -> int:
     # (Lapilli) About > Page settings, "Keep conversations and images on the server": off until a page turns it on, for every
     # page of this server (serve/page_conversations.py, serve/page_gallery.py); kept in the server's folder, beside the page's
     # engine settings; the images the page makes go into the gallery as their jobs finish
-    from serve.engine.modelfile import cache_root
     from serve.page_conversations import PageConversations
     from serve.page_gallery import PageGallery
     router.page_conversations = PageConversations(cache_root() / "lapilli-page")
@@ -1150,15 +1197,23 @@ def main() -> int:
         if line:
             print(tagged("engine", line), flush=True)
 
-        def built(m, cfg: dict, several: bool) -> tuple:
+        def built(m, cfg: dict, several: bool, index: int | None = None) -> tuple:
             """A checked model's Service, its replicas (with --gpu-mode pool the Service then one per other card; else the
-            Service alone) and its totals file (None: none kept); ModelError for what keeps it out."""
+            Service alone), its totals file (None: none kept) and the services of its adapter entries; ModelError for what
+            keeps it out. `index`: its place among the configured models."""
             configs = replica_configs(cfg)
             replicas = [build_model(m, c, logs, several or len(configs) > 1, known) for c in configs]
             s = replicas[0]
             # (Lapilli, v0.16) a model name the page's adapters give it that another model has: left out, not the model
-            drop_taken_page_names(s, router.services, names_of_others(m, [(checked[j][0], cfgs[j]) for j in ok] + [(st[0], c) for _, st, c in offered]))
+            drop_taken_page_names(s, [*router.services, *router.adapted],
+                                  names_of_others(m, [(checked[j][0], cfgs[j]) for j in ok] + [(st[0], c) for _, st, c in offered]))
             check_models([*router.services, s], {**router.pools, s: replicas})
+            try:
+                if index is not None:
+                    registry.check_name(index, s.model)
+                adapted = adapted_services(s, m, cfg)
+            except ValueError as e:
+                raise ModelError(str(e)) from None
             for replica in replicas[1:]:
                 replica.share_model_state(s)
             tp = totals_path_of(a.totals_file, a.config)
@@ -1170,7 +1225,7 @@ def main() -> int:
                 if tp in totals_owner:
                     raise ModelError(f"models {totals_owner[tp]!r} and {s.model!r} would share the totals file {tp}; rename one of them")
                 totals_owner[tp] = s.model
-            return s, replicas, tp
+            return s, replicas, tp, adapted
 
         def started(s: Service, replicas: list, m, tp, several: bool) -> None:
             """What a model that passed gets before it serves: its prices and totals, each replica's idle timers and load lines."""
@@ -1197,18 +1252,18 @@ def main() -> int:
             m = checked[i][0]
             cfgs[i]["shared_items"], cfgs[i]["name_width"] = shared_items, width
             try:
-                s, replicas, tp = built(m, cfgs[i], multi)
+                s, replicas, tp, adapted = built(m, cfgs[i], multi, i)
             except ModelError as e:
                 refuse(i, str(e))
                 continue
             started(s, replicas, m, tp, multi)
-            router.add_service(s, i, replicas if len(replicas) > 1 else [])
+            router.add_service(s, i, replicas if len(replicas) > 1 else [], adapted)
         for k, st, cfg in offered:                      # (Lapilli) the catalog's packs, after the models the user lists
             if stopped.is_set():
                 return
             cfg["shared_items"], cfg["name_width"] = shared_items, width
             try:
-                s, replicas, tp = built(st[0], cfg, multi)
+                s, replicas, tp, _ = built(st[0], cfg, multi)
             except ModelError as e:
                 folder.unavailable[k] = str(e)
                 continue
@@ -1225,12 +1280,12 @@ def main() -> int:
             except (ValueError, SystemExit) as e:
                 raise ModelError(f"its settings were refused: {e}") from None
             cfg = check_alone(st[0], st[1], st[2], st[3], known)
-            names = {n for x in router.services for n in x.served_names()}
+            names = {n for x in [*router.services, *router.adapted] for n in x.served_names()}
             clash = {model, Path(entry["model"]).name} & names
             if clash:
                 raise ModelError(f"a model of this server is already named {sorted(clash)[0]}")
             cfg["shared_items"], cfg["name_width"] = [], 0
-            s, replicas, tp = built(st[0], cfg, True)
+            s, replicas, tp, _ = built(st[0], cfg, True)
             router.front.start_tries = SWAP_START_TRIES     # a router of one model no longer is
             started(s, replicas, st[0], tp, True)
             router.add(s, replicas if len(replicas) > 1 else ())

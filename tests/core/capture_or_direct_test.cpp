@@ -64,11 +64,13 @@ void one_capture() {
 
     g = {};
     g.launches = false;
+    check(run(g, err) == CaptureRun::Failed && calls == "bwel" && err == "refused", "a graph that does not launch is reported");
     g.code = cudaErrorMemoryAllocation;
-    check(run(g, err) == CaptureRun::Failed && calls == "bwel" && err == "refused", "a graph that does not launch is reported, never run again");
+    check(run(g, err) == CaptureRun::Failed && calls == "bwel" && err == "refused", "nor does its work run again when memory is the reason");
 
     g = {};
     g.begins = false;
+    check(run(g, err) == CaptureRun::Failed && calls == "b" && err == "refused", "a capture that does not start runs nothing");
     g.code = cudaErrorMemoryAllocation;
     check(run(g, err) == CaptureRun::Direct && calls == "brw" && err.empty(), "no memory at the start: the work runs once, direct");
 }

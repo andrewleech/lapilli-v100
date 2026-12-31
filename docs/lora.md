@@ -7,7 +7,10 @@ weights stay loaded once: a request with an adapter and a request without one ca
 The words are llama.cpp's (`--lora`, `--lora-scaled`, the `lora` field of a request, `/lora-adapters`), with vLLM's routes to
 load and unload one while the server runs. A client or a llama-swap setup that already uses them does not change.
 
-Back to the [README](../README.md). Every option in one table: [configuration](configuration/index.md#adapters).
+Back to the [README](../README.md). Every option in one table: [configuration](configuration/index.md#lora-adapters).
+
+Basalt has adapters of its own, fixed at the start by an `adapter` in the config file or `--adapter`: [adapters](configuration/adapters.md). They
+change other matrices of other models, and one request runs with one kind or the other, never both.
 
 ## What this version takes
 

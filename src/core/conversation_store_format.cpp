@@ -2,6 +2,7 @@
 #include "conversation_store_format.hpp"
 
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
@@ -9,7 +10,6 @@
 #include <array>
 #include <atomic>
 #include <bit>
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -190,26 +190,14 @@ uint64_t key_from_ids_hash(uint64_t ids_hash, size_t n, const std::vector<Conver
     return h;
 }
 
-// (Lapilli) The header's cvec word and its pad word hold what the cells were written with: bit 0 of cvec the control vector, as
-// before; the adapters' mix (below 2^63) in its 31 bits above, and the 32 of pad.  A conversation of the model alone keeps the
-// words and the key it had (pad 0); an older engine that reads a mix's file finds its key wrong and drops the file.
-uint32_t cvec_word(const ReadAs& r) { return (r.cvec ? 1u : 0u) | (uint32_t) ((r.mix & 0x7FFFFFFFull) << 1); }
-uint32_t pad_word(const ReadAs& r) { return (uint32_t) ((r.mix >> 31) & 0xFFFFFFFFull); }
-ReadAs read_as_of(uint32_t cvec, uint32_t pad) { return ReadAs{(cvec & 1u) != 0, ((uint64_t) pad << 31) | (uint64_t) (cvec >> 1)}; }
+uint64_t adapter_seed(uint64_t adapter) { return adapter == 0 ? 1 : conversation_store_hash(&adapter, sizeof adapter, 2); }
 
-uint64_t key_seed(const ReadAs& cvec) {
-    uint64_t seed = cvec.cvec ? 1 : 2;
-    if (cvec.mix != 0) seed = conversation_store_hash(&cvec.mix, sizeof cvec.mix, seed);   // the model alone: the seed of before
-    return seed;
+uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImageKey>& imgs, uint64_t adapter) {
+    return key_from_ids_hash(conversation_store_hash(ids, n * sizeof(int32_t), adapter_seed(adapter)), n, imgs);
 }
 
-uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImageKey>& imgs, const ReadAs& cvec) {
-    const uint64_t seed = key_seed(cvec);
-    return key_from_ids_hash(conversation_store_hash(ids, n * sizeof(int32_t), seed), n, imgs);
-}
-
-uint64_t key_of(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, const ReadAs& cvec) {
-    return key_of(ids.data(), ids.size(), imgs, cvec);
+uint64_t key_of(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, uint64_t adapter) {
+    return key_of(ids.data(), ids.size(), imgs, adapter);
 }
 
 // the images of `all` that start before `tokens`
@@ -278,7 +266,7 @@ ConversationSource image_source(const SavedConversation& img) {
     s.geometry = img.geometry;
     s.layer_lo = img.layer_lo;
     s.layer_hi = img.layer_hi;
-    s.cvec = img.cvec;
+    s.adapter = img.adapter;
     s.ids = &img.live.ids;
     s.imgs = &img.live.imgs;
     for (const auto& c : img.checkpoints) s.checkpoints.push_back(&c);
@@ -412,6 +400,7 @@ bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<u
                      uint64_t& file_bytes, std::string& error) {
     std::memcpy(h.magic, kMagic, sizeof kMagic);
     h.version = kConversationFormat;
+    h.one = 1;
     h.header_bytes = kAlign;
     h.n_sections = (uint32_t) srcs.size();
     h.table_offset = kAlign;
@@ -484,7 +473,7 @@ bool read_index(int fd, uint64_t file_bytes, Header& h, std::vector<Section>& ta
     std::memcpy(&h, buf.data(), sizeof h);
     Header z = h;
     z.header_hash = 0;
-    if (std::memcmp(h.magic, kMagic, sizeof kMagic) != 0 || h.version != kConversationFormat || h.header_bytes != kAlign ||
+    if (std::memcmp(h.magic, kMagic, sizeof kMagic) != 0 || h.version != kConversationFormat || h.header_bytes != kAlign || h.one != 1 ||
         conversation_store_hash(&z, sizeof z, 7) != h.header_hash) { error = "not a conversation file"; return false; }
     const bool conv = h.file_kind == kConversationFile;
     const uint64_t max_imgs = file_bytes / sizeof(ConversationImageKey);

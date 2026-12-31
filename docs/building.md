@@ -15,9 +15,10 @@ builds of your own: some models, the tests, another generator. Windows: [platfor
 The configure checks these before anything compiles, and stops with one line naming what is missing, what it found and
 where to get it:
 
-- nvcc of CUDA 12.6 to 12.9 ((Lapilli) CUDA 13 dropped the V100 and is refused). It is the one in `-DCMAKE_CUDA_COMPILER`,
-  `CUDACXX`, `CUDA_PATH`, `PATH` or `/usr/local/cuda/bin`, in that order; with a Visual Studio generator, the toolkit of the
-  toolset's `cuda=` or of `CUDA_PATH`, which needs its Visual Studio integration.
+- nvcc of CUDA 12.6 to 12.9 ((Lapilli) CUDA 13 dropped the V100 and is refused). On a fresh configure, set
+  `-DCMAKE_CUDA_COMPILER=/path/to/nvcc` to choose it, or set `CUDACXX`. Otherwise the search uses `CUDA_PATH` as a hint before
+  `PATH`, with `/usr/local/cuda/bin` as a fallback. Visual Studio uses the toolkit of the toolset's `cuda=` or of `CUDA_PATH`,
+  which needs its Visual Studio integration.
 - A generator Basalt builds with: Ninja (with `ninja` on `PATH`; on Windows, inside the Visual Studio environment), Unix
   Makefiles, or Visual Studio 2022.
 - GCC 13 on Linux, MSVC 19.44 (Visual Studio 2022) on Windows. (Lapilli) The check takes newer ones, but nvcc has its own
@@ -26,6 +27,12 @@ where to get it:
 
 `CMakePresets.json` needs CMake 3.30 or newer (it picks the host's preset file under `cmake/presets/`); a configure by hand
 needs 3.24.
+
+To compare a source build with an archive, check the `basalt: nvcc` line at configure time against the archive's
+`cuda_version` in the [release manifest](release-manifest.md). The toolkit can differ by platform.
+
+For example, the decode window products convert FP4 (E2M1) and FP8 (E4M3) to BF16 directly with CUDA 13.2 or newer
+and through FP16 with 13.0 or 13.1. Switching between these paths requires a rebuild.
 
 ## The server's Python environment
 
@@ -89,6 +96,15 @@ compile takes up to about 1 GB); give the number, as in `cmake --build build -j 
 
 The generator is fixed when a build folder is first configured: to change it, configure into a new folder or delete the old one.
 
+## Building often
+
+[ccache](https://ccache.dev) keeps compiled objects across build folders and worktrees; name it for all three languages:
+`-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache`. Without a
+launcher, GCC builds load the standard library from one precompiled header (`cmake/precompiled_header.cmake`); ccache cannot
+see through it, so a launcher turns it off. Without one, files that belong together are also compiled as one
+(`cmake/batches.cmake`), so a name that a file keeps to itself must not appear in its neighbours; `tools/check_batches.py
+build` says which ones do.
+
 ## Optional host optimizations
 
 These three settings are disabled by default and work independently on Linux with GCC for C, C++ and the nvcc host passes.
@@ -127,8 +143,9 @@ run the BOLT steps starting with the `bolt-instrument` build, replacing `build-b
 
 ## Building only some models
 
-`-DBASALT_MODELS=<ids>` is a semicolon list of architecture ids, or `all`, the default. A model left out is not compiled at
-all: its C++ and CUDA sources, its kernels and its tests are skipped, which is most of the build time for DeepSeek.
+`-DBASALT_MODELS=<ids>` takes a semicolon list of architecture ids or `all` (the default). Use the IDs below. Selecting one ID
+includes all models in its row. A model left out is not compiled at all: its C++ and CUDA sources, its kernels and its tests are
+skipped, which is most of the build time for DeepSeek.
 
 (Lapilli) `all` is the eight model families Lapilli runs on a V100. It leaves out ERNIE-5.5-Flash (`ernie55`), which does not
 compile for a V100 ([issue 47](https://github.com/chris83-dev/lapilli-v100/issues/47)), GLM-5.3-Flash (`glm5next`), never tried
@@ -139,9 +156,9 @@ built all the same.
 | --- | --- |
 | Qwen3.8-Flash-Next, Qwen4-35B-A3B | `qwen4exp` |
 | DeepSeek-V4.1-Flash | `deepseek41` |
-| Qwen3.8-27B | `qwen35` |
-| Qwen3.6-35B-A3B | `qwen35moe` |
-| Hy4-flash | `hy4flash` |
+| Qwen3.6-27B, Qwen3.8-27B | `qwen35` |
+| Qwen3.6-35B-A3B ((Lapilli) in the default build for a V100; Basalt 0.12.0 deprecates it) | `qwen35moe` |
+| Hy4-flash, Hy4.1-flash | `hy4flash` |
 | Inkling 2 Mini | `inkling2` |
 | ERNIE-5.5-Flash | `ernie55` |
 | Gemma 4 | `gemma4` |
@@ -152,8 +169,9 @@ built all the same.
 ```sh
 cmake -S . -B build -DBASALT_MODELS=qwen4exp                  # Flash-Next and Qwen4-35B-A3B only
 cmake -S . -B build -DBASALT_MODELS=deepseek41                # DeepSeek only
-cmake -S . -B build -DBASALT_MODELS=qwen35                    # the 27B only
-cmake -S . -B build -DBASALT_MODELS=hy4flash                  # Hy4-flash only
+cmake -S . -B build -DBASALT_MODELS=qwen35                    # dense 27B models
+cmake -S . -B build -DBASALT_MODELS=qwen35moe                 # Qwen3.6-35B-A3B only
+cmake -S . -B build -DBASALT_MODELS=hy4flash                  # Hy4-flash and Hy4.1-flash
 cmake -S . -B build -DBASALT_MODELS=inkling2                  # Inkling 2 Mini only
 cmake -S . -B build -DBASALT_MODELS=gemma4                    # Gemma 4 only
 cmake -S . -B build "-DBASALT_MODELS=qwen4exp;deepseek41"     # a list; quote the semicolon
@@ -163,8 +181,7 @@ For single-configuration generators, Basalt defaults to `Release` when no build 
 
 An unknown id or an empty value stops the configure and names the valid ids. A pack of a model the build left out fails at load with
 `architecture is 'deepseek41', a Basalt model this build left out (built with BASALT_MODELS=qwen4exp); rebuild with cmake
--DBASALT_MODELS="qwen4exp;deepseek41;qwen35" to load it`. The value is kept in the build folder's cache: to change it, pass the option again (`-DBASALT_MODELS=all` goes back to the
-default).
+-DBASALT_MODELS="qwen4exp;deepseek41" to load it`. The value is kept in the build folder's cache: to change it, pass the option again (`-DBASALT_MODELS=all` goes back to the defaults).
 
 ## Tests
 

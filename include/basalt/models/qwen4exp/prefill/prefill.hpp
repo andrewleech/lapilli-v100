@@ -102,16 +102,18 @@ public:
     void set_head_chunk(int64_t tokens) { head_chunk_ = tokens; }
     /// (Lapilli) The next runs read chunks of at most `tokens` tokens in buffers made for `chunk()` (0: `chunk()` long).
     void set_run_chunk(int64_t tokens) { run_chunk_ = tokens; }
-    /// The block drafter's taps: when a chunk completes layer l (one of `layers`, slot k), the mean of the streams of its
-    /// last min(T, rows) rows goes to taps + r * ld + k * n_embd (r from 0); on_chunk reads them.  Null: none.
-    void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
+    /// The block drafter's taps: when a chunk completes layer l (one of `layers`, slot k), the block input of layer
+    /// l + 1, or the mean of the streams (hc_mean), of its last min(T, rows) rows goes to taps + r * ld + k * n_embd as bf16
+    /// (r from 0); on_chunk reads them.  Null: none.
+    void set_dflash2_taps(uint16_t* taps, int64_t ld, int64_t rows, std::vector<int> layers, bool hc_mean = false) {
         df_taps_ = taps;
         df_ld_ = ld;
         df_rows_ = rows;
         df_layers_ = std::move(layers);
+        df_hc_mean_ = hc_mean;
     }
     /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
-    void set_dmtp_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
+    void set_dmtp_taps(uint16_t* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
         set_dflash2_taps(taps, ld, rows, std::move(layers));
     }
     /// The taps' rows of the chunk on_chunk is called with: its last `n` ones, from the taps' row `row0` on.  (Lapilli) Two chunks
@@ -137,6 +139,8 @@ public:
     /// computes the rows of its own); before init, which sizes the buffers by it.
     static constexpr int64_t kStreamAllMinDefault = 6144;
     static void set_stream_all_min(int64_t tokens);
+    /// Some adapter changes routed experts: the layouts made from now on hold the buffers of their unfused path.
+    static void set_adapted_experts(bool on);
     /// (Lapilli, as v0.7) the peer card is as fast as the main one (two cards alike): it computes its experts' rows of
     /// every routed-only chunk (below stream_all_min()), not only of those up to kPeerSlowRows tokens; before set_peer
     /// and peer_bytes, which size its buffers by it.
@@ -171,6 +175,8 @@ public:
     static int64_t ring_slots_for(int64_t chunk);
     /// (Lapilli) The same for a layout of that session, which may be one of two halves (two_lanes).
     static int64_t ring_slots_for(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk);
+    /// Whether a chunk of `rows` tokens runs its experts on the fused FP4 path (never on a V100, which has no FP4 tensor cores).
+    bool uses_fused_fp4(int64_t rows) const;
 
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
     /// first, -1 for none) and is advanced to the last two of these.
@@ -180,6 +186,10 @@ public:
     /// `tokens[from, to)` (the prompt's later parts) are read into the row cache on a thread, so the runs that read
     /// them find the rows in memory.  Needs `from >= 2`; `to` is cut to what the cache holds.  Cleared by that run.
     void set_ple_warm(const int64_t* tokens, int64_t run_pos0, int64_t from, int64_t to);
+
+    /// On: the runs go beside other work on the card, so none may wait for the whole device: the device refuses that while another
+    /// thread captures a graph.  (Lapilli) This path waits for its own streams only, whatever is set here.
+    void set_beside(bool on) { beside_ = on; }
 
     const PrefillStats& stats() const { return stats_; }
 
@@ -206,6 +216,9 @@ public:
     /// Off: the peer card's share (set_peer) is skipped, every expert of a chunk stays on this card - while the peer
     /// card runs a stage of the same prompt.
     void set_peer_share(bool on);
+    /// The adapter the next runs' tokens are read with (an index into the geometry's bank), -1: the base model.
+    void set_adapter(int adapter) { adapter_ = adapter; }
+    bool adapted_experts() const;
     /// The longest routed-only chunk whose rows of its experts the peer computes (0: no peer share).
     int64_t peer_routed_rows_max() const;
     /// (Lapilli) The longest chunk it takes the rows of, a streamed one in pieces of that size (0: no peer).
@@ -255,24 +268,26 @@ public:
     /// LAYER SPLIT (multi-GPU): this prompt path runs layers [layer_begin, layer_end) (-1: to the last) on the
     /// device `init` runs on.  A stage that does not start at layer 0 reads each chunk's residual rows from the
     /// previous stage instead of embedding the tokens; a stage that does not end at the last layer copies its rows
-    /// to pinned host buffers (two, allocated by `init`) and runs `next` on them - on a thread, so the next stage
-    /// reads chunk c while this one reads chunk c + 1.  `on_chunk` belongs on the last stage.  Set before `init`, or
-    /// between runs (a successor set after `init` needs `reserve_hand_off` first).
+    /// to host hand-off buffers (two, page-locked with pageable fallback, allocated by `init`) and runs `next` on them -
+    /// on a thread, so the next stage reads chunk c while this one reads chunk c + 1.  `on_chunk` belongs on the last
+    /// stage.  Set before `init`, or between runs (a successor set after `init` needs `reserve_hand_off` first).
     void set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next);
-    /// The two pinned hand-off buffers for chunks of up to `rows` tokens, for a successor set after `init`.
+    /// The two host hand-off buffers (page-locked, or pageable fallback when pinning is refused) for chunks of up to
+    /// `rows` tokens, for a successor set after `init`.
     bool reserve_hand_off(int64_t rows, std::string& err);
     /// Layer split: the first stage keeps a run's last chunk - it reads that chunk's layers and neither hands it on nor
     /// reports it - for its card to read the later layers too (`continue_in_place`) once the later stages are done.
     void set_keep_last(bool on) { keep_last_ = on; }
     /// The next run reads the rows this stage's own buffers hold (the chunk it kept), not tokens or a hand-off.
     void continue_in_place() { rows_in_place_ = true; hand_in_ = nullptr; }
-    /// A later stage: the hand-off buffer it read its last chunk from (pinned host, the stage before's), or null.
+    /// A later stage: the hand-off buffer it read its last chunk from (host, page-locked or pageable fallback, the stage
+    /// before's), or null.
     const float* hand_in() const { return hand_in_; }
-    /// A stage that hands chunks on: its hand-off buffer `b` (0 or 1, pinned host, null before any), and the rows of
-    /// the full residual width each holds.  A run writes a chunk's rows at the start of one of them.
+    /// A stage that hands chunks on: its hand-off buffer `b` (0 or 1, host, page-locked or pageable fallback, null
+    /// before any), and the rows of the full residual width each holds.  A run writes a chunk's rows at the start of
+    /// one of them.
     float* hand_buffer(int b) const;
     int64_t hand_rows() const;
-
 
 private:
     struct Run;
@@ -283,15 +298,18 @@ private:
 
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;
     int64_t stage_lb_ = 0, stage_le_ = -1;
+    int adapter_ = -1;
     int64_t head_chunk_ = 0;
     int64_t run_chunk_ = 0;
-    float* df_taps_ = nullptr;   ///< set_dflash2_taps
+    uint16_t* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0, df_rows_ = 0;
     TapRows df_now_;
     std::vector<int> df_layers_;
+    bool df_hc_mean_ = false;
     Prefill* next_ = nullptr;
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
-    const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
+    const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, page-locked or pageable)
+    bool beside_ = false;               ///< set_beside
     bool rows_in_place_ = false;        ///< the next run's rows are in this stage's own buffers (continue_in_place)
     bool keep_last_ = false;            ///< set_keep_last
 
@@ -305,5 +323,12 @@ private:
     std::unique_ptr<Impl> impl_;
     PrefillStats stats_;
 };
+
+/// Allocates a layer-split hand-off buffer: tries portable page-locked host memory first and falls back to 4 KiB
+/// aligned pageable memory only on known pin refusals (e.g. WDDM/WSL2 pin ceiling); other CUDA errors are propagated
+/// via `err` without clearing the runtime error state. Paired with `free_hand_off_buffer`.
+bool alloc_hand_off_buffer(float*& ptr, bool& pinned, size_t bytes, int index, std::string& err,
+                           int simulated_pin_error = 0);
+void free_hand_off_buffer(float*& ptr, bool& pinned);
 
 }  // namespace basalt::prefill

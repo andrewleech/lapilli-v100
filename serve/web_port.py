@@ -38,7 +38,8 @@ ROUTES = {
     }),
     # What programs call: OpenAI's, Anthropic's, llama.cpp's, vLLM's and KoboldCpp's routes, and the figures (Prometheus reads them).
     API: frozenset({
-        "/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens",
+        "/v1/chat/completions", "/v1/completions", "/v1/completions/stream", "/v1/responses", "/v1/messages",
+        "/v1/messages/count_tokens",
         "/v1/models", "/models", "/v1/status", "/v1/answer_now", "/v1/images/generations",
         "/v1/audio/transcriptions", "/v1/audio/speech",
         "/tokenize", "/detokenize", "/apply-template", "/props", "/slots", "/metrics",
@@ -69,5 +70,7 @@ def side(path: str) -> str | None:
 
 def serves(path: str, surface: str | None) -> bool:
     """Whether the listener `surface` ("web" or "api") answers `path`. None is the one port of a server without --web-port: it
-    answers everything."""
+    answers everything, but a path under /api/config that is no route (as Basalt's: a 404, not a request for a model)."""
+    if (path == "/api/config" or path.startswith("/api/config/")) and side(path) is None:
+        return False
     return surface is None or side(path) in (surface, BOTH)

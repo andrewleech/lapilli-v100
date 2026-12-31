@@ -67,13 +67,22 @@ layer (top-8) plus one shared expert. Partial rotary (a quarter of each head) wi
 
 ## Chat
 
-The pack names its chat protocol (`tokenizer.chat_protocol = qwen4`), and the server renders conversations with Qwen's
-own encoder (`encoding_qwen4.py`, in `serve/models/qwen4_encoding.py`) rather than the compatibility Jinja template:
-tool schemas, tool results in their own role, and the reasoning effort (`xhigh`, `high`, `low`, `off`) in the system
-turn. If the server cannot identify the Qwen4 protocol from the pack's metadata and the pack has no chat template, it reports
-that it uses the bundled compatibility template. The protocol can also be inferred from the pack's pre-tokenizer. With
-thinking on, that template defaults to `xhigh` reasoning effort; the Qwen4 encoder defaults to `high`. The prompt is tokenized segment by segment, as the model's tokenizer reads the encoder's output: message text is
-data (a control tag in it stays text) and no token spans two segments. Replies are read by token id, as the model's own
+The pack names its chat protocol (`tokenizer.chat_protocol = qwen4`), and the server renders conversations with Qwen's own
+encoder (`encoding_qwen4.py`, in `serve/models/qwen4_encoding.py`) rather than the compatibility Jinja template: tool
+schemas, tool results in their own role, and the reasoning effort (`xhigh`, `high`, `low`, `off`) in the system turn.
+The serve frontend already accepts the client effort spellings `none` and `disabled` (off), `medium` (high), and `max`,
+`maximum` and `extreme` (xhigh), and lets `enable_thinking: false` win over an effort; Qwen4 maps those onto the
+encoder's `off`, `low`, `high` and `xhigh` levels (`minimal` is thinking off, the model has no such level).
+The encoder can append the [Qwen Sharp](https://huggingface.co/peculiar-ragdoll/Qwen-Sharp-Chat-Templates) terse block
+to the last leading client system message (trimmed content, two newlines, the block), or as its own system turn after
+the effort/tools turn when none leads: `chat_template_kwargs.terse: true` asks for it, off by default; the server's
+`--terse` (config `"terse": true`) makes it the default for requests that set no `terse` switch. The Sharp card reports
+answers about 37 % shorter and thinking 21 % shorter with the block, and lists MMLU-Pro 86.3 -> 81.7 with it on.
+If the server cannot identify the Qwen4 protocol from the pack's metadata and the pack has no chat template, it reports
+that it uses the bundled compatibility template. The protocol can also be inferred from the pack's pre-tokenizer.
+With thinking on, that template defaults to `xhigh` reasoning effort; the Qwen4 encoder defaults to `high`.
+The prompt is tokenized segment by segment, as the model's tokenizer reads the encoder's output: message text is data
+(a control tag in it stays text) and no token spans two segments. Replies are read by token id, as the model's own
 parser reads them: only the model's own tokens `</think>`, `<tool_call>` and `</tool_call>` end the thinking or open and
 close a call, so the same characters written as ordinary text (prose about tool calling) stay text. When the request
 offers no tools (including `tool_choice: "none"`), even a call written with the model's own tokens stays in the reasoning
@@ -91,14 +100,20 @@ For a separate reasoning channel, try `"low"` and validate the answer before par
 Images need `--vision dynamic`, which (Lapilli) `basalt serve` picks by itself for a pack with the image encoder
 (`--vision off` turns it off). Each image takes 64 to 16,384 merged tokens
 (the processor's `longest_edge` is 16,777,216 pixels). The encoder releases its workspace between requests.
+The following limits apply to still images only.
 
 - In [tensor mode](../configuration/gpus.md#tensor-mode) both cards keep their expert weights. The encoder allocates
-  free VRAM on the second card for each image. If the largest image would not fit at startup, a warning estimates the
-  limit in merged tokens and square pixels. Free memory can change. Use a smaller image or lower `--max-running` or
-  `--max-context` to leave more room.
-- Otherwise the encoder borrows expert-cache slots on the main card. It can reclaim spare KV backing while preserving
-  resident tokens and active decode windows. On a layer split it returns the slots before a window reads, and the
-  picture's rows go across both cards.
+  free VRAM on the second card for each image. It keeps the vision weights on the card when they fit alongside the
+  requested canvas. When space is tight and the host weights are page-locked, it can instead load two layers at a time,
+  copying the next layer while the current one runs. This leaves more room for pixels. A larger canvas can take longer
+  to encode and add more prompt tokens. If the largest image would not fit at startup, larger images are scaled
+  down to what does, and a warning gives that limit in merged tokens and square pixels. Lower `--max-running` or
+  `--max-context` to read them at full size. The limit is set once per start.
+- Otherwise the encoder borrows expert-cache slots on the main card. If the full cache holds only a smaller canvas,
+  a startup warning gives the limit in merged tokens. Only images that exceed it are scaled down. This limit stays
+  fixed across turns. The encoder can reclaim spare KV backing while preserving resident tokens and active decode
+  windows. If the live slots still cannot hold the image, the request fails. On a layer split the encoder returns
+  the slots before a window reads, and the picture's rows go across both cards.
 
 A video takes up to 12,288 merged tokens over all its frames by default (the video processor's own budget), sampled at 2
 frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's long-video setting (`longest_edge`
@@ -161,6 +176,14 @@ structured output gained 4.0% and 15.2%, while prose lost 2.6%.
 
 ### Direct n-gram row cache
 
+On one card with NVFP4 experts partly in pinned RAM, `--prefill auto` can split a prompt that fits in one
+chunk. For more than 16,384 tokens, the first chunk takes up to half the tokens, at most 16,384. While the
+GPU processes it, the reader fetches the second chunk's n-gram rows. This needs the streamed NVFP4 path
+at 8,192 rows and a fully pinned RAM copy covering the prompt loan and the cache slots taken by KV.
+`--ple-io ram`, `--reproducible`, a fixed chunk size and `auto:N` skip this split. Chunk boundaries
+can affect [rounding and decode quality](../precision/qwen4-35b-a3b-prefill.md). (Lapilli) A V100, which has no FP4 products, never
+splits a prompt this way.
+
 With `--ple-io direct`, `--ple-row-cache N` sets a per-reader limit rounded down to a multiple of eight.
 The index costs eight bytes per slot. Row storage grows in blocks of up to 4096 rows as requests arrive.
 Each group of eight slots evicts its least recently used row. Eviction reuses storage and closing the reader
@@ -216,8 +239,9 @@ It reads five target layers, each as the next layer's block input (the hyper-con
 causal block of 7 tokens in one pass, its selector picking the path through the target head's top 16 candidates. With
 the pack's draft vocabulary its head scores the list's base tokens and 1,024 context rows (the tokens the list lacks
 that the conversations used: each draft's anchor, a prompt's latest 768) instead of every row, and its selector holds the
-listed tokens' rows on the card: the whole codebooks stay in pinned host memory, read for the other tokens (the same
-values, so the same drafts). (Lapilli) Basalt's measurements, on Blackwell. It is
+listed tokens' rows on the card. The other tokens use the full codebooks in pinned host memory. If the verifier runs
+out of pinned memory during startup, Basalt tries to move the full tables to the main card (about 243 MiB on the
+NVFP4 pack) and retries the failed allocation once. The table values stay the same. (Lapilli) Basalt's measurements, on Blackwell. It is
 much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose.
 
 On a V100 (Lapilli) the MTP stays the default when the pack has both, and `--drafter dflash2` takes the block drafter: there it
@@ -228,6 +252,9 @@ with the drafter added, `--kv` default, tokens/s (MTP / DFlash 2): conversation 
 The answers are the same with either drafter and with none.
 About (the ⓘ button at the end of the tabs) > Models builds this pack ("Qwen4-35B-A3B, DFlash 2": the Qwen4-35B-A3B pack
 with the drafter added) and starts it with `--drafter dflash2`; Qwen4-35B-A3B stays the one advised.
+
+(Lapilli) A DMTP drafter (`convert.py --dmtp DIR --into PACK --undo-dir UNDO`) joins a pack the same way, but a V100 does not run it: it lacks the tensor
+cores of its products. A pack that has one drafts with its MTP there.
 
 ## Speed
 
