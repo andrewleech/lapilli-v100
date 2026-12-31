@@ -231,6 +231,11 @@ bin\basalt.exe serve models\DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS.basal
 The finished pack is 192,059,655,012 bytes, in 14 sections. Its expert ranking for 192 experts, derived from the base model's
 by `tools/profiles/derive_pruned_profile.py`, is in `data/profiles/`. A V100 has no FP8: the cache is fp16.
 
+**The full model, with 192 GB of RAM.** The 384 experts of a layer do not fit in 96 GB. With 192, one V100 runs a ready pack, with nothing
+to build: [DeepSeek-V4.1-Flash 1214, `IQ2_XXS`, by dbirks](https://huggingface.co/dbirks/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Basalt)
+(258.6 GB, its drafter included). nebod99 measured 38.8 tokens/s after a short prompt
+([the report, with the command](community/one-v100-deepseek-1214.md)). It has not been run on the machine Lapilli is developed on.
+
 ## Qwen3.8-Flash-Next, on two V100s
 
 A mixture of experts: 48 layers (36 Gated DeltaNet, 12 QSA attention) of 512 experts, 10 chosen for each token, an MTP drafter

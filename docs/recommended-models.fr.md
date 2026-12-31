@@ -241,6 +241,12 @@ Le paquet fini fait 192 059 655 012 octets, en 14 sections. Son classement d
 modèle de base par `tools/profiles/derive_pruned_profile.py`, est dans `data/profiles/`. Une V100 n'a pas de FP8 : le contexte
 est en fp16.
 
+**Le modèle entier, avec 192 Go de RAM.** Les 384 experts d'une couche ne tiennent pas dans 96 Go. Avec 192, une seule V100 fait tourner un
+paquet tout prêt, sans rien construire : [DeepSeek-V4.1-Flash 1214, `IQ2_XXS`, par
+dbirks](https://huggingface.co/dbirks/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Basalt) (258,6 Go, son brouillon compris). nebod99 a mesuré
+38,8 jetons/s après un message court ([le compte rendu, avec la commande](community/one-v100-deepseek-1214.md)). La machine où Lapilli est
+développé ne l'a jamais fait tourner.
+
 ## Qwen3.8-Flash-Next, sur deux V100
 
 Un mélange d'experts : 48 couches (36 Gated DeltaNet, 12 d'attention QSA) de 512 experts, 10 choisis pour chaque jeton, un

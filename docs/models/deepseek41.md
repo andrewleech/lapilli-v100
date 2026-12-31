@@ -23,6 +23,11 @@ for the drafter. The directory needs only `config.json`, `model.safetensors.inde
 `tokenizer_config.json` and the shards containing `mtp.*` (44 to 46 of 48). Omit `--dspark` for plain decode or
 `--mmproj` for text only. A standalone drafter GGUF also works with [`--dspark`](../model-file/deepseek.md#deepseek-pack).
 
+(Lapilli) A V100 refuses that ready pack at its start: its drafter is in MXFP8, which a V100 does not compute. Convert with
+Unsloth's drafter, `--dspark dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf` (8 GB, in the same repository), or take a pack made that
+way: [dbirks' `IQ2_XXS`](https://huggingface.co/dbirks/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Basalt) (258.6 GB) runs as it is on
+one V100 with 192 GB of RAM ([nebod99's report](../community/one-v100-deepseek-1214.md)).
+
 1017 packs on [Hugging Face](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt), built from Unsloth's GGUFs:
 `DeepSeek-V4.1-Flash-1017-UD-IQ1_M` (about 260 GB) and `-UD-IQ2_XXS` (about 285 GB, closer to BF16, slower when experts spill to disk). Its layout and the DSpark section: [model file](../model-file/deepseek.md#deepseek-pack).
 
