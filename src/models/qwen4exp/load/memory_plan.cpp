@@ -30,6 +30,7 @@
 #include "basalt/models/qwen4exp/adapters.hpp"
 #include "elastic_plan.hpp"
 #include "late_bytes.hpp"
+#include "pipe_batch_gate.hpp"
 #include "dense_i8.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
@@ -247,12 +248,13 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
         }
         return blobs;
     };
-    // chain B's pair beside the first card's reserve (engine_run), two cards serving batches with an MTP or DFlash 2 drafter
+    // chain B's pair beside the first card's reserve, by the start's own rule (engine_run, pipe_batch_gate.hpp)
     const bool has_split_drafter =
         (!srcs.dflash2.empty() && (o.drafter.empty() || o.drafter == "dflash2")) ||
         (!srcs.mtp_dense.empty() && (o.drafter.empty() || o.drafter == "mtp"));
-    const bool pair = n == 2 && o.serve && o.batch > 1 && has_split_drafter &&
-                      !o.reproducible && cli::kv_has_batch_kernels(ask.kv, (int) o.kv_resident);
+    const generate::PipeBatchStart chains{o.serve, true, n, o.batch, has_split_drafter, !o.dmtp.empty(), o.reproducible, o.vision_in_engine,
+                                          cli::kv_has_batch_kernels(ask.kv, (int) o.kv_resident)};
+    const bool pair = generate::pipe_batch_wanted(chains);
     const uint64_t keep = reserve + (pair ? (uint64_t) serve::kPipeReserveMib * kMiB : 0);
     std::vector<uint64_t> extra(n, 0);
     for (size_t i = 0; i < n; ++i)
