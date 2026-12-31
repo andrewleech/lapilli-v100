@@ -349,7 +349,7 @@ relative to the file.
 | `lora-init-without-apply` | entry or engine | switch | off | Load the adapters at scale 0: the model's own name answers without them. |
 | `lora-alias` | entry or engine | `NAME=ADAPTER[:SCALE][,...]`, repeatable; in a file also `{"NAME": {"ADAPTER": SCALE}}` | none | Another model name that answers with these adapters (1.0 when no scale is given). One copy of the weights. |
 | `lora-text-only` | entry or engine | switch | off | Take an adapter that also changes the vision tower, for its text part alone. |
-| `lora-vram-mib` | entry or engine | MiB | what the adapters of the start take | VRAM the first card keeps for the adapters. The server works it out from their files when you give none; give more to load adapters later by `POST /v1/load_lora_adapter` (one that does not fit is refused with the number to give). A number too small for the adapters of the start stops the model's start. |
+| `lora-vram-mib` | entry or engine | MiB | what the adapters of the start take | VRAM the first card keeps for the adapters, or each card of `gpu-mode split`. The server works it out from their files when you give none; give more to load adapters later by `POST /v1/load_lora_adapter` (one that does not fit is refused with the number to give). A number too small for the adapters of the start stops the model's start. |
 
 ## Thinking in Responses output
 
