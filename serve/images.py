@@ -397,6 +397,7 @@ class Lane:
         if p is None or p.poll() is not None:
             self.state = "stopped"
             return
+        ended = False
         with contextlib.suppress(Exception):
             p.terminate()
             try:
@@ -404,10 +405,12 @@ class Lane:
             except Exception:
                 p.kill()
                 p.wait(timeout=10)
+            ended = True
         # `stopped` in every case, even when the waits failed: the state must not claim the server is up when
         # its process may be gone. self.proc stays set: alive() and the callers read poll() on it.
         self.state = "stopped"
-        print("[server] image server stopped: its card is free", flush=True)
+        print("[server] image server stopped: its card is free" if ended else
+              f"[server] the image server of card {self.card} does not end: it may still hold its card", flush=True)
 
     def http(self, method: str, path: str, body, timeout: float = 30):
         url = f"http://127.0.0.1:{self.port}{path}"

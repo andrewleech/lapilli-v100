@@ -1,6 +1,8 @@
 """Lane.stop(): the state is written even when the waits fail, and self.proc is kept for poll() callers. A fake
 process whose wait raises twice (TimeoutExpired on the first and on the kill's second) must not make stop() raise.
 """
+import contextlib
+import io
 import subprocess
 import unittest
 
@@ -50,6 +52,7 @@ class QuietProc:
 def bare_lane(proc):
     lane = object.__new__(Lane)
     lane.proc = proc
+    lane.card = 1
     lane.state = "ready"
     return lane
 
@@ -69,6 +72,15 @@ class ImagesStop(unittest.TestCase):
         lane.stop()
         self.assertEqual(lane.state, "stopped")
         self.assertEqual(proc.calls, ["terminate", "wait:30"])
+
+    def test_the_console_says_a_card_is_free_only_when_it_is(self):
+        # (Lapilli) a chat model that then finds no room there has its reason in the log
+        for proc, free in ((QuietProc(), True), (FlakyProc(), False)):
+            said = io.StringIO()
+            with contextlib.redirect_stdout(said):
+                bare_lane(proc).stop()
+            self.assertEqual("its card is free" in said.getvalue(), free, said.getvalue())
+            self.assertEqual("card 1 does not end" in said.getvalue(), not free, said.getvalue())
 
     def test_no_process_still_stops(self):
         lane = bare_lane(None)
