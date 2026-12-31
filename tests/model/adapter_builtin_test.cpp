@@ -16,6 +16,7 @@
 #include "basalt/program/grammar/grammar.hpp"
 #include "basalt/program/grammar/schema.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
+#include "../core/model_file_fixture.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -247,6 +248,20 @@ int main(int argc, char** argv) {
         check(all.size() == 2 && all[0].effect == "--route-prior 1.5 changes expert routing" &&
                   all[1].effect == "--route-tail-skip 9 drops low-ranked missed experts",
               "qwen4exp: every lossy flag, bare ones at their defaults, in the warning order; --relaxed-drafting, which changes nothing, is none");
+        // (Lapilli) a pack that routes eight of 256 experts: its own k, and no prior
+        core::fixture::TempDir packs;
+        const auto routing = [&](int tail_skip, float prior) {
+            const auto p = q->make_options();
+            p->model = core::fixture::write_model(packs.path / "qwen4-35b.basalt",
+                {{"meta", R"({"gguf_kv":{"qwen4exp.expert_count":256,"qwen4exp.expert_used_count":8}})"}});
+            p->route.tail_skip = tail_skip;
+            p->route.prior = prior;
+            return std::pair{q->finish_flags(*p).value_or(0), p->lossy};
+        };
+        const auto [code, own] = routing(model::RouteFlags::kTailSkipBare, model::RouteFlags::kPriorBare);
+        check(code == 0 && own.size() == 1 && own[0].effect == "--route-tail-skip 7 drops low-ranked missed experts",
+              "qwen4exp: on 256 experts, eight a token, the bare tail skip is 7 and the prior is off");
+        check(routing(8, 0.0f).first == 2, "qwen4exp: a tail skip that would drop nothing is refused with the numbers that do");
     }
     // the routing flags of every mixture-of-experts model: the bare prior is the model's own; the tail skip needs the pack's
     // experts per token, so without a pack it is refused

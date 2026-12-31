@@ -26,8 +26,8 @@ refuses it.
   router ranks by: the log probability for a softmax router (Flash-Next), the biased score `s + bias` for a sqrt-softplus or
   sigmoid one (DeepSeek, Hy4, ERNIE-5.5). The weights stay the router's own scores of the picked experts, normalised over the picks as the
   model normalises them. LAMBDA is in (0, 16]; the flag alone is each model's own default (0.5 on Flash-Next, 0.1 on
-  DeepSeek, 0.01 on Hy4, 0.05 on ERNIE-5.5), since the scores' scales differ. On Qwen4-35B-A3B it changes nothing: its biased pick is
-  written for 512 experts, ten a token, and that model has 256, eight a token.
+  DeepSeek, 0.01 on Hy4, 0.05 on ERNIE-5.5), since the scores' scales differ. Qwen4-35B-A3B turns it off, and its start says so: the
+  biased pick is written for 512 experts, ten a token, and that model has 256, eight a token.
 
 "Held" means a main-card slot or a second card's. Both flags are off for prompts and for the drafters' own routing, and off when
 every expert is held by a GPU (nothing to skip). DeepSeek and Hy4 read which experts are held at the start of each decode window,

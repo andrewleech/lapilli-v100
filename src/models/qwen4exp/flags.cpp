@@ -3,6 +3,7 @@
 
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/diag_names.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
@@ -17,8 +18,27 @@
 namespace basalt::models::qwen4exp {
 namespace {
 constexpr float kRelaxedDraftingDefault = 0.5f;
-constexpr int kTopK = 10;                // the routed experts per token
+constexpr int kExperts = 512, kTopK = 10;   // Flash-Next's: a layer's experts, and the routed ones per token
 constexpr float kRoutePriorBare = 0.5f;  // --route-prior alone: on the log probability
+
+/// (Lapilli) The two routing flags on the experts of the pack itself: Qwen4-35B-A3B has 256, eight a token. An R of eight or more
+/// drops nothing there (kernels::route_tail_skip), and the prior's pick is written for Flash-Next's counts (route_prior_top10).
+std::optional<int> finish_routing(Options& o) {
+    int experts = kExperts, top_k = kTopK;
+    if (!o.model.empty() && (o.route.prior != 0.0f || o.route.tail_skip != 0)) {
+        core::ModelFile file;
+        std::string err;
+        const core::Json* kv = file.open(o.model, err) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
+        if (const core::Json* n = kv ? kv->get("qwen4exp.expert_count") : nullptr) experts = (int) n->num();
+        if (const core::Json* n = kv ? kv->get("qwen4exp.expert_used_count") : nullptr) top_k = (int) n->num();
+    }
+    if (o.route.prior != 0.0f && (experts != kExperts || top_k != kTopK)) {
+        basalt::log::warn("basalt", "--route-prior is off: its pick is written for %d experts, %d a token, and this model has %d, %d a token",
+                          kExperts, kTopK, experts, top_k);
+        o.route.prior = 0.0f;
+    }
+    return model::finish_route_flags(o, top_k, kRoutePriorBare, "basalt");
+}
 }  // namespace
 
 bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs& args, Options& o, int& code) {
@@ -139,7 +159,7 @@ std::optional<int> finish_flags(Options& o) {
     // model's own pick: the run is as exact as one without the flag, so it is not among the lossy ones
     if (o.relaxed_drafting > 0.0f)
         basalt::log::warn("basalt", "--relaxed-drafting has no effect: a draft is kept only when it is the model's own pick");
-    return model::finish_route_flags(o, kTopK, kRoutePriorBare, "basalt");
+    return finish_routing(o);
 }
 
 }  // namespace basalt::models::qwen4exp
