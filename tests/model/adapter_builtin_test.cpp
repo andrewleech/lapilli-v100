@@ -262,6 +262,22 @@ int main(int argc, char** argv) {
         check(code == 0 && own.size() == 1 && own[0].effect == "--route-tail-skip 7 drops low-ranked missed experts",
               "qwen4exp: on 256 experts, eight a token, the bare tail skip is 7 and the prior is off");
         check(routing(8, 0.0f).first == 2, "qwen4exp: a tail skip that would drop nothing is refused with the numbers that do");
+        // (Lapilli) several slots load every kernel at start only where a prompt can be read beside the windows: never while the MTP drafts
+        using Secs = std::vector<core::fixture::Sec>;
+        const auto beside = [&](Secs secs, int spec) {
+            secs.push_back({"meta", "{}"});
+            const auto p = q->make_options();
+            p->model = core::fixture::write_model(packs.path / "drafters.basalt", secs);
+            p->spec_given = spec >= 0;
+            p->spec = std::max(spec, 0);
+            return q->reads_beside(*p);
+        };
+        const Secs mtp = {{"mtp/dense", "x"}, {"mtp/dense.index", "x"}, {"mtp/experts", "x"}};
+        Secs both = mtp;
+        both.push_back({"dflash2", "x"});
+        check(!beside(mtp, -1) && beside(mtp, 0), "qwen4exp: a pack that drafts with its MTP reads no prompt beside the windows, --spec 0 does");
+        check(beside({}, -1) && beside({{"dflash2", "x"}}, -1), "qwen4exp: a pack without an MTP reads beside them");
+        check(beside(both, -1) == (core::kCudaCC != 70), "qwen4exp: with both drafters a V100 takes the MTP");
     }
     // the routing flags of every mixture-of-experts model: the bare prior is the model's own; the tail skip needs the pack's
     // experts per token, so without a pack it is refused

@@ -9,6 +9,7 @@
 #include "models/qwen4exp/meta.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -90,11 +91,23 @@ public:
         return elastic;
     }
     // on one card a read goes beside the windows while every expert is on the card (Engine::read_beside_ok); else the prompt
-    // path lends the expert cache's tail and the CPU pool, which the windows use, and reads between them. A start that names
-    // an MTP drafter never reads beside them, so it keeps lazy kernel loading (read_beside_ok asks for the eager one)
+    // path lends the expert cache's tail and the CPU pool, which the windows use, and reads between them. A start whose drafter
+    // is the MTP never reads beside them, so it keeps lazy kernel loading (read_beside_ok asks for the eager one)
     bool reads_beside(const program::CommonOptions& o) const override {
         const std::string& drafter = static_cast<const Options&>(o).drafter;
-        return o.gpu_mode.find_first_not_of(" \t") == std::string::npos && drafter != "mtp" && drafter != "dmtp";
+        return o.gpu_mode.find_first_not_of(" \t") == std::string::npos && drafter != "mtp" && drafter != "dmtp" &&
+               !(drafter.empty() && drafts_with_mtp(o));
+    }
+    /// (Lapilli) Whether a start that names no drafter drafts with the pack's MTP, as engine_run.cpp picks it: before a DFlash 2 block on a
+    /// V100. Loaded at once, every kernel holds a few hundred MiB of the card, which would serve no read there.
+    static bool drafts_with_mtp(const program::CommonOptions& o) {
+        core::ModelFile file;
+        std::string err;
+        if ((o.spec_given && o.spec < 2) || o.model.empty() || !file.open(o.model, err)) return false;
+        core::ModelSources srcs;
+        core::model_sources(file, srcs);
+        return !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty() &&
+               (core::kCudaCC == 70 || srcs.dflash2.empty() || !srcs.dmtp.empty());
     }
     // the prompt path's Gemm handles (prefill/gemm.cu) and the image encoder's set their workspace after their stream
     bool blas_own_workspaces() const override { return true; }
