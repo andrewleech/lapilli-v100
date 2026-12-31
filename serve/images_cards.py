@@ -37,6 +37,11 @@ def port_taken(port: int) -> bool:
         return False
 
 
+def free_ports(first: int, n: int) -> int:
+    """The first of `n` ports in a row that nobody has, from `first` on: the other Lapilli may have several, one for each of its cards."""
+    return next((p for p in range(first, min(first + 100, 65537 - n)) if not any(map(port_taken, range(p, p + n)))), first)
+
+
 def on_lent_cards(images, job) -> None:
     """(v0.18) An image job borrows its cards from the router (serve/router_loans.py). First come, first served: the requests for a model of
     these cards that came before it go first, with their answers; those that come after wait for this job, and go before the next one. So

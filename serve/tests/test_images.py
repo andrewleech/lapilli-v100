@@ -16,6 +16,7 @@ import sys
 import subprocess
 import tempfile
 import time
+import types
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -164,6 +165,30 @@ class CardComputeCap(unittest.TestCase):
                    {"side_effect": FileNotFoundError("nvidia-smi")},
                    {"side_effect": subprocess.TimeoutExpired("nvidia-smi", 5)}):
             self.assertIsNone(self.run_with(**kw)[0], kw)
+
+
+class Ports(unittest.TestCase):
+    def neighbours(self, n: int) -> int:
+        """`n` ports in a row, held until the test ends; the first of them."""
+        while True:
+            with contextlib.ExitStack() as held:
+                first = held.enter_context(socket.create_server(("127.0.0.1", 0))).getsockname()[1]
+                with contextlib.suppress(OSError, OverflowError):
+                    for i in range(1, n):
+                        held.enter_context(socket.create_server(("127.0.0.1", first + i)))
+                    self.addCleanup(held.pop_all().close)
+                    return first
+
+    def test_the_ports_that_a_refusal_names_are_free(self):
+        """The other Lapilli may have two cards for its images, and so two ports: the one after its first is taken too."""
+        for theirs, mine in ((1, "0"), (2, "0"), (3, "0"), (1, "0,1"), (2, "0,1"), (3, "0,1")):
+            with self.subTest(theirs=theirs, mine=mine):
+                cfg = ImagesConfig(server="sd-server", models="models/images", port=self.neighbours(theirs), card=mine)
+                lanes = [images_mod.Lane(cfg, int(card), i) for i, card in enumerate(mine.split(","))]
+                with self.assertRaisesRegex(RuntimeError, f"^port {cfg.port} is already taken") as e:
+                    Images.check_port(types.SimpleNamespace(lanes=lanes))
+                named = int(str(e.exception).split("--images-port ")[1].split(",")[0])
+                self.assertEqual([p for p in range(named, named + len(lanes)) if images_mod.port_taken(p)], [])
 
 
 class Bench(unittest.TestCase):

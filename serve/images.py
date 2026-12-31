@@ -34,7 +34,7 @@ from pathlib import Path
 from serve.engine import lifeline
 from serve.engine.errors import GpuBusy, QueueFull, QueueTimeout, ServerPaused, ServerStarting
 from serve.engine.vision import Vision
-from serve.images_cards import on_lent_cards, port_taken, with_room
+from serve.images_cards import free_ports, on_lent_cards, port_taken, with_room
 from serve.images_install import Installer, ffmpeg_path, sd_cli_next_to
 
 # The models the page and the API can ask for, in the order the page shows them. Each one: sd-server's recipe,
@@ -371,9 +371,9 @@ class Lane:
     def check_port(self) -> None:
         """Images.check_port, for this card."""
         if not self.alive() and port_taken(self.port):
-            other = self.cfg.port + len(str(self.cfg.card).split(","))         # the first port after this server's own
+            mine = len(str(self.cfg.card).split(","))
             raise RuntimeError(f"port {self.port} is already taken, maybe by another Lapilli: restart this server with "
-                               f"--images-port {other}, for example")
+                               f"--images-port {free_ports(self.cfg.port + mine, mine)}, for example")
 
     def start(self) -> None:
         """sd-server on 127.0.0.1, one card, no peer access, its working set capped from its start (Windows)."""
