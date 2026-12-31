@@ -110,7 +110,7 @@ function joindreConvs(autres) {
 function relireConvs() {
   const {vieille, liste} = memoire.conversations();
   joindreConvs(liste);
-  if (vieille && !Partage.actif() && !Partage.attente()) memoire.ecrire("conversations", convs, avertiImages && sansElles);   // (as garderConvs)
+  if (vieille && !Partage.actif() && !Partage.attente()) memoire.ecrire("conversations", placees(), avertiImages && sansElles);   // (as garderConvs)
 }
 addEventListener("storage", (e) => {
   if (typeof convs === "undefined") return;          // lapilli.js, still on its way, reads them all as it starts

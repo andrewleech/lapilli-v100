@@ -215,6 +215,16 @@ class TwoTabs(unittest.TestCase):
           return {kept: kept().map((c) => c.titre), said};""")
         self.assertEqual(got, {"kept": ["theirs", "mine"], "said": ["Images removed from the browser"]})
 
+    def test_one_too_long_to_keep_does_not_lose_the_others(self):
+        """The two lists were written with the conversation that has no room, so not at all: its last kept version goes in its place."""
+        got = self.go("""
+          run("nouvelleConv()"); await ask("other");
+          ctx.localStorage.setItem = full(stock["lapilli.conversations"].length + 900);
+          await ask("long" + "x".repeat(5000));
+          old([theirs("theirs")]);
+          return {kept: kept().map((c) => c.titre + " " + c.messages.length)};""")
+        self.assertEqual(got, {"kept": ["theirs 1", "other 2", "mine 2"]})
+
     def test_one_deleted_here_does_not_come_back_with_its_list(self):
         got = self.go("""
           const all = [theirs("theirs", 5), theirs("on", 5), theirs("undone", 5), mine], read = () => run("memoire.conversations().liste").map((c) => c.titre);
