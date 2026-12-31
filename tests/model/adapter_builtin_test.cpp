@@ -244,9 +244,9 @@ int main(int argc, char** argv) {
                   one[0].effect == "--route-tail-skip 7 drops low-ranked missed experts",
               "qwen4exp --route-tail-skip 7 is lossy, with its warning");
         const auto all = lossy_of(*q, {"--relaxed-drafting", "--route-prior", "1.5", "--route-tail-skip"});
-        check(all.size() == 3 && all[0].flag == "--relaxed-drafting" && all[1].effect == "--route-prior 1.5 changes expert routing" &&
-                  all[2].effect == "--route-tail-skip 9 drops low-ranked missed experts",
-              "qwen4exp: every lossy flag, bare ones at their defaults, in the warning order");
+        check(all.size() == 2 && all[0].effect == "--route-prior 1.5 changes expert routing" &&
+                  all[1].effect == "--route-tail-skip 9 drops low-ranked missed experts",
+              "qwen4exp: every lossy flag, bare ones at their defaults, in the warning order; --relaxed-drafting, which changes nothing, is none");
     }
     // the routing flags of every mixture-of-experts model: the bare prior is the model's own; the tail skip needs the pack's
     // experts per token, so without a pack it is refused

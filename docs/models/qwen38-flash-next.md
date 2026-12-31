@@ -149,8 +149,8 @@ machine; with `dynamic` its frames decode on the CPU, with a GPU number on that 
 
 ## Lossy flags
 
-Off by default. `--route-prior` and `--route-tail-skip` change output; `--relaxed-drafting` changes nothing today
-([why](../precision/qwen38-flash-next.md#relaxed-drafting)). Each is named in one start warning. The two routing flags work the same on every
+Off by default. `--route-prior` and `--route-tail-skip` change output, and each is named in one start warning; `--relaxed-drafting` changes
+nothing today ([why](../precision/qwen38-flash-next.md#relaxed-drafting)). The two routing flags work the same on every
 MoE model ([quality](../precision/quality.md#lossy-routing-flags)); what they cost: [precision](../precision/qwen38-flash-next.md#lossy-routing-flags).
 
 ## Limits

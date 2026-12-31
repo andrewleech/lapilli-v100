@@ -87,9 +87,8 @@ struct Options : CommonOptions {
     /// After every processed position, append the residual after the last layer (hc x n_embd floats, the MTP draft
     /// head's input) to this file.  Token path only.
     std::string dump_final_r;
-    /// --relaxed-drafting [P]: under sampling, a draft the target gives probability >= P is kept even when the target's
-    /// own draw differs (0 = exact; the flag alone = kRelaxedDraftingDefault).  This changes the output distribution:
-    /// docs/precision/qwen38-flash-next.md#relaxed-drafting.  Solo decode only; a request's relax=P key overrides it.
+    /// --relaxed-drafting [P] (the flag alone = kRelaxedDraftingDefault): read and checked, then used by nothing since these
+    /// models run on the shared server, as a request's relax=P key: docs/precision/qwen38-flash-next.md#relaxed-drafting.
     float relaxed_drafting = 0.0f;
     /// Never relaxed: the added tokens (control and tool tags, ids from relax_special_from on) and every token
     /// between the tool-call tags, so tool calls are sampled exactly.

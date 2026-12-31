@@ -10,7 +10,6 @@
 #include "basalt/models/qwen4exp/options.hpp"
 
 #include <algorithm>
-#include <cstdio>
 #include <cstdlib>
 #include <sstream>
 #include <string>
@@ -136,11 +135,10 @@ std::optional<int> finish_flags(Options& o) {
         o.mmap_experts = o.resident_cpu_experts = o.resident_pin = true;
         o.resident_headroom = 0;
     }
-    char effect[128];
-    if (o.relaxed_drafting > 0.0f) {
-        std::snprintf(effect, sizeof effect, "--relaxed-drafting %g accepts draft tokens the model would not pick", (double) o.relaxed_drafting);
-        o.lossy.push_back({"--relaxed-drafting", effect});
-    }
+    // (Lapilli) nothing reads the value since these models run on the shared server, which keeps a draft only when it is the
+    // model's own pick: the run is as exact as one without the flag, so it is not among the lossy ones
+    if (o.relaxed_drafting > 0.0f)
+        basalt::log::warn("basalt", "--relaxed-drafting has no effect: a draft is kept only when it is the model's own pick");
     return model::finish_route_flags(o, kTopK, kRoutePriorBare, "basalt");
 }
 

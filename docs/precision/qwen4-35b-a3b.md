@@ -14,7 +14,7 @@ not take `--kv nvfp4` or `k8v5`.
   those rows and the rows near each position's best approximate score are scored exactly against the int8 head (falling
   back to the exact pass when the copy does not fit); only the drafts change, never what verify keeps. The same holds
   for the MTP drafter and for a list `--draft-vocab` gives (greedy text and a seeded reply are identical,
-  other sampled text keeps its distribution; `--relaxed-drafting` gives no such guarantee). When a request starts from another slot's checkpoint, DFlash 2 leaves out the draft history that was not copied; a
+  other sampled text keeps its distribution). When a request starts from another slot's checkpoint, DFlash 2 leaves out the draft history that was not copied; a
   prompt chunk that commits only its tail moves that floor past the gap. One-slot serving keeps the usual draft window
   for checkpoint resumes and conversation restores.
   On one GPU with DFlash 2, prompt lookup (`--suffix-draft`, on by default) and GPU KV, `--spec 32` lets a lone request verify repeating sequences in windows of
