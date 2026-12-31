@@ -170,8 +170,6 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/row_norm.cu
                         src/kernels/cuda/exl3_kernels.cu
                         src/kernels/cuda/exl3_pair_rates.cu
-                        src/kernels/cuda/exl3_pair_w4.cu
-                        src/kernels/cuda/exl3_pair_w5.cu
                         src/kernels/cuda/exl3_pair_w8.cu
                         src/kernels/cuda/tp_allreduce.cu
                         src/kernels/cuda/tp_allreduce_fp8.cu
@@ -188,6 +186,13 @@ set_target_properties(kernels_tile PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_A
 target_include_directories(kernels_tile PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(kernels_tile PUBLIC core ${_gpu_runtime_target})
 target_link_libraries(kernels PUBLIC core artifact kernels_tile)
+# (Lapilli) for a V100 ptxas takes 3 to 4 GB for each of these two files, about twice what any other takes: one at a time (a Ninja
+# pool), so a machine with 16 GB builds the engine with as many jobs as before.
+set_property(GLOBAL APPEND PROPERTY JOB_POOLS basalt_v100_large=1)
+add_library(kernels_exl3_pair OBJECT src/kernels/cuda/exl3_pair_w4.cu src/kernels/cuda/exl3_pair_w5.cu)
+set_target_properties(kernels_exl3_pair PROPERTIES JOB_POOL_COMPILE basalt_v100_large)
+target_link_libraries(kernels_exl3_pair PRIVATE core artifact kernels_tile)
+target_sources(kernels PRIVATE $<TARGET_OBJECTS:kernels_exl3_pair>)
 # (Lapilli) the LoRA kernels: adapters' B (A x) added to a product's output rows, a mix of adapters a row
 add_library(lora_kernels STATIC src/kernels/cuda/lora.cu)
 target_include_directories(lora_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
