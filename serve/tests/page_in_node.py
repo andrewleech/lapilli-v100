@@ -82,6 +82,9 @@ PART = r"""
     get inside() { return this.childNodes.map((x) => x.html).join(""); }
     get html() { return this.data ?? (this.className && "|") + this.tag + this.inside + (this.closed ? "" : `</${this.name}>`); }
     get textContent() { return this.html.replace(/<[^>]*>/g, ""); }
+    set textContent(words) { this.childNodes = []; if (words) this.append(new Part(null, words)); }
+    get firstChild() { return this.childNodes[0] ?? null; }
+    get lastChild() { return this.childNodes.at(-1) ?? null; }
     get classList() { return {add: (x) => { this.className = x; }, remove: () => { this.className = ""; }}; }
     set innerHTML(html) {
       let at = this; this.childNodes = [];

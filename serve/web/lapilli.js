@@ -2803,7 +2803,7 @@ function dessinerJauge() {
   puce.dataset.niveau = haut ? "haut" : "";
   puce.title = connu ? tr(`Context: ${environ ? "about " : ""}${nf(utilise)} of ${nf(total)} tokens`, `Contexte\u00a0: ${environ ? "environ " : ""}${nf(utilise)} sur ${nf(total)}\u00a0jetons`) : tr("Context", "Contexte");
   $("jauge-arc").style.strokeDasharray = `${pct} 100`;
-  $("jauge-texte").textContent = tr(`${connu && environ ? "~" : ""}${pct}%`, `${connu && environ ? "~" : ""}${pct}\u00a0%`);
+  ecrire($("jauge-texte"), tr(`${connu && environ ? "~" : ""}${pct}%`, `${connu && environ ? "~" : ""}${pct}\u00a0%`));
   $("o-jauge").textContent = connu ? tr(`${environ ? "about " : ""}${nf(utilise)} / ${nf(total)} tokens`, `${environ ? "environ " : ""}${nf(utilise)} / ${nf(total)}\u00a0jetons`) : "";
   $("jauge-barre-boite").dataset.niveau = haut ? "haut" : "";
   $("jauge-barre").style.width = `${pct}%`;
@@ -2919,8 +2919,8 @@ function majReflexion(el, m, vivant) {
   const enTrain = vivant && !m.texte && !aDesOutils(m) && !m.erreur;   // a tool call ends the thinking
   det.dataset.vivant = enTrain ? "1" : "0";
   const s = enTrain && enCours && enCours.debutRefl ? (performance.now() - enCours.debutRefl) / 1000 : m.reflexionS;
-  el.querySelector(".reflexion__titre").textContent = enTrain ? tr(`Thinking${s != null ? ` · ${nf(s, 0)} s` : ""}`, `Réflexion${s != null ? ` · ${nf(s, 0)}\u00a0s` : ""}`)
-    : m.reflexionS != null ? tr(`Thought for ${nf(m.reflexionS, 1)} s`, `A réfléchi pendant ${nf(m.reflexionS, 1)}\u00a0s`) : tr("Thinking", "Réflexion");
+  ecrire(el.querySelector(".reflexion__titre"), enTrain ? tr(`Thinking${s != null ? ` · ${nf(s, 0)} s` : ""}`, `Réflexion${s != null ? ` · ${nf(s, 0)}\u00a0s` : ""}`)
+    : m.reflexionS != null ? tr(`Thought for ${nf(m.reflexionS, 1)} s`, `A réfléchi pendant ${nf(m.reflexionS, 1)}\u00a0s`) : tr("Thinking", "Réflexion"));
   const corps = el.querySelector(".reflexion__corps");
   if (det.open) {
     const enBas = corps.scrollHeight - corps.scrollTop - corps.clientHeight < 40;
@@ -2933,6 +2933,12 @@ function majReflexion(el, m, vivant) {
     enCours.refermee = true;
     if (det.open && !det.dataset.touchee) { det._auto = true; det.open = false; }
   }
+}
+// (v0.19) words written many times a second where a hand clicks: when they change, and in the text that is there. Safari loses a click when
+// the text it began on is replaced before the button is let go
+function ecrire(el, texte) {
+  const t = el.firstChild;
+  if (!t || t !== el.lastChild || t.data == null) el.textContent = texte; else if (t.data !== texte) t.data = texte;
 }
 // what did not change stays the same elements, in a list or a table too: what a hand does on them (a button, a link, a selection) outlives the next words
 function ecrireBlocs(el, html, sens) { const neuf = el.cloneNode(false); neuf.innerHTML = html; if (sens) dansSonSens(neuf); ecrireDans(el, neuf); }

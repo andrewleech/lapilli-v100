@@ -7,9 +7,9 @@ import unittest
 from serve.tests.page_in_node import NODE, PART, play
 
 BLOCKS = PART + r"""
-  const box = new Part("<div>"), seen = [], cursors = [], lit = [], first = () => box.all().find((x) => (x.data || "").includes("first")),
+  const box = new Part("<div>"), title = new Part("<span>"), titles = new Set(), seen = [], cursors = [], lit = [], first = () => box.all().find((x) => (x.data || "").includes("first")),
     fold = {dataset: {}, open: true, querySelector: (what) => (what === ".outil__corps" ? box : new Part("<div>"))},
-    parts = {".reponse": new Part("<div>"), "details.reflexion": fold, ".outils": {children: [], appendChild() { this.children.push(fold); }}, [WHERE]: box};
+    parts = {".reponse": new Part("<div>"), ".reflexion__titre": title, "details.reflexion": fold, ".outils": {children: [], appendChild() { this.children.push(fold); }}, [WHERE]: box};
   ctx.elementMessage = () => ({dataset: {}, classList: {toggle() {}}, querySelectorAll: () => [],
     querySelector: (what) => (parts[what] ??= ctx.document.createElement("p"))});
   run("sante = {model: 'm', max_context: 8192}; santeLue = true;");
@@ -18,6 +18,7 @@ BLOCKS = PART + r"""
   await send("Write it");
   chats()[0].ok({ok: true, status: 200, body: {getReader: () => ({read: async () => {
     await wait(100); if (first()) seen.push(first()); cursors.push(box.querySelectorAll(".").length);
+    if (title.firstChild) titles.add(title.firstChild);
     return pieces.length ? {value: pieces.shift(), done: false} : {done: true};
   }})}});
   await wait(1200);
@@ -66,6 +67,12 @@ class WhatIsWritten(unittest.TestCase):
     def test_a_line_of_the_thinking_stays(self):
         pieces = r'["The first line.\n", "One", " more.\n", "The", " end."].map((reasoning_content) => ({reasoning_content}))'
         self.assertEqual(written(".reflexion__corps", pieces, "box.textContent === m.reflexion"), STAYS)
+
+    def test_the_words_above_the_thinking_are_changed_in_place(self):
+        """(v0.19) "Thinking · 3 s", written many times a second: Safari loses a click when the text it began on is replaced before the button
+        is let go, and half the clicks on these words did nothing."""
+        pieces = '[{reasoning_content: "The first line."}, {reasoning_content: " One more."}, {content: "Said"}, {content: "."}]'
+        self.assertEqual(written(".reflexion__corps", pieces, "/^Thought for/.test(title.textContent)", "texts: titles.size"), {**STAYS, "texts": 1})
 
     def test_an_argument_of_a_tool_call_stays(self):
         pieces = r"""['{"note": "the first\\nof two", "text": "One', ' more,\\n', 'and', ' the end\\n."}'].map((x, i) => (
