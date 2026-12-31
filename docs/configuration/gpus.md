@@ -302,8 +302,9 @@ model's experts or caches.
   In reproducible mode the second chain is not built. It has not been measured on V100s.
   The batch line reports it: `pipelined N (chain A a, chain B b)` counts the windows run
   through the pipeline, and `drains D (K for upkeep)` counts the drains, K of them from upkeep, which runs every 256 jobs.
-  With the MTP drafter and 3 or more slots, the windows of the two chains hold 16 rows (an ordinary round's hold 8 at 8 slots, which leaves no
-  room for drafts beside each slot's own row), so a pipelined round takes up to 32 rows between its two microbatches; the start log says
+  With 3 or more slots, where the first card has no room for the whole model's experts beside wider windows (an ordinary round's then hold
+  8 rows at 8 slots, which leaves no room for drafts beside each slot's own row), the windows of the two chains hold 16 rows, so a
+  pipelined round takes up to 32 rows between its two microbatches; the start log says
   `pipe batch: windows of 16 rows for the two microbatches`. Rounds that do not pipeline keep the ordinary rows. If the wide windows' graphs do not
   capture or one is later given up for room, the pipeline goes on with the ordinary rows (`pipe batch: the wide windows are off`).
   (Lapilli) Basalt's measurements, on Blackwell. Measured on Qwen4-35B-A3B only, on two 16 GB cards: the batch identity check gave identical tokens at 2 and 4 slots. When the KV needs room for an expert slot, the second chain gives its VRAM back, and the pipeline stays off until a restart (the log line `pipe batch: off: chain B gave its VRAM to the KV` reports it).
