@@ -404,7 +404,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         return true;
     };
     const auto most_off = [&] {
-        if (v70_) return 0;   // (Lapilli) nothing is staged
+        if (v70_ && !tier->peers().empty()) return 0;   // (Lapilli) two V100s stage none
         int most = 0;
         for (int l = 0; l < NL; ++l) {
             int n = 0;
