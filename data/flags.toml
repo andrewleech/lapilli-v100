@@ -219,11 +219,11 @@ conversation-cache-dir.flag = {value = "DIR", type = "string", by_hand = false}
 conversation-cache-dir.help = "--serve: the disk tier's folder (required with a budget unless the\nserver starts the engine, which uses the model cache folder)"
 conversation-cache-dir.doc = {type = "directory", default = "model cache folder", text = "Another folder for the disk tier."}
 vram-elastic.flag = {models = ["qwen4exp"]}
-vram-elastic.help = "--serve (opt-in): the expert cache in segments (--vram-segment-mib,\ndefault 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\ngive VRAM back to other programs between requests and take it back later"
-vram-elastic.doc = {type = "switch", default = "off", text = "Flash-Next only. Hold the expert cache in segments so `POST /v1/vram` can lend VRAM between requests ([queued while a request runs](../running.md#lending-vram-post-v1vram))."}
+vram-elastic.help = "--serve (opt-in): the expert cache in segments (--vram-segment-mib,\ndefault 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\ngive VRAM back to other programs between requests and take it back later.\n(Lapilli) Off on a V100 under Windows, whose driver has no virtual memory"
+vram-elastic.doc = {type = "switch", default = "off", text = "Flash-Next and Qwen4-35B-A3B. Hold the expert cache in segments so `POST /v1/vram` can lend VRAM between requests ([queued while a request runs](../running.md#lending-vram-post-v1vram)). (Lapilli) Off, with a warning at the start, on a V100 under Windows, whose driver has no virtual memory."}
 vram-segment-mib.flag = {value = "N", type = "i64", default = 512, models = ["qwen4exp"]}
 vram-segment-mib.help_in = "vram-elastic"
-vram-segment-mib.doc = {type = "MiB, at least 64", default = "512", text = "Flash-Next only. Segment size for `vram-elastic`."}
+vram-segment-mib.doc = {type = "MiB, at least 64", default = "512", text = "Flash-Next and Qwen4-35B-A3B. Segment size for `vram-elastic`."}
 max-running.flag = {value = "N", type = "int", min = 0, default = 0, except = ["ernie55", "glm5next"]}
 max-running.help = "--serve: the most requests that run at once (default 1; vLLM's max_num_seqs;\n1 is the same as leaving it out; (Lapilli) on a V100 under Windows 1 keeps one\nbatch slot and no flag runs the solo session).\nThe slots come from the model's KV pool, made beside one conversation of the\nwhole --max-context, and the batch windows are sized for N: more costs more\nmemory at start. A model of one slot takes no slot flag; (Lapilli) on a V100\ntwo models take at most 16 (docs/configuration)"
 prompt-cache-every.flag = {value = "N", type = "i64", min = 0, default = 0, models = ["qwen4exp", "museglimmer"]}

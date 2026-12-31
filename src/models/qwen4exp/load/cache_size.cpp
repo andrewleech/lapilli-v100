@@ -14,6 +14,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "window_rows.hpp"
+#include "elastic_plan.hpp"
 #include "late_bytes.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
@@ -621,10 +622,7 @@ int cache_size(Context& context) {
     // --vram-elastic: the cache in physical segments (the VRAM command resizes it between requests).  One GPU, serve
     // mode: anything else keeps the one cudaMalloc, said once.
     if (o.vram_elastic) {
-        const char* why = !o.serve ? "it works between requests of --serve"
-                        : multi_gpu ? "a layer split has a cache per GPU"
-                        : o.vram_segment_mib < 64 ? "--vram-segment-mib is below 64" : nullptr;
-        if (why != nullptr) {
+        if (const char* why = vram_elastic_off_reason(o, multi_gpu)) {
             basalt::log::warn("basalt generate", "--vram-elastic is off: %s", why);
             o.vram_elastic = false;
         } else {

@@ -117,7 +117,7 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
     }
     if ((!o.vram_elastic && !for_sleep) || !xcache.segmented()) {
         e = for_sleep ? "SLEEP needs a segmented expert cache (an elastic KV cache or --vram-elastic)"
-                      : "VRAM needs an engine started with --vram-elastic (one NVIDIA GPU, --serve)";
+                      : "VRAM needs an engine started with --vram-elastic (one NVIDIA GPU, --serve; not a V100 under Windows)";
         return false;
     }
     if (peer.valid() && !for_sleep) { e = "VRAM: not with a peer card (gpu-mode peer)"; return false; }

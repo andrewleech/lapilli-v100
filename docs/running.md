@@ -441,7 +441,7 @@ wake permits loading it again. These routes run no external commands.
 
 `POST /v1/vram` with `{"reserve_mib": N}` resizes the expert cache to keep N MiB free (`null`: the start's reserve) on DeepSeek, Hy4-flash,
 Inkling 2 Mini, ERNIE-5.5-Flash and [Mistral 5](models/mistral5.md#lending-vram), and with `--vram-elastic` on Flash-Next and Qwen4-35B-A3B, on one card. The other models give no VRAM
-back. (Lapilli) On a V100 under Windows a start with `--vram-elastic` is refused: that cache needs the driver's virtual memory.
+back. (Lapilli) On a V100 under Windows `--vram-elastic` stays off, and the start says so: that cache needs the driver's virtual memory.
 A resize needs a gap between requests. Idle, it applies at once and answers `200` with the new figures. While a request runs it is
 queued and answered `202 {"status": "pending"}`: it applies when the running requests have finished, and requests that arrive meanwhile
 wait for it, so steady traffic cannot hold it off. A later POST replaces a queued one (`"replaced": true`). A malformed body is a

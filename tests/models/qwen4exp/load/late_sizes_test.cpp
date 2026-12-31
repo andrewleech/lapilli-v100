@@ -102,6 +102,19 @@ int main() {
     check(sizes && sg.size[0] == (int64_t) GiB, "1 GiB segments before the tail, granules over it");
     const core::ExpertCache::Segments un = core::ExpertCache::segments(want, 64ll << 20, 0, gran);
     check(un.head_end == 0 && un.size[0] == (64ll << 20), "--vram-elastic: uniform segments of the asked size");
+    {
+        Options e;
+        e.serve = true;
+        const auto why = [&](bool split, bool vmm) {
+            const char* w = generate::vram_elastic_off_reason(e, split, vmm);
+            return std::string(w != nullptr ? w : "");
+        };
+        check(why(false, true).empty() && !why(true, true).empty(), "--vram-elastic: the one cache of a start without a split");
+        check(why(false, false).find("no virtual memory") != std::string::npos,
+              "--vram-elastic is off where the driver has no virtual memory, and says why");   // (Lapilli) a V100 under Windows
+        e.serve = false;
+        check(!why(false, true).empty(), "--vram-elastic works between the requests of --serve");
+    }
 
     bool rules = true;
     const int64_t n = (int64_t) sg.off.size();

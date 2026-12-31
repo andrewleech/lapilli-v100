@@ -26,6 +26,17 @@ inline int64_t elastic_kv_floor_cells(const Options& o, int64_t max_context, boo
     return max_context > base ? base : 0;
 }
 
+/// Why this start keeps its expert cache in one allocation in place of --vram-elastic's segments, or null.  (Lapilli) Without the driver's
+/// virtual memory (`vmm`: a V100 under Windows has none) a cache in segments opens at no size, and the start stopped there.
+inline const char* vram_elastic_off_reason(const Options& o, bool split,
+                                           bool vmm = core::vmm::supported() && core::vmm::granularity() > 0) {
+    return !o.serve                  ? "it works between requests of --serve"
+           : split                   ? "a layer split has a cache per GPU"
+           : o.vram_segment_mib < 64 ? "--vram-segment-mib is below 64"
+           : !vmm                    ? "the driver gives this card no virtual memory (a V100 under Windows)"
+                                     : nullptr;
+}
+
 /// Fixed VRAM taken by MtpDrafter::load()'s working state and buffers under elastic floor `floor` (0: eager).
 /// Mirrors sessions.cpp setting qsa_set_kv_elastic(floor) before mtp.load(): batch stores keep the working state whole
 /// via DraftKvFormat(true), while solo elastic starts leave an unbounded working state's K/V pools elastic.
