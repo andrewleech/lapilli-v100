@@ -451,16 +451,15 @@ class ServiceTurn:
         elif ran:
             eng.unload()
         eng.spawn = (eng.spawn[0], args) + tuple(eng.spawn[2:])
-        if "vision" in job:
-            self._set_engine_vision(job["vision"] == "on")
         self.lora = lora
-        if not ran:
-            return before, None
         tries = self.start_tries
         self.start_tries = 1                             # a context that does not fit is said at once, not three times
         self.lora_strict = "lora" in job                 # (v0.16) an adapter the engine refuses fails the Apply
         try:
-            self.ensure_loaded(ctl_held=True)
+            if "vision" in job:                          # (v0.19) makes a folder: a full disk is a failure as the others
+                self._set_engine_vision(job["vision"] == "on")
+            if ran:
+                self.ensure_loaded(ctl_held=True)
         except Exception as e:                           # EngineStartError, GpuBusy, EngineDied: back to what ran
             return before, e
         finally:

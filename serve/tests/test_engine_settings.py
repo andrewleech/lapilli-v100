@@ -223,6 +223,21 @@ class Applied(unittest.TestCase):
         self.assertIsNone(self.svc.vision)
         self.assertEqual([p.exists() for p in made], [False])           # the encoder that never served took its folder along
 
+    def test_an_image_input_without_room_for_its_folder(self):
+        """(v0.19) The temporary folder's disk is full: the change stayed at "applying" for good, and no request was answered any more."""
+        self.request("/api/engine-settings", {"vision": "off"})
+        self.assertEqual(self.wait_state("ok", "failed")["status"], "ok")
+        for loaded in (True, False):
+            with self.subTest(loaded=loaded):
+                if not loaded:
+                    self.svc.unload()
+                with mock.patch("serve.engine.vision._vision_dir", side_effect=OSError(28, "No space left on device")):
+                    self.request("/api/engine-settings", {"vision": "on"})
+                    st = self.wait_state("failed", "ok")
+                self.assertEqual((st["status"], st["restored"], "No space left" in st["error"]), ("failed", True, True))
+                self.assertEqual((self.svc.vision, "--vision" in self.engine.spawn[1], self.svc.loaded()), (None, False, loaded))
+                self.assertEqual(self.request("/v1/chat/completions", {"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 4})[0], 200)
+
     def test_a_context_that_does_not_start_goes_back(self):
         self.engine.fits = 32768
         self.request("/api/engine-settings", {"context": 65536})
