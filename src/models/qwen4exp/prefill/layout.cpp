@@ -159,10 +159,7 @@ const MmqPlan& mmq_plan() {
             }
             p.layer[(size_t) l] = 1;
             p.any = true;
-            if (lay.native && volta_experts()) {
-                const auto& f = lay.fmt[(size_t) l];
-                p.v70[(size_t) l] = (f.bytes | f.up_off | f.down_off | f.tail) % 16 == 0 && v70::supported(gt, dt, (int) N, (int) FF, ut);
-            }
+            if (lay.native) p.v70[(size_t) l] = Prefill::on_volta_cores(lay.fmt[(size_t) l]);
             p.gu_max = std::max(p.gu_max, mmq::gu_slot_bytes(gt, ut, FF, N));
             p.d_max = std::max(p.d_max, mmq::matrix_bytes(dt, N, FF));
         }
@@ -575,5 +572,9 @@ int64_t Prefill::ring_slots_for(const core::ModelGeometry& g, const core::Sessio
     return two_lanes(g, ss, chunk) ? lane_ring() : ring_slots((size_t) chunk);
 }
 bool Prefill::uses_fused_fp4(int64_t rows) const { return fp4_fused_layout((size_t) rows, impl_->src != nullptr); }
+bool Prefill::on_volta_cores(const kernels::cpu::NativeFmt& f) {
+    return volta_experts() && (f.bytes | f.up_off | f.down_off | f.tail) % 16 == 0 &&
+           v70::supported(f.gu_type, f.d_type, (int) f.n_embd, (int) f.n_ff, f.up_type);
+}
 
 }  // namespace basalt::prefill

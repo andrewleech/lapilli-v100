@@ -13,6 +13,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/kernels/volta_card.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "models/qwen4exp/prefill/layout.hpp"
 
@@ -63,6 +64,13 @@ int main(int argc, char** argv) {
         return 1;
     }
     int fails = 0, cases = 0;
+    // (Lapilli) these formats go on a V100's own tensor cores and on no other card's; the start's line says it by the same rule
+    for (const cpu::NativeFmt& f : cpu::expert_layout().fmt) {
+        ++cases;
+        if (Prefill::on_volta_cores(f) == basalt::volta::card()) continue;
+        ++fails;
+        std::printf("  FAIL layout=%s: experts of types %d and %d, a V100: %d\n", mode.c_str(), f.gu_type, f.d_type, (int) basalt::volta::card());
+    }
     uint64_t worst_headroom = ~0ull;
     for (const bool lanes : {false, true})   // (Lapilli) lanes: two halves a chunk where every layer runs on the V100 kernels, else no change
     for (int pass = 0; pass < 8; ++pass) {

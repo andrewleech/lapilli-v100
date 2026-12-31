@@ -29,7 +29,7 @@
 
 namespace basalt::core { class PeerExperts; }
 namespace basalt::kernels { struct TpSync; }
-namespace basalt::kernels::cpu { class ExpertPool; }
+namespace basalt::kernels::cpu { class ExpertPool; struct NativeFmt; }
 
 namespace basalt::prefill {
 
@@ -177,6 +177,9 @@ public:
     static int64_t ring_slots_for(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk);
     /// Whether a chunk of `rows` tokens runs its experts on the fused FP4 path (never on a V100, which has no FP4 tensor cores).
     bool uses_fused_fp4(int64_t rows) const;
+    /// (Lapilli) Whether a prompt's experts of these formats go on Volta's own tensor cores (moe_v70.hpp), on the current card: what the
+    /// layout does and what the start's line on the experts says.
+    static bool on_volta_cores(const kernels::cpu::NativeFmt& f);
 
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
     /// first, -1 for none) and is advanced to the last two of these.
