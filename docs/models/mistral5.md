@@ -103,7 +103,10 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   windows ([flags](../configuration/diagnostics.md#mistral-5-nano-flags-lapilli-v100)). As on Basalt's cards, a chunk and a window round differently in the
   last places; the width of a chunk, or of a window, changes no bit. No piece of a longer read is as short as those, wherever it is cut
   (but on one V100 with a single slot, where a rest of 1,280 tokens or fewer past a multiple of 16,384 goes in windows):
-  a text gives the same bits read alone and beside other requests.
+  a text is read with the same bits alone and beside other requests. With experts in RAM, as on one V100, only the chunks promise it: a
+  window (a short prompt, every word written) computes those experts on the processor, which rounds differently from the card, and writing
+  moves experts from one to the other. The reply can then differ from one time to the next, as with any model that keeps experts in RAM;
+  `--diag-tier-frozen` leaves them where they are ([placement](../configuration/placement.md)).
   Beside replies being written its chunks are 2,048 rows: on two V100s, a document of 17,000 tokens stops three replies for 0.6 s at a time
   instead of 2.1, and its own reply starts after 7.3 s instead of 6.5.
 - **Decode:** windows of up to 16 rows by default; one configured slot drafting three tokens verifies up to 32 rows
