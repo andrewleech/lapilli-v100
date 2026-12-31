@@ -55,8 +55,10 @@ const run = (s) => vm.runInContext(s, ctx);
 const wait = async (ms = 40) => { for (; ms > 0; ms -= 4) await new Promise((r) => setTimeout(r, 4)); };
 const requests = (what) => asked.filter((d) => what.test(d.url)), chats = () => requests(/chat\/completions/);
 const send = (text) => { elements.saisie.value = text; run("envoyer()"); return wait(); };
+const cut = "";                                                             // a stream's last event: the server is gone, without its "[DONE]"
 const stream = (...events) => {
-  const parts = events.map((e) => ({value: new TextEncoder().encode(`data: ${JSON.stringify(e)}\n\n`), done: false}));
+  const parts = [...events, "[DONE]"].slice(0, events.at(-1) === cut ? -2 : undefined)
+    .map((e) => ({value: new TextEncoder().encode(`data: ${typeof e === "string" ? e : JSON.stringify(e)}\n\n`), done: false}));
   return {ok: true, status: 200, body: {getReader: () => ({read: async () => parts.shift() || {done: true}})}};
 };
 const answer = (text) => stream({choices: [{delta: {content: text}}]},

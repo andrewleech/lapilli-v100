@@ -36,6 +36,15 @@ FROZEN = r"""
   return {pill, waits: [...new Set(waits)]};
 """
 
+CUT = r"""
+  run(`sante = {model: "m", max_context: 8192}; santeLue = true; convs = []; courante = null`);
+  await send("hello");
+  chats()[0].ok(stream({choices: [{delta: {content: "Half a wo"}}]}, END));
+  await wait();
+  const m = run("convs[0].messages.at(-1)");
+  return {text: m.texte, error: m.erreur ?? null, line: m.meta[0], free: run("!enCours")};
+"""
+
 
 @unittest.skipUnless(NODE, "node is not installed")
 class AnImageInTheConversation(unittest.TestCase):
@@ -66,6 +75,15 @@ class AServerThatAnswersNoMore(unittest.TestCase):
             with self.subTest(view):
                 got = play(FROZEN.replace("VIEW", json.dumps(view)))
                 self.assertEqual((got["broken"], got["pill"], got["waits"]), ([], ["Server unreachable"], [wait]))
+
+    def test_an_answer_cut_in_the_middle_is_not_a_finished_one(self):
+        """(v0.19) The server killed, or its machine off, while it answers: for the browser the answer ends there, and the page showed it as
+        one that ended by itself."""
+        for end, error, line in (("cut", "The link to the server was cut before the end.", "Error"),
+                                 ('{choices: [{delta: {}, finish_reason: "stop"}]}', None, "about 1 token")):
+            with self.subTest(end):
+                got = play(CUT.replace("END", end))
+                self.assertEqual(got, {"text": "Half a wo", "error": error, "line": line, "free": True, "broken": []})
 
 
 if __name__ == "__main__":

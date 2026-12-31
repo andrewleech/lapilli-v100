@@ -2460,13 +2460,15 @@ function planCompaction(c, mode, arrivant = 0, messages = c && c.messages, besoi
 }
 async function lireFlux(r, surObjet) {          // the objects of a streamed answer, one per "data:" line
   const lecteur = r.body.getReader(), dec = new TextDecoder();
-  let tampon = "";
+  let tampon = "", fini = false;
   const traiter = (ligne) => {
-    if (!ligne.startsWith("data:")) return;
+    if (!ligne.startsWith("data:")) return;                     // ": keep-alive" while a long message is being read
     const donnee = ligne.slice(5).trim();
+    if (donnee === "[DONE]") fini = true;
     if (!donnee || donnee === "[DONE]") return;
     let j;
     try { j = JSON.parse(donnee); } catch (e) { return; }
+    if (j.choices && j.choices[0] && j.choices[0].finish_reason) fini = true;
     surObjet(j);
   };
   for (;;) {
@@ -2477,7 +2479,8 @@ async function lireFlux(r, surObjet) {          // the objects of a streamed ans
     while ((k = tampon.indexOf("\n")) >= 0) { const ligne = tampon.slice(0, k).trim(); tampon = tampon.slice(k + 1); traiter(ligne); }
   }
   tampon += dec.decode();
-  if (tampon.trim()) traiter(tampon.trim());
+  if (tampon.trim()) traiter(tampon.trim());                    // a last line without a line ending
+  if (!fini) throw fluxCoupe();
 }
 // how many tokens the server counts in a text (its /tokenize, no engine work); null when it cannot say. A text past
 // COMPACTION.COMPTE_MAXI is estimated instead.
@@ -3675,14 +3678,7 @@ async function demander(c, rattrapage = false, suite = null) {
     if (!r.ok) throw await refus(r);
     enCours.phase = "lecture";
     activite();
-    const lecteur = r.body.getReader(), dec = new TextDecoder();
-    let tampon = "";
-    const traiter = (ligne) => {
-      if (!ligne.startsWith("data:")) return;                   // ": keep-alive" while a long message is being read
-      const donnee = ligne.slice(5).trim();
-      if (!donnee || donnee === "[DONE]") return;
-      let j;
-      try { j = JSON.parse(donnee); } catch (e) { return; }
+    await lireFlux(r, (j) => {
       if (j.error) throw new Error(trServeur(j.error.message) || tr("The engine reported an error.", "Le moteur a signalé une erreur."));
       if (j.usage) usage = j.usage;
       if (j.timings) timings = j.timings;
@@ -3722,20 +3718,7 @@ async function demander(c, rattrapage = false, suite = null) {
         enCours.phase = "outil";
       }
       if (d.reasoning_content || d.content || d.tool_calls) peindreBientot();
-    };
-    for (;;) {
-      const {value, done} = await lecteur.read();
-      if (done) break;
-      tampon += dec.decode(value, {stream: true});
-      let k;
-      while ((k = tampon.indexOf("\n")) >= 0) {
-        const ligne = tampon.slice(0, k).trim();
-        tampon = tampon.slice(k + 1);
-        traiter(ligne);
-      }
-    }
-    tampon += dec.decode();
-    if (tampon.trim()) traiter(tampon.trim());                  // a last line without a line ending
+    });
   } catch (e) {
     if (e.name === "AbortError") m.arretee = true;
     // the engine's own words for a context that is full: the 27B's next draft block no longer fits and it fails
