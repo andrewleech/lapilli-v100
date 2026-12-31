@@ -159,6 +159,57 @@ void check_format(std::mt19937& rng) {
     else std::printf("%-7s %8lld values, exact\n", mmq_test::name_of(t), worst.n);
 }
 
+// [out, cols] MXFP4 rows into the order by columns that basalt/kernels/cpu/mxfp4_avx512.hpp describes, one code after the other
+void by_columns(const Matrix& rows, int out, int cols, Matrix& m) {
+    std::memset(m.p, 0, m.n);
+    for (int r = 0; r < out; ++r)
+        for (int c = 0; c < cols; ++c) {
+            const uint8_t* block = rows.p + ((size_t) r * (cols / 32) + c / 32) * 17;   // {scale; 16 bytes: values 0 to 15 low, 16 to 31 high}
+            uint8_t* group = m.p + (size_t) (c / 32) * out * 17;
+            group[r] = block[0];
+            const unsigned code = block[1 + c % 16] >> (c % 32 < 16 ? 0 : 4) & 15u;
+            group[out + (size_t) (c % 32) * (out / 2) + r / 64 * 32 + r % 32] |= (uint8_t) (code << (r % 64 < 32 ? 0 : 4));
+        }
+}
+
+// an MXFP4 matrix stored by columns: a warp's 32 lanes give the stage the same words as its rows do, whatever the scales
+void check_columns(std::mt19937& rng) {
+    long long n = 0;
+    for (const int out : {128, 256, 768})
+        for (const int cols : {128, 1024, 4096})
+            for (const bool any : {false, true}) {
+                const int stride = row_bytes(GGML_TYPE_MXFP4, cols);
+                Matrix m((size_t) out * stride);
+                mmq_test::random_blocks(GGML_TYPE_MXFP4, m.data(), m.n, rng);
+                if (any)   // every scale, those fp16 holds and the others
+                    for (size_t b = 0; b < m.n; b += 17) m.data()[b] = (uint8_t) (rng() % 255);
+                std::vector<std::vector<unsigned>> want((size_t) out);
+                for (int r = 0; r < out; ++r) {
+                    Row<GGML_TYPE_MXFP4> a;
+                    a.p = m.data() + (size_t) r * stride;
+                    want[(size_t) r] = decode(a, cols);
+                }
+                Matrix columns(m.n);
+                by_columns(m, out, cols, columns);
+                for (int row0 = 0; row0 < out; row0 += 32)
+                    for (int lane = 0; lane < 32; ++lane) {
+                        Columns c;
+                        c.at(columns.data(), out, row0, lane >> 4, lane & 15);
+                        for (int i = 0; i < cols / 32; ++i) {
+                            c.load(i);
+                            c.give([&](int k, unsigned v) {
+                                const std::vector<unsigned>& w = want[(size_t) (row0 + 16 * (lane >> 4) + k)];
+                                const size_t at = (size_t) (32 * i + 2 * (lane & 15));
+                                CHECK(v == (w[at] | w[at + 1] << 16), "MXFP4 by columns, %d x %d, row %d value %d: %08x\n", out, cols,
+                                      row0 + 16 * (lane >> 4) + k, (int) at, v);
+                                n += 2;
+                            });
+                        }
+                    }
+            }
+    std::printf("MXFP4 by columns: %lld values, the rows' own\n", n);
+}
+
 // the emulated instructions against ggml's conversions and, for the arithmetic, long double
 void check_instructions(std::mt19937& rng) {
     for (unsigned h = 0; h < 65536; ++h) {
@@ -198,6 +249,7 @@ void check_instructions(std::mt19937& rng) {
 int main() {
     std::mt19937 rng(31);
     check_instructions(rng);
+    check_columns(rng);
 #define V70_CHECK(T) check_format<T>(rng);
     V70_FORMATS(V70_CHECK)
 #undef V70_CHECK

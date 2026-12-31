@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <type_traits>
 
 namespace basalt::prefill::v70 {
 namespace {
@@ -84,8 +85,9 @@ __device__ __forceinline__ void products(float (&acc)[4][4][8], const unsigned c
     }
 }
 
-// TY: the weights' format, or ANY_TYPE: gate and up have their own (Args::type). ALONE: up, of experts without a gate
-template <int TY, bool DOWN, bool ALONE = false>
+// TY: the weights' format, or ANY_TYPE: gate and up have their own (Args::type). ALONE: up, of experts without a gate. BY_COLUMNS: a down matrix
+// stored by columns (Columns), whose lanes give a stage's words in another order, the same ones
+template <int TY, bool DOWN, bool ALONE = false, bool BY_COLUMNS = false>
 __global__ void __launch_bounds__(TILE, 2) moe_v70_kernel(Args a) {
     extern __shared__ __align__(16) unsigned char sm[];
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, p = (lane >> 2) & 3, ab = kernels::mma884_ab_index(lane);
@@ -97,9 +99,10 @@ __global__ void __launch_bounds__(TILE, 2) moe_v70_kernel(Args a) {
     const int r0 = a.row[q] + in, h0 = a.hrow[q] + in;
     const int nc = min(4, max(0, ((n + 7) / 8 - w + 3) / 4));   // the warp's column blocks w, w + 4, w + 8, w + 12 that hold rows
 
-    Row<TY, ALONE> wr;   // the tile's rows: 128 of down, or of up alone; 64 of gate, then 64 of up
+    std::conditional_t<BY_COLUMNS, Columns, Row<TY, ALONE>> wr;   // the tile's rows: 128 of down, or of up alone; 64 of gate, then 64 of up
     const int wl = row_of(lane);
-    if constexpr (DOWN || ALONE) wr.p = a.blob[q] + a.at[0] + (size_t) (TILE * wt + 32 * w + wl) * a.stride[0];
+    if constexpr (BY_COLUMNS) wr.at(a.blob[q] + a.at[0], a.out_cols, TILE * wt + 32 * w, lane >> 4, lane & 15);
+    else if constexpr (DOWN || ALONE) wr.p = a.blob[q] + a.at[0] + (size_t) (TILE * wt + 32 * w + wl) * a.stride[0];
     else wr.p = a.blob[q] + a.at[w >> 1] + (size_t) (TILE / 2 * wt + 32 * (w & 1) + wl) * a.stride[w >> 1];
     if constexpr (TY == ANY_TYPE) wr.type = a.type[w >> 1];
     const uint16_t* xp[4];   // lane >> 2: the row (of eight), lane & 3: its chunk of the step
@@ -130,10 +133,17 @@ __global__ void __launch_bounds__(TILE, 2) moe_v70_kernel(Args a) {
 #pragma unroll
         for (int g = 0; g < 4; ++g)
             *reinterpret_cast<uint4*>(st + STAGE / 2 + at(32 * w + 8 * g + (lane >> 2), lane & 3)) = xv[g];
-        wr.give(i, [&](const uint4 (&o)[4]) {
+        if constexpr (BY_COLUMNS) {   // two halves of the lanes write rows whose words lie in different banks
+            wr.give([&](int k, unsigned v) {
+                const int r = 32 * w + 16 * (lane >> 4) + k;
+                *reinterpret_cast<unsigned*>(st + at(r, (lane >> 2) & 3) + 4 * (lane & 3)) = v;
+            });
+        } else {
+            wr.give(i, [&](const uint4 (&o)[4]) {
 #pragma unroll
-            for (int c = 0; c < 4; ++c) *reinterpret_cast<uint4*>(st + at(32 * w + wl, c)) = o[c];
-        });
+                for (int c = 0; c < 4; ++c) *reinterpret_cast<uint4*>(st + at(32 * w + wl, c)) = o[c];
+            });
+        }
         __syncthreads();
         if (i + 1 < steps) load(i + 1);
         switch (nc) {
@@ -331,7 +341,13 @@ void experts(const Group& g, const uint16_t* x, const int32_t* src, uint16_t* h,
     a.type[0] = a.type[1] = g.d_type;
     a.stride[0] = a.stride[1] = row_bytes(g.d_type, g.ff);
     a.scale[0] = a.scale[1] = 1.0f / (weight_scale(g.d_type) * (alone ? HIDDEN_ALONE : HIDDEN));
-    launch<true>(a, (unsigned) (tiles * a.wtiles), (cudaStream_t) stream);
+    if (!g.down_by_columns) return launch<true>(a, (unsigned) (tiles * a.wtiles), (cudaStream_t) stream);
+    if (g.d_type != GGML_TYPE_MXFP4) {
+        basalt::log::error("basalt", "prompt experts (V100): no kernel for a matrix by columns of ggml type %d", g.d_type);
+        std::exit(1);
+    }
+    moe_v70_kernel<GGML_TYPE_MXFP4, true, false, true><<<(unsigned) (tiles * a.wtiles), TILE, SMEM, (cudaStream_t) stream>>>(a);
+    ck("down by columns");
 }
 
 }  // namespace basalt::prefill::v70

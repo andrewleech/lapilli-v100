@@ -219,7 +219,7 @@ target_compile_options(prefill_narrow_product_v70 PRIVATE $<$<COMPILE_LANGUAGE:C
 target_link_libraries(prefill_narrow_product_v70 PUBLIC core ${_gpu_runtime_target})
 if(BUILD_TESTING)
   add_executable(moe_v70_test tests/prefill/moe_v70_test.cu)
-  target_link_libraries(moe_v70_test PRIVATE prefill_moe_v70 mmq ggml_quants ${_gpu_runtime_target})
+  target_link_libraries(moe_v70_test PRIVATE prefill_moe_v70 mmq kernels_cpu ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME moe_v70_test COMMAND moe_v70_test --no-bench)
   set_tests_properties(moe_v70_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
   # the weight rows those kernels read, on the host: the same code against ggml's decoders

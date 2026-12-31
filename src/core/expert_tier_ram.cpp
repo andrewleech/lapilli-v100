@@ -438,8 +438,7 @@ bool ExpertTier::init_sparse_down(std::string& err, bool permute) {
     namespace kc = kernels::cpu;
     if (!s_.sparse_down || !(kc::cpu_avx512_novbmi_ok() || kc::cpu_avx2_ok()) || n_layers_ <= 0) return true;
     if (homes_.file > 0 || !peers_.empty() || any_per_expert() || homes_.main + cover_ != n_expert_) return true;
-    // (Lapilli) A V100 whose experts have homes on the card keeps the pack's order, as in v0.18: the only one its prompt chunks read
-    // (PromptV70::ready). --exp m5_sparse_homes=1: this order there too, prompts then read in decode windows.
+    // (Lapilli) A V100 whose experts have homes on the card keeps the pack's order, as in v0.18. --exp m5_sparse_homes=1: this order there too.
     if (homes_.main > 0 && volta::card() && exp_flag("m5_sparse_homes", 0) == 0) return true;
     if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return true;
     const size_t down_bytes = (size_t) s_.n_embd * (size_t) (s_.n_ff / 32) * 17u;

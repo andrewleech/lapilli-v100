@@ -132,11 +132,12 @@ bool PromptV70::stages() const {
 
 bool PromptV70::ready() const {
     const core::ExpertTier* tier = m_.tier();
-    if (!tier || tier->sparse_down()) return false;
+    if (!tier) return false;
     const Geometry& g = m_.geo();
     const bool one = tier->peers().empty();   // those in RAM are copied in for the chunk (PromptPath::begin)
+    if (!one && tier->sparse_down()) return false;   // (the second card's share reads a down matrix in the pack's order only)
     for (int l = 0; l < g.n_moe; ++l) {
-        if (tier->fmt(l).down_sectors) return false;   // (the kernels read a down matrix in the pack's order only)
+        if (tier->fmt(l).down_sectors) return false;   // (no kernel here reads that order)
         if (one) continue;
         const prefill::PeerShare* share = tier->share_for(l);
         for (int e = 0; e < g.n_expert; ++e) {
@@ -151,6 +152,7 @@ bool PromptV70::open(const Work& w, uint16_t* act, uint16_t* out_act, int32_t* t
     const Geometry& g = m_.geo();
     const int64_t R = w.R, E = g.n_embd, LT = g.n_latent;
     w_ = &w, act_ = act, out_act_ = out_act, tok_ = tok, map_ = map;
+    l_->group.down_by_columns = m_.tier()->sparse_down();
     // The hidden rows lie before the experts' rows, and before the update an MLP's second product writes; the other rows in halves of a
     // buffer of the model's width.
     const auto floats = [&](const float* to) { return (int64_t) ((reinterpret_cast<intptr_t>(to) - reinterpret_cast<intptr_t>(w.proj)) / 4); };

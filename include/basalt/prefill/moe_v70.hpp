@@ -30,6 +30,7 @@ struct Group {
     int gu_type = -1, d_type = -1;  ///< ggml types
     int up_type = -1;               ///< of up's matrices when it is not gate's (-1: the same)
     float relu2_cap = 0.0f;         ///< > 0: experts without a gate, `gu_type` is up's (see supported_gateless)
+    bool down_by_columns = false;   ///< down's matrices, of MXFP4, lie by columns (kernels::cpu::mxfp4_permute_down_colmajor): the same output bits
     int embd = 0, ff = 0;
 
     void add(const uint8_t* b, int32_t first, int32_t count) {
