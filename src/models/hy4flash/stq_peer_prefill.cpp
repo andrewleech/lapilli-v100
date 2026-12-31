@@ -9,6 +9,7 @@
 
 #include "models/hy4flash/stq_gemm_lt.hpp"
 
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -232,17 +233,9 @@ struct StqPeerPrefill::Impl {
         chunk_rows_ = std::min<int64_t>(picked, d.max_rows);
         v8_max_rows_ = v8_max_rows_for(chunk_rows_, d.n_embd, d.n_ff);
 
-        auto p2p = [&](int from, int to) -> bool {
-            int can = 0;
-            OnDevice od(from);
-            if (cudaDeviceCanAccessPeer(&can, from, to) == cudaSuccess && can) {
-                const cudaError_t e = cudaDeviceEnablePeerAccess(to, 0);
-                if (e == cudaSuccess || e == cudaErrorPeerAccessAlreadyEnabled) return true;
-            }
-            cudaGetLastError();
-            return false;
-        };
-        has_p2p_ = p2p(peer_device, main_device) && p2p(main_device, peer_device);
+        // (Lapilli) through the one gate of every direct link (card_link.cpp), as DeepSeek's
+        has_p2p_ = basalt::core::enable_peer_access_pair(peer_device, main_device) &&
+                   basalt::core::enable_peer_access_pair(main_device, peer_device);
 
         OnDevice od(peer_device);
         const int64_t n = d.n_embd, ff = d.n_ff, cr = chunk_rows_;
