@@ -29,6 +29,14 @@ in `checkpoint.mtp_from`, preserving prior expert provenance. A base that
 already records `checkpoint.mtp_from` is refused. Keep the original base
 for subsequent updates.
 
-Allow space for a complete output pack. Use a fresh output name.
-Without `--force`, publishing the MTP output requires hard-link support
-in the destination directory.
+(Lapilli) The pack's `hc8` section also holds matrices of the drafter: the
+8-bit copies of its hyper-connections, which the engine reads in place of
+those of `mtp/dense`. The converter computes them again from the new
+`mtp/dense` and notes it in `checkpoint.mtp_from.recomputed`. A base that
+keeps these matrices in `hc_fp8` or `dense_i8` (Basalt's newest packs, which
+a V100 does not read) is refused: `--splice PACK --mtp` converts the drafter
+of such a pack from a checkpoint.
+
+Allow space for a complete output pack. Use a fresh output name: without
+`--force`, a file of that name is never written over, even one that comes
+while the pack is written.

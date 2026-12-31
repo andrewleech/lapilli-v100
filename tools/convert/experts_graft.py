@@ -25,6 +25,9 @@ is every part's. BASE is one file, as MODEL is (tools/resplit.py joins a pack of
 version, and its header is the one model_file.build_header writes for BASE's table with the new `experts` and `meta`
 entries; BASE's own header is first checked to be build_header's for its own table, so that every byte of it is kept but
 those.
+
+convert.py --mtp-from (docs/mtp-graft.md) does the same with the MTP drafter: `mtp/dense` and `mtp/experts` from NEWER, and in
+`hc8`, the 8-bit copies the engine reads in place of the draft layer's hyper-connection matrices, computed again from them.
 """
 from __future__ import annotations
 
@@ -139,13 +142,14 @@ class Newer:
 
 
 def _copy(src, dst, n: int, sums) -> None:
-    """n bytes from src's position to dst, every hash of `sums` fed with them."""
+    """n bytes from src's position to dst (None: nowhere), every hash of `sums` fed with them."""
     left = n
     while left:
         b = src.read(min(COPY_CHUNK, left))
         if not b:
             raise OSError(f"{src.name}: short read")
-        dst.write(b)
+        if dst is not None:
+            dst.write(b)
         for h in sums:
             h.update(b)
         left -= len(b)
@@ -193,6 +197,74 @@ class MtpSource:
                 die(f"{name}: incompatible size")
         if all(base.get(n)[2] == self.header.get(n)[2] for n in MTP_FILES):
             die(f"{base.what} already holds this drafter")
+
+
+class Patched:
+    """(Lapilli) A section read from its start, `f` being there, some of its bytes replaced: {offset in the section: bytes}."""
+
+    def __init__(self, f, patches: dict[int, bytes]):
+        self.f, self.patches, self.pos, self.name = f, patches, 0, f.name
+
+    def read(self, n: int) -> bytearray:
+        b = bytearray(self.f.read(n))
+        for off, new in self.patches.items():
+            lo, hi = max(off, self.pos), min(off + len(new), self.pos + len(b))
+            if lo < hi:
+                b[lo - self.pos:hi - self.pos] = new[lo - off:hi - off]
+        self.pos += len(b)
+        return b
+
+
+def draft_copies(f, b: Header, newer_path: Path, newer: MtpSource) -> dict[int, bytes]:
+    """(Lapilli) The 8-bit copies of NEWER's hyper-connection matrices for BASE's `hc8` section (tools/convert/hc8.py; `f` is BASE,
+    open), each at the place of the draft layer's old one. The engine reads these copies, not the matrices of mtp/dense: left as
+    they were, the new drafter would run with the old drafter's."""
+    import hc8 as H
+    at, size, _ = b.get("hc8")
+    f.seek(at)
+    magic, version, n = H.HEADER.unpack(f.read(H.HEADER.size))
+    if magic != H.MAGIC or version != H.VERSION or H.HEADER.size + n * H.ENTRY.size > size:
+        die(f"{b.what}: its hc8 section is not a table this tool reads")
+    entries = [H.ENTRY.unpack(f.read(H.ENTRY.size)) for _ in range(n)]
+    i_at, i_size, _ = b.get("mtp/dense.index")
+    f.seek(i_at)
+    index = f.read(i_size)
+    source, offset = newer.sources["mtp/dense"]
+    _, d_size, d_digest = newer.header.get("mtp/dense")
+    with source.open("rb") as fn:
+        fn.seek(offset)
+        dense = fn.read(d_size)
+    if hashlib.sha256(dense).digest() != d_digest:
+        die(f"{newer_path}: mtp/dense digest mismatch")
+    try:
+        new = {name: (rows, cols, H.quantize(H._bf16(dense[off:off + nb], kind, rows, cols, name)))
+               for name, _, off, nb, kind, rows, cols in H._matrices(b"", index)}
+    except H.Hc8Error as e:
+        die(f"{newer_path}: hc8: {e}")
+    patches = {}
+    for name, rows, cols, _, _, off, nb in entries:
+        name = name.rstrip(b"\0").decode("utf-8")
+        if name.startswith("mtp."):
+            if name not in new or new[name][:2] != (rows, cols) or len(new[name][2]) != nb or off + nb > size:
+                die(f"{b.what}: its hc8 copy of {name} is not of a matrix of mtp/dense")
+            patches[off] = new.pop(name)[2]
+    if new:
+        die(f"{b.what}: its hc8 section has no copy of " + ", ".join(sorted(new)))
+    return patches
+
+
+def publish(part: Path, out: Path) -> None:
+    """Give the whole file its name, never over a file that came while it was written."""
+    try:
+        os.link(part, out)
+    except FileExistsError:
+        raise
+    except OSError:                                    # (Lapilli) a disk without hard links, as an exFAT one
+        if out.exists():
+            raise FileExistsError(f"{out} came while {part} was written") from None
+        os.replace(part, out)
+        return
+    part.unlink()
 
 
 def copy_with(newer_path: Path, base: Path, out: Path, force: bool, *, mtp: bool = False) -> str:
@@ -245,6 +317,10 @@ def copy_with(newer_path: Path, base: Path, out: Path, force: bool, *, mtp: bool
     if mtp:
         if ck.get("mtp_from") is not None:
             die(f"{base}: it already records checkpoint.mtp_from")
+        held = [k for k in ("hc_fp8", "dense_i8") if any(n.startswith("mtp.") for n in (meta.get(k) or {}).get("tensors") or {})]
+        if held:                                       # (Lapilli)
+            die(f"{base}: its {' and '.join(held)} also hold tensors of its draft layer, which would stay the old ones "
+                "(--splice PACK --mtp converts the draft layer of a --one-copy pack from a checkpoint)")
         record = "mtp_from"
     else:
         if ck.get("sections_from") is not None:
@@ -253,10 +329,26 @@ def copy_with(newer_path: Path, base: Path, out: Path, force: bool, *, mtp: bool
         record = "sections_from"
     ck[record] = {"size": newer.header.total, "header_sha256": hashlib.sha256(newer.header.raw).hexdigest(),
                   "copied": list(sources)}
+    patches = {}
+    if mtp and "hc8" in b.sections:
+        at, size, digest = b.get("hc8")
+        own, copies = hashlib.sha256(), hashlib.sha256()
+        with base.open("rb") as f:
+            f.seek(at)
+            _copy(f, None, size, (own,))
+            if own.digest() != digest:
+                die(f"{base}: its hc8 section is not the one its header names")
+            patches = draft_copies(f, b, newer_path, newer)
+            f.seek(at)
+            _copy(Patched(f, patches), None, size, (copies,))
+        if patches:
+            ck[record]["recomputed"] = ["hc8"]
     new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
     total = m_off + len(new_meta)
     new = {name: newer.header.get(name)[1:] for name in sources}
+    if patches:
+        new["hc8"] = (size, copies.digest())
     new["meta"] = (len(new_meta), hashlib.sha256(new_meta).digest())
     head = build_header(0, 0, b"\0" * 32, total,
                         [(name, pt, off) + new.get(name, (size, digest)) for name, pt, off, size, digest in table], version=b.version)
@@ -294,9 +386,11 @@ def copy_with(newer_path: Path, base: Path, out: Path, force: bool, *, mtp: bool
                     whole.update(new_meta)
                 else:
                     fb.seek(off)
-                    _copy(fb, w, size, (h, whole))
-                    if h.digest() != digest:
+                    _copy(Patched(fb, patches) if name == "hc8" and patches else fb, w, size, (h, whole))
+                    if h.digest() != new.get(name, (size, digest))[1]:
                         die(f"{base}: its {name} section is not the one its header names")
+                    if name == "hc8" and patches:
+                        print(f"hc8: the draft layer's {len(patches)} copies computed again from {newer_path}'s mtp/dense", flush=True)
                 pos = off + size
             w.flush()
             os.fsync(w.fileno())
@@ -305,8 +399,7 @@ def copy_with(newer_path: Path, base: Path, out: Path, force: bool, *, mtp: bool
         if force or not mtp:
             os.replace(part, out)
         else:
-            os.link(part, out)
-            part.unlink()
+            publish(part, out)
     except BaseException:
         if created:
             part.unlink(missing_ok=True)
