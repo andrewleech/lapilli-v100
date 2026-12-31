@@ -256,10 +256,11 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
                                           cli::kv_has_batch_kernels(ask.kv, (int) o.kv_resident)};
     const bool pair = generate::pipe_batch_wanted(chains);
     const uint64_t keep = reserve + (pair ? (uint64_t) serve::kPipeReserveMib * kMiB : 0);
+    const uint64_t pipe_wide_mib = pair ? (uint64_t) generate::pipe_wide_cut_mib(o.batch, o.plan_spec) : 0;
     std::vector<uint64_t> extra(n, 0);
     for (size_t i = 0; i < n; ++i)
-        extra[i] = (uint64_t) (i == 0 ? engine_local::kSplitDrafterMib
-                                      : engine_local::kSplitWindowMib + (pair ? engine_local::kSplitPairLaterMib : 0) + (i + 1 == n ? engine_local::kSplitHeadMib : 0)) * kMiB + adapters;
+        extra[i] = (pipe_wide_mib + (uint64_t) (i == 0 ? engine_local::kSplitDrafterMib
+                                                       : engine_local::kSplitWindowMib + (pair ? engine_local::kSplitPairLaterMib : 0) + (i + 1 == n ? engine_local::kSplitHeadMib : 0))) * kMiB + adapters;
     const int64_t floor = generate::elastic_kv_floor_cells(o, want, true);
     LayerSplit split;
     LayerSplit::Open in;
