@@ -79,8 +79,13 @@ void ExpertTier::land(int layer) {
             pending_[keep++] = p;
             continue;
         }
-        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess)
+        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess) {
+            // the copy may not have landed: it is not applied, and neither its slot nor its home's RAM place is freed
             basalt::log::error(s_.area.c_str(), "tier land layer %d sync: %s", layer, cudaGetErrorString(ce));
+            tier_failed_ = true;
+            pending_.erase(pending_.begin() + (ptrdiff_t) keep, pending_.begin() + (ptrdiff_t) i);
+            return;
+        }
         apply(p);
     }
     pending_.resize(keep);
@@ -93,7 +98,12 @@ void ExpertTier::land(int layer) {
             peer_moves_[keep++] = m;
             continue;
         }
-        peers_[(size_t) m.card]->read_until(m.in_mark, err);
+        if (!peers_[(size_t) m.card]->read_until(m.in_mark, err)) {
+            basalt::log::error(s_.area.c_str(), "tier land layer %d peer read: %s", layer, err.c_str());
+            tier_failed_ = true;
+            peer_moves_.erase(peer_moves_.begin() + (ptrdiff_t) keep, peer_moves_.begin() + (ptrdiff_t) i);
+            return;
+        }
         apply(m);
     }
     peer_moves_.resize(keep);
