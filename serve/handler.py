@@ -101,7 +101,51 @@ OWN_PAGE_ROUTES = {
     "/api/salty/propose": "a config change can be proposed",
     "/api/salty/save": "the config can be changed",
     **CONFIG_ROUTES,
+    # (Lapilli) the page's own routes, checked at the same early gate, before the body is read. /api/voice/talk is not one of them:
+    # it is handled upstream of the JSON body read, with its own origin check and its own body limit (serve/voice_http.py)
+    "/api/models/install": "models can be downloaded",
+    "/api/models/install/cancel": "models can be downloaded",
+    "/api/models/install/clear": "models can be downloaded",
+    "/api/models/remove": "models can be removed",
+    "/api/update-check": "the look for new versions can be changed",
+    "/api/voice": "the voice can be set",
+    "/api/voice/sample": "the voice can be set",
+    "/api/voice/install": "the voice can be set",
+    "/api/voice/install/cancel": "the voice can be set",
+    "/api/voice/remove": "the voice can be set",
+    "/api/voice/people": "the voice can be set",
+    "/api/voice/people/sound": "the voice can be set",
+    "/api/voice/people/remove": "the voice can be set",
+    "/api/images/install": "models can be installed",
+    "/api/images/install/cancel": "models can be installed",
+    "/api/images/jobs": "images can be made",
+    "/api/engine-settings": "engine settings can be changed",
 }
+# The same gate, for families of routes under one prefix: whatever the subpath, it is checked before the body is
+# read, so a subpath the page does not know is refused by the gate and not by the dispatch after the body read
+OWN_PAGE_PREFIXES = {
+    "/api/galerie/": "the gallery can be read or changed",
+    "/api/conversations/": "conversations can be read or changed",
+}
+# (Lapilli) Those whose body carries files: a conversation with its pictures, an item of the gallery, a recorded voice, the
+# pictures an image starts from. They take the server's own limit (--max-payload-mib), then their store's; the others, a few fields,
+# stay under CONTROL_BODY_MAX
+FILE_BODY_ROUTES = frozenset({"/api/conversations/put", "/api/galerie/put", "/api/voice/people", "/api/images/jobs"})
+
+
+def own_page_what(path: str) -> str | None:
+    """The own-page word for a route, or None: exact routes first, then prefix families. An image job's cancel
+    is a subpath of /api/images/jobs/ with its own suffix, as the dispatch below it reads it."""
+    if path in OWN_PAGE_ROUTES:
+        return OWN_PAGE_ROUTES[path]
+    for prefix, what in OWN_PAGE_PREFIXES.items():
+        if path.startswith(prefix):
+            return what
+    if path.startswith("/api/images/jobs/") and path.endswith("/cancel"):
+        return "images can be made"
+    return None
+
+
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
 # The longest a connection may stay silent before its handler thread gives it up. Without one, a client whose
@@ -878,7 +922,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self._drain_body()
                 return
             # own page and JSON only before reading any body: a form POST from any site must not control the server
-            own_what = OWN_PAGE_ROUTES.get(path)
+            own_what = own_page_what(path)
             if own_what is not None and not self._own_page(own_what):
                 return
             if path in ("/unload", "/load", "/api/monitor/clear") and not self._control_body():
@@ -911,7 +955,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     self._end_request()
                 return
             try:
-                body_limit = CONTROL_BODY_MAX if own_what is not None else None
+                body_limit = CONTROL_BODY_MAX if own_what is not None and path not in FILE_BODY_ROUTES else None
                 if path.startswith("/v1/audio/"):
                     return self._audio(path)                 # (Lapilli, v0.14) the voice, by OpenAI's routes (serve/voice_api.py)
                 if path == "/api/voice/talk" or path.startswith("/api/voice/talk/"):
@@ -994,8 +1038,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if path.startswith("/api/galerie/"):
                     # (Lapilli) the Images tab's gallery kept by the server, with the conversations' switch
                     # (serve/page_gallery.py); from this server's page only; a file comes back as itself
-                    if not self._own_page("the gallery can be read or changed"):
-                        return
+                    # (the early own-page gate, before the body is read)
                     pg = getattr(router, "page_gallery", None)
                     if pg is None:
                         self._json(404, {"error": {"message": "this server does not keep a gallery"}})
@@ -1026,8 +1069,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if path.startswith("/api/conversations/"):
                     # (Lapilli) About > Page settings, "Keep conversations on the server": the page's conversations, kept by
                     # the server for every device that opens the page (serve/page_conversations.py); from this server's page only
-                    if not self._own_page("conversations can be read or changed"):
-                        return
+                    # (the early own-page gate, before the body is read)
                     pc = getattr(router, "page_conversations", None)
                     if pc is None:
                         self._json(404, {"error": {"message": "this server does not keep conversations"}})
@@ -1050,8 +1092,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     # (Lapilli) About > Models' "Download": a model of the catalog (serve/models_catalog.py), never an
                     # address; the licenses accepted in the request; from this server's page only. "Remove": a catalog
                     # pack of the model folder that no config names (ModelsFolder.remove), from this server's page only
-                    if not self._own_page("models can be downloaded" if path != "/api/models/remove" else "models can be removed"):
-                        return
+                    # (the early own-page gate, before the body is read)
                     mf = getattr(router, "models_folder", None)
                     if mf is None:
                         self._json(404, {"error": {"message": "this server has no model folder"}})
@@ -1066,8 +1107,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         self._json(200, {"kept": mf.clear(str(req.get("model") or ""))})
                     return
                 if path == "/api/update-check":         # (Lapilli, v0.14) the page's switch of the daily look for a newer version
-                    if not self._own_page("the look for new versions can be changed"):
-                        return
+                    # (the early own-page gate, before the body is read)
                     uc = getattr(router, "update_check", None)
                     if uc is None:
                         raise ValueError("this server does not look for new versions")
@@ -1077,9 +1117,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                             "/api/voice/remove", "/api/voice/people", "/api/voice/people/sound", "/api/voice/people/remove"):
                     # (Lapilli, v0.14) About > Voice: the settings, a voice's sample (▶), its files downloaded from the catalog
                     # (serve/voice_catalog.py), never an address, or removed; the voices recorded here (serve/voice_people.py); from this
-                    # server's page only
-                    if not self._own_page("the voice can be set"):
-                        return
+                    # server's page only (the early own-page gate, before the body is read)
                     v = getattr(router, "voice", None)
                     if v is None:
                         self._json(404, {"error": {"message": "this server has no voice (--voice-dir)"}})
@@ -1107,8 +1145,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if path in ("/api/images/install", "/api/images/install/cancel"):
                     # (Lapilli, V100) the Images tab's "Install": a model's files from the catalog (serve/images_catalog.py),
                     # never an address; the licenses accepted in the request; from this server's page only
-                    if not self._own_page("models can be installed"):
-                        return
+                    # (the early own-page gate, before the body is read)
                     im = getattr(router, "images", None)
                     if im is None:
                         self._json(404, {"error": {"message": "images are not set up on this server (--images-server)"}})
@@ -1120,8 +1157,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     return
                 if path == "/api/images/jobs" or (path.startswith("/api/images/jobs/") and path.endswith("/cancel")):
                     # (Lapilli, V100) the Images tab: a job (it takes the cards from the chat), or its cancel
-                    if not self._own_page("images can be made"):
-                        return
+                    # (the early own-page gate, before the body is read)
                     im = getattr(router, "images", None)
                     if im is None:
                         self._json(404, {"error": {"message": "images are not set up on this server (--images-server)"}})
@@ -1195,8 +1231,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     self._json(200, {"status": "ok", "changed": list(updates), "totals": totals})
                     return
                 if path == "/api/engine-settings":       # (Lapilli) a new context, image input or drafts, by a restart
-                    if not self._own_page("engine settings can be changed"):
-                        return
+                    # (the early own-page gate, before the body is read)
                     shown = router.shown()
                     # (v0.13) the answers' defaults: applied at once, no restart (200); with a context or image input too,
                     # those are queued as before (202)

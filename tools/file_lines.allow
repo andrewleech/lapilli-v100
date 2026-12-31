@@ -14,7 +14,7 @@
 #
 # Basalt's files that Basalt has since cut under the limit, kept longer here with their V100 paths (to follow Basalt's cut at a
 # later merge)
-1395 serve/handler.py
+1430 serve/handler.py
 1130 src/models/qwen4exp/prefill/kernels_body.inc
 1069 src/models/qwen4exp/prefill/moe_fused_iq.cu
 #
