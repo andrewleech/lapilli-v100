@@ -8,6 +8,7 @@
 // Apache-2.0: see THIRD_PARTY_LICENSES.
 // (Lapilli) These kernels need BF16 tensor cores and mbarriers: they are compiled empty for a V100 (__CUDA_ARCH__ < 800), where
 // gdn_prompt_v70.cu runs the same chunk on FP32 rows.
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/prefill/i8_rows.cuh"
 
@@ -753,6 +754,7 @@ void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate
 constexpr int64_t kMaxSliceChunks = 128;
 
 uint64_t gdn_work_bytes(int64_t T, int v_heads) {
+    if (core::kCudaCC == 70) return gdn_work_bytes_v70(T, v_heads);   // (Lapilli) its own packets, the whole chunk's
     int64_t chunks = (T + CK - 1) / CK;
     if (chunks > kMaxSliceChunks) chunks = kMaxSliceChunks;
     const uint64_t kh = (v_heads == 16) ? 8u : 16u;

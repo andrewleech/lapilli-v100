@@ -140,7 +140,8 @@ int main() {
         for (auto& v : h) v = lo + (hi - lo) * (float) (rng() >> 8) / 16777216.0f;
         return h;
     };
-    const std::vector<std::vector<int>> cases = {{1}, {3}, {15}, {16}, {17}, {300}, {1281}, {1, 1, 1, 14}, {151, 149}, {2, 1279}};
+    const std::vector<std::vector<int>> cases = {{1}, {3}, {15}, {16}, {17}, {300}, {1281}, {1, 1, 1, 14}, {151, 149}, {2, 1279},
+                                                {4099}};   // past the 2,048 tokens upstream's kernels take at a time: the work buffer holds them all here
     int fails = 0;
     for (const int HV : {48, 32}) {
         for (const std::vector<int>& parts : cases) {
