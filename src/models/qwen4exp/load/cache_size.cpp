@@ -428,7 +428,8 @@ int cache_size(Context& context) {
             chain_b_off(context, 0);
             reserve -= (int64_t) *context.kPairMib0 << 20;
             if (o.serial_window_rows == 0 && pipe_wide_b > 0) {   // chain_b_off put the windows back to the ordinary rows
-                reserve -= 2 * pipe_wide_b;   // both chains' growth
+                late_b -= 2 * pipe_wide_b;   // both chains' growth
+                reserve -= 2 * pipe_wide_b;
                 context.window_arena_planned =
                     o.serve ? basalt::core::Verifier::arena_bytes(g, la.head, n_vocab, la.k, la.max_cells, o.window_rows) : 0;
             }
