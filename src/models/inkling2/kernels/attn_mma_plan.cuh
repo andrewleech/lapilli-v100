@@ -133,6 +133,7 @@ const MmaDevice& mma_device(int dev) {
         std::string per;
         for (const int r : resident) per += (per.empty() ? "" : "/") + std::to_string(r);
         basalt::log::info("basalt inkling2", "attention slices %d (SMs %d, resident %s)", d.slices, d.sms, per.c_str());
+        if (volta_device()) return;   // (Lapilli) a V100 reads its INT8 rows by the scalar kernel (launch_attention_decode): no plan to say
         if (d.singleton.resident > 0) log_mma_plan(dev, d, "singleton", "all", d.singleton);
         const char* geometries[] = {"narrow", "one-slab", "two-slab"};
         for (int g = 0; g < 3; ++g) {

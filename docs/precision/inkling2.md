@@ -86,7 +86,8 @@ as fast as through MMQ.
   64 slices; at a smaller count, more rows. Moving the slice boundaries changes the fp32 merge order and, in the
   tensor-core reader, the running maximum a tile's probabilities are taken against before they round to fp16, so such a
   row can round differently from a card with another count. On one card, a row's bits do not depend on its window. FP16
-  and FP8 caches take at most 64 slices on every card, (Lapilli) and INT8 ones on a V100.
+  and FP8 caches take at most 64 slices on every card. (Lapilli) The scalar reader follows that count too: a V100, with its
+  80 multiprocessors, takes at most 60 for INT8 ones.
 
 ### Cost of the tensor-core INT8 reader
 
