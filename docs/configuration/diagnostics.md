@@ -270,13 +270,17 @@ key takes the other way (`1` Basalt 0.11.0's, `0` Lapilli 0.17's). The replies d
   leaves it there, instead of reading the drive around that cache.
 
 Basalt 0.12.0 brings these. The first is off on a V100 until it is measured there; the others are on, and `0` goes back to the way of
-Lapilli 0.18, to compare. The replies do not change.
+Lapilli 0.18, to compare. The replies do not change, but with the last one.
 
 - `--exp gdn_fold=1`: with two slots or more on one card, the MTP drafter, `--spec` 2 to 8 and no image input, a window leaves the rows it
   keeps to the slot's next one, whose recurrence takes them up first, instead of launching them on their own.
 - `--exp router_5120=0`: the router of a model 5,120 wide (DeepSeek 4.1) reads its gate in a decode window with the general kernel.
 - `BASALT_HC_STREAM=0`: the hyper-connections of a decode window run on the kernel used up to v0.18.
 - `BASALT_KQ_ROWS=0`: the products of a decode window by Q4_K and Q5_K matrices run on the layout used up to v0.18.
+- `--exp peer_balance=0`: with a second card that holds experts (`--gpu-mode peer`), on models whose layers have experts of one size (DeepSeek
+  4.1, Hy4-flash), the second card starts with a run of them, and one moves there by its age alone, as up to v0.18. By default, since Basalt
+  0.12.0, the experts alternate between the two cards, and a move weighs what each card computes. A model with few bits a weight can write
+  another reply from one to the other, as it does whenever an expert is held elsewhere.
 
 Three are Lapilli's own:
 
