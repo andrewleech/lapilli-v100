@@ -170,7 +170,6 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/row_norm.cu
                         src/kernels/cuda/exl3_kernels.cu
                         src/kernels/cuda/exl3_pair_rates.cu
-                        src/kernels/cuda/exl3_pair_w8.cu
                         src/kernels/cuda/tp_allreduce.cu
                         src/kernels/cuda/tp_allreduce_fp8.cu
                         src/kernels/cuda/tp_rows.cu
@@ -186,11 +185,17 @@ set_target_properties(kernels_tile PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_A
 target_include_directories(kernels_tile PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(kernels_tile PUBLIC core ${_gpu_runtime_target})
 target_link_libraries(kernels PUBLIC core artifact kernels_tile)
-# (Lapilli) for a V100 ptxas takes 3 to 4 GB for each of these two files, about twice what any other takes: one at a time (a Ninja
-# pool), so a machine with 16 GB builds the engine with as many jobs as before.
-set_property(GLOBAL APPEND PROPERTY JOB_POOLS basalt_v100_large=1)
-add_library(kernels_exl3_pair OBJECT src/kernels/cuda/exl3_pair_w4.cu src/kernels/cuda/exl3_pair_w5.cu)
-set_target_properties(kernels_exl3_pair PROPERTIES JOB_POOL_COMPILE basalt_v100_large)
+# (Lapilli) for a V100 ptxas takes 3 to 4 GB for each of these three files, about twice what any other takes. A machine with less
+# than 28 GB compiles them one at a time (a Ninja pool), and builds the engine with as many jobs as it did before them.
+cmake_host_system_information(RESULT _ram_mib QUERY TOTAL_PHYSICAL_MEMORY)
+set(_exl3_pair_jobs 3)
+if(_ram_mib LESS 28672)
+  set(_exl3_pair_jobs 1)
+endif()
+set_property(GLOBAL APPEND PROPERTY JOB_POOLS basalt_exl3_pair=${_exl3_pair_jobs})
+add_library(kernels_exl3_pair OBJECT src/kernels/cuda/exl3_pair_w4.cu src/kernels/cuda/exl3_pair_w5.cu
+  src/kernels/cuda/exl3_pair_w8.cu)
+set_target_properties(kernels_exl3_pair PROPERTIES JOB_POOL_COMPILE basalt_exl3_pair)
 target_link_libraries(kernels_exl3_pair PRIVATE core artifact kernels_tile)
 target_sources(kernels PRIVATE $<TARGET_OBJECTS:kernels_exl3_pair>)
 # (Lapilli) the LoRA kernels: adapters' B (A x) added to a product's output rows, a mix of adapters a row
