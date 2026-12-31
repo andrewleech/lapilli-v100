@@ -66,6 +66,9 @@ class Flag(I.Lane):
     def alive(self) -> bool:
         return self.up
 
+    def check_port(self) -> None:
+        """It has no port: that of the machine these tests run on may be a real image server's."""
+
     def start(self) -> None:
         self.tab.events.append(("start", self.who))
         self.up, self.state = True, "ready"
