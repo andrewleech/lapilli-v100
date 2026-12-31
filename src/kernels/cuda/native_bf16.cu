@@ -1,5 +1,6 @@
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/core/cuda_cc.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/volta_compat.cuh"
@@ -569,6 +570,14 @@ int xs_pick(int64_t n_out, unsigned tiles, int blocks_per_sm) {
     return best;
 }
 
+// (Lapilli) --exp mmvf_wide=1: Basalt 0.12.0's tiles for a window's 3,072- and 768-wide products of nine rows or more. A V100 keeps the
+// tiled kernels it had up to v0.18, the same bits: there 3,072 rows of 768 take 35 us at 9 to 16 tokens instead of 177, 768 rows of 3,072
+// 28 to 32 instead of 48, and the window of a model 3,072 wide 4.5 ms less at 16 rows, 7.3 at 32 (mmvf_wide_parity --bench).
+bool wide_tiles() {
+    static const bool on = basalt::core::exp_flag("mmvf_wide", basalt::core::kCudaCC == 70 ? 0 : 1) != 0;
+    return on;
+}
+
 // the 2048-wide tile's own pick: the smallest RB that keeps the grid to one wave (two blocks an SM), else 32
 int xs_pick_2048(int64_t n_out, unsigned tiles) {
     const int64_t wave = 2 * (int64_t) sm_count();
@@ -761,7 +770,8 @@ void bf16_gemv_fp32_mmvf_multi_rb(const float* x, int64_t ldx, const uint16_t* w
     const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
     const int rows = tiles >= 4 ? 4 : 2;   // a window of up to 16 tokens: two weight rows a block, so a block reads each activation row once for both
     const int bs = mmvf_block_size(n_in);
-    const bool g2048 = n_in == 2048 && bs == 256, g3072 = n_in == 3072 && bs == 256, g768 = n_in == 768 && bs == 192;
+    const bool wide = rb > 0 || wide_tiles();
+    const bool g2048 = n_in == 2048 && bs == 256, g3072 = wide && n_in == 3072 && bs == 256, g768 = wide && n_in == 768 && bs == 192;
     if (rb > 0 && !(g2048 || g3072 || g768))
         basalt::throw_invalid("bf16_gemv_fp32_mmvf_multi_rb: no activation-stationary tile for this n_in");
     // a narrow product (under 512 weight rows) in a window the tiled kernel still takes two rows a block for (up to 24 tokens)
