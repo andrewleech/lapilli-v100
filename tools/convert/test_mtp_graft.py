@@ -112,8 +112,9 @@ class MtpGraft(unittest.TestCase):
         self.assertFalse(self.partial.exists())
 
     def test_conflicting_modes(self):
+        # (Lapilli) with --experts-from it is one copy with both (test_the_experts_and_the_drafter_in_one_copy)
         text = run_tool("convert.py", "--sections-from", self.base, "--mtp-from", self.donor,
-                        "--experts-from", self.donor, "--out", self.out, fails=True)
+                        "--name", "other", "--out", self.out, fails=True)
         self.assertIn("--mtp-from takes", text)
         self.assertFalse(self.out.exists())
 
@@ -205,7 +206,7 @@ class Copies(unittest.TestCase):
 
     def pack(self, name, sections, **meta):
         path = self.root / f"{name}.basalt"
-        write_pack(path, [*sections.items(), ("meta", compact({"checkpoint": {}, **meta}))])
+        write_pack(path, [*sections.items(), ("meta", compact({"checkpoint": {}} | meta))])
         return path
 
     def test_the_copies_of_the_drafters_matrices_follow_it(self):
@@ -229,6 +230,33 @@ class Copies(unittest.TestCase):
         with mock.patch("experts_graft.COPY_CHUNK", 1000):
             copy_with(pieces, self.base, second, False, mtp=True)
         self.assertEqual(sha(second), sha(out))
+
+    def test_the_experts_and_the_drafter_in_one_copy(self):
+        # the page builds the Qwen4 with both this way: 45 GB written once; the same file as one graft after the other
+        for form in ("absent", "null"):                     # where the meta's keys land: a base may name sections_from already
+            with self.subTest(sections_from=form):
+                ck = {"dir": "Model", "experts": {"repack": "nearest"}, **({"sections_from": None} if form == "null" else {}), "n": 1}
+                base = self.pack(f"b-{form}", self.sections, checkpoint=ck, title="Mod\u00e8le", x=1e-7)
+                experts = self.pack(f"e-{form}", self.sections | {"experts": b"TARGET"}, checkpoint={"experts": {"repack": "GPTQ"}})
+                one, two, both = (self.root / f"{n}-{form}.basalt" for n in ("one", "two", "both"))
+                run_tool("convert.py", "--sections-from", base, "--experts-from", experts, "--out", one)
+                run_tool("convert.py", "--sections-from", one, "--mtp-from", self.donor, "--out", two)
+                said = run_tool("convert.py", "--sections-from", base, "--experts-from", experts, "--mtp-from", self.donor, "--out", both)
+                self.assertEqual(both.read_bytes(), two.read_bytes())
+                self.assertIn(f"SHA-256 {sha(both)}", said)
+                m = ModelFile(str(both))
+                held = {n: m.read(n) for n in m.names()}
+                self.assertEqual((held["experts"], held["mtp/experts"], held["hc8"]), (b"TARGET", b"NEW", self.copies(held)))
+                record = json.loads(held["meta"])["checkpoint"]
+                self.assertEqual((record["experts"], record["sections_from"]["copied"], record["mtp_from"]["copied"]),
+                                 ({"repack": "GPTQ"}, ["experts"], ["mtp/dense", "mtp/experts"]))
+        # refused as one graft is, whichever of the two is wrong
+        for other in (("--experts-from", self.donor), ("--experts-from", self.base)):
+            run_tool("convert.py", "--sections-from", self.base, *other, "--mtp-from", self.donor, "--out", self.root / "no.basalt", fails=True)
+        text = run_tool("convert.py", "--sections-from", self.base, "--experts-from", self.donor, "--mtp-from", self.donor,
+                        "--no-vision", "--out", self.root / "no.basalt", fails=True)
+        self.assertIn("--experts-from and --mtp-from take --sections-from, --out and --force", text)
+        self.assertEqual([p.name for p in self.root.glob("no.*")], [])
 
     def refused(self, base, said, donor=None):
         out = self.root / "refused.basalt"

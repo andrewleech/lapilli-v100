@@ -28,6 +28,8 @@ those.
 
 convert.py --mtp-from (docs/mtp-graft.md) does the same with the MTP drafter: `mtp/dense` and `mtp/experts` from NEWER, and in
 `hc8`, the 8-bit copies the engine reads in place of the draft layer's hyper-connection matrices, computed again from them.
+With --experts-from and --mtp-from the pack is copied once, and is, byte for byte, the one the two grafts give one after the
+other, the experts first.
 """
 from __future__ import annotations
 
@@ -268,30 +270,39 @@ def publish(part: Path, out: Path) -> None:
 
 
 def copy_with(newer_path: Path, base: Path, out: Path, force: bool, *, mtp: bool = False) -> str:
-    """Copy the base with replacement sections and record the donor in checkpoint metadata."""
+    """One graft: BASE with NEWER's experts or, with `mtp`, its MTP drafter."""
+    return graft(base, out, force, **{"mtp" if mtp else "experts": newer_path})
+
+
+def graft(base: Path, out: Path, force: bool, *, experts: Path | None = None, mtp: Path | None = None) -> str:
+    """Copy the base with replacement sections and record their donors in checkpoint metadata: the experts of the pack
+    `experts`, the MTP drafter of the pack `mtp`, or both in one copy, which gives the file one graft after the other gives
+    (the experts first)."""
     if not base.is_file():
         die(f"missing input: {base}")
     b, _ = open_pack(base, one_file=True)
-    newer = MtpSource(newer_path, b) if mtp else Newer(newer_path)
+    newer = Newer(experts) if experts else None
+    drafter = MtpSource(mtp, b) if mtp else None
     if mtp and out.is_symlink():
         die(f"{out} is a symbolic link")
     if out.exists():
-        if out.samefile(base) or any(out.samefile(p) for p in newer.files if p.exists()):
+        if out.samefile(base) or any(out.samefile(p) for donor in (newer, drafter) if donor for p in donor.files if p.exists()):
             die(f"{out} is a file it reads")
         if not force:
             die(f"{out} exists; use --force to overwrite")
-    if mtp:
-        sources = newer.sources
-    else:
-        sources = {"experts": (newer.experts_file, newer.experts_at)}
+    sources = {}                                       # a section -> where its new bytes are: a donor, its file, the offset there
+    if newer:
+        sources["experts"] = (experts, newer.experts_file, newer.experts_at)
         _, e_size, e_digest = b.get("experts")
         _, n_size, n_digest = newer.header.get("experts")
         if n_size != e_size:
-            die(f"experts: {e_size} bytes in {base}, {n_size} in {newer_path}: not the same model")
+            die(f"experts: {e_size} bytes in {base}, {n_size} in {experts}: not the same model")
         if b.get("experts.layout")[2] != newer.header.get("experts.layout")[2]:
-            die(f"experts.layout: {base} and {newer_path} lay their experts out differently")
+            die(f"experts.layout: {base} and {experts} lay their experts out differently")
         if n_digest == e_digest:
             die(f"{base} already holds these experts")
+    if drafter:
+        sources.update({name: (mtp, *where) for name, where in drafter.sources.items()})
     order = sorted(b.sections.items(), key=lambda kv: kv[1][0])
     end = HEADER_BYTES
     for name, (off, size, _) in order:
@@ -314,23 +325,24 @@ def copy_with(newer_path: Path, base: Path, out: Path, force: bool, *, mtp: bool
     ck = meta.get("checkpoint") if isinstance(meta, dict) else None
     if not isinstance(ck, dict):
         die(f"{base}: its meta has no checkpoint record")
-    if mtp:
+    def record(donor, copied) -> dict:
+        return {"size": donor.header.total, "header_sha256": hashlib.sha256(donor.header.raw).hexdigest(), "copied": list(copied)}
+
+    if newer:
+        if ck.get("sections_from") is not None:
+            die(f"{base}: it already holds sections of another pack (checkpoint.sections_from)")
+        ck["experts"] = newer.experts_record
+        ck["sections_from"] = record(newer, ["experts"])
+    if drafter:
         if ck.get("mtp_from") is not None:
             die(f"{base}: it already records checkpoint.mtp_from")
         held = [k for k in ("hc_fp8", "dense_i8") if any(n.startswith("mtp.") for n in (meta.get(k) or {}).get("tensors") or {})]
         if held:                                       # (Lapilli)
             die(f"{base}: its {' and '.join(held)} also hold tensors of its draft layer, which would stay the old ones "
                 "(--splice PACK --mtp converts the draft layer of a --one-copy pack from a checkpoint)")
-        record = "mtp_from"
-    else:
-        if ck.get("sections_from") is not None:
-            die(f"{base}: it already holds sections of another pack (checkpoint.sections_from)")
-        ck["experts"] = newer.experts_record
-        record = "sections_from"
-    ck[record] = {"size": newer.header.total, "header_sha256": hashlib.sha256(newer.header.raw).hexdigest(),
-                  "copied": list(sources)}
+        ck["mtp_from"] = record(drafter, drafter.sources)
     patches = {}
-    if mtp and "hc8" in b.sections:
+    if drafter and "hc8" in b.sections:
         at, size, digest = b.get("hc8")
         own, copies = hashlib.sha256(), hashlib.sha256()
         with base.open("rb") as f:
@@ -338,15 +350,15 @@ def copy_with(newer_path: Path, base: Path, out: Path, force: bool, *, mtp: bool
             _copy(f, None, size, (own,))
             if own.digest() != digest:
                 die(f"{base}: its hc8 section is not the one its header names")
-            patches = draft_copies(f, b, newer_path, newer)
+            patches = draft_copies(f, b, mtp, drafter)
             f.seek(at)
             _copy(Patched(f, patches), None, size, (copies,))
         if patches:
-            ck[record]["recomputed"] = ["hc8"]
+            ck["mtp_from"]["recomputed"] = ["hc8"]
     new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
     total = m_off + len(new_meta)
-    new = {name: newer.header.get(name)[1:] for name in sources}
+    new = {name: (newer if name == "experts" else drafter).header.get(name)[1:] for name in sources}
     if patches:
         new["hc8"] = (size, copies.digest())
     new["meta"] = (len(new_meta), hashlib.sha256(new_meta).digest())
@@ -372,15 +384,15 @@ def copy_with(newer_path: Path, base: Path, out: Path, force: bool, *, mtp: bool
                 whole.update(gap)
                 h = hashlib.sha256()
                 if name in sources:
-                    source, offset = sources[name]
+                    donor, source, offset = sources[name]
                     with source.open("rb") as fe:
                         fe.seek(offset)
                         _copy(fe, w, size, (h, whole))
                     if h.digest() != new[name][1]:
                         if name == "experts":
-                            die(f"{newer_path}: its experts are not the ones its header names")
-                        die(f"{newer_path}: {name} digest mismatch")
-                    print(f"{name}: {size} bytes from {newer_path}, SHA-256 {h.hexdigest()} as its header says", flush=True)
+                            die(f"{donor}: its experts are not the ones its header names")
+                        die(f"{donor}: {name} digest mismatch")
+                    print(f"{name}: {size} bytes from {donor}, SHA-256 {h.hexdigest()} as its header says", flush=True)
                 elif name == "meta":
                     w.write(new_meta)
                     whole.update(new_meta)
@@ -390,7 +402,7 @@ def copy_with(newer_path: Path, base: Path, out: Path, force: bool, *, mtp: bool
                     if h.digest() != new.get(name, (size, digest))[1]:
                         die(f"{base}: its {name} section is not the one its header names")
                     if name == "hc8" and patches:
-                        print(f"hc8: the draft layer's {len(patches)} copies computed again from {newer_path}'s mtp/dense", flush=True)
+                        print(f"hc8: the draft layer's {len(patches)} copies computed again from {mtp}'s mtp/dense", flush=True)
                 pos = off + size
             w.flush()
             os.fsync(w.fileno())

@@ -17,8 +17,7 @@
     python3 tools/convert/convert.py --checkpoint QWEN35_DIR --out MODEL.basalt [--drafter DFLASH2_DIR] [--head nvfp4] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint INKLING2_DIR --out MODEL.basalt [--dflash2 DFLASH2_DIR] [--trunk bf16] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --sections-from INKLING2.basalt --dflash2 DFLASH2_DIR --out MODEL.basalt [--workers N] [--force]
-    python3 tools/convert/convert.py --sections-from BASE.basalt --experts-from NEWER --out MODEL.basalt [--force]
-    python3 tools/convert/convert.py --sections-from BASE.basalt --mtp-from NEWER --out MODEL.basalt [--force]
+    python3 tools/convert/convert.py --sections-from BASE.basalt [--experts-from NEWER] [--mtp-from NEWER] --out MODEL.basalt [--force]
     python3 tools/convert/convert.py --checkpoint ERNIE55_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint MISTRAL5_DIR --out MODEL.basalt [--no-vision] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --sections-from BASE.basalt --exl3 DIR --out MODEL.basalt [--dense-q8-0] [--ngram-from-base] \\
@@ -180,7 +179,7 @@ The experts of a newer pack of the same model (Lapilli; tools/convert/experts_gr
 The MTP drafter of a newer pack of the same model (docs/mtp-graft.md; tools/convert/experts_graft.py)
   --mtp-from NEWER   with --sections-from BASE: BASE as a new file with NEWER's `mtp/dense` and `mtp/experts`, BASE's own
                      draft vocabulary kept. NEWER is that pack, or a directory of three of its pieces: header.bin (its first
-                     64 KiB), mtp-dense.bin and mtp-experts.bin
+                     64 KiB), mtp-dense.bin and mtp-experts.bin. With --experts-from too, both in one copy
 
 Options
   --name NAME        the model's name, reported by the server
@@ -606,21 +605,15 @@ def main():
     global _PART_CUT
     ap, a = parse_args(__doc__)
     _PART_CUT = (a.out, int(a.max_part_gb * 1e9)) if a.out and not (a.into or a.dry_run or a.verify) else None
-    if a.mtp_from is not None:
-        others = [k for k, v in vars(a).items() if k not in ("mtp_from", "sections_from", "out", "force", "trunk_bf16")
+    if a.mtp_from is not None or a.experts_from:   # nothing else goes with them: every option left at its default
+        others = [k for k, v in vars(a).items() if k not in ("mtp_from", "experts_from", "sections_from", "out", "force", "trunk_bf16")
                   and v != ap.get_default(k)]
-        if not a.mtp_from or not a.sections_from or not a.out or others:
-            ap.error("--mtp-from takes --sections-from, --out and --force, and nothing else")
-        from experts_graft import copy_with
-        copy_with(Path(a.mtp_from), Path(a.sections_from), Path(a.out), a.force, mtp=True)
-        return
-    if a.experts_from:   # (Lapilli) nothing else goes with it: every option left at its default
-        others = [k for k, v in vars(a).items() if k not in ("experts_from", "sections_from", "out", "force", "trunk_bf16")
-                  and v != ap.get_default(k)]
-        if not a.sections_from or not a.out or others:
-            ap.error("--experts-from takes --sections-from, --out and --force, and nothing else")
-        from experts_graft import copy_with as copy_experts
-        copy_experts(Path(a.experts_from), Path(a.sections_from), Path(a.out), a.force)
+        if a.mtp_from == "" or not a.sections_from or not a.out or others:
+            given = [f for f, v in (("--experts-from", a.experts_from), ("--mtp-from", a.mtp_from is not None)) if v]
+            ap.error(f"{' and '.join(given)} take{'s' if len(given) == 1 else ''} --sections-from, --out and --force, and nothing else")
+        from experts_graft import graft
+        graft(Path(a.sections_from), Path(a.out), a.force, experts=Path(a.experts_from) if a.experts_from else None,
+              mtp=Path(a.mtp_from) if a.mtp_from else None)
         return
     if a.mtp:
         if not a.splice or not a.checkpoint or not a.out or a.one_copy or a.ple_q or a.head_i8 or a.hc_fp8 or a.drafter \
