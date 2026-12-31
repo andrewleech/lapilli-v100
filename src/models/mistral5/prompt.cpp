@@ -168,7 +168,7 @@ bool PromptPath::init(std::string& err) {
         err = "cannot pin the prompt's staging";
         return false;
     }
-    if (basalt::volta::card()) {   // (Lapilli) no cuBLAS, and no staging: each card computes the experts it holds
+    if (basalt::volta::card()) {   // (Lapilli) no cuBLAS, no bounce of a second card's homes and no routed reads: prompt_v70.hpp
         v70_ = std::make_unique<PromptV70>(m_, this);
         return v70_->init(kHomeChunk, err);
     }

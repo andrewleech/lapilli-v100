@@ -101,7 +101,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   chose its own. One V100 with experts in RAM does so from 1,280 rows on: a pass copies them in, a layer ahead of the one that runs, where
   copies of the most used lie while it writes. Fewer rows, or a prompt two V100s read while an expert is in RAM, go 16 at a time as decode
   windows ([flags](../configuration/diagnostics.md#mistral-5-nano-flags-lapilli-v100)). As on Basalt's cards, a chunk and a window round differently in the
-  last places; the width of a chunk, or of a window, changes no bit. No piece of a longer read is as short as those, wherever it is cut:
+  last places; the width of a chunk, or of a window, changes no bit. No piece of a longer read is as short as those, wherever it is cut
+  (but on one V100 with a single slot, where a rest of 1,280 tokens or fewer past a multiple of 16,384 goes in windows):
   a text gives the same bits read alone and beside other requests.
   Beside replies being written its chunks are 2,048 rows: on two V100s, a document of 17,000 tokens stops three replies for 0.6 s at a time
   instead of 2.1, and its own reply starts after 7.3 s instead of 6.5.
@@ -340,8 +341,9 @@ The last one is the server's, with `--max-context 1048576`: 9 min 30 s, and an a
 6 GB of RAM (3.4 with image input off).
 
 One V100 (`--gpu 0 --max-context 34000`) keeps 239 of the 512 experts of a layer in RAM (21.6 GiB). It writes almost as fast as two: 133 tok/s on
-conversation, 549 on structured output and 123 on prose. It reads prompts 16 rows at a time: 347 tok/s at 494 tokens, 542 at 1,884 and 601 at
-7,444, about seven times slower than two.
+conversation, 549 on structured output and 123 on prose. v0.18 read every prompt there 16 rows at a time, about seven times slower than two:
+347 tok/s at 494 tokens, 542 at 1,884 and 601 at 7,444. Prompts of up to 1,280 tokens still go so; a longer one goes in chunks, the experts
+in RAM copied in for each pass.
 
 What follows is Basalt's, on Blackwell.
 

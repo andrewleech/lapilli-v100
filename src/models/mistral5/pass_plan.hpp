@@ -197,7 +197,8 @@ inline int grid_rows_v70(bool chunks, int widest, int window_rows, bool alone) {
 /// (Lapilli, V100) The rows of the next chunk of at most `chunk` rows, `rows` still to read. A rest of `windows` rows or fewer would be read in
 /// windows, which round differently in the last places: the chunk leaves it enough of its rows to be a chunk too (while it stays one itself). With
 /// such a least chunk on the grid as well (Session::prefill_window_min_rows), every row of a read of more than `windows` rows is read in chunks,
-/// wherever it is cut.
+/// wherever it is cut. But for one V100 with a single slot, whose passes hold several chunks: Session::prefill_chunk keeps the rest past a
+/// multiple of 16,384 rows for windows when it is that short, as on upstream's cards.
 inline int chunk_take_v70(int rows, int chunk, int windows) {
     const int n = std::min(rows, chunk), rest = rows - n;
     return rest > 0 && rest <= windows && n > 2 * (int64_t) windows ? rows - windows - 1 : n;

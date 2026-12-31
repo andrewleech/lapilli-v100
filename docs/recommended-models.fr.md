@@ -302,7 +302,7 @@ commerciales sont dans le `LICENSE.md` du checkpoint).
   direct](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt/resolve/main/Mistral-5-Nano-Preview-MXFP4.basalt) · ou À propos, **Modèles**
 - **Il faut** : deux V100 de 32 Go, qui tiennent tous les experts, jusqu'au plus long contexte avec une conversation à la fois ; le moteur et son
   serveur ont pris 6 Go de RAM ici (3,4 avec la lecture des images éteinte). Une seule V100 (`--gpu 0`) écrit presque aussi vite avec 21,6 Gio d'experts en RAM, et lit les demandes
-  environ sept fois moins vite
+  moins vite
 
 ```bat
 hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --local-dir models

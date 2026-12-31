@@ -287,7 +287,7 @@ Ecosystem Open-Weight License, a modified MIT: its commercial terms are in the c
 - **Download**: [jesdga/Mistral-5-Nano-Basalt](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) · [direct
   link](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt/resolve/main/Mistral-5-Nano-Preview-MXFP4.basalt) · or About, **Models**
 - **Needs**: two V100 32 GB, which hold every expert, up to the longest context with one conversation at a time; the engine and its server
-  took 6 GB of RAM here (3.4 with image input off). One V100 (`--gpu 0`) writes almost as fast with 21.6 GiB of experts in RAM, and reads prompts about seven times slower
+  took 6 GB of RAM here (3.4 with image input off). One V100 (`--gpu 0`) writes almost as fast with 21.6 GiB of experts in RAM, and reads prompts more slowly
 
 ```bat
 hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --local-dir models

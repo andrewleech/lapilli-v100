@@ -493,8 +493,8 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
 }
 
 // The picture's rows read as a prompt's tokens are: chunks, a short block in windows. (Lapilli) A stop ends them as it ends a
-// prompt's: with an expert on no card, a V100 reads a picture 16 rows at a time, up to 4,096 of them, seconds that a request
-// given up would hold the card.
+// prompt's: read 16 rows at a time, a picture would hold the card for seconds after its request was given up. One V100 with
+// experts in RAM reads up to 1,280 rows so; two V100s with an expert on no card, all of them, up to 4,096.
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks& callbacks) {
     if (m_.tp2()) {
