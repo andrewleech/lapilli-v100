@@ -605,6 +605,10 @@ def main():
     global _PART_CUT
     ap, a = parse_args(__doc__)
     _PART_CUT = (a.out, int(a.max_part_gb * 1e9)) if a.out and not (a.into or a.dry_run or a.verify) else None
+    rows = [f for f, v in (("--dense-i8", a.dense_i8), ("--head-i8", a.head_i8), ("--hc-fp8", a.hc_fp8), ("--one-copy", a.one_copy)) if v]
+    if rows:   # (Lapilli) said before the work: the engine says it at the pack's first start (src/models/qwen4exp/load/engine_run.cpp)
+        print(f"note: a V100 does not read int8 and FP8 dense rows, and refuses the pack made with {', '.join(rows)} "
+              "(docs/model-file/qwen4-35b-a3b.md)", flush=True)
     if a.mtp_from is not None or a.experts_from:   # nothing else goes with them: every option left at its default
         others = [k for k, v in vars(a).items() if k not in ("mtp_from", "experts_from", "sections_from", "out", "force", "trunk_bf16")
                   and v != ap.get_default(k)]

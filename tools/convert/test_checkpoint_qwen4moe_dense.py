@@ -72,6 +72,7 @@ class DenseInt8Test(unittest.TestCase):
         run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), *map(str, args),
                               "--workers", "2"], capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+        return run.stdout
 
     @needs_regex
     def test_beside_built_with_the_pack_and_added_to_one(self):
@@ -81,10 +82,11 @@ class DenseInt8Test(unittest.TestCase):
             spec, _ = build(d, "i8")
             tokenizer_files(d, spec.vocab)
             one, two = Path(tmp) / "one.basalt", Path(tmp) / "two.basalt"
-            self.convert(tmp, "--checkpoint", d, "--out", one, "--dense-i8", "both")
+            said = self.convert(tmp, "--checkpoint", d, "--out", one, "--dense-i8", "both")
+            self.assertIn("a V100 does not read int8 and FP8 dense rows, and refuses the pack made with --dense-i8", said)
             self.check(one, d)
             self.assertEqual(json.loads(ModelFile(str(one)).read("meta"))["dense_i8"]["block"], "row")
-            self.convert(tmp, "--checkpoint", d, "--out", two)
+            self.assertNotIn("V100", self.convert(tmp, "--checkpoint", d, "--out", two))
             before = two.read_bytes()
             undo = Path(tmp) / "undo"
             self.convert(tmp, "--dense-i8", "both", "--into", two, "--checkpoint", d, "--undo-dir", undo)
