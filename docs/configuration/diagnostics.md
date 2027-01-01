@@ -293,7 +293,8 @@ Lapilli 0.18, to compare. The replies do not change, but with `peer_balance`.
   DaisyRose-27B, Qwen3.6-35B-A3B, Gemma 4, Inkling 2). By default on a V100 the prompt reads about 2,000 tokens from one window to the next,
   however long that takes, as up to v0.18: a long prompt is read sooner, and the replies stop meanwhile. With 1 the replies wait for twice the
   time of their window at most, between 20 and 80 ms, as in Basalt: they hardly stop, and the prompt is read in the time that is left. From 2
-  on, the value is the longest wait in milliseconds.
+  on, the value is the longest wait in milliseconds. Some 12,200 tokens that arrive beside three replies, time to the first token and the longest
+  the replies stop: Qwen3.8-27B 9.9 s and 1.8 s, with 1 11.8 and 0.3, with 400 10.5 and 0.6; Qwen3.6-35B-A3B 2.0 and 0.4, with 1 2.2 and 0.1.
 - `--exp router_5120=0`: the router of a model 5,120 wide (DeepSeek 4.1) reads its gate in a decode window with the general kernel.
 - `BASALT_HC_STREAM=0`: the hyper-connections of a decode window run on the kernel used up to v0.18.
 - `BASALT_KQ_ROWS=0`: the products of a decode window by Q4_K and Q5_K matrices run on the layout used up to v0.18.
