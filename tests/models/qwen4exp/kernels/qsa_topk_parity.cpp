@@ -15,6 +15,8 @@
 //
 // Usage: qsa_topk_parity --selftest
 //        qsa_topk_parity CONTEXT [QUERIES=256] [REPS=10] [CAPACITY=CONTEXT] [COUNT=1]   (COUNT=0: no block count)
+//        (Lapilli) --exp NAME=V in front of either: qsa_topk_v70=0 times and checks Basalt's own kernels on a V100
+#include "basalt/core/diag_names.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 
@@ -376,6 +378,11 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 2 && std::strcmp(argv[1], "--exp") == 0) {
+        if (!basalt::core::read_exp(argv[2])) return 2;
+        argv += 2;
+        argc -= 2;
+    }
     if (argc > 1 && std::strcmp(argv[1], "--stream") == 0) return streaming_case(true) ? 0 : 1;
     if (argc > 1 && std::strcmp(argv[1], "--cluster-512k") == 0) {
         bool ok = true;

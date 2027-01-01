@@ -286,7 +286,7 @@ Lapilli 0.18, to compare. The replies do not change, but with `peer_balance`.
 - `BASALT_HC_STREAM=0`: the hyper-connections of a decode window run on the kernel used up to v0.18.
 - `BASALT_KQ_ROWS=0`: the products of a decode window by Q4_K and Q5_K matrices run on the layout used up to v0.18.
 
-Four are Lapilli's own:
+Five are Lapilli's own:
 
 - `--exp ds_peer_sums=0`: on DeepSeek 4.1 with two cards (`--gpu-mode peer`), the second card sends back an FP32 row for each expert that a
   token of a prompt picked, as Basalt does. By default on a V100 it adds those rows up and sends one FP16 row a token, about six times fewer
@@ -304,6 +304,9 @@ Four are Lapilli's own:
   the main card's lowest priority, as in Basalt: they are turned into bytes 2,048 tokens at a time, and each of those pieces waits for a
   pause in the main card's own products. There is none when that card holds a copy of every expert it computes, which a prompt's loan makes
   frequent. By default on a V100 they leave on its highest: two V100s read a prompt of 7,600 tokens 4% faster, and 12% when one phrase fills it. No value changes.
+- `--exp qsa_topk_v70=0`: on Qwen4, each query of the sparse attention layers picks its 512 blocks with Basalt's two kernels. By default a V100
+  has two of its own, which leave the unfinished block out of the sort, since it is always picked: the same cells in half the time of v0.18,
+  and a quarter of Basalt 0.12.0's in a prompt (16,384 cells under a context of 36,864, 256 queries: 0.06 ms, 0.12 and 0.25).
 - `--exp drawn_rows=0`: a request without a seed, at a temperature above 0, draws the drafts of DSpark and of DFlash 2 at random instead of taking
   the likeliest ones. A row then keeps its draft according to the chances the two models give it, or draws from what the draft leaves of its own
   model's distribution. By default that is done in every row a draft was drawn for, also when a copy of earlier text or the reply's grammar has
