@@ -39,6 +39,16 @@ int main() {
     }
     check(!plan_context(512, 1 << 20, 40 * gib, 12).error.empty(), "below the least refused");
     check(!plan_context(2 << 20, 1 << 20, 40 * gib, 12).error.empty(), "past the native maximum refused");
+    // (Lapilli) Windows' TCC driver pages nothing, so the allocation answers. Two V100s with 856 MiB of reserve have some 1,200 MiB free after their
+    // first answers, and a prompt of 903 tokens takes 1,180: weighed less the floor of 256, it was read in two halves, in 4.0 s and not 2.4.
+    {
+        constexpr uint64_t mib = 1ull << 20;
+        check(weighs_chunks(true, false), "WDDM and WSL2 page: a prompt weighs its chunks");
+        check(!weighs_chunks(true, true), "TCC pages nothing: the allocation answers");
+        check(!weighs_chunks(false, false), "nor does a Linux driver");
+        const auto whole = [&](bool tcc) { return chunk_fits(weighs_chunks(true, tcc), 1180 * mib, (1200 - 256) * mib, false); };
+        check(whole(true) && !whole(false), "903 tokens on two V100s: one chunk under TCC, two halves under WDDM");
+    }
     // A prompt's chunk, halved until the card holds it. The sizes are near make_bufs': 2 GiB whatever the rows and 256 KiB a
     // row, an STQ pack's FP16 latent rows (1,536 values, past a decode window's rows) beside them.
     {

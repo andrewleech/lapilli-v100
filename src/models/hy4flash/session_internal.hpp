@@ -119,6 +119,7 @@ public:
         return on;
     }
     bool make_bufs(Bufs& b, int R, std::string& err, uint64_t* count = nullptr);
+    static bool card_pages();   // (Lapilli) ctxp::weighs_chunks of the current card
     static bool vram_fits(uint64_t need, bool last_resort = false);
     void use(const Bufs& b);
     // session_prompt.cpp

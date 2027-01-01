@@ -426,10 +426,20 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     return true;
 }
 
+bool Session::card_pages() {
+    const bool system = basalt::platform::gpu_memory_pages();
+    int dev = 0, tcc = 0;
+    if (system && (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, dev) != cudaSuccess)) {
+        cudaGetLastError();
+        tcc = 0;   // no answer: Basalt's rule
+    }
+    return ctxp::weighs_chunks(system, tcc != 0);
+}
+
 // Whether the current card holds `need` more bytes (ctxp::chunk_fits): always, short of a paging driver. The prompt may take
 // from --vram-reserve-mib, which covers its scratch, as an allocation does elsewhere, but not from the driver's stall floor.
 bool Session::vram_fits(uint64_t need, bool last_resort) {
-    const bool paging = basalt::platform::gpu_memory_pages();
+    const bool paging = card_pages();
     size_t avail = 0;
     if (paging && basalt::core::gpu_mem_info_after_reserve(basalt::core::kPagedRuntimeFloor, &avail, nullptr) != cudaSuccess) {
         cudaGetLastError();

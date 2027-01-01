@@ -83,6 +83,11 @@ inline Plan plan_context(int64_t requested, int64_t native, uint64_t free_bytes,
     return p;
 }
 
+/// (Lapilli) Whether a prompt weighs its chunks against the free memory first: where the system's drivers page device memory (`system`: all of
+/// Windows, WSL2), but not under Windows' TCC driver, the usual one of a V100. It fails an allocation past the end of the card, so the allocation
+/// answers, as up to v0.18, and the 256 MiB of the stall floor hold a prompt's rows.
+inline bool weighs_chunks(bool system, bool tcc) { return system && !tcc; }
+
 /// Whether a prompt may ask the driver for a chunk of `need` device bytes. A driver that fails an allocation past the end of
 /// the card answers that itself. One that pages device memory (`paging`: WDDM) grants it and runs the chunk from system RAM
 /// over the bus, so there the chunk must fit `avail`, unless no narrower one is left to try (`last_resort`).

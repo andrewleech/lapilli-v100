@@ -31,7 +31,7 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
     t_ring_ms_ = 0;
     // A paging driver (WDDM) grants every allocation and runs what the card cannot hold from system RAM over the bus, so there
     // each try below is weighed against the free memory first; on the others the allocation itself answers.
-    const bool paging = basalt::platform::gpu_memory_pages();
+    const bool paging = card_pages();
     auto fits = [&](int R, bool with_ring = false, bool last = false) {
         uint64_t need = 0;
         if (paging && !last) {
