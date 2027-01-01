@@ -142,6 +142,13 @@ distribution exactly. `sampler_drawn_parity` checks it on each sampler implement
 give a total-variation distance of 0.001 to 0.003 from p (the sampling noise) and keep the draft as often as the sum of
 min(p, q).
 
+(Lapilli) That test decides every row a draft was drawn for, also where the window holds other tokens than the drafts: a copy of
+earlier text, or what a grammar puts in the place of a draft it refuses. Basalt gives such copies up since 0.12.0 (`--exp
+drawn_rows=0`). Lapilli keeps them, and the widths that the drafts' chances suggest, which leaves a reply within 0.004 points a
+token of p on a toy model (`drawn_rows_test`). Counted on a V100, lists copied at temperature 2: the copied token came out 1.1
+points under its probability with one slot (355 such tokens, z -0.5) and 1.8 under with four (1,002, z -1.3). In v0.18 it was 6.5
+over (737 tokens, z +4.2) and 4.7 under (844, z -3.2).
+
 Which tokens come out depends on the drafts, and so on the windows the draft policy picks from measured round times. With DFlash 2, a request
 with a `seed` keeps the plain rule instead (the drafter's best candidates, kept where the row's own draw is the draft), so its
 reply is the same at any window. Greedy requests, `top_k` 0 or above 64, lookup drafts and the MTP drafter also keep the
