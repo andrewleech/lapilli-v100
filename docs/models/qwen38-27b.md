@@ -90,7 +90,8 @@ request at a time) it drafts where a reply's windows keep few drafts (prose, som
 also fills a window from an earlier repeat of at least N tokens in the context, where the draft policy expects it to pay.
 Output is exactly plain decoding's: a row's arithmetic does not depend on the window's rows, drafted or not, alone or batched.
 A sampled request without a `seed` draws the block drafter's drafts and keeps them by speculative sampling: its tokens follow the
-model's distribution exactly, and more drafts are kept than the drafter's best guesses would give
+model's distribution exactly ((Lapilli) within 0.004 points a token: it keeps copies of earlier text that Basalt gives up), and more
+drafts are kept than the drafter's best guesses would give
 ([precision](../precision/qwen38-27b.md#sampling-with-drafts)).
 
 The optional [UBTree drafter](https://huggingface.co/inclusionAI/Qwen3.8-27B-UBTree) converts with the same `--drafter`

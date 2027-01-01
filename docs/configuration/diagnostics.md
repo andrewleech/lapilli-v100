@@ -280,8 +280,8 @@ Lapilli 0.18, to compare. The replies do not change, but with `peer_balance`.
 - `--exp peer_balance=1`: with a second card that holds experts (`--gpu-mode peer`), on models whose layers have experts of one size (DeepSeek
   4.1, Hy4-flash), the experts used most alternate between the two cards, and a move weighs what each card computes. On a V100 the second card
   starts with a run of less used ones, and one moves there by its age alone, as up to v0.18: what it computes comes back through the PC's
-  memory. Two V100s then write a conversation with the Coder at 75 tokens a second instead of 69, prose at 63 instead of 61, and read a little
-  faster. A model with few bits a weight can write another reply from one to the other, as it does whenever an expert is held elsewhere.
+  memory. With those places two V100s write a conversation with the Coder at 75 tokens a second instead of 69, prose at 63 instead of 61, and
+  read a little faster. A model with few bits a weight can write another reply from one to the other, as it does whenever an expert is held elsewhere.
 - `--exp router_5120=0`: the router of a model 5,120 wide (DeepSeek 4.1) reads its gate in a decode window with the general kernel.
 - `BASALT_HC_STREAM=0`: the hyper-connections of a decode window run on the kernel used up to v0.18.
 - `BASALT_KQ_ROWS=0`: the products of a decode window by Q4_K and Q5_K matrices run on the layout used up to v0.18.

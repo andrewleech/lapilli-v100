@@ -132,6 +132,9 @@ only when what it replaces there has gone unused 1,280 lookups longer than the m
 within noise against BF16 (100 chunks, homes main card 35, second card 45, RAM 304): KLD 0.27971 with the any-longer rule and 0.27944
 with the margin, paired by chunk -0.00027 (95% CI -0.00199 to +0.00144), top-1 83.89% and 83.77% (-0.12 points, -0.32 to +0.07).
 
+(Lapilli) A V100 does none of the next three by default and keeps the banded places: `--exp peer_balance=1` turns them on
+([why](../configuration/diagnostics.md#flash-next-and-qwen4-environment-flags-lapilli-v100)).
+
 Bandwidth-proportional rank striping, load-aware peer promotion and background main-to-peer rebalancing in `--gpu-mode peer` leave
 decode execution bitwise identical across the two cards (1-token decode-only prompts match 900/900 greedy tokens with frozen tiers),
 but moving experts between the main card and the second card changes which experts join the peer-side prompt reduction (`PeerShare`),
