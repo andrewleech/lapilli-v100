@@ -604,11 +604,13 @@ int64_t ExpertTier::fit_ext_slots(int64_t cap, bool live_fit) const {
     return n;
 }
 
+// (Lapilli) a V100 keeps to the count of the start, and to what is open, unless --exp ext_recount=1 asks for Basalt's count of the moment
+static bool steady_slots() { return exp_flag("ext_recount", volta::card() ? 0 : 1) == 0; }
+
 void ExpertTier::grow_start(bool live_fit) {
     if (loan_owner_) return;   // (Lapilli) the room beside the arena is the borrower's too, as reclaim() leaves the loan alone
     if (tier_failed_ || ext_lent_bytes_ || cache_.mapped_bytes() < cache_.full_mapped_bytes()) return;
-    // (Lapilli) a V100 keeps to the count of the start, and to what is open, unless --exp ext_recount=1 asks for Basalt's count of the moment
-    const bool steady = exp_flag("ext_recount", volta::card() ? 0 : 1) == 0;
+    const bool steady = steady_slots();
     if (ext_partial_lend()) {
         const bool can_widen = ext_per_layer_ < ext_n_ && core::policy::ext_slots_asked(ext_per_layer_, ext_n_, fit_ext_slots(ext_n_, live_fit),
                                                                                         steady, live_fit) > ext_per_layer_;
@@ -748,8 +750,10 @@ bool ExpertTier::open_ext_slots(int64_t n, bool live_fit) {
     std::string err;
     ext_.set_segment_bytes(seg ? std::min<int64_t>((int64_t) s_.lend_segment, 64ll << 20) : 0);
     if (!(seg ? ext_.open_sized(slot_bytes, n_layers_, n_expert_, err, copy_stream_) : open_extension(slot_bytes, err))) {
-        basalt::log::warn(s_.area.c_str(), "VRAM expert tier cannot take back its %lld slots per layer beside the prompt workspaces: %s",
-                          (long long) n, err.c_str());
+        const bool again = n > 1 && !tier_failed_ && steady_slots();   // (Lapilli) ask_ext_slots asks for fewer: nothing to warn about yet
+        (again ? basalt::log::info : basalt::log::warn)(
+            s_.area.c_str(), "VRAM expert tier cannot take back its %lld slots per layer beside the prompt workspaces%s: %s", (long long) n,
+            again ? ", it asks for fewer" : "", err.c_str());
         return tier_failed_;
     }
     ext_zero_pending_ = true;
