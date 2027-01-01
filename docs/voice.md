@@ -93,8 +93,10 @@ they have just said. When others talk again and again, it offers **My voice**, o
 (`people/`), as sound, so that you can hear whose it is; the Voice section plays it and removes it.
 
 The filter runs on the processor: 0.6 s of one core of an i9-14900K for each second in which someone speaks, 0.7 s when every core is busy,
-next to nothing in a quiet room. Where the processor cannot keep up with it, the page says so, and everyone is heard. With the filter the
-page turns off the browser's own gain, which turns a television up by 15 to 20 dB each time you are silent (measured in Chromium).
+next to nothing in a quiet room. When other programs make it late, whoever interrupts the voice, as loud as you, stops it at once; if their
+voice is not yours, it goes on half a second later. Where the processor cannot keep up with it, the page says so, and everyone is heard.
+With the filter the page turns off the browser's own gain, which turns a television up by 15 to 20 dB each time you are silent (measured in
+Chromium).
 
 ## What listens, and what speaks
 

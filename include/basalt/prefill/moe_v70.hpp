@@ -30,6 +30,7 @@ struct Group {
     int gu_type = -1, d_type = -1;  ///< ggml types
     int up_type = -1;               ///< of up's matrices when it is not gate's (-1: the same)
     float relu2_cap = 0.0f;         ///< > 0: experts without a gate, `gu_type` is up's (see supported_gateless)
+    bool down_by_columns = false;   ///< down's matrices, of MXFP4, lie by columns (kernels::cpu::mxfp4_permute_down_colmajor): the same output bits
     int embd = 0, ff = 0;
 
     void add(const uint8_t* b, int32_t first, int32_t count) {
@@ -53,7 +54,9 @@ void activations(const void* q8, int64_t rows, int64_t cols, uint16_t* out, void
 void rows_f16(const float* x, uint16_t* h, int64_t n, void* stream);
 
 /// For the rows of `g`: h = silu(gate x) * (up x), or up's squared ReLU alone, then out[row] = down h (fp32, [row, embd]).
-/// `x`: the chunk's activations [token, embd] (above); `src`: a row's token; `h`: scratch, [rows of the group, ff] fp16.
+/// `x`: the chunk's activations [token, embd] (above); `src`: a row's token; `h`: scratch, [rows of the group, ff] fp16,
+/// left holding the experts' hidden rows one after the other, times kHiddenScale (128 without a gate).
+constexpr float kHiddenScale = 0.015625f;
 void experts(const Group& g, const uint16_t* x, const int32_t* src, uint16_t* h, float* out, void* stream);
 
 }  // namespace basalt::prefill::v70

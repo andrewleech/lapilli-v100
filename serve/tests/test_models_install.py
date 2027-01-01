@@ -132,7 +132,7 @@ if "--into" in a:
         f.write(b"drafter:" + digest(src))
     sys.exit(0)
 srcs = []
-for flag in ("--checkpoint", "--drafter", "--experts-from"):
+for flag in ("--checkpoint", "--drafter", "--experts-from", "--mtp-from"):
     if val(flag):
         srcs += sorted(str(p) for p in Path(val(flag)).iterdir())
 for flag in ("--gguf", "--mmproj", "--sections-from"):
@@ -182,7 +182,7 @@ class CatalogTest(unittest.TestCase):
     """The real catalog: what the page offers and the server serves must be whole and consistent."""
 
     def test_models_are_whole(self):
-        self.assertEqual(len(C.MODELS), 14)
+        self.assertEqual(len(C.MODELS), 15)
         ap = build_parser()
         for k, m in C.MODELS.items():
             with self.subTest(model=k):
@@ -191,7 +191,7 @@ class CatalogTest(unittest.TestCase):
                 for lic in m["licenses"]:
                     self.assertIn(lic, C.LICENSES)
                 files = m["build"]["sources"] if "build" in m else [m["source"]]
-                for e in files:
+                for e in files + m.get("lighter", {}).get("sources", []):
                     self.assertRegex(e["rev"], r"^[0-9a-f]{40}$")       # a fixed revision, never a branch
                     self.assertRegex(e["sha256"], r"^[0-9a-f]{64}$")
                     self.assertGreater(e["size"], 0)
@@ -286,7 +286,7 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(converter_fingerprint(), C.CONVERTER["sha256"],
                          "the converter changed since the built packs' SHA-256 were proven (CONVERTER in "
                          "serve/models_catalog.py): rebuild with it DaisyRose, Tinfield, the DeepSeek Coder, "
-                         "Inkling 2 Mini with DFlash 2 and Qwen4-35B-A3B GPTQ, then write "
+                         "Inkling 2 Mini with DFlash 2, Qwen4-35B-A3B GPTQ and Qwen4-35B-A3B GPTQ 1207 (its two recipes), then write "
                          "their SHA-256 and this fingerprint there")
         self.assertEqual(len(converter_files()), C.CONVERTER["files"])
 
@@ -406,7 +406,9 @@ class PaceTest(unittest.TestCase):
         self.assertLessEqual(len(pace.seen), 1 + int(1.0 / M.BEAT))
 
 
-class InstallTest(unittest.TestCase):
+class Bench(unittest.TestCase):                   # small models on a local server, and a folder for them (test_models_recipes.py too)
+    NOT_READ = {"gpus": [], "known": False, "ram_total": None}
+
     @classmethod
     def setUpClass(cls):
         cls.http = Threads(("127.0.0.1", 0), Files)
@@ -492,6 +494,24 @@ class InstallTest(unittest.TestCase):
         self.assertFalse(self.folder_obj.installer.running(), "the install did not end")
         return self.folder_obj.installer.view()
 
+    def plus(self) -> bytes:
+        """(Lapilli) A model built from three parts of one newer remote pack (its header, experts and meta, as B+ takes
+        them) and the pack of another model it uses; returns the newer pack's bytes."""
+        newer = blob(400_000, 11)
+        Files.data[f"j/newer/{'1' * 40}/Newer.basalt"] = newer
+        parts = [("header.bin", 0, 65536), ("experts.section", 100_000, 250_000), ("meta.section", 360_000, 40_000)]
+        pack = converter_pack([(n, newer[o:o + k]) for n, o, k in sorted(parts)] + [("Base.basalt", blob(500_000, 2))], "")
+        self.catalog["plus"] = {
+            "label": "Plus", "description": "", "pack": {"name": "Plus.basalt", "size": len(pack), "sha256": hashlib.sha256(pack).hexdigest()},
+            "build": {"uses": ["base"],
+                      "sources": [{"repo": "j/newer", "rev": "1" * 40, "path": "Newer.basalt", "offset": o, "size": k, "dir": "gptq", "name": n,
+                                   "sha256": hashlib.sha256(newer[o:o + k]).hexdigest()} for n, o, k in parts],
+                      "steps": [{"what": "pack", "args": ["--sections-from", "{pack:base}", "--experts-from", "{src:gptq}", "--out", "{pack}"]}]},
+            "needs": {"gpus": 1, "ram_gib": 0}, "settings": {"gpu": "0"}, "licenses": ["apache-2.0"]}
+        return newer
+
+
+class InstallTest(Bench):
     def test_ready_pack(self):
         st = self.folder_obj.state()
         row = next(r for r in st["models"] if r["id"] == "ready")
@@ -624,25 +644,6 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(j["state"], "cancelled", j)
         self.assertEqual((self.folder / "Base.basalt").read_bytes(), base)
         self.assertEqual([f.name for f in self.folder.iterdir() if f.name.startswith("DF2")], [])
-
-    def plus(self) -> bytes:
-        """(Lapilli) A model built from three parts of one newer remote pack (its header, experts and meta, as B+ takes
-        them) and the pack of another model it uses; returns the newer pack's bytes."""
-        newer = blob(400_000, 11)
-        Files.data[f"j/newer/{'1' * 40}/Newer.basalt"] = newer
-        parts = [("header.bin", 0, 65536), ("experts.section", 100_000, 250_000), ("meta.section", 360_000, 40_000)]
-        pack = converter_pack([(n, newer[o:o + k]) for n, o, k in sorted(parts)] + [("Base.basalt", blob(500_000, 2))], "")
-        self.catalog["plus"] = {
-            "label": "Plus", "description": "", "pack": {"name": "Plus.basalt", "size": len(pack),
-                                                        "sha256": hashlib.sha256(pack).hexdigest()},
-            "build": {"sources": [{"repo": "j/newer", "rev": "1" * 40, "path": "Newer.basalt", "offset": o, "size": k,
-                                   "sha256": hashlib.sha256(newer[o:o + k]).hexdigest(), "dir": "gptq", "name": n}
-                                  for n, o, k in parts],
-                      "uses": ["base"],
-                      "steps": [{"what": "pack", "args": ["--sections-from", "{pack:base}", "--experts-from", "{src:gptq}",
-                                                          "--out", "{pack}"]}]},
-            "needs": {"gpus": 1, "ram_gib": 0}, "settings": {"gpu": "0"}, "licenses": ["apache-2.0"]}
-        return newer
 
     def test_parts_of_a_newer_pack_and_a_pack_it_uses(self):
         self.plus()
@@ -875,7 +876,6 @@ class InstallTest(unittest.TestCase):
     SMI = [{"index": 0, "uuid": "GPU-aaaa-1", "name": "Tesla V100-SXM2-32GB", "mib": 32768},
            {"index": 1, "uuid": "GPU-bbbb-2", "name": "Tesla V100-SXM2-32GB", "mib": 32768}]
     ONE_SEEN = {"gpus": [SMI[1]], "known": True, "ram_total": 96 << 30}       # CUDA_VISIBLE_DEVICES=1
-    NOT_READ = {"gpus": [], "known": False, "ram_total": None}
 
     def test_machine_fit(self):
         two_cards = {"gpus": self.SMI, "known": True, "ram_total": 96 << 30}

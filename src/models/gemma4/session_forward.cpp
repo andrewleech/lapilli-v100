@@ -2,6 +2,7 @@
 // body, the drafter's chain and the draw.
 #include "models/gemma4/session_internal.hpp"
 
+#include "basalt/core/capture_or_direct.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/kernels/volta_card.hpp"   // (Lapilli) one stream on a V100
 
@@ -65,7 +66,7 @@ bool Session::launch_window(const int32_t* tokens, int rows, int64_t pos0, int h
     const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows | ((uint64_t) lora_mask_ << 56);
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
-    if (direct_.insert(key).second || graph_pause_.take()) {   // a shape's first window runs direct
+    if (direct_.insert(key).second || graph_pause_.take()) {   // a shape's first window runs direct, as do those the card had no graph for
         body(rows, head, keys, logits_, tap_);
         return check(err);
     }

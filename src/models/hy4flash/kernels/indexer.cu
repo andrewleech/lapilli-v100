@@ -5,11 +5,11 @@
 #include "basalt/kernels/volta_compat.cuh"   // (Lapilli) the V100's equivalents of mma.sync, ldmatrix, the L2 prefetch
 #include "basalt/kernels/volta_card.hpp"
 #include "basalt/kernels/volta_never.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include <stdexcept>
 
 namespace basalt::models::hy4flash {
 namespace {
@@ -629,7 +629,7 @@ slow_emit:
 
 void idx_pool(const float* values, const float* gates, const float* ape, const float* norm_w, const IndexerArgs& a, int ring,
               int first_pos, int n_groups, uint16_t* pooled, void* stream) {
-    if (a.dim != 128 || a.pool > 8 || ring % a.pool || first_pos % a.pool) throw std::invalid_argument("idx_pool: geometry");
+    if (a.dim != 128 || a.pool > 8 || ring % a.pool || first_pos % a.pool) basalt::throw_invalid("idx_pool: geometry");
     if (n_groups > 0) pool_kernel<<<n_groups, a.dim, 0, (cudaStream_t) stream>>>(values, gates, ape, norm_w, a, ring, first_pos, reinterpret_cast<__half*>(pooled));
     if (!stream) cudaStreamSynchronize(nullptr);
 }
@@ -649,7 +649,7 @@ void idx_scores(const float* q, const float* w, const uint16_t* pooled, int n_po
 }
 
 void idx_select(const float* scores, int n_pool, int k, int pool, int tail0, int tail_n, int32_t* cells, void* stream) {
-    if (k < 1 || k > n_pool) throw std::invalid_argument("idx_select: k");
+    if (k < 1 || k > n_pool) basalt::throw_invalid("idx_select: k");
     select_kernel<<<1, kSelThreads, 0, (cudaStream_t) stream>>>(scores, n_pool, k, pool, tail0, tail_n, cells, nullptr, 0, 0);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
@@ -660,12 +660,12 @@ void idx_scores_rows(const float* q, const float* w, const uint16_t* pooled, con
     if (a.heads == 16 && a.dim == 128) {
         const __half* ph = reinterpret_cast<const __half*>(pooled);
         cudaStream_t st = (cudaStream_t) stream;
-        if (rows == 1 || basalt::volta::card()) {   // (Lapilli) on a V100 (no cp.async, no ldmatrix) every row on the one-row kernel
-            const int p_blk = rows > 1 || max_pool >= 65536 ? 512 : max_pool >= 16384 ? 256 : 128;
+        // Verify each window row with decode's FP32 accumulation order. The tiled prompt
+        // kernel rounds the residual separately, which can swap a pool at the top-k cutoff.
+        const bool v70 = basalt::volta::card();   // (Lapilli) no cp.async, no ldmatrix there: every row on the one-row kernel
+        if (rows <= kMaxWindow || v70) {
+            const int p_blk = (v70 && rows > 1) || max_pool >= 65536 ? 512 : max_pool >= 16384 ? 256 : 128;
             scores_mma_1row_kernel<<<dim3((max_pool + p_blk - 1) / p_blk, rows), 128, 0, st>>>(q, w, ph, meta, p_blk, stride, scores);
-        } else if (rows <= 4) {
-            const int p_blk = max_pool >= 65536 ? 256 : 128;
-            scores_mma_tiled_kernel<4, 32><<<dim3((max_pool + p_blk - 1) / p_blk, 1), 128, 0, st>>>(q, w, ph, meta, rows, p_blk, stride, scores);
         } else {
             const int gy = (rows + 7) / 8;
             const int p_blk = max_pool >= 65536 ? 512 : max_pool >= 16384 ? 256 : 128;

@@ -14,8 +14,10 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/models/qwen4exp/adapters.hpp"
 #include <algorithm>
 #include <atomic>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <thread>
@@ -105,6 +107,19 @@ struct Prefill::Run::Chunk {
     bool moe(int64_t l, const core::LayerView& v);
     bool shared_expert(const core::LayerView& v, const core::WeightRef* wgi, const core::WeightRef* wsg,
                        const core::WeightRef* wsu, const core::WeightRef* wsd);
+    /// The run's adapter at layer l: `x` [T][in] (FP16) through its factors at each place onto the place's rows (FP32).
+    /// Nothing without an adapter or factors there.
+    struct AdStep { basalt::models::qwen4exp::Proj at; float* y; int64_t ld; };
+    void adapt(int64_t l, std::initializer_list<AdStep> places, const uint16_t* x);
+    bool adapted(int64_t l, basalt::models::qwen4exp::Proj at) const;
+    void adapt_streams(int64_t l);                   // the residual streams after layer l
+    void adapt_embedding(int64_t t, int64_t rows);   // the token rows emb [t, t + rows) of tok_dev, before they are broadcast
+    /// What the adapter adds to the outputs of `n` experts whose rows [bounds[i], bounds[i + 1]) (device; null: one expert's, from row 0) the down product
+    /// took from h, whose first row is h_start, and wrote to `down` (FP32); `rows`: about how many in all. down_scale[i]: a scale folded
+    /// into h (device), null: none; h_scale: one folded into all of it.
+    void adapt_experts(int64_t l, const int32_t* experts, int n, int64_t rows, const int32_t* bounds, const void* h, basalt::adapter::Num h_num,
+                       int64_t h_start, float* down, const float* const* down_scale = nullptr, float h_scale = 1.0f);
+    void tap_streams(int64_t l);                     // the block drafter's hc_mean taps of layer l
     int finish();
     TapRows tap_rows() const {   // the block drafter's (set_dflash2_taps)
         const int64_t most = owner.df_taps_ != nullptr ? owner.df_rows_ : 0;
@@ -114,7 +129,7 @@ struct Prefill::Run::Chunk {
     const uint8_t* remote_blob(int64_t l, int32_t e) { return run.remote_blob(l, e); }
     bool ahead_takes(int64_t L, int32_t e) const;
     bool guess_serves(int64_t L) const;
-    void copy_ahead(int64_t L);
+    bool copy_ahead(int64_t L);
     bool copy_ahead_lanes(int64_t L);
     // the consumer's side: entry k's copy is on the copy stream (the thread issued it), then k is given back
     void wait_issued(size_t k) {
@@ -155,6 +170,9 @@ struct Prefill::Run::Chunk {
     int64_t c0;
     const int64_t T, p0;
     const bool laned;   // (Lapilli) one lane of a pair: routed experts only, whatever its length
+    /// The run's adapter has factors for routed experts: this card computes all of the chunk's, on the paths that keep the
+    /// down product's input.
+    const bool expert_steps = owner.adapted_experts();
     std::shared_ptr<Experts> routed;   // moe_route's, for moe
     bool ple_pending = ple_on;
     int64_t qsa_index = 0, gdn_index = 0;
@@ -166,7 +184,7 @@ struct Prefill::Run::Chunk {
     // the peer takes the rows of a routed-only chunk up to its buffers' size, and (Lapilli) of a streamed one in pieces of
     // that size (PeerPrefill::T_long): its experts then stay out of the stream
     PeerPrefill* const ppc =
-        m.pp && m.peer_share && (T <= m.pp->T_max || ((stream_all || laned) && T <= m.pp->T_long)) ? m.pp.get() : nullptr;
+        m.pp && m.peer_share && !expert_steps && (T <= m.pp->T_max || ((stream_all || laned) && T <= m.pp->T_long)) ? m.pp.get() : nullptr;
     std::vector<StreamEntry> seq;
     std::vector<size_t> seq_start;
     size_t consumed = 0;

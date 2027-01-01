@@ -30,6 +30,7 @@
 - **Les brouillons** : le MTP de Qwen4-35B-A3B reste le brouillon par défaut à côté de son brouillon DFlash 2, comme en
   v0.16, et le brouillon DFlash 2 ne tourne pas sur une coupe en couches (la lecture du message de Lapilli ne garde pas les
   prises qu'il y lit).
+- **Qwen3.6-35B-A3B reste dans la compilation par défaut** et dans l'archive : Basalt 0.12.0 le déconseille et le retire des deux.
 - **Le convertisseur garde le brouillon DFlash 2 en Q8_0**, comme l'écrivait la v0.16 : Basalt 0.10.0 range ses
   projections en NVFP4, que le brouillon refuse sur une V100.
 - **Sans la mémoire virtuelle du pilote** (une V100 sous Windows) : chaque place tient tout son contexte dès le départ,
@@ -70,7 +71,8 @@
   propose aucun outil ; une conversation qui finit par un message de l'assistant le continue ; les réglages du
   moteur de la page (`/api/engine-settings`), avec les réponses par défaut des requêtes qui n'en donnent pas,
   l'interrupteur des brouillons, les demandes servies à la fois et les adaptateurs LoRA ; les adaptateurs LoRA sur Gemma 4,
-  et sur la tête de sortie de Qwen4-35B-A3B, du Flash-Next et de Tinfield-1, avec les options et le champ de requête de llama.cpp et les routes de vLLM ([docs/lora.md](lora.md), en anglais) ; une fois par jour, la recherche d'une nouvelle version de Lapilli (`--no-update-check`
+  et sur la tête de sortie de Qwen4-35B-A3B, du Flash-Next et de Tinfield-1, avec les options et le champ de requête de llama.cpp et les routes de vLLM ([docs/lora.md](lora.md), en anglais), à côté des
+  adaptateurs de Basalt ([docs/configuration/adapters.md](configuration/adapters.md), en anglais) : une demande prend les uns ou les autres ; une fois par jour, la recherche d'une nouvelle version de Lapilli (`--no-update-check`
   l'éteint) ; images et vidéos par `sd-server` (`/api/images`, et `POST /v1/images/generations`) ; la voix (`/api/voice`, et
   `/v1/audio/transcriptions` et `/v1/audio/speech` d'OpenAI), et https à la même adresse (`--https`).
 - **La page de Lapilli** à `/`, avec son onglet Images ; le tableau de bord de Basalt à `/dashboard`.

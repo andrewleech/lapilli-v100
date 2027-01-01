@@ -15,14 +15,15 @@ GESTURES = r"""
   await send("and then?");
   const summary = {asked: chats().length, writing: run("!!compactage")};
   run(CLICK);                                                               // while the summary is being written
-  chats()[0].ok(answer("A summary."));
+  chats()[0].ok(SUMMARY);
   await wait();
   for (const d of requests(/tokenize/)) d.ok(json({tokens: [1, 2]}));
   await wait();
   const sent = chats().length - 1;
   if (sent) chats()[1].ok(answer("The answer."));
   await wait();
-  return {summary, sent, stuck: run("!!enCours || !!compactage"), last: run("a.messages.at(-1).texte"), open: run("courante")};
+  return {summary, sent, stuck: run("!!enCours || !!compactage"), last: run("a.messages.at(-1).texte"), open: run("courante"),
+          compacted: run("a.messages.filter(estNoeud).length")};
 """
 
 
@@ -32,10 +33,15 @@ class WhileASummaryIsWritten(unittest.TestCase):
         for click in ("", 'choisirConv("b")', "nouvelleConv()", 'supprimerConv("a")', 'supprimerConv("b")',
                       'courante = "b"; dessinerFil()'):                    # the last: a deletion's "Undo" opens its conversation again
             with self.subTest(click):
-                got = play(GESTURES.replace("CLICK", repr(click)))
+                got = play(GESTURES.replace("CLICK", repr(click)).replace("SUMMARY", 'answer("A summary.")'))
                 self.assertEqual(got.pop("summary"), {"asked": 1, "writing": True})
-                self.assertEqual(got, {"sent": 1, "stuck": False, "last": "The answer.", "broken": [],
+                self.assertEqual(got, {"sent": 1, "stuck": False, "last": "The answer.", "broken": [], "compacted": 1,
                                        "open": "b" if click.startswith("courante") else "a"})
+
+    def test_half_a_summary_is_no_summary(self):
+        """(v0.19) The link cut while it is written: the first words of a summary stood for the whole conversation from then on."""
+        got = play(GESTURES.replace("CLICK", '""').replace("SUMMARY", 'stream({choices: [{delta: {content: "They spoke of"}}]}, cut)'))
+        self.assertEqual((got["compacted"], got["stuck"], got["broken"]), (0, False, []))
 
 
 if __name__ == "__main__":

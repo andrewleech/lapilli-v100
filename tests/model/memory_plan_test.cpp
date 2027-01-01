@@ -3,9 +3,12 @@
 // card's part, plan_peers' deal) over made-up lists of up to 8 cards (a planner of a made-up model here; CPU only).
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/tier_policy.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
+#include "basalt/model/peer_hooks.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_split_plan.hpp"
 #include "peer_keep.hpp"
 
@@ -306,6 +309,18 @@ int main() {
     }
 
     const Planner planner;
+    // Tensor mode: each card holds a half of every expert, so the counts do not add up across the two.
+    {
+        MemoryPlan p;
+        p.experts_total = 64;
+        p.cards.resize(2);
+        for (CardMemory& c : p.cards) c.sessions = 2, c.experts_full = 64;
+        CHECK(p.fits_full());
+        p.cards[1].experts_full = 63;
+        CHECK(!p.fits_full());
+        p.cards.resize(1);
+        CHECK(!p.fits_full());
+    }
     // 32768 tokens of fp16: 2 GiB of KV, 5 GiB left for 160 experts' room, all 64 held
     {
         const std::string j = memory_json(planner, ask("fp16", 32768));
@@ -548,6 +563,64 @@ int main() {
         TierFit f = plan_tier(t);
         CHECK(f.one_each == 40 * kMiB && f.one_each_ram == 40 * kMiB);
         CHECK(f.main == 64 && f.ram == 0 && f.file == 0 && f.base == 64 && f.start == 64);
+        // An explicit budget limits whole RAM slots. Copies need every expert the peers leave.
+        TierAsk limited = t;
+        limited.free = 4096 * kMiB;
+        const uint64_t unit = f.one_each_ram;
+        limited.resident_budget = unit - 1;
+        f = plan_tier(limited);
+        CHECK(f.main == 38 && f.ram == 0 && f.file == 26);
+        limited.resident_budget = 3 * unit - 1;
+        f = plan_tier(limited);
+        CHECK(f.main == 38 && f.ram == 2 && f.file == 24);
+        limited.resident_budget = 3 * unit;
+        f = plan_tier(limited);
+        CHECK(f.main == 38 && f.ram == 3 && f.file == 23);
+        limited.peer_slots = 4;
+        limited.resident_budget = 60 * unit - 1;
+        f = plan_tier(limited);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 22 && f.file == 0);
+        limited.resident_budget = 60 * unit;
+        f = plan_tier(limited);
+        CHECK(f.main == 0 && f.peer == 4 && f.ram == 60 && f.file == 0);
+        // With 6 GiB above both reserves a 1 GiB tier leaves the cache enough room. A 3 GiB tier must
+        // yield to its 4 GiB floor, just as automatic sizing does.
+        TierAsk spill = limited;
+        spill.n_expert = 512;
+        spill.host_total = 32 * kGiB;
+        spill.host_available = 12 * kGiB;
+        spill.resident_budget = kGiB;
+        f = plan_tier(spill);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 25 && f.file == 445);
+        spill.resident_budget = 3 * kGiB;
+        f = plan_tier(spill);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 48 && f.file == 422);
+        spill.resident_budget = 0;
+        f = plan_tier(spill);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 48 && f.file == 422);
+        // The 2 GiB above the commit limit covers half the floor, leaving 4 GiB for the tier and pins.
+        spill.host_physical = 14 * kGiB;
+        spill.resident_budget = 4 * kGiB;
+        f = plan_tier(spill);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 98 && f.file == 372);
+        // The byte cap cannot reclaim the post-plan reserve, even with more physical than committable RAM.
+        limited.host_physical = t.host_available;
+        limited.host_available = limited.ram_reserve + 2 * kGiB;
+        f = plan_tier(limited);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 0 && f.file == 22);
+        // After pin tracking, nine places fit in another 400 MiB, one of them the spare.
+        limited.host_available += 400 * kMiB;
+        f = plan_tier(limited);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 8 && f.file == 14);
+        // The cache can use physical RAM beyond the commit limit, but not beyond the cgroup. With 800 MiB
+        // free above its reserves, keep only the shortfall on 23 places (about 142 MiB), not the full floor.
+        limited.host_available = t.host_available;
+        limited.cgroup_available = 4 * kGiB + 800 * kMiB;
+        f = plan_tier(limited);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 15 && f.file == 7);
+        limited.cgroup_available = 4 * kGiB + 400 * kMiB;
+        f = plan_tier(limited);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 0 && f.file == 22);
         t.free = 4096 * kMiB;   // 1536 MiB past the homes' reserve: 38 homes, the rest in RAM, copies beside them in the short prompt's room
         f = plan_tier(t);
         CHECK(f.main == 38 && f.ram == 26 && f.file == 0);
@@ -668,12 +741,45 @@ int main() {
         const auto homes = [](const TierFit& f) { return f.main == 141 && f.peer == 200 && f.ram == 171 && f.file == 0; };
         CHECK(copies(at(60400, true)) && homes(at(60300, true)));     // 58.98 and 58.89 GiB free
         CHECK(copies(at(62400, false)) && homes(at(62300, false)));   // another card's: 60.94 and 60.84
-        auto& exp = basalt::core::diagnostics().exp;
+        auto& exp = basalt::core::diagnostic_names().exp;
         exp["plan_extra"] = 1;
         CHECK(copies(at(62400, true)) && homes(at(62300, true)));
         CHECK(basalt::core::tier_plan_extra(10 * kGiB, true) == basalt::core::kPostPlanHostBytes);
         exp.erase("plan_extra");
         CHECK(basalt::core::tier_plan_extra(10 * kGiB, true) == 0);
+
+        // What a start counts there from the cards' free memory, with 66 GiB of RAM free: 23,331 MiB on the first card (856 of reserve, 512 for
+        // the modules) and 31,805 on the second (600 of reserve).  The mapping of the RAM tier, 109 MiB, is taken off neither on a V100
+        // (tier_pin_map_room), so that the start places what the plan above shows; on another card each layer has a place less on both.
+        const uint64_t one_each = 41 * 3981312ull;
+        const uint64_t ram_room = basalt::core::ram_tier_room(66 * kGiB, 10 * kGiB, true);
+        std::vector<CardRoom> rooms;
+        const GpuCards two = gpu_cards(basalt::program::GpuMode::Peer, {32, 32}, rooms);
+        PeerSpec second;
+        second.deal = PeerDeal::Blocks;
+        second.unit = t.blob;
+        second.block_most = t.n_expert;
+        second.reserve = 600 * kMiB;
+        const auto places = [&](bool v100, int first, int other) {
+            const uint64_t map = basalt::core::tier_pin_map_room(ram_room, 0, t.n_expert * one_each, v100);
+            std::string err;
+            return basalt::core::policy::slots_beside(23331 * kMiB - map, (856 + 512) * kMiB, one_each, t.n_expert) == first &&
+                   deal_peers(two, second, {0, 31805 * kMiB - map}, err).homes == other && err.empty();
+        };
+        CHECK(places(true, 141, 200) && places(false, 140, 199));
+        exp["pin_map_room"] = 1;
+        CHECK(places(true, 140, 199));
+        exp["pin_map_room"] = 0;
+        CHECK(places(false, 141, 200));
+        exp.erase("pin_map_room");
+
+        // With more RAM a V100 takes off what exceeds 256 MiB of tables: nothing for 128 GiB pinned, 344 MiB of 600 for 300 GiB, on each card.
+        const auto off = [&](uint64_t pinned_gib, bool v100) {
+            return basalt::core::tier_pin_map_room(pinned_gib * kGiB, 0, 1024 * kGiB, v100);
+        };
+        CHECK(off(128, true) == 0 && off(128, false) == 256 * kMiB);
+        CHECK(off(300, true) == 344 * kMiB && off(300, false) == 600 * kMiB);
+        CHECK(off(129, true) == 2 * kMiB);
     }
     // gpu-mode peer of an expert tier over a main card and three second cards: each holds a block of layers, every layer's
     // homes the same on every second card, and the main card's tier leaves them to the second cards

@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from serve import voice_catalog as C
-from serve.images_cards import cards_given
+from serve.images_cards import cards_given, server_cards
 from serve.page_conversations import _write
 from serve.util import vram
 from serve.voice_companions import RATE_IN, RATE_OUT, CompanionError, Detectors, PocketServer, Speech
@@ -281,7 +281,7 @@ class Voice:
 
     def _held(self) -> set[int]:
         """The cards this server's engines hold or will want back: the chat model shown (loaded or not: it loads at the next
-        question), any other that is loaded, and the images' card once an image model is there."""
+        question), any other that is loaded, and the images' cards once an image model is there."""
         held: set[int] = set()
         if self.router.engines:                              # none yet: the models are still being checked
             shown = self.router.replicas_for(self.router.shown())
@@ -290,7 +290,7 @@ class Voice:
                     held.update(getattr(s, "gpu_indices", None) or ())
         images = getattr(self.router, "images", None)
         if images is not None and images.files():
-            held.add(images.cfg.card)
+            held |= server_cards(images)
         return held
 
     def _v100(self, index: int) -> bool:

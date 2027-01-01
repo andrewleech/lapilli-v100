@@ -41,47 +41,94 @@ class Shared:
 
 @dataclass
 class Slot:
-    name: str                                   # the id /v1/models lists: the alias, else the model file's name
+    model: str | None                           # the configured alias, else unknown until the pack is read
     file: str                                   # the model file's name, a request route too
     state: str = STARTING
     error: str | None = None
     svc: object | None = None
     names: list[str] = field(default_factory=list)
     max_context: int = 0
+    adapted: list[str] = field(default_factory=list)    # the names of the adapter entries on this model
+    views: list = field(default_factory=list)           # their services (serve/adapted.py), once this one is ready
     # (Lapilli) the names its adapters give it (--lora-alias), with the adapters each applies: known from the start, so a
     # request for one waits for the model as a request for its own name does
     aliases: list[tuple[str, list[str]]] = field(default_factory=list)
 
-    def answers_to(self, name: str) -> bool:
-        return name == self.name or name == self.file or name in self.names or any(name == a for a, _ in self.aliases)
+    @property
+    def name(self) -> str:
+        """The id /v1/models lists. A file standing in for an unknown id is still only a file route."""
+        return self.model or self.file
+
+
+def _adapter_names(svc) -> list[str]:
+    """(Lapilli) The names a model's adapters give it now (serve/api/lora.py)."""
+    lora = getattr(svc, "lora", None)
+    return [] if lora is None else lora.alias_names()
 
 
 class Registry:
     def __init__(self, entries: list[tuple]):
-        """`entries`: (name, model file name[, configured max_context[, (Lapilli) aliases]]) of each configured model, in
-        order; aliases: (name, [adapters]) of its --lora-alias options."""
-        self.slots = [Slot(e[0], e[1], max_context=int(e[2]) if len(e) > 2 else 0, aliases=list(e[3]) if len(e) > 3 else [])
+        """`entries`: (alias or None, model file name[, configured max_context[, names of its adapter entries[, (Lapilli)
+        aliases]]]) of each configured model, in order; aliases: (name, [adapters]) of its --lora-alias options."""
+        self.slots = [Slot(e[0] or None, e[1], max_context=int(e[2]) if len(e) > 2 else 0, adapted=list(e[3]) if len(e) > 3 else [],
+                           aliases=list(e[4]) if len(e) > 4 else [])
                       for e in entries]
+        self.by_id: dict[str, Slot] = {}
+        for slot in self.slots:
+            for name in (slot.model, *slot.adapted, *(alias for alias, _ in slot.aliases)):
+                if name:
+                    self.by_id.setdefault(name, slot)
         self.cv = threading.Condition()
         self.done = False                       # every slot has left `starting`
         self.fatal: str | None = None           # a failure of the whole start, not of one model: the server ends
 
-    def slot_for(self, name) -> Slot | None:
-        if isinstance(name, str):
-            for slot in self.slots:
-                if slot.answers_to(name):
-                    return slot
-        return None
+    def check_name(self, index: int, model: str) -> None:
+        """An id read from a pack must not claim another entry's configured alias."""
+        slot = self.slots[index]
+        if not slot.model and model in self.by_id:
+            raise ValueError(f"{slot.file}: {model!r} names two entries: give this model its own alias")
 
-    def ready(self, index: int, svc) -> None:
+    def listed(self) -> list[Slot]:
+        """A placeholder filename is not a second row for an id already in the list."""
+        with self.cv:
+            return [s for s in self.slots if s.model or s.file not in self.by_id]
+
+    def slot_for(self, name, *, ready_files=False) -> Slot | None:
+        """An id always wins. A non-waiting lookup can use the first ready profile of a shared file.
+        (Lapilli) A name the adapters of a model give it now (POST /v1/load_lora_adapter, the page's block) is an id too."""
+        if not isinstance(name, str):
+            return None
+        with self.cv:
+            if name in self.by_id:
+                return self.by_id[name]
+            given = next((s for s in self.slots if s.state == READY and name in _adapter_names(s.svc)), None)
+            return given or next((s for s in self.slots if (not ready_files or s.state == READY)
+                                  and (name == s.file or name in s.names)), None)
+
+    def service_for(self, name: str):
+        slot = self.slot_for(name, ready_files=True)
+        if slot is None or slot.state != READY:
+            return None
+        for view in slot.views:
+            if view.model == name:
+                return view
+        # (Lapilli) the name of an adapter taken away since names nothing: never the model alone in its place
+        return slot.svc if name == slot.file or name in slot.svc.served_names() else None
+
+    def ready(self, index: int, svc, views=()) -> None:
         with self.cv:
             slot = self.slots[index]
-            slot.state, slot.svc, slot.names, slot.name = READY, svc, svc.served_names(), svc.model
+            slot.views = list(views)
+            slot.svc, slot.names, slot.model = svc, svc.served_names(), svc.model
+            self.by_id.setdefault(svc.model, slot)
+            slot.state = READY
             self.cv.notify_all()
 
     def failed(self, index: int, why: str) -> None:
         with self.cv:
-            self.slots[index].state, self.slots[index].error = FAILED, why
+            slot = self.slots[index]
+            slot.error = why
+            slot.state = FAILED                  # publish the reason before readers see a failed row
             self.cv.notify_all()
 
     def finish(self) -> None:
@@ -95,13 +142,16 @@ class Registry:
         model's slot keeps its index."""
         names = svc.served_names()
         with self.cv:
-            self.slots = [*self.slots, Slot(svc.model, names[-1], READY, svc=svc, names=names)]
+            slot = Slot(svc.model, names[1] if len(names) > 1 else names[0], READY, svc=svc, names=names)
+            self.slots = [*self.slots, slot]
+            self.by_id.setdefault(svc.model, slot)
             self.cv.notify_all()
 
     def drop(self, svc) -> None:
         """(Lapilli) About > Models' "Remove": the row of the pack the router let go of (Router.remove)."""
         with self.cv:
             self.slots = [s for s in self.slots if s.svc is not svc]
+            self.by_id = {name: s for name, s in self.by_id.items() if s.svc is not svc}
             self.cv.notify_all()
 
     def abort(self, why: str) -> None:
@@ -148,3 +198,7 @@ class Registry:
         if slot.max_context:
             row["context_length"] = slot.max_context
         return row
+
+    def adapted_rows(self, slot: Slot, created: float) -> list[dict]:
+        """placeholder() for the adapter entries on that model."""
+        return [{**self.placeholder(slot, created), "id": name, "parent": slot.name} for name in slot.adapted]

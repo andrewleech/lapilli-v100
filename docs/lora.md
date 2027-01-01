@@ -7,7 +7,10 @@ weights stay loaded once: a request with an adapter and a request without one ca
 The words are llama.cpp's (`--lora`, `--lora-scaled`, the `lora` field of a request, `/lora-adapters`), with vLLM's routes to
 load and unload one while the server runs. A client or a llama-swap setup that already uses them does not change.
 
-Back to the [README](../README.md). Every option in one table: [configuration](configuration/index.md#adapters).
+Back to the [README](../README.md). Every option in one table: [configuration](configuration/index.md#lora-adapters).
+
+Basalt has adapters of its own, fixed at the start by an `adapter` in the config file or `--adapter`: [adapters](configuration/adapters.md). They
+change other matrices of other models, and one request runs with one kind or the other, never both.
 
 ## What this version takes
 
@@ -64,7 +67,7 @@ adapter. Both are listed by `GET /v1/models`, and a reply names the model as the
 | `--lora-init-without-apply` | Loads the adapters at scale 0: the model's own name answers without them. |
 | `--lora-alias NAME=ADAPTER[:SCALE][,...]` | Another name for the model, which answers with these adapters at these scales (1.0 when left out). Repeatable. |
 | `--lora-text-only` | Takes an adapter that also changes the vision tower, for its text part alone. |
-| `--lora-vram-mib N` | VRAM the first card keeps for the adapters (an engine flag). The server works it out itself for the adapters of the start; give it to keep more, for adapters you will load later by the API. |
+| `--lora-vram-mib N` | VRAM the first card keeps for the adapters, or each card of `--gpu-mode split` (an engine flag). The server works it out itself for the adapters of the start; give it to keep more, for adapters you will load later by the API. |
 
 - Adapters are numbered from 0, in the order of the options. Their name is `NAME`, else the file's name without `.gguf` or
   `.safetensors`, else the folder's name. Two adapters with one name are refused.
@@ -76,8 +79,8 @@ adapter. Both are listed by `GET /v1/models`, and a reply names the model as the
   starts again (its file went away, or no longer fits) is forgotten instead, with a warning in the server's log, and the model
   starts.
 - **The VRAM they take.** Before the engine starts, the server reads the size of each adapter in its file (its tables in 16
-  bits, and the scratch they share) and has the engine keep that much on the first card (`--lora-vram-mib`; with it, each
-  running slot also keeps room for the graphs of its windows with adapters). The start says
+  bits, and the scratch they share) and has the engine keep that much on the first card, or on each card of a layer split
+  (`--lora-vram-mib`; with it, each running slot also keeps room for the graphs of its windows with adapters). The start says
   how much: `[server] lora     4 MiB of VRAM kept for the adapters of the start (--lora-vram-mib)`. A number you give is kept
   as it is; one too small for the adapters of the start stops the model's start:
   `lora: the adapters of the start need 4 MiB of VRAM, --lora-vram-mib 2 keeps less: give --lora-vram-mib 4 or more`.

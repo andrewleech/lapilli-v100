@@ -73,6 +73,10 @@ class ServiceLoad:
 
     START_CTL_S = 30.0                                   # how long a start waits for the control lines of the engine that ended
 
+    def _ready(self) -> bool:
+        """The engine runs, awake, and its vision encoder with it."""
+        return self.loaded() and not self._vision_down() and getattr(self.engine, "asleep", False) is not True
+
     def ensure_loaded(self, ctl_held: bool = False):
         """Start the engine if it is not running, after the before_load hook and VRAM check. Caller holds fifo (`ctl_held`: and the
         control lines)."""
@@ -80,7 +84,7 @@ class ServiceLoad:
             raise GpuBusy("the model was put to sleep externally; POST /wake before using it")
         if self.boot_error is not None:
             raise EngineStartError(str(self.boot_error), self.boot_error.log)
-        if self.loaded() and not self._vision_down() and getattr(self.engine, "asleep", False) is not True:
+        if self._ready():
             return
         self.load_kind = "wake" if getattr(self.engine, "asleep", False) is True else "weights"
         self.loading = True
@@ -89,11 +93,15 @@ class ServiceLoad:
         ctl = None if ctl_held or self.loaded() else getattr(self.engine, "ctl", None)
         mine = ctl is not None and ctl.acquire(timeout=self.START_CTL_S)
         try:
+            if ctl is not None and not mine and (self.loaded() or getattr(self.engine, "asleep", False) is True):
+                # the control lines stayed held past START_CTL_S while the engine is alive or asleep: whoever holds them
+                # is not draining a dead process, so loading without them would race their work. Refuse, as a start
+                # whose engine is stuck, rather than run _ensure_loaded() unlocked
+                raise EngineStuck("the engine's control lines stayed held past START_CTL_S seconds and the engine is alive or "
+                                  "asleep: refusing to load without them")
             self._ensure_loaded()
             if self.on_loaded is not None:
                 self.on_loaded()
-            # A cold load can outlast the idle timeout. Refresh it before releasing the fifo.
-            self.last_request_at = time.time()
             # A cold load can outlast the idle timeout. Refresh it before releasing the fifo.
             self.last_request_at = time.time()
         except (EngineDied, EngineStuck, GpuBusy) as e:
@@ -339,8 +347,8 @@ class ServiceLoad:
     def vram(self, reserve_mib: int | None) -> dict:
         """POST /v1/vram: keep `reserve_mib` of VRAM free (None: the starting reserve). Applied now when no request
         runs; otherwise queued ({"status": "pending"}), replacing an earlier queued one, and applied when the running
-        requests have finished: requests arriving meanwhile wait, so a steady load cannot hold it off. Needs
-        --vram-elastic; an unloaded engine applies it on load."""
+        requests have finished: requests arriving meanwhile wait, so a steady load cannot hold it off. Some models
+        need --vram-elastic for it (docs/running.md); an unloaded engine applies it on load."""
         if not hasattr(self.engine, "vram"):
             raise ValueError("this engine cannot resize its VRAM use")
         mine = {"reserve_mib": reserve_mib}
@@ -502,7 +510,7 @@ class ServiceLoad:
         """Start the engine if unloaded (POST /load and every generation request); may raise GpuBusy."""
         # keeps the idle thread from unloading before this request starts
         self.last_request_at = time.time()
-        if not self.external_sleep and self.loaded() and not self._vision_down() and getattr(self.engine, "asleep", False) is not True:
+        if not self.external_sleep and self._ready():
             return
         with self.fifo:
             self.ensure_loaded()

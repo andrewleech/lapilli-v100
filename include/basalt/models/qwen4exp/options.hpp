@@ -15,12 +15,18 @@ struct Options : CommonOptions {
     /// windows (kernels::verify_window_rows) when that leaves every expert resident, else the most rows that do; 0
     /// before the decision.
     int window_rows = 0;
+    /// The rows of an ordinary batch round when window_rows holds wider windows for the layer split's pipeline of two
+    /// microbatches (cache_size, window_rows.hpp pipe_window_rows); 0: the ordinary rounds take window_rows.
+    int serial_window_rows = 0;
     /// The VRAM the start's batch-window graphs may take (Engine::warm_batch_graphs), decided with window_rows from what
     /// is left once every expert and the slots' context are placed; 0: none captured at the start.
     int64_t window_graph_bytes = 0;
     /// The VRAM the start's plan left free beside the reserve for what the first requests allocate (cache_size); 0 when
     /// the expert cache's size was given.
     int64_t first_request_bytes = 0;
+    /// The VRAM CUDA0 allocates after init_prompt (verify windows, draft head, graphs, checkpoints, first requests),
+    /// sized alongside the expert cache so tensor prompt sizing leaves it and the reserve free; 0 when not computed.
+    int64_t post_prompt_bytes = 0;
     int64_t ple_row_cache = model::flag_default::ple_row_cache;   ///< bounded row cache (rows of 90 B); 0 disables
     int ple_inflight = model::flag_default::ple_inflight;   // the prompt path reads a chunk's rows at once, so the SSD stays busy
     double ple_delay_us = model::flag_default::ple_delay_us;   ///< fault injection: every row read completes no earlier than this
@@ -42,7 +48,6 @@ struct Options : CommonOptions {
     /// stage events include every gap where the GPU waited for the host.
     bool graph_only = false;
     bool gpu_only_full = false;   ///< pre + post + head, the true per-token GPU floor
-    bool mmap_experts = false;    ///< opt OUT of the resident arena, back to a file mapping
     std::string shared_expert_arena; ///< optional file backing for the resident arena shared by processes
     bool resident_cpu_experts = false; ///< mmap-backed static-cache misses copied into ordinary RAM
     /// `--resident-experts` (the low-RAM resident mode): `--resident-cpu-experts` with the copy
@@ -57,11 +62,6 @@ struct Options : CommonOptions {
     bool peer_exclusive = false;
     /// The peer takes no prompt layers: long prompts are read entirely on the main card (--no-prompt-split).
     bool no_prompt_split = false;
-    /// --serve (opt-in): where to save what the adaptive tier learned, as a profile (the resident experts first,
-    /// then the routing counted since the start; the format of data/profiles); on QUIT and every
-    /// `expert_profile_save_min` minutes between requests.  Empty (the default): nothing is counted or written.
-    std::string expert_profile_save;
-    double expert_profile_save_min = model::flag_default::expert_profile_save_every;
     /// Capture each layer as THREE graphs and time them from outside the capture, which is the only
     /// valid way to get a per-stage table on the real graph.  Prints and exits; it is a measurement, not a run.
     bool gpu_stages = false;
@@ -84,12 +84,10 @@ struct Options : CommonOptions {
     /// so the logits of positions >= P - which depend on the batched state - can be scored against the oracle at many
     /// positions.  0 = the whole prompt but the last position.
     int64_t prefill_until = model::flag_default::prefill_until;
-    /// After every processed position, append the residual after the last layer (hc x n_embd floats, the MTP draft
-    /// head's input) to this file.  Token path only.
+    /// Read from the command line and used by nothing: dump_residual writes the last position's.
     std::string dump_final_r;
-    /// --relaxed-drafting [P]: under sampling, a draft the target gives probability >= P is kept even when the target's
-    /// own draw differs (0 = exact; the flag alone = kRelaxedDraftingDefault).  This changes the output distribution:
-    /// docs/precision/qwen38-flash-next.md#relaxed-drafting.  Solo decode only; a request's relax=P key overrides it.
+    /// --relaxed-drafting [P] (the flag alone = kRelaxedDraftingDefault): read and checked, then used by nothing since these
+    /// models run on the shared server, as a request's relax=P key: docs/precision/qwen38-flash-next.md#relaxed-drafting.
     float relaxed_drafting = 0.0f;
     /// Never relaxed: the added tokens (control and tool tags, ids from relax_special_from on) and every token
     /// between the tool-call tags, so tool calls are sampled exactly.
@@ -141,15 +139,6 @@ struct Options : CommonOptions {
     /// result) goes through the verify windows, S tokens at a time, instead of the batched prompt path (0 = always
     /// the batched path)
     int64_t short_read = model::flag_default::short_read;
-    /// A control vector on the residual stream (basalt/kernels/cvec.hpp), with llama.cpp's flags: the
-    /// `experimental-speed-projection` profile passes `--control-vector-scaled FILE:1.0 --control-vector-layer-range
-    /// 4 44 --cvec-mode project --cvec-dir per-layer`.  None by default; --serve switches a loaded one per request.
-    std::vector<std::pair<std::string, float>> cvec_files;
-    int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
-    int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
-    int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
-    /// --serve: also checkpoint a long prompt part at multiples of N tokens, its deepest ones (0 = turn boundaries only)
-    int64_t prompt_cache_every = model::flag_default::prompt_cache_every;
     /// --kv-disk DIR: back streamed INT8 K/V blocks on disk in this directory (empty = off).
     std::string kv_disk;
 };
@@ -157,6 +146,14 @@ struct Options : CommonOptions {
 /// The verifier's window rows (Options::window_rows once decided).
 inline int window_rows(const Options& o) {
     return o.window_rows > 0 ? o.window_rows : basalt::kernels::verify_window_rows(o.batch, o.spec);
+}
+
+/// The MTP drafter drafts alone (no block drafter beside it or in its place), once the drafter is decided.
+inline bool mtp_drafts_alone(const Options& o) { return !o.mtp.empty() && o.spec >= 2 && o.dflash2.empty() && o.dmtp.empty(); }
+
+/// The rows an ordinary batch round packs: window_rows, or the narrower figure its verifiers' wider windows leave to it.
+inline int serial_window_rows(const Options& o) {
+    return o.serial_window_rows > 0 ? o.serial_window_rows : window_rows(o);
 }
 
 }  // namespace basalt::models::qwen4exp

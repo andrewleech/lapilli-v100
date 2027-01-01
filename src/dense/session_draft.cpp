@@ -8,6 +8,7 @@ namespace basalt::dense {
 // the anchor, each later step its own output with the draft before it; all on the stream, read by draft_end.
 Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     n_draft_ = 0;
+    drawn_block_.n = 0;
     steps_made_ = -1;
     has_tree_ = false;   // (Lapilli) a round of the MTP chain after one of the UBTree drafter's has no tree in hand
     // drafts need cells past the next window's: a pool too short for them leaves this window undrafted ((Lapilli) a lone
@@ -35,16 +36,28 @@ Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         if (width > room) width = (int) room;
         if (!block_draft(m_, st_, anchor, pos, width, err)) return fail(err);
         n_draft_ = std::min(width - 1, max_window() - 1);
+        drawn_block_.pos = pos;
+        drawn_block_.anchor = anchor;
         return {};
     }
     if (!drafter_) return {Status::NotImplemented, m_.o.arch + ": no drafter is loaded"};
     if (Result s = settle(pos, true); !s.ok()) return s;
     // (Lapilli) one session's chain on one card goes a step at a time, read by draft_end, which makes the steps after the first
     // two while a window can hold them, up to a whole window whatever was asked
-    if (steps_on() && !m_.split) return steps_begin(anchor, pos);
-    if (Result r = draft_chain(anchor, pos, n, st_.stream); !r.ok()) return r;
+    if (steps) {
+        Result r = steps_begin(anchor, pos);
+        if (!r.ok()) cells_valid_ = 0;
+        return r;
+    }
+    if (Result r = draft_chain(anchor, pos, n, st_.stream); !r.ok()) {
+        cells_valid_ = 0;
+        return r;
+    }
     // sessions drafting one at a time share the model's window scratch on their own streams: finish before the next begins
-    if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+    if (cudaStreamSynchronize(st_.stream) != cudaSuccess) {
+        cells_valid_ = 0;
+        return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+    }
     return {};
 }
 
@@ -167,6 +180,14 @@ Result Session::draft_batch_mtp(model::ModelSession* const* peers, const int32_t
         ss[(size_t) i] = dynamic_cast<Session*>(peers[i]);
         if (!ss[(size_t) i] || &ss[(size_t) i]->m_ != &m_) return ModelSession::draft_batch(peers, anchors, pos, n, count);
     }
+    struct Cells {
+        const std::vector<Session*>& ss;
+        bool complete = false;
+        ~Cells() {
+            if (!complete)
+                for (Session* s : ss) s->cells_valid_ = 0;
+        }
+    } cells{ss};
     for (int i = 0; i < count; ++i)
         if (!ss[(size_t) i]->done_ && cudaEventCreateWithFlags(&ss[(size_t) i]->done_, cudaEventDisableTiming) != cudaSuccess)
             return fail(m_.o.arch + ": no event");
@@ -248,6 +269,7 @@ Result Session::draft_batch_mtp(model::ModelSession* const* peers, const int32_t
         }
     cudaEventRecord(ss[0]->done_, s0);
     for (int i = 1; i < count; ++i) cudaStreamWaitEvent(ss[(size_t) i]->st_.stream, ss[0]->done_, 0);
+    cells.complete = true;
     return {};
 }
 
@@ -268,6 +290,7 @@ Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* an
         ss[(size_t) i] = dynamic_cast<Session*>(peers[i]);
         if (!ss[(size_t) i] || &ss[(size_t) i]->m_ != &m_) return fail(m_.o.arch + ": a draft batch of sessions of another model");
         ss[(size_t) i]->n_draft_ = 0;
+        ss[(size_t) i]->drawn_block_.n = 0;
         ss[(size_t) i]->use_block_ = true;   // several sessions draft by blocks, in passes they share
     }
     struct JoinAll {   // every settled session's commit joins before leaving, even on error
@@ -322,7 +345,11 @@ Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* an
     for (int i = 1; i < n_act; ++i) cudaStreamWaitEvent(act_sts[(size_t) i]->stream, done_, 0);
     for (int i = 0; i < count; ++i)
         if (!ss[(size_t) i]->join_commit()) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
-    for (int i = 0; i < n_act; ++i) act_ss[(size_t) i]->n_draft_ = std::min(share, act_width[(size_t) i] - 1);   // all the block's, as solo
+    for (int i = 0; i < n_act; ++i) {
+        act_ss[(size_t) i]->n_draft_ = std::min(share, act_width[(size_t) i] - 1);   // all the block's, as solo
+        act_ss[(size_t) i]->drawn_block_.pos = act_pos[(size_t) i];
+        act_ss[(size_t) i]->drawn_block_.anchor = act_anchors[(size_t) i];
+    }
     return {};
 }
 
@@ -390,6 +417,10 @@ Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const Dr
             cudaMemcpyAsync(conf, st_.dconf, (size_t) n * sizeof(float), cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess ||
             cudaStreamSynchronize(st_.stream) != cudaSuccess)
             return fail(m_.o.arch + ": the block drafter failed");
+        if (st_.dtemp > 0.0f) {
+            std::copy(ids, ids + n, drawn_block_.ids);
+            drawn_block_.n = n;
+        }
         return {};
     }
     if (!drafter_) return {Status::NotImplemented, m_.o.arch + ": no drafter is loaded"};
@@ -401,8 +432,10 @@ Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const Dr
         return {};
     }
     if (cudaMemcpyAsync(h, st_.lp, (size_t) n_draft_ * kernels::kLogprobStride * sizeof(float), cudaMemcpyDeviceToHost,
-                        st_.stream) != cudaSuccess || cudaStreamSynchronize(st_.stream) != cudaSuccess)
+                        st_.stream) != cudaSuccess || cudaStreamSynchronize(st_.stream) != cudaSuccess) {
+        cells_valid_ = 0;
         return fail(m_.o.arch + ": the drafter failed");
+    }
     for (int k = 0; k < n; ++k) {
         const float* r = h + (size_t) k * kernels::kLogprobStride;
         int32_t id;

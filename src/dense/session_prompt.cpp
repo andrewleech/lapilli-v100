@@ -1,22 +1,39 @@
 // src/dense/session_prompt.cpp - a dense session's prompt: its chunks, an image's encoding and its rows.
 #include "session_internal.hpp"
+#include "basalt/vision/mmproj.hpp"
 
 namespace basalt::dense {
+
+Result Session::beside_begin(int64_t pos) {
+    if (pos <= 0 || pend_T_ == 0) return {};   // nothing of the last window waits: prefill_chunk's settle stays off the windows' scratch
+    const core::OnDevice on(m_.dev);
+    return settle(pos);
+}
 
 Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.n_tokens == 0) return {};
     const core::OnDevice on(m_.dev);   // the read may run on a worker thread (beside other sessions' windows)
+    if (r.n_tokens < 0 || r.pos < 0 || r.pos > m_.o.max_context - r.n_tokens) return fail(m_.o.arch + ": the prompt passes the context");
     if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
-    if (r.n_tokens < 0 || r.pos < 0 || r.pos + r.n_tokens > m_.o.max_context) return fail(m_.o.arch + ": the prompt passes the context");
     if (Result s = settle(r.pos); !s.ok()) return s;
+    cells_valid_ = std::min(cells_valid_, r.pos);
+    int completed = 0;
+    const auto progress = [&](int n) {
+        completed = std::max(completed, n);
+        if (r.progress) r.progress(n);
+    };
     if (m_.split && !drafter_) {   // the layer split: the chunks pipelined over the two cards
         std::string err;
-        if (!split_read(m_, st_, r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) return fail(err);
+        if (!split_read(m_, st_, r.tokens, r.n_tokens, r.pos, progress, r.stop, err)) return fail(err);
+        if (cells_valid_ == r.pos) cells_valid_ += completed;
         return {};
     }
     if (m_.prompt_split) {   // a long prompt across the cards (the prompt split)
         std::string err;
-        if (prompt_split_read(*m_.prompt_split, m_, st_, r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) return {};
+        if (prompt_split_read(*m_.prompt_split, m_, st_, r.tokens, r.n_tokens, r.pos, progress, r.stop, err)) {
+            if (cells_valid_ == r.pos) cells_valid_ += completed;
+            return {};
+        }
         if (!err.empty()) return fail(err);
     }
     // the chunks run on the model's prompt stream (the lowest priority: decode windows of other sessions may run beside
@@ -47,6 +64,7 @@ Result Session::prefill_chunk(const model::PrefillRequest& r) {
         std::string err;
         if (!forward_chunk(m_, st_, r.tokens + at, nullptr, n, p, pos3.data(), err, r.beside)) return fail(err);
         if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+        if (cells_valid_ == p) cells_valid_ += n;
         at += n;
         if (r.progress) r.progress(at);
         if (at < r.n_tokens && r.stop && r.stop()) break;
@@ -54,18 +72,21 @@ Result Session::prefill_chunk(const model::PrefillRequest& r) {
     return {};
 }
 
-Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
+Result Session::encode_image(const uint8_t* data, size_t bytes, const vision::ImageSizing& sizing, std::vector<float>& rows, int& n_rows,
+                             model::ImageGrid& grid) {
     if (!m_.encoder) return {Status::NotImplemented, m_.o.arch + ": started without --vision"};
-    vision::Image img;
-    std::vector<uint8_t> alpha;
+    const core::OnDevice on(m_.dev);
+    vision::Geometry geo;
+    if (m_.mmproj->hp().max_pixels) {
+        const int unit = geo.patch * geo.merge;
+        geo.max_tokens = m_.mmproj->hp().max_pixels / (unit * unit);
+    }
+    vision::Image canvas;
     std::string err;
-    if (!vision::decode_image(data, bytes, img, err, vision::kMaxImagePixels, &alpha)) return fail(err);
-    vision::over_white(img, alpha);
-    const vision::Geometry geo;
-    const vision::Size sz = vision::fit_size(img.w, img.h, geo);
-    std::vector<float> planar, patches;
-    vision::normalize_planar(vision::to_canvas(img, sz), planar);
-    vision::patchify(planar, sz, geo, patches);
+    if (!vision::read_canvas(data, bytes, geo, sizing, canvas, err)) return fail(err);
+    const vision::Size sz{canvas.w, canvas.h};
+    std::vector<float> patches;
+    vision::patchify(canvas, geo, patches);
     if (Result r = encode_patches(patches, sz.w, sz.h, rows); !r.ok()) return r;
     n_rows = (int) (rows.size() / (size_t) g_.n_embd);
     grid = {sz.w / (geo.patch * geo.merge), sz.h / (geo.patch * geo.merge), sz.w, sz.h};
@@ -83,9 +104,10 @@ Result Session::encode_patches(const std::vector<float>& patches, int w, int h, 
 Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid,
                                    const model::PrefillCallbacks&) {
     if (n_rows == 0) return {};
-    if (n_rows < 0 || pos < 0 || pos + n_rows > m_.o.max_context) return fail(m_.o.arch + ": the image passes the context");
+    if (n_rows < 0 || pos < 0 || pos > m_.o.max_context - n_rows) return fail(m_.o.arch + ": the image passes the context");
     if (Result b = kv_back(pos + n_rows); !b.ok()) return b;
     if (Result s = settle(pos); !s.ok()) return s;
+    cells_valid_ = std::min(cells_valid_, pos);
     // one grid of merged rows: row j at (t, h, w) = (p, p + j / nx, p + j % nx), the text after it at p + max(nx, ny)
     const int64_t p = pos + st_.rope_delta;
     const int nx = image_grid.nx > 0 ? image_grid.nx : 0, ny = image_grid.ny > 0 ? image_grid.ny : 0;
@@ -104,6 +126,7 @@ Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, m
         std::string err;
         if (!forward_chunk(m_, st_, nullptr, rows + (size_t) at * g_.n_embd, n, pos + at, pos3.data(), err)) return fail(err);
         if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+        if (cells_valid_ == pos + at) cells_valid_ += n;
         at += n;
     }
     if (grid) st_.rope_delta += std::max(nx, ny) - n_rows;

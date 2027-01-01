@@ -36,6 +36,12 @@ FULL = BEGIN + r"""
   const kept = JSON.parse(stock["lapilli.conversations"] || "[]").flatMap((c) => c.messages[0].images.map((i) => !!i.image));
   return {sent: kinds(chats().at(-1)), shown: run("convs[0].messages[0].images.map((i) => !!i.image)"), kept, said};
 """
+# two conversations, then so much room left beside them
+FEW = BEGIN + r"""
+  for (const t of ["one", "two"]) { run("nouvelleConv()"); await ask(t); }
+  const room = (more) => { ctx.localStorage.setItem = full(stock["lapilli.conversations"].length + more); }, name = (c) => c.titre + " " + c.messages.length;
+  const here = () => ({shown: run("convs").map(name), kept: JSON.parse(stock["lapilli.conversations"]).map(name)});
+"""
 # what another tab of this browser does, with the list it knows: each one writes the whole of its own
 TABS = BEGIN + r"""
   const tab = (key, value, from = " ") => {                                   // this page's list begins with a space
@@ -88,10 +94,44 @@ class Full(unittest.TestCase):
     def test_the_model_gets_every_image_just_sent(self):
         """The ones the browser had no room for were removed from the message itself, before it was sent: of six photos the model saw four."""
         for room, kept, said in ((4000, [False, True, True], ["Images removed from the browser"]),
-                                 (300, [], ["Browser storage full", "Images removed from the browser"])):
+                                 (300, [], ["Browser storage full"])):
             with self.subTest(room=room):
                 got = play(FULL.replace("ROOM", str(room)))
                 self.assertEqual(got, {"sent": [["text"] + ["image_url"] * 3, "text"], "shown": [True] * 3, "kept": kept, "said": said, "broken": []})
+
+    def test_one_that_has_no_room_takes_none_from_the_others(self):
+        """Too long by itself for what was left, it had all the others removed and was not kept either; the next one was then kept alone."""
+        got = play(FEW + """
+          room(900);
+          await ask("long" + "x".repeat(5000));                              // the conversation "two" goes on, too long to be kept
+          const grown = here();
+          run("nouvelleConv()"); await ask("three");
+          return {grown, then: here(), said, reload: run("memoire.rechargee(Partage)")};""")
+        self.assertEqual(got, {"reload": "Browser storage is full: reloading loses what it could not keep.",      # said also when the others were kept
+                               "grown": {"shown": ["two 4", "one 2"], "kept": ["two 2", "one 2"]},
+                               "then": {"shown": ["three 2", "two 4", "one 2"], "kept": ["three 2", "two 2", "one 2"]},
+                               "said": ["Browser storage full"], "broken": []})
+
+    def test_the_oldest_give_their_place_to_one_that_fits(self):
+        got = play(FEW + """
+          room(20);
+          run("nouvelleConv()"); await ask("three");
+          return {...here(), said};""")
+        self.assertEqual(got, {"shown": ["three 2", "two 2"], "kept": ["three 2", "two 2"], "said": ["Made room in the browser"], "broken": []})
+
+
+@unittest.skipUnless(NODE, "node runs the page")
+class Typed(unittest.TestCase):
+    def test_what_is_typed_outlives_a_reload(self):
+        """F5, or the page's own "Reload" when it was updated, left the field empty."""
+        got = play("""
+          const typed = () => { for (const f of listeners.pagehide || []) f({}); return ctx.tab["lapilli.saisie"]; };
+          const found = elements.saisie.value;
+          elements.saisie.value = "and then"; const left = typed();
+          await send("and then");
+          return {found, left, sent: typed()};""",
+                   before='c.tab = {"lapilli.saisie": "one\\ntwo"}; c.sessionStorage = {getItem: (k) => c.tab[k] ?? null, setItem(k, v) { c.tab[k] = v; }};')
+        self.assertEqual(got, {"found": "one\ntwo", "left": "and then", "sent": "", "broken": []})
 
 
 @unittest.skipUnless(NODE, "node runs the page")
@@ -174,6 +214,16 @@ class TwoTabs(unittest.TestCase):
           old([theirs("theirs")]);
           return {kept: kept().map((c) => c.titre), said};""")
         self.assertEqual(got, {"kept": ["theirs", "mine"], "said": ["Images removed from the browser"]})
+
+    def test_one_too_long_to_keep_does_not_lose_the_others(self):
+        """The two lists were written with the conversation that has no room, so not at all: its last kept version goes in its place."""
+        got = self.go("""
+          run("nouvelleConv()"); await ask("other");
+          ctx.localStorage.setItem = full(stock["lapilli.conversations"].length + 900);
+          await ask("long" + "x".repeat(5000));
+          old([theirs("theirs")]);
+          return {kept: kept().map((c) => c.titre + " " + c.messages.length)};""")
+        self.assertEqual(got, {"kept": ["theirs 1", "other 2", "mine 2"]})
 
     def test_one_deleted_here_does_not_come_back_with_its_list(self):
         got = self.go("""

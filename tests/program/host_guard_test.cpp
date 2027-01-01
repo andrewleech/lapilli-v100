@@ -22,7 +22,7 @@
 #include <cstdint>
 #include <cstdio>
 
-#include "../platform/guard_pages.hpp"   // the guarded buffer and the fault probe: the OS calls live there
+#include "../platform/guarded_ints.hpp"   // the guarded buffer and the fault probe: the OS calls live there
 
 namespace {
 

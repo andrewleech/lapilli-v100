@@ -23,7 +23,8 @@ bool lora_uses(const LoraMix& m, int number);
 ///   LORA LOAD <n> <text_only 0|1> <path>  -> LORA <n> rank=R tables=T bytes=B fingerprint=<16 hex> [note=<text>]
 ///   LORA DROP <n>                       -> LORA <n> dropped
 ///   GEN ... lora=<n>:<force>[,...]      a request's mix: at most four, forces finite in [-10, 10]; force 0 leaves it out
-/// A refusal is `ERR lora: ...`.
+/// A refusal is `ERR lora: ...`.  These are not the adapters of --adapter (basalt/adapter/bank.hpp: read at the start, named by
+/// `adapter=`, on models of their own kind): a request runs with a mix or with one of those, never both (Request::parse).
 class LoraBook {
 public:
     struct Placed {
@@ -38,8 +39,9 @@ public:
 
     /// `text` (the GEN line's `lora=`) as a mix of placed adapters, in increasing number. False with the refusal in `err`.
     bool parse(const std::string& text, LoraMix& mix, std::string& err) const;
-    /// The mix's key (core::ReadAs::mix): 0 for the model alone, else not 0 and below 2^63; the files' fingerprints and the
-    /// forces, in increasing number, so the same files at the same forces give the same key whatever their numbers.
+    /// The mix's key, which the conversation caches hold in the place of an adapter's id (core::SavedConversation::adapter): 0
+    /// for the model alone, else not 0 and below 2^63; the files' fingerprints and the forces, in increasing number, so the same
+    /// files at the same forces give the same key whatever their numbers.
     uint64_t key(const LoraMix& mix) const;
     /// LORA LOAD or LORA DROP on `model`; `in_use(n)`: a running request's mix holds adapter n. The reply line, or false
     /// with the refusal in `err`.

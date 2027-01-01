@@ -218,13 +218,11 @@ struct IqGridWords {
 
 // mmvq_kernel with the columns taken NC at a time.  After warp_sum every lane holds the same sum, so lane c stores
 // column c.
-template<int TY, int NC, bool STAGE_GRID = kStageIqGrid<TY>>
+template<int TY, int NC>
 __global__ void __launch_bounds__(128) mmvq_multi_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                                          const block_q8_1* __restrict__ x, float* __restrict__ y,
                                                          int n_in, int n_out, int ncols) {
-    __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TY, STAGE_GRID>::value];
-    const uint32_t* s_grid = stage_iq_grid<TY, STAGE_GRID>(s_grid_buf, threadIdx.y * 32 + threadIdx.x, 128);
-    pdl_wait();   // the grid table above is constant
+    pdl_wait();
     const int row = blockIdx.x * 4 + threadIdx.y;
     if (row >= n_out) return;
     const int lane = threadIdx.x;
@@ -236,7 +234,7 @@ __global__ void __launch_bounds__(128) mmvq_multi_kernel(const uint8_t* __restri
 #pragma unroll
         for (int c = 0; c < NC; ++c) off[c] = (c0 + min(c, n - 1)) * xb;
         float s[NC];
-        row_dot_multi<TY, NC, false, STAGE_GRID>(wr, x, off, n, nb, lane, s, s_grid);
+        row_dot_multi<TY, NC>(wr, x, off, n, nb, lane, s);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (c < n && lane == c) y[(size_t) (c0 + c) * n_out + row] = s[c];
@@ -284,38 +282,6 @@ __global__ void __launch_bounds__(256) native_gu_kernel(const unsigned long long
 // A group has at most one entry per token of the window (a --spec 5 window carries up to 6 tokens),
 // so 6 takes such windows in one pass; 8 would take ~64-80 registers.
 constexpr int GRP_NC = 6;
-
-// (Lapilli, V100) The blocks per SM the experts' kernels at n_embd 2304 / n_ff 1152 are compiled for (their launch bounds),
-// gate/up and down: on a V100 the gate/up rows of Q8_0 take 166 registers a thread (one block an SM), NVFP4's 80 (three).
-// The bound changes the registers and the schedule only: the same arithmetic, so the same bits. Measured on a V100
-// (a model's kernels parity test, gate/up + SwiGLU + down, 8 experts a row, against the original bounds): NVFP4 at 1 / 4
-// rows 85.4 / 215.3 us, gate/up at 4 blocks 82.6 / 205.3, down at 2 80.9 / 204.2; Q8_0 145.4 / 351.0, gate/up at 2
-// 123.4 / 297.2, down at 1 136.9 / 334.5. The defaults by format: gate/up 4 (NVFP4) or 2 (Q8_0), down 2 or 1. BASALT_EXPERTS_MINB="g,d" sets both formats: g 1 to 4 (1: gate/up's original bounds), d 0 to 4 (0: down's
-// original bounds, none); "1,0" is the code before. native_grouped_set_minb chooses for tests.
-int g_minb_gu = 0, g_minb_down = 0;   // 0: as the environment says
-// (Lapilli, V100) gate/up at n_embd 1536 (a model's latent width) on the unrolled row, as at 2304: NVFP4 rows of 96 calls, Q8_0 of
-// 192, every weight load of a lane issued before its first dot (the same calls in the same order: the same bits).
-// BASALT_EXPERTS_U1536=0 keeps the generic row; native_grouped_set_unroll1536: 0 as the environment says, 1 off, 2 on (tests)
-int g_u1536 = 0;
-bool unroll1536_on() {
-    static const bool env_on = [] { const char* e = std::getenv("BASALT_EXPERTS_U1536"); return !(e && e[0] == '0' && e[1] == 0); }();
-    return g_u1536 == 0 ? env_on : g_u1536 == 2;
-}
-int experts_minb(bool down, int type) {
-    static int env[2] = {-1, -1};
-    if (env[0] < 0) {
-        env[0] = env[1] = 0;
-        const char* e = std::getenv("BASALT_EXPERTS_MINB");
-        if (e != nullptr && e[0] >= '1' && e[0] <= '4' && e[1] == ',' && e[2] >= '0' && e[2] <= '4' && e[3] == 0) {
-            env[0] = e[0] - '0';
-            env[1] = e[2] - '0' + 10;   // + 10: set (down 0 is a value)
-        }
-    }
-    const int t = down ? g_minb_down : g_minb_gu;   // tests: > 0 the bound (down: 10 + bound)
-    if (t > 0) return down ? t - 10 : t;
-    if (down ? env[1] > 0 : env[0] > 0) return down ? env[1] - 10 : env[0];
-    return down ? (type == 40 ? 2 : 1) : (type == 8 ? 2 : 4);
-}
 
 // KC > 0: rows of KC calls (row_dot_multi's KC), and when every group has its own block row (no group stride) the
 // dependents (the SwiGLU, then down) are let in at the start, so their launches and down's weight prefetch overlap the
@@ -387,13 +353,6 @@ __global__ void __launch_bounds__(256, MINB) native_gu_multi_kernel(const unsign
     }
 }
 
-// (Lapilli) --exp gu_rows2=1 or 0: two rows a warp for the small windows (native_gu_rows2_kernel). Not by default on a V100 until it is
-// measured there
-static bool gu_rows2_on() {
-    static const bool on = basalt::core::exp_flag("gu_rows2", basalt::volta::card() ? 0 : 1) != 0;
-    return on;
-}
-
 // native_gu_multi_kernel<TG, false, KC> with two adjacent rows a warp: a group of one entry (every group of a one-token
 // window) issues both rows' weight loads before the first dot, half the blocks, so the launch is about one wave
 // instead of two.  Each row is row_dot_multi's: the same calls, lane-strided the same way, summed in the same order,
@@ -448,76 +407,6 @@ __global__ void __launch_bounds__(256) native_gu_rows2_kernel(const unsigned lon
                 row_dot_multi<TG, 1, true, false, KC>(wr, xq, off1, 1, nb, lane, s1, nullptr);
                 tail_scale<TG>(s1, sc);
                 if (lane == 0) dst[(size_t) e * L.n_ff + r0 + j] = s1[0];
-            }
-        }
-    }
-}
-
-// native_gu_multi_kernel with the group's activations in shared memory, kGuStageT entries at a time: a q8_1 block
-// is 9 words, so the lanes' block-strided reads fall in distinct banks instead of spanning ~9 cache lines per load.
-// The same loads in the same order from shared memory, so the same bits.
-constexpr int kGuStageT = 8;
-
-template<int TG, bool STAGE_GRID = kStageIqGrid<TG>>
-__global__ void __launch_bounds__(256) native_gu_multi_sx_kernel(const unsigned long long* __restrict__ grp_ptr,
-                                                                 const int32_t* __restrict__ grp_start,
-                                                                 const int32_t* __restrict__ n_groups,
-                                                                 const int32_t* __restrict__ ent_tok,
-                                                                 const block_q8_1* __restrict__ xq, NativeExpertLayout L,
-                                                                 float* __restrict__ gate, float* __restrict__ up) {
-    const int ng = *n_groups;
-    if (blockIdx.y >= ng) return;
-    __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TG, STAGE_GRID>::value];
-    extern __shared__ __align__(16) uint32_t s_x[];
-    const uint32_t* s_grid = stage_iq_grid<TG, STAGE_GRID>(s_grid_buf, threadIdx.x, 256);
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row = blockIdx.x * GU_ROWS + warp;             // 0 .. 2*n_ff
-    const bool valid = row < 2 * L.n_ff;                     // every thread stages, so none returns early
-    const bool is_up = row >= L.n_ff;
-    const int r = is_up ? row - (int) L.n_ff : row;
-    const size_t w_off = valid ? (is_up ? L.up_off : 0) + (size_t) r * L.gu_row : 0;
-    const int nb = (int) (L.n_embd / Fmt<TG>::qk), xb = (int) (L.n_embd / 32);
-    const int xw = xb * (int) (sizeof(block_q8_1) / sizeof(uint32_t));   // words per entry
-    const block_q8_1* sx = reinterpret_cast<const block_q8_1*>(s_x);
-    float* dst = is_up ? up : gate;
-    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
-        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
-        const int e0 = grp_start[g], e1 = grp_start[g + 1];
-        [[maybe_unused]] const float sc = expert_out_scale<TG>(grp_ptr[g], L, is_up ? 1 : 0);
-        for (int c0 = e0; c0 < e1; c0 += kGuStageT) {
-            const int nc = min(kGuStageT, e1 - c0);
-            __syncthreads();                                 // the previous entries' reads are done
-            for (int i = threadIdx.x; i < nc * xw; i += 256) {
-                const int c = i / xw, w = i - c * xw;
-                s_x[i] = reinterpret_cast<const uint32_t*>(xq + (size_t) ent_tok[c0 + c] * xb)[w];
-            }
-            __syncthreads();
-            if (!valid) continue;
-            for (int e = c0; e < c0 + nc; e += GRP_NC) {     // the GRP_NC passes of native_gu_multi_kernel
-                const int n = min(GRP_NC, c0 + nc - e), b = e - c0;
-                if (n == 1) {
-                    const int off1[1] = { b * xb };
-                    float s1[1];
-                    row_dot_multi<TG, 1, true, STAGE_GRID>(wr, sx, off1, 1, nb, lane, s1, s_grid);
-                    tail_scale<TG>(s1, sc);
-                    if (lane == 0) dst[(size_t) e * L.n_ff + r] = s1[0];
-                } else if (n == 2) {
-                    const int off2[2] = { b * xb, (b + 1) * xb };
-                    float s2[2];
-                    row_dot_multi<TG, 2, true, STAGE_GRID>(wr, sx, off2, 2, nb, lane, s2, s_grid);
-                    tail_scale<TG>(s2, sc);
-                    if (lane < 2) dst[(size_t) (e + lane) * L.n_ff + r] = s2[lane];
-                } else {
-                    int off[GRP_NC];
-#pragma unroll
-                    for (int c = 0; c < GRP_NC; ++c) off[c] = (b + min(c, n - 1)) * xb;
-                    float sm[GRP_NC];
-                    row_dot_multi<TG, GRP_NC, false, STAGE_GRID>(wr, sx, off, n, nb, lane, sm, s_grid);
-                    tail_scale<TG>(sm, sc);
-#pragma unroll
-                    for (int c = 0; c < GRP_NC; ++c)
-                        if (c < n && lane == c) dst[(size_t) (e + c) * L.n_ff + r] = sm[c];
-                }
             }
         }
     }

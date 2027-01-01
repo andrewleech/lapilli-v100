@@ -2,13 +2,17 @@
 // the child. CPU only, no model. `--echo` is the child's mode: it answers each line of its input with the same line
 // upper-cased on its output, reports on its error stream, and ends with code 7 when its input ends.
 #include "basalt/core/progress.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
+#if defined(_WIN32)
+#include "basalt/platform/win.hpp"
+#endif
 
 #include <cctype>
 #include <cerrno>
-#include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +34,12 @@ void check(bool ok, const std::string& what) {
 }
 
 constexpr int kNotStarted = 3;   // `--exec` ends with this when exec_replacing returns with ENOENT
+// what a crash ends with, a fault's and abort()'s: the server's note names it
+#if defined(_WIN32)
+constexpr int kFault = static_cast<int>(0xC0000005u), kAbort = static_cast<int>(0xC0000409u);
+#else
+constexpr int kFault = 128 + SIGSEGV, kAbort = 128 + SIGABRT;
+#endif
 
 int child_echo() {
     // the protocol is newline-framed bytes: no text-mode translation may touch it
@@ -84,6 +94,26 @@ int main(int argc, char** argv) {
         basalt::core::progress_at("decode", 17, 64);
         std::abort();
     }
+    if (argc > 1 && std::strcmp(argv[1], "--crash-fault") == 0) {
+        basalt::platform::install_crash_handler();
+        basalt::core::progress_at("decode", 17, 64);
+        *reinterpret_cast<volatile int*>(static_cast<uintptr_t>(argc) * 32) = 1;
+    }
+#if defined(_WIN32)
+    // a handler that returns leaves the crash to the system, and its error report
+    if (argc > 1 && std::strcmp(argv[1], "--abort-handler") == 0) {
+        basalt::platform::install_crash_handler();
+        std::signal(SIGABRT, SIG_DFL)(SIGABRT);
+        return 0;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--fault-handler") == 0) {
+        basalt::platform::install_crash_handler();
+        EXCEPTION_RECORD fault{};
+        fault.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+        EXCEPTION_POINTERS ep{&fault, nullptr};
+        return (int) SetUnhandledExceptionFilter(nullptr)(&ep);
+    }
+#endif
     if (argc > 1 && std::strcmp(argv[1], "--hard-exit") == 0) {
         std::atexit([] {
             std::fputs("atexit-ran\n", stderr);
@@ -94,6 +124,12 @@ int main(int argc, char** argv) {
         bool ready = false;
         std::thread sleeper([&] {
             std::lock_guard<std::mutex> lk(held);
+            // A protocol writer stuck in a write to a full pipe holds this lock.
+#if defined(_WIN32)
+            _lock_file(stdout);
+#else
+            flockfile(stdout);
+#endif
             {
                 std::lock_guard<std::mutex> rk(ready_mu);
                 ready = true;
@@ -109,6 +145,51 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         std::fputs("before-hard-exit\n", stderr);
+        basalt::core::release_gpu_fn().store([](std::FILE* f) { std::fputs("released-waits\n", f); });
+        basalt::core::end_engine(basalt::core::kStallExit);
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--hard-exit-blocked-release") == 0) {
+        basalt::core::release_gpu_fn().store([](std::FILE* f) {
+            std::fputs("entered-release\n", f);
+            std::fflush(f);
+            for (;;) std::this_thread::sleep_for(std::chrono::seconds(60));
+        });
+        basalt::core::end_engine(basalt::core::kStallExit, 200);
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--hard-exit-blocked-last-look") == 0) {
+        basalt::core::last_look_fn().store([](const char*) {
+            for (;;) std::this_thread::sleep_for(std::chrono::seconds(60));
+        });
+        basalt::platform::arm_hard_exit_deadline(1, 200);
+        // Second call after arming must be a no-op and keep exit code 1.
+        basalt::platform::arm_hard_exit_deadline(99, 50);
+        basalt::core::end_engine(1, 50);
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--hard-exit-blocked-stderr") == 0) {
+        std::mutex ready_mu;
+        bool ready = false;
+        std::thread locker([&] {
+#if defined(_WIN32)
+            _lock_file(stderr);
+#else
+            flockfile(stderr);
+#endif
+            {
+                std::lock_guard<std::mutex> rk(ready_mu);
+                ready = true;
+            }
+            for (;;) std::this_thread::sleep_for(std::chrono::seconds(60));
+        });
+        locker.detach();
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> rk(ready_mu);
+                if (ready) break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        basalt::platform::arm_hard_exit_deadline(basalt::core::kStallExit, 200);
+        basalt::log::error("basalt serve", "diagnostic blocked by held stderr lock");
         basalt::core::end_engine(basalt::core::kStallExit);
     }
     using namespace basalt::platform;
@@ -207,7 +288,7 @@ int main(int argc, char** argv) {
     check(spawn_piped({self, "--crash-terminate"}, crash_log, crashed, crash_err), "crash child starts: " + crash_err);
     if (crashed.in_fd >= 0) {
         const int rc = child_wait(crashed.child, 10000);
-        check(rc != 0, "crash child exits non-zero");
+        check(rc == kAbort, "crash child ends with abort()'s status");
         close_fd(crashed.in_fd);
         close_fd(crashed.out_fd);
         child_close(crashed.child);
@@ -225,7 +306,7 @@ int main(int argc, char** argv) {
     check(spawn_piped({self, "--crash-abort"}, abort_log, aborted, abort_err), "abort child starts: " + abort_err);
     if (aborted.in_fd >= 0) {
         const int rc = child_wait(aborted.child, 10000);
-        check(rc != 0, "abort child exits non-zero");
+        check(rc == kAbort, "abort child ends with abort()'s status");
         close_fd(aborted.in_fd);
         close_fd(aborted.out_fd);
         child_close(aborted.child);
@@ -237,12 +318,38 @@ int main(int argc, char** argv) {
     }
     std::remove(abort_log.c_str());
 
+    // (Lapilli) a fault; and on Windows the handlers themselves
+    auto crash = [&](const std::string& how, int status, const std::string& line) {
+        PipedChild child;
+        std::string why, first;
+        check(spawn_piped({self, how}, crash_log, child, why), how + " starts: " + why);
+        if (child.in_fd < 0) return;
+        check(child_wait(child.child, 10000) == status, how + " ends with the crash's status");
+        close_fd(child.in_fd);
+        close_fd(child.out_fd);
+        child_close(child.child);
+        std::getline(std::ifstream(crash_log), first);
+        check(first.find("basalt crash: error: " + line) != std::string::npos, how + " writes its line to stderr");
+        std::remove(crash_log.c_str());
+    };
+#if defined(_WIN32)
+    crash("--crash-fault", kFault, "EXCEPTION_ACCESS_VIOLATION (0xC0000005) at 0x");
+    crash("--abort-handler", kAbort, "SIGABRT");
+    crash("--fault-handler", kFault, "EXCEPTION_ACCESS_VIOLATION");
+#else
+    crash("--crash-fault", kFault, "SIGSEGV at 0x40 in decode (17) chunk 64");
+#endif
+
     const std::string hard_log = temp_dir() + "/basalt_process_hard_exit_test.err";
     PipedChild hard;
     std::string hard_err;
     check(spawn_piped({self, "--hard-exit"}, hard_log, hard, hard_err), "hard-exit child starts: " + hard_err);
     if (hard.in_fd >= 0) {
         const int rc = child_wait(hard.child, 10000);
+        if (rc == -1) {
+            child_terminate(hard.child);
+            child_wait(hard.child, -1);
+        }
         check(rc == basalt::core::kStallExit, "end_engine hard-exits promptly with kStallExit (70)");
         close_fd(hard.in_fd);
         close_fd(hard.out_fd);
@@ -250,8 +357,73 @@ int main(int argc, char** argv) {
         std::ifstream hf(hard_log);
         std::string all((std::istreambuf_iterator<char>(hf)), std::istreambuf_iterator<char>());
         check(all.find("before-hard-exit") != std::string::npos, "end_engine flushes stderr before terminating");
+        check(all.find("released-waits") != std::string::npos, "stall exit releases GPU waits with stdout locked");
         check(all.find("atexit-ran") == std::string::npos, "end_engine bypasses atexit and DLL teardown");
     }
     std::remove(hard_log.c_str());
+    {
+        const std::string blk_log = temp_dir() + "/basalt_process_pipe_blocked_release.err";
+        PipedChild blk;
+        std::string blk_err;
+        check(spawn_piped({self, "--hard-exit-blocked-release"}, blk_log, blk, blk_err),
+              "blocked-release child starts: " + blk_err);
+        if (blk.in_fd >= 0) {
+            const int rc = child_wait(blk.child, 5000);
+            if (rc == -1) {
+                child_terminate(blk.child);
+                child_wait(blk.child, -1);
+            }
+            check(rc == basalt::core::kStallExit,
+                  "end_engine deadline exits with kStallExit (70) even when release_gpu_fn blocks");
+            close_fd(blk.in_fd);
+            close_fd(blk.out_fd);
+            child_close(blk.child);
+            std::ifstream bf(blk_log);
+            std::string all((std::istreambuf_iterator<char>(bf)), std::istreambuf_iterator<char>());
+            check(all.find("entered-release") != std::string::npos,
+                  "release_gpu_fn still runs before the hard-exit deadline fires");
+        }
+        std::remove(blk_log.c_str());
+    }
+    {
+        const std::string ll_log = temp_dir() + "/basalt_process_pipe_blocked_last_look.err";
+        PipedChild ll;
+        std::string ll_err;
+        check(spawn_piped({self, "--hard-exit-blocked-last-look"}, ll_log, ll, ll_err),
+              "blocked-last-look child starts: " + ll_err);
+        if (ll.in_fd >= 0) {
+            const int rc = child_wait(ll.child, 5000);
+            if (rc == -1) {
+                child_terminate(ll.child);
+                child_wait(ll.child, -1);
+            }
+            check(rc == 1,
+                  "hard-exit deadline fires on blocked last_look_fn and keeps first armed exit code");
+            close_fd(ll.in_fd);
+            close_fd(ll.out_fd);
+            child_close(ll.child);
+        }
+        std::remove(ll_log.c_str());
+    }
+    {
+        const std::string se_log = temp_dir() + "/basalt_process_pipe_blocked_stderr.err";
+        PipedChild se;
+        std::string se_err;
+        check(spawn_piped({self, "--hard-exit-blocked-stderr"}, se_log, se, se_err),
+              "blocked-stderr child starts: " + se_err);
+        if (se.in_fd >= 0) {
+            const int rc = child_wait(se.child, 5000);
+            if (rc == -1) {
+                child_terminate(se.child);
+                child_wait(se.child, -1);
+            }
+            check(rc == basalt::core::kStallExit,
+                  "hard-exit deadline fires with kStallExit (70) even when stderr is locked");
+            close_fd(se.in_fd);
+            close_fd(se.out_fd);
+            child_close(se.child);
+        }
+        std::remove(se_log.c_str());
+    }
     return failures ? 1 : 0;
 }

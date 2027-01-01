@@ -11,6 +11,8 @@ The page's scripts call their own routes where the page was opened, and the API'
 """
 from __future__ import annotations
 
+from serve.security import host_name, url_host
+
 WEB, API, BOTH = "web", "api", "both"
 
 ROUTES = {
@@ -38,7 +40,8 @@ ROUTES = {
     }),
     # What programs call: OpenAI's, Anthropic's, llama.cpp's, vLLM's and KoboldCpp's routes, and the figures (Prometheus reads them).
     API: frozenset({
-        "/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens",
+        "/v1/chat/completions", "/v1/completions", "/v1/completions/stream", "/v1/responses", "/v1/messages",
+        "/v1/messages/count_tokens",
         "/v1/models", "/models", "/v1/status", "/v1/answer_now", "/v1/images/generations",
         "/v1/audio/transcriptions", "/v1/audio/speech",
         "/tokenize", "/detokenize", "/apply-template", "/props", "/slots", "/metrics",
@@ -69,5 +72,19 @@ def side(path: str) -> str | None:
 
 def serves(path: str, surface: str | None) -> bool:
     """Whether the listener `surface` ("web" or "api") answers `path`. None is the one port of a server without --web-port: it
-    answers everything."""
+    answers everything, but a path under /api/config that is no route (as Basalt's: a 404, not a request for a model)."""
+    if (path == "/api/config" or path.startswith("/api/config/")) and side(path) is None:
+        return False
     return surface is None or side(path) in (surface, BOTH)
+
+
+def document(spec: dict, surface: str | None, host: str | None, api_at: tuple[str | None, int] | None) -> dict:
+    """The OpenAPI document as the listener `surface` gives it: a program that reads it, and "Try it out" in /docs, ask each route where
+    it answers. On the API's port, only the routes answered there; on the page's, the API's routes at `api_at`: its own address, or the
+    name this reader used (`host`, its Host header), and its port."""
+    if surface is None:
+        return spec
+    if surface == API:
+        return {**spec, "paths": {path: item for path, item in spec["paths"].items() if serves(path, API)}}
+    api = [{"url": f"//{url_host(api_at[0] or host_name(host))}:{api_at[1]}/"}]          # http or https, as the document was read
+    return {**spec, "paths": {path: item if serves(path, WEB) else {**item, "servers": api} for path, item in spec["paths"].items()}}

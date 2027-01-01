@@ -105,7 +105,7 @@ class Images_(Given):
         self.assertEqual(self.made(self.image()).state, "completed")
         self.assertTrue(self.images._alive())
         self.assertFalse(self.engine.alive())                # the images took the card from the chat model
-        proc = self.images.proc
+        proc = self.images.lanes[0].proc
         self.assertEqual(self.pause(), "unloaded")           # no chat model was loaded: the image server is what left
         self.assertIsNotNone(proc.poll())
         self.assertEqual(self.pause(), "not loaded")         # nothing of ours is there any more
@@ -208,7 +208,7 @@ class Voice_(Given):
         it is tried again."""
         self.made(self.image())
         self.assertEqual(self.post("/v1/load")[0], 200)
-        self.images._start()                                 # as if it had not ended for the load
+        self.images.lanes[0].start()                         # as if it had not ended for the load
         with mock.patch.object(self.images, "stop", side_effect=subprocess.TimeoutExpired("sd-server", 10)):
             code, body = self.post("/sleep")
         self.assertEqual((code, body["status"], self.images._alive()), (409, "busy", True))

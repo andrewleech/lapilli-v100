@@ -36,7 +36,7 @@ const base = (me) => ({document, console, navigator: {language: "en-US"}, locati
   requestAnimationFrame: (f) => setTimeout(f, 0), cancelAnimationFrame: clearTimeout, ResizeObserver: observer, MutationObserver: observer,
   addEventListener(k, f) { if (me === live) (listeners[k] ??= []).push(f); },
   getComputedStyle: () => stub(), performance, HTMLElement: function () {}, AbortController, TextDecoder, history: {replaceState() {}},
-  innerHeight: 800, URL, Blob, Response, AbortSignal, atob,
+  innerHeight: 800, innerWidth: 1280, URL, Blob, Response, AbortSignal, atob,
   XMLHttpRequest: function () {
     if (me === live) asked.push(Object.assign(this, {open(how, url) { this.url = url; }, setRequestHeader() {}, send() {}, abort() {}}));
   }});
@@ -55,8 +55,10 @@ const run = (s) => vm.runInContext(s, ctx);
 const wait = async (ms = 40) => { for (; ms > 0; ms -= 4) await new Promise((r) => setTimeout(r, 4)); };
 const requests = (what) => asked.filter((d) => what.test(d.url)), chats = () => requests(/chat\/completions/);
 const send = (text) => { elements.saisie.value = text; run("envoyer()"); return wait(); };
+const cut = "";                                                             // a stream's last event: the server is gone, without its "[DONE]"
 const stream = (...events) => {
-  const parts = events.map((e) => ({value: new TextEncoder().encode(`data: ${JSON.stringify(e)}\n\n`), done: false}));
+  const parts = [...events, "[DONE]"].slice(0, events.at(-1) === cut ? -2 : undefined)
+    .map((e) => ({value: new TextEncoder().encode(`data: ${typeof e === "string" ? e : JSON.stringify(e)}\n\n`), done: false}));
   return {ok: true, status: 200, body: {getReader: () => ({read: async () => parts.shift() || {done: true}})}};
 };
 const answer = (text) => stream({choices: [{delta: {content: text}}]},
@@ -69,6 +71,43 @@ const json = (o) => ({ok: true, status: 200, json: async () => JSON.parse(JSON.s
   })();
   process.stdout.write(`${JSON.stringify({...out, broken})}\n`, () => process.exit(0));      // all of it, however long
 })().catch((e) => { console.error(e, broken); process.exit(1); });
+"""
+
+# for `gestures`: what a test looks into, a tree where the harness has a stub
+PART = r"""
+  class Part {                                                              // what is written, as a browser would hold it: an element (its tag), or words
+    constructor(tag, data) { Object.assign(this, {tag, data, childNodes: [], className: "", dataset: {}, scrollHeight: 0, scrollTop: 0, clientHeight: 0}); }
+    get name() { return this.tag ? this.tag.match(/\w+/)[0] : ""; }
+    get closed() { return /^(br|hr|wbr|img)$/.test(this.name) || this.tag.endsWith("/>"); }
+    get inside() { return this.childNodes.map((x) => x.html).join(""); }
+    get html() { return this.data ?? (this.className && "|") + this.tag + this.inside + (this.closed ? "" : `</${this.name}>`); }
+    get textContent() { return this.html.replace(/<[^>]*>/g, ""); }
+    set textContent(words) { this.childNodes = []; if (words) this.append(new Part(null, words)); }
+    get firstChild() { return this.childNodes[0] ?? null; }
+    get lastChild() { return this.childNodes.at(-1) ?? null; }
+    get classList() { return {add: (x) => { this.className = x; }, remove: () => { this.className = ""; }}; }
+    set innerHTML(html) {
+      let at = this; this.childNodes = [];
+      for (const x of html.match(/<[^>]*>|[^<]+/g) || []) {
+        if (x.startsWith("</")) { at = at.box; continue; }
+        const part = x[0] === "<" ? new Part(x) : new Part(null, x);
+        at.append(part); if (part.tag && !part.closed) at = part;
+      }
+    }
+    append(x) { x.remove(); x.box = this; this.childNodes = [...this.childNodes, x]; }
+    prepend(...all) { const were = this.childNodes; for (const x of all) this.append(x); this.childNodes = [...all, ...were]; }
+    remove() { if (this.box) this.box.childNodes = this.box.childNodes.filter((x) => x !== this); }
+    replaceWith(x) { x.box = this.box; this.box.childNodes = this.box.childNodes.map((y) => (y === this ? x : y)); }
+    removeAttribute() {}
+    replaceData(at, count, words) { this.data = this.data.slice(0, at) + words + this.data.slice(at + count); }
+    getAnimations() { return this.querySelectorAll(".").map(() => ({set currentTime(t) { lit.push(t); }})); }   // the cursor's blink
+    cloneNode(deep) { const x = new Part(this.tag, this.data); if (deep) x.innerHTML = this.inside; return x; }
+    isEqualNode(other) { return !!other && other.html === this.html; }
+    get children() { return this.childNodes.filter((x) => x.tag); }
+    get firstElementChild() { return this.children[0]; }
+    all() { return this.childNodes.flatMap((x) => [x, ...x.all()]); }
+    querySelectorAll(what) { return this.all().filter((x) => (what[0] === "." ? x.className : what.split(", ").includes(x.name))); }
+  }
 """
 
 

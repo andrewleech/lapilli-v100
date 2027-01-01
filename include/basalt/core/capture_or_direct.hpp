@@ -41,6 +41,14 @@ CaptureRun capture_or_direct(Graph& graph, Stream stream, Body&& body, Recover&&
     return made;
 }
 
+/// The usual `recover`: the error taken back and the stream drained; false when the stream itself failed.
+inline bool capture_dropped(cudaStream_t stream, std::string& err) {
+    (void) cudaGetLastError();
+    const cudaError_t rc = cudaStreamSynchronize(stream);
+    if (rc != cudaSuccess) err = cudaGetErrorString(rc);
+    return rc == cudaSuccess;
+}
+
 /// The launches that go without a try at a capture once one found no memory: a try costs the host the launches a second time, and room
 /// that comes back (a conversation that ended, a buffer given back) is used again when they have passed.
 class GraphPause {

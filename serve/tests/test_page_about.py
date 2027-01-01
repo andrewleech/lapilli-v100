@@ -33,6 +33,26 @@ READ = r"""
   return {addresses: first.filter((x) => x.html.includes("data-copier")).length, the_same_elements: second.every((x, i) => x === first[i])};
 """
 
+# a page opened on a section whose card comes later: the section shown, the address, what the browser keeps
+OBSERVED = r"""
+  c.MutationObserver = function (f) { c.changed = f; return {observe() {}}; };
+  c.history.replaceState = (a, b, url) => { c.location.hash = url.slice(url.indexOf("#")); };
+  const card = (id, hidden) => (document.getElementById("rub-" + id).children = [{hidden, classList: {contains: () => true}}])[0];
+  card("moteur", false); c.voice = card("voix", true);
+  for (const id of ["moteur", "voix"]) {
+    document.getElementById("rub-" + id).classList = {toggle(_, on) { if (on) c.shown = id; }};
+    document.getElementById("ap-r-" + id).addEventListener = (_, f) => { c["click_" + id] = f; };
+  }
+  c.location.hash = "#apropos/voix";
+"""
+SECTION = r"""
+  const at = () => [ctx.shown, ctx.location.hash, JSON.parse(stock["lapilli.apropos.rubrique"])], meanwhile = at();
+  ctx.voice.hidden = false; ctx.changed();
+  const then = at();
+  ctx.click_moteur();
+  return {meanwhile, then, chosen: at()};
+"""
+
 # what the page writes in an element it finds by its name: its words, its HTML, its children
 WRITTEN = r"""
   c.written = [];
@@ -62,6 +82,15 @@ class ItsWords(unittest.TestCase):
         for source in ("page", "command line"):
             with self.subTest(source=source):
                 self.assertEqual(play(SECONDS.replace("FROM", json.dumps(source)), before=WRITTEN), {"written_at_first": True, "then": [], "broken": []})
+
+
+@unittest.skipUnless(NODE, "node runs the page")
+class ItsSection(unittest.TestCase):
+    def test_a_second_reload_comes_back_to_the_same_one(self):
+        """Voice has its cards a moment after the window is open: "Model and engine", shown meanwhile, took its place in the address."""
+        self.assertEqual(play(SECTION, {"apropos.rubrique": "voix"}, ("lapilli-apropos.js",), OBSERVED),
+                         {"meanwhile": ["moteur", "#apropos/voix", "voix"], "then": ["voix", "#apropos/voix", "voix"],
+                          "chosen": ["moteur", "#apropos/moteur", "moteur"], "broken": []})
 
 
 @unittest.skipUnless(NODE, "node runs the page")

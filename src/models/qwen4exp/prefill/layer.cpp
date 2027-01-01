@@ -4,7 +4,7 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/models/qwen4exp/kernels/dflash2_tap.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/prefill/moe_v70.hpp"
 #include <algorithm>
@@ -24,7 +24,7 @@ bool Prefill::Run::Chunk::to_routing(int64_t l) {
     core::progress_at("reading the prompt (batched): layer", l, p0);   // a stall names layer and chunk
     const core::LayerView v(*m.wt, l);
     if (l == std::max<int64_t>(LB, 1) && !ple_land()) return false;   // the PLE rows, read from layer 1 on
-    if (l == 1 && LB == 0 && ple_on) copy_ahead(1);
+    if (l == 1 && LB == 0 && ple_on && !copy_ahead(1)) return false;
     // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
     if (!ple_layer(l)) return false;
     if (!read_half(l, 0, v)) return false;
@@ -35,10 +35,19 @@ bool Prefill::Run::Chunk::to_routing(int64_t l) {
 bool Prefill::Run::Chunk::from_routing(int64_t l) {
     const core::LayerView v(*m.wt, l);
     if (!moe(l, v) || !copy_ahead_lanes(l + 1) || !write_half(l, 1)) return false;
-    if (basalt::kernels::cvec().covers(l))   // --control-vector-scaled
-        basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
-    const int slot = owner.df_taps_ != nullptr ? last_layer_tap_slot(l, g.n_layers, owner.df_layers_) : -1;
+    adapt_streams(l);
+    if (owner.df_taps_ != nullptr && owner.df_hc_mean_) tap_streams(l);
+    const int slot = owner.df_taps_ != nullptr && !owner.df_hc_mean_ ? last_layer_tap_slot(l, g.n_layers, owner.df_layers_) : -1;
     return slot < 0 || tap_last(slot);
+}
+
+// ---- the block drafter's hc_mean taps: the mean of the streams of the chunk's last rows, once every write of layer l is in them
+void Prefill::Run::Chunk::tap_streams(int64_t l) {
+    const TapRows tr = tap_rows();
+    for (size_t k = 0; k < owner.df_layers_.size() && tr.n > 0; ++k)
+        if (owner.df_layers_[k] == l)
+            basalt::kernels::dflash2_tap(m.R + (T - tr.n) * D, tr.n, (int) HC, (int) N,
+                                         owner.df_taps_ + (size_t) (tr.row0 * owner.df_ld_ + (int64_t) k * N), owner.df_ld_, m.cs);
 }
 
 // ---- (Lapilli) the block drafter's tap of the model's last layer: no layer after it reads its rows (read_half takes the other taps), so
@@ -63,8 +72,7 @@ bool Prefill::Run::Chunk::tap_last(int slot) {
     const bool img = mix_as_f16(m.gemm, tr.n);
     gr_silu(m.lo, m.lo16, tr.n, m.cs, nullptr, img);
     up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, R, m.grs, (const float*) wn->data, m.mixed, m.mixed_bf, m.mixed_h, tr.n, m.cs, img);
-    cudaMemcpy2DAsync(owner.df_taps_ + (size_t) (tr.row0 * owner.df_ld_ + slot * N), (size_t) owner.df_ld_ * sizeof(float), m.mixed,
-                      (size_t) N * sizeof(float), (size_t) N * sizeof(float), (size_t) tr.n, cudaMemcpyDeviceToDevice, m.cs);
+    basalt::kernels::dflash2_tap(m.mixed, tr.n, 1, (int) N, owner.df_taps_ + (size_t) (tr.row0 * owner.df_ld_ + slot * N), owner.df_ld_, m.cs);
     return true;
 }
 
@@ -91,17 +99,16 @@ bool Prefill::Run::Chunk::read_half(int64_t l, int half, const core::LayerView& 
         err = "prefill: " + su + " is not a resident BF16 tensor of the hc shape";
         return false;
     }
-    // the attention half reads only the BF16 and FP16 images of the mixed rows; the block drafter's taps of layer
-    // l - 1 are this layer's block input, so at their layer the fp32 rows too
+    // the attention half reads only the BF16 and FP16 images of the mixed rows; the block drafter's block-input taps of layer
+    // l - 1 are this layer's rows, so at their layer the fp32 ones too
     int tap = -1;
-    for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
+    for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr && !owner.df_hc_mean_; ++k)
         if (owner.df_layers_[k] + 1 == l) tap = (int) k;
     up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs, (const float*) wn->data,
            half == 0 && tap < 0 ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs, img);
-    if (const TapRows tr = tap_rows(); tap >= 0 && tr.n > 0)   // the chunk's last rows
-        cudaMemcpy2DAsync(owner.df_taps_ + (size_t) (tr.row0 * owner.df_ld_ + tap * N), (size_t) owner.df_ld_ * sizeof(float),
-                          m.mixed + (size_t) (T - tr.n) * N, (size_t) N * sizeof(float), (size_t) N * sizeof(float),
-                          (size_t) tr.n, cudaMemcpyDeviceToDevice, m.cs);
+    if (const TapRows tr = tap_rows(); tap >= 0 && tr.n > 0)   // the chunk's last rows, each value rounded to bf16
+        basalt::kernels::dflash2_tap(m.mixed + (size_t) (T - tr.n) * N, tr.n, 1, (int) N,
+                                     owner.df_taps_ + (size_t) (tr.row0 * owner.df_ld_ + tap * N), owner.df_ld_, m.cs);
     // a big chunk's peer activations leave now, before the routing (a small chunk's leave from Group::group, behind the
     // routing's copy)
     // (Lapilli) and a long chunk's first pieces (PeerShare::Dims::pieces)
@@ -116,11 +123,11 @@ bool Prefill::Run::Chunk::read_half(int64_t l, int half, const core::LayerView& 
 }
 
 // ---- the hyper-connection write of a half; fused with the next half's norm when nothing else touches R in between (not the
-// stage's last half, not before the PLE block of layer 1, not under a control vector)
+// stage's last half, not before the PLE block of layer 1, not under a steered layer)
 bool Prefill::Run::Chunk::write_half(int64_t l, int half) {
     const int64_t nl = half == 0 ? l : l + 1;
     const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
-                      !(half == 1 && basalt::kernels::cvec().covers(l));
+                      !(half == 1 && adapted(l, basalt::models::qwen4exp::Proj::Stream));
     const core::WeightRef* wnn = nullptr;
     if (fuse) {
         const core::LayerView vn(*m.wt, nl);

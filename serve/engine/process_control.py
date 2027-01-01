@@ -1,7 +1,6 @@
 """The engine's control channel: VRAM, sleep and wake, traces, image and video encoding, and control lines."""
 from __future__ import annotations
 
-import os
 import queue
 import subprocess
 import threading
@@ -9,7 +8,8 @@ import time
 
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine import suspend
-from serve.engine.errors import EngineDied, EngineSilent, WakeBlocked
+from serve.engine.errors import ClientGone, EngineDied, EngineSilent, WakeBlocked
+from serve.engine.media_file import enc_path
 from serve.util import vram
 from serve.engine.process_lines import WLOCK_S, request_err
 
@@ -18,15 +18,7 @@ _WAKE = object()
 
 
 def _enc_path(path) -> str:
-    """Keep simple paths and quote path fields that the engine would split."""
-    text = os.fspath(path)
-    if not isinstance(text, str):
-        raise TypeError("image encoder paths must be text")
-    if "\r" in text or "\n" in text or "\0" in text:
-        raise ValueError("image encoder paths cannot contain CR, LF or NUL")
-    if not any(ch.isspace() or ch == '"' for ch in text):
-        return text
-    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return enc_path(path, label="image encoder")
 
 
 class WakeEvent(threading.Event):
@@ -317,6 +309,8 @@ class EngineControl:
         """(Lapilli) `LORA LOAD <n> <text_only 0|1> <path>` or `LORA DROP <n>` (src/program/serve/lora_book.hpp): the reply's
         words, {"number": n, "rank": ..., "note": ...}. Caller holds the service FIFO and the control lines, and no request
         runs. ValueError carries the engine's refusal."""
+        if "\r" in command or "\n" in command or "\0" in command:
+            raise ValueError("the LORA command cannot contain CR, LF or NUL")
         if not self.alive():
             raise EngineDied("the engine is not running")
         try:
@@ -433,52 +427,61 @@ class EngineControl:
         (nothing is written on the way), and answers {"conversations", "ram_mib", "disk_conversations", "disk_mib"}.
         The line goes over stdin like STOP, so neither the service FIFO nor the control lines are held: no request in
         flight is touched, and the engine runs it once the request it is on has ended (between two batch windows when
-        slots decode). One at a time. TimeoutError when it did not answer in time; it is then still queued and runs
-        when the engine reaches it. The engine's refusal comes back as its ValueError."""
-        run = self._run
-        if not self.alive():
-            raise EngineDied("the engine is not running")
+        slots decode). A timed-out command remains queued. A retry first waits for its reply within the same
+        timeout, without sending another command if that wait expires. A refusal raises ValueError."""
         with self.cache_lock:
-            q = run.cache_q
-            while True:                                   # an earlier call's late answer is not this one's
-                try:
-                    q.get_nowait()
-                except queue.Empty:
-                    break
-            self._send("CACHE CLEAR", target=(run.proc, run.wlock))
+            run = self._run
+            if run.proc is None or run.ended or run.proc.poll() is not None:
+                raise EngineDied("the engine is not running")
             deadline = time.monotonic() + timeout
-            while True:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    raise TimeoutError("the engine did not answer the CACHE CLEAR command")
+
+            def reply(previous=False):
                 try:
-                    line = q.get(timeout=left)
+                    line = run.cache_q.get(timeout=max(0, deadline - time.monotonic()))
                 except queue.Empty:
+                    if previous:
+                        raise TimeoutError("the previous CACHE CLEAR is still pending; no new clear sent") from None
                     raise TimeoutError("the engine did not answer the CACHE CLEAR command") from None
+                run.cache_pending = False
                 if line is None:
                     raise EngineDied("the engine ended")
-                line = line.strip()
-                if line.startswith("CACHE ERR"):
-                    raise ValueError(line[len("CACHE ERR"):].strip() or "the engine refused to clear the cache")
-                out = {}
-                for kv in line.split()[1:]:
-                    k, _, v = kv.partition("=")
-                    out[k] = int(v) if v.isdigit() else v
-                return out
+                return line.strip()
+
+            if run.cache_pending:
+                reply(previous=True)                    # even an error belongs to the previous caller
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("the previous CACHE CLEAR used the timeout; no new clear sent")
+            run.cache_pending = True
+            try:
+                self._send("CACHE CLEAR", target=(run.proc, run.wlock))
+            except EngineDied:
+                run.cache_pending = False
+                raise
+            line = reply()
+            if line.startswith("CACHE ERR"):
+                raise ValueError(line[len("CACHE ERR"):].strip() or "the engine refused to clear the cache")
+            out = {}
+            for kv in line.split()[1:]:
+                k, _, v = kv.partition("=")
+                out[k] = int(v) if v.isdigit() else v
+            return out
 
     ENC_TIMEOUT_S = 300.0
 
-    def encode_images(self, jobs: list, timeout: float | None = None, *, register: bool = False) -> list[str]:
+    def encode_images(self, jobs: list, timeout: float | None = None, *, register: bool = False, cancel=None) -> list[str]:
         """ENC: the engine's in-process image encoder reads each (image file, output file) of `jobs` and answers one
         `OK <n> <nx> <ny> <ms>` line per image. Caller holds the service FIFO; with batch slots the control lines are
-        taken here too (a decoding slot pauses for the encode). ValueError carries the engine's refusal."""
-        fields = " ".join(f"{_enc_path(img)} {_enc_path(out)}" for img, out in jobs)
-        return self._encode(("ENCM " if register else "ENC ") + fields, len(jobs), "image", timeout)
+        taken here too (a decoding slot pauses for the encode). ValueError carries the engine's refusal. (Lapilli) Once
+        `cancel` is set the engine stops before the next image: the lines of those it has read are returned."""
+        fields = " ".join(" ".join((_enc_path(img), _enc_path(out), *words)) for img, out, *words in jobs)
+        return self._encode(("ENCM " if register else "ENC ") + fields, len(jobs), "image", timeout, cancel)
 
-    def encode_video(self, video, out, words: str = "", timeout: float | None = None) -> str:
+    def encode_video(self, video, out, words: str = "", timeout: float | None = None, *, cancel=None) -> str:
         """ENCV: the engine's in-process encoder reads the video file and writes one record per group to `out`; its
-        `OK <groups> <nx> <ny> <ms> <time,...>` line. As encode_images otherwise."""
-        return self._encode(f"ENCV {_enc_path(video)} {_enc_path(out)} {words}".rstrip(), 1, "video", timeout)[0]
+        `OK <groups> <nx> <ny> <ms> <time,...>` line. As encode_images otherwise; ClientGone when `cancel` ended it."""
+        for line in self._encode(f"ENCV {_enc_path(video)} {_enc_path(out)} {words}".rstrip(), 1, "video", timeout, cancel):
+            return line
+        raise ClientGone
 
     def _retire(self, why: str) -> None:
         """End the engine after an encode timeout: a late reply leaves the command stream unsafe to
@@ -494,7 +497,7 @@ class EngineControl:
             except (OSError, subprocess.TimeoutExpired):
                 pass
 
-    def _encode(self, command: str, replies: int, what: str, timeout: float | None) -> list[str]:
+    def _encode(self, command: str, replies: int, what: str, timeout: float | None, cancel=None) -> list[str]:
         if not self.alive():
             raise EngineDied("the engine is not running")
         timeout = self.ENC_TIMEOUT_S if timeout is None else timeout
@@ -506,11 +509,15 @@ class EngineControl:
                     next(turn)
             except StopIteration:
                 have_ctl = True
+        told, detach = False, _attach_wake(cancel, self.lines)
         try:
             self._send(command)
             deadline = time.monotonic() + timeout
             got: list[str] = []
             while len(got) < replies:
+                if not told and cancel is not None and cancel.is_set():
+                    self._send("STOP")
+                    told = True
                 try:
                     line = self.lines.get(timeout=max(0.1, deadline - time.monotonic()))
                 except queue.Empty:
@@ -521,6 +528,8 @@ class EngineControl:
                 if line is None:
                     raise EngineDied("the engine ended")
                 line = line.strip()
+                if line == "ENC ERR stopped":
+                    return got
                 if line.startswith("ENC ERR"):
                     raise ValueError(f"the {what} could not be read: " + (line[8:].strip() or "the engine refused it"))
                 if line.startswith("ENC OK "):
@@ -530,6 +539,7 @@ class EngineControl:
                     raise EngineDied(f"the engine did not answer the {what} command")
             return got
         finally:
+            detach()
             if have_ctl:
                 self._release_control()
 
@@ -616,6 +626,8 @@ class EngineControl:
                     lp = logprob_line(line.split()[1:])
                     continue
                 if line.startswith("T "):
+                    if self.progress is not None:
+                        self._end_read()
                     clock.token()
                     on_token(logprob_token(int(line[2:]), lp))
                     lp = None
@@ -651,15 +663,18 @@ class EngineControl:
                     if len(f) > 1 and f[1].isdigit():
                         clock.resume(f[1])
                 elif line.startswith("DONE"):
+                    self._end_read()
                     self._parse_done(line)
                     self._last_done = line
                 elif line.startswith("BWAIT "):             # no KV room for the admission now: nothing ran
+                    self._end_read()
                     self._ctl_result = ("wait",)
                     return
                 elif line.startswith("BADM "):
                     f = line.split()
                     # BADM <slot> 1: continues, the admission's token already sent; 2: continues, no token yet (the slot's
                     # first window makes it); 0: done
+                    self._end_read()
                     self._ctl_result = ("badm", len(f) >= 3 and f[2] in ("1", "2"))
                     return
                 elif line.startswith("YIELDED "):            # <slot> <tokens read> after BYIELD
@@ -687,7 +702,7 @@ class EngineControl:
         """
         self.batch_progress = time.monotonic()
 
-    def _drain_control(self, until: str | tuple[str, ...], born: int | None = None):
+    def _drain_control(self, until: str | tuple[str, ...], born: int | None = None, *, state=None):
         """Drain through the reply, retiring the child if the control stream goes quiet before its terminator."""
         proc, lines = self.proc, self.lines
         silence = float(self.silence_s or 0)
@@ -708,6 +723,6 @@ class EngineControl:
                 return None
             heard = time.monotonic()
             if line.startswith("DONE"):
-                self._parse_done(line)
+                self._parse_done(line, state=state)
             if line.startswith(until) or line.startswith("ERR"):
                 return line

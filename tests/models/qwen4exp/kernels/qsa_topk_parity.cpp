@@ -15,8 +15,11 @@
 //
 // Usage: qsa_topk_parity --selftest
 //        qsa_topk_parity CONTEXT [QUERIES=256] [REPS=10] [CAPACITY=CONTEXT] [COUNT=1]   (COUNT=0: no block count)
+//        (Lapilli) --exp NAME=V in front of either: qsa_topk_v70=0 times and checks Basalt's own kernels on a V100
+#include "basalt/core/diag_names.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"   // order_key_host
 
 #include <cuda_runtime.h>
 
@@ -25,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -38,31 +42,156 @@ void ck(cudaError_t e, const char* w) {
 
 // Independent CPU selection: rank blocks by score, prefer the lower ID on ties, then emit cells in index order.
 std::vector<int32_t> cpu_cells(const float* scores, const int32_t* step, int64_t block_size) {
-    const int32_t n_cells = step[k::kStepNKv], width = step[k::kStepWidth];
-    const int32_t n_blocks = (int32_t) ((n_cells + block_size - 1) / block_size);
+    const int32_t n_cells = step[k::kStepNKv];
+    const int32_t n_blocks = (int32_t) (n_cells / block_size);
     std::vector<int32_t> blocks((size_t) n_blocks);
     for (int32_t i = 0; i < n_blocks; ++i) blocks[(size_t) i] = i;
-    if (n_cells > width) {
-        std::sort(blocks.begin(), blocks.end(), [&](int32_t a, int32_t b) {
-            if (scores[a] == scores[b]) return a < b;
-            return scores[a] > scores[b];
-        });
-    }
+    std::stable_sort(blocks.begin(), blocks.end(), [&](int32_t a, int32_t b) { return scores[a] > scores[b]; });
+    blocks.resize((size_t) std::min<int64_t>(n_blocks, 2048 / block_size));
+    std::sort(blocks.begin(), blocks.end());
     std::vector<int32_t> selected;
-    selected.reserve((size_t) width);
     for (const int32_t block : blocks) {
         const int64_t first = block * block_size;
-        for (int64_t at = first; at < std::min<int64_t>(n_cells, first + block_size) && selected.size() < (size_t) width; ++at)
-            selected.push_back((int32_t) at);
-        if (selected.size() == (size_t) width) break;
+        for (int64_t at = first; at < first + block_size; ++at) selected.push_back((int32_t) at);
     }
-    std::sort(selected.begin(), selected.end());
+    for (int64_t at = n_blocks * block_size; at < n_cells; ++at) selected.push_back((int32_t) at);
     return selected;
+}
+
+// Small integer operands make the dot products exactly representable. Independent
+// double accumulation can then check the selected cells without a tolerance at ties.
+std::vector<int32_t> reference_row(const float* keys, const float* query, const int32_t* step, int stride) {
+    const int blocks = step[k::kStepNBid];
+    std::vector<float> scores(blocks + 1);
+    for (int b = 0; b < blocks; ++b) {
+        double sum = 0;
+        for (int h = 0; h < 4; ++h) {
+            double dot = 0;
+            for (int i = 0; i < 128; ++i) dot += (double) keys[b * stride + i] * query[h * 128 + i];
+            sum += std::max(dot, 0.0);
+        }
+        scores[b] = (float) sum;
+    }
+    return cpu_cells(scores.data(), step, 4);
+}
+
+// Match the complete ordered selection, including ties that force full replay.
+bool streaming_case(bool bench = false) {
+    const auto s = k::qsa_real_shapes();
+    if (!k::qsa_block_scores_bf16_ready(s)) return true;
+    constexpr int n = 256, blocks = 32768, pitch = blocks + 2, stride = 1280, width = 2051;
+    constexpr size_t bytes = 12ull << 20;
+    std::vector<int32_t> steps(n * k::kStepCount);
+    for (int i = 0; i < n; ++i) {
+        const int cells = blocks * 4 - n + i + 1;
+        auto* row = steps.data() + k::kStepCount * i;
+        row[k::kStepPos] = cells - 1;
+        row[k::kStepNKv] = cells;
+        row[k::kStepNBid] = cells / 4;
+        row[k::kStepWidth] = (int32_t) k::qsa_selection_width(cells, s);
+    }
+    float *keys, *q, *scores, *dead;
+    int32_t *dev, *ref, *got;
+    void* scratch;
+    ck(cudaMalloc(&keys, blocks * stride * 4), "keys");
+    ck(cudaMalloc(&q, n * 512 * 4), "query");
+    ck(cudaMalloc(&scores, n * pitch * 4), "scores");
+    ck(cudaMalloc(&dead, 128 * 4), "tail");
+    ck(cudaMemset(dead, 0, 128 * 4), "zero");
+    ck(cudaMalloc(&dev, steps.size() * 4), "steps");
+    ck(cudaMemcpy(dev, steps.data(), steps.size() * 4, cudaMemcpyHostToDevice), "steps");
+    ck(cudaMalloc(&ref, n * width * 4), "reference");
+    ck(cudaMalloc(&got, n * width * 4), "stream");
+    ck(cudaMalloc(&scratch, bytes), "scratch");
+    std::mt19937 rng(147);
+    std::normal_distribution<float> normal;
+    std::vector<float> h(blocks * stride), query(n * 512);
+    for (int b = 0; b < blocks; ++b)
+        for (int i = 0; i < 128; ++i) h[b * stride + i] = normal(rng);
+    for (auto& x : query) x = normal(rng);
+    ck(cudaMemcpy(keys, h.data(), h.size() * 4, cudaMemcpyHostToDevice), "keys");
+    bool ok = true;
+    for (int pass = 0; pass < 3; ++pass) {
+        const int count = pass == 1 ? 129 : n;
+        if (pass == 2) {
+            for (auto& x : query) x = (float) ((int) (rng() % 15) - 7);
+            for (int b = 0; b < blocks; ++b)
+                for (int i = 0; i < 128; ++i) h[b * stride + i] = (float) ((int) (rng() % 15) - 7);
+            ck(cudaMemcpy(keys, h.data(), h.size() * 4, cudaMemcpyHostToDevice), "integer keys");
+        }
+        ck(cudaMemcpy(q, query.data(), query.size() * 4, cudaMemcpyHostToDevice), "queries");
+        const auto active = steps[(count - 1) * k::kStepCount + k::kStepNBid] + 1;
+        if (!k::qsa_block_scores_bf16(keys, stride, dead, q, dev, count, pitch, s, scores, nullptr, active) ||
+            !k::qsa_block_topk_part(scores, dev, count, pitch, width, s, ref, scratch, bytes, nullptr, active)) { ok = false; break; }
+        ck(cudaMemset(scores, 0xff, n * pitch * 4), "poison");
+        if (!k::qsa_prompt_stream(keys, stride, q, dev, steps.data(), count, pitch, width, s, scores, got, scratch, bytes, nullptr)) {
+            ok = false;
+            break;
+        }
+        std::vector<int32_t> a(count * width), b(count * width);
+        ck(cudaMemcpy(a.data(), ref, a.size() * 4, cudaMemcpyDeviceToHost), "reference");
+        ck(cudaMemcpy(b.data(), got, b.size() * 4, cudaMemcpyDeviceToHost), "stream");
+        for (int i = 0; i < count; ++i) {
+            const int live = steps[i * k::kStepCount + k::kStepWidth];
+            ok = ok && std::equal(a.begin() + i * width, a.begin() + i * width + live, b.begin() + i * width);
+        }
+        if (bench && pass == 0) {
+            cudaEvent_t begin, end;
+            ck(cudaEventCreate(&begin), "start");
+            ck(cudaEventCreate(&end), "end");
+            constexpr int repeats = 20;
+            for (int leg = 0; leg < 8; ++leg) {
+                const bool stream = leg % 4 == 1 || leg % 4 == 2;
+                ck(cudaEventRecord(begin), "start");
+                for (int j = 0; j < repeats; ++j) {
+                    if (stream) {
+                        ok &= k::qsa_prompt_stream(keys, stride, q, dev, steps.data(), n, pitch, width, s, scores, got,
+                                                   scratch, bytes, nullptr);
+                    } else {
+                        ok &= k::qsa_block_scores_bf16(keys, stride, dead, q, dev, n, pitch, s, scores, nullptr, active);
+                        ok &= k::qsa_block_topk_part(scores, dev, n, pitch, width, s, ref, scratch, bytes, nullptr, active);
+                    }
+                }
+                ck(cudaEventRecord(end), "end");
+                ck(cudaEventSynchronize(end), "wait");
+                float ms = 0;
+                ck(cudaEventElapsedTime(&ms, begin, end), "elapsed");
+                std::printf("prefill %s %.3f us\n", stream ? "stream" : "partitioned", 1000 * ms / repeats);
+            }
+            cudaEventDestroy(begin);
+            cudaEventDestroy(end);
+        }
+        if (pass == 0) {
+            // Repeat a subwindow at a different CTA offset without changing the positions.
+            constexpr int offset = 37, sub = 192;
+            if (!k::qsa_prompt_stream(keys, stride, q + offset * 512, dev + offset * k::kStepCount,
+                                      steps.data() + offset * k::kStepCount, sub, pitch, width, s, scores, got,
+                                      scratch, bytes, nullptr)) { ok = false; break; }
+            std::vector<int32_t> slice(sub * width);
+            ck(cudaMemcpy(slice.data(), got, slice.size() * 4, cudaMemcpyDeviceToHost), "subwindow");
+            for (int r = 0; r < sub; ++r) {
+                const int live = steps[(offset + r) * k::kStepCount + k::kStepWidth];
+                const auto start = slice.begin() + r * width;
+                ok = ok && std::equal(start, start + live, a.begin() + (offset + r) * width);
+            }
+        }
+        if (pass == 2) {
+            for (int r : {0, 1, 2, 3, 252, 253, 254, 255}) {
+                const auto cells = reference_row(h.data(), query.data() + 512 * r, steps.data() + k::kStepCount * r, stride);
+                ok = ok && std::equal(cells.begin(), cells.end(), b.begin() + r * width);
+            }
+        }
+        std::fill(query.begin(), query.end(), 0.f);
+    }
+    std::printf("streaming prefill: ordered selection, shifted subwindow, ties and double reference: %s\n", ok ? "ok" : "FAIL");
+    cudaFree(keys); cudaFree(q); cudaFree(dead); cudaFree(scores);
+    cudaFree(dev); cudaFree(ref); cudaFree(got); cudaFree(scratch);
+    return ok;
 }
 
 bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted, bool require_cluster = false) {
     const k::QsaShapes s = k::qsa_real_shapes();
-    const int64_t max_blocks = capacity / s.idx_block + 2, cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int64_t max_blocks = capacity / s.idx_block + 2, cap = k::qsa_selection_capacity(s);
     std::vector<int32_t> steps((size_t) (nq * k::kStepCount));
     for (int64_t i = 0; i < nq; ++i) {
         int32_t* st = steps.data() + i * k::kStepCount;
@@ -77,7 +206,6 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
     constexpr int kSets = 6;
     const char* const set_names[kSets] = {"continuous", "64 levels", "equal scores", "equal below the tail", "rising",
                                           "one partition"};
-    const bool tail_raised[kSets] = {true, true, false, true, true, true};
     std::vector<float> sets[kSets];
     for (auto& v : sets) v.resize((size_t) (nq * max_blocks));
     std::vector<float>&scores = sets[0], &tied = sets[1], &equal = sets[2], &level = sets[3], &rising = sets[4], &one = sets[5];
@@ -164,7 +292,7 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
         ck(cudaMemcpy(b.data(), ids_new, b.size() * 4, cudaMemcpyDeviceToHost), "down");
         same_new[set] = matches(sc, b, "dispatched");
         same_part[set] = nq;
-        if (counted && tail_raised[set]) {
+        if (counted) {
             // the whole call, then slices of three queries; both must be the reference's cells
             for (const uint64_t bytes : {part_bytes, part_slice}) {
                 ck(cudaMemset(ids_part, 0xff, a.size() * 4), "memset");
@@ -199,7 +327,7 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
         std::vector<int32_t> single((size_t) width);
         ck(cudaMemcpy(single.data(), ids_new, single.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "download single");
         bool alone = std::equal(single.begin(), single.end(), b.begin() + middle * cap);
-        if (counted && tail_raised[set]) {
+        if (counted) {
             alone = alone && k::qsa_block_topk_part(d_scores + middle * max_blocks, d_steps + middle * k::kStepCount, 1, max_blocks,
                                                     cap, s, ids_part, d_part, part_bytes, nullptr, one_active);
             ck(cudaMemcpy(single.data(), ids_part, single.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "download single");
@@ -238,7 +366,7 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
     for (int set = 0; set < kSets; ++set) {
         ok = ok && same_new[set] == nq && same_part[set] == nq;
         sets_line += std::string(set ? ", " : "") + set_names[set] + " " + std::to_string(same_new[set]);
-        if (counted && tail_raised[set]) sets_line += "+" + std::to_string(same_part[set]);
+        if (counted) sets_line += "+" + std::to_string(same_part[set]);
         sets_line += "/" + std::to_string(nq);
     }
     std::printf("%s context %lld under a capacity of %lld (%lld blocks), %lld queries %s: reference %.3f ms, "
@@ -249,9 +377,104 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
     std::printf("; identical ids (dispatched%s): %s\n", counted ? "+partitioned" : "", sets_line.c_str());
     return ok;
 }
+
+// (Lapilli) One call whose rows have every length (a masked padding row, the identity, one block too many, the context's end) and whose scores
+// are no ordinary numbers: NaN, infinities, both zeros, subnormals. decode_cluster_parity has such cases, and returns before the first one on a
+// card without clusters. Every word of the ids is compared, those between the rows and around the buffer too: nothing may write them.
+bool special_rows(int64_t capacity) {
+    const k::QsaShapes s = k::qsa_real_shapes();
+    const int64_t R = s.idx_block, max_blocks = capacity / R + 2, cap = k::qsa_selection_capacity(s) + 13, guard = 64;
+    const int64_t lengths[] = {0, 1, 3, 4, 7, 2047, 2048, 2049, 2051, 2052, 2053, 2054, 2055, 2056, 4095, 4096, 4097, 9001, 16386,
+                               capacity - 3, capacity - 2, capacity - 1, capacity};
+    constexpr int kKinds = 8;
+    const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
+    const int64_t n_len = (int64_t) (sizeof lengths / sizeof lengths[0]), nq = n_len * kKinds;
+    std::vector<int32_t> steps((size_t) (nq * k::kStepCount));
+    std::vector<float> scores((size_t) (nq * max_blocks), 0.0f);
+    std::mt19937 rng((uint32_t) capacity);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    for (int64_t i = 0; i < nq; ++i) {
+        int32_t* st = steps.data() + i * k::kStepCount;
+        const int64_t n_kv = lengths[i % n_len];
+        if (n_kv == 0) {   // as Verifier::stage_batch pads a window
+            st[k::kStepPos] = 0; st[k::kStepNKv] = 0; st[k::kStepNBid] = -1; st[k::kStepWidth] = 0;
+            continue;
+        }
+        st[k::kStepPos] = (int32_t) (n_kv - 1);
+        st[k::kStepNKv] = (int32_t) n_kv;
+        st[k::kStepNBid] = (int32_t) (n_kv / R);
+        st[k::kStepWidth] = (int32_t) k::qsa_selection_width(n_kv, s);
+        float* row = scores.data() + i * max_blocks;
+        for (int64_t b = 0; b <= n_kv / R; ++b) {   // the unfinished block's score too: it is kept whatever it is
+            const float g = nd(rng);
+            const uint32_t u = rng() % 100;
+            switch (i / n_len) {
+                case 0: row[b] = u < 15 ? nan : g; break;
+                case 1: row[b] = nan; break;
+                case 2: row[b] = u < 5 ? inf : u < 15 ? -inf : g; break;
+                case 3: row[b] = u < 40 ? -0.0f : u < 80 ? 0.0f : -std::fabs(g) * 1e-3f; break;
+                case 4: row[b] = (float) (u % 7) * 1e-41f * (u & 8 ? -1.0f : 1.0f); break;
+                case 5: row[b] = inf; break;
+                case 6: row[b] = -inf; break;
+                default: { const float v[] = {nan, inf, -inf, 0.0f, -0.0f, 1e-41f, 3.4e38f, -3.4e38f, 1.0f, 1.0000001f}; row[b] = v[u % 10]; }
+            }
+        }
+    }
+    const size_t words = (size_t) (nq * cap + 2 * guard);
+    int32_t *d_steps = nullptr, *d_ref = nullptr, *d_new = nullptr;
+    float* d_scores = nullptr;
+    ck(cudaMalloc(&d_steps, steps.size() * 4), "malloc");
+    ck(cudaMalloc(&d_scores, scores.size() * 4), "malloc");
+    ck(cudaMalloc(&d_ref, words * 4), "malloc");
+    ck(cudaMalloc(&d_new, words * 4), "malloc");
+    ck(cudaMemcpy(d_steps, steps.data(), steps.size() * 4, cudaMemcpyHostToDevice), "upload");
+    ck(cudaMemcpy(d_scores, scores.data(), scores.size() * 4, cudaMemcpyHostToDevice), "upload");
+    ck(cudaMemset(d_ref, 0xa5, words * 4), "memset");
+    ck(cudaMemset(d_new, 0xa5, words * 4), "memset");
+    k::qsa_block_topk_ref(d_scores, d_steps, nq, max_blocks, cap, s, d_ref + guard, nullptr);
+    k::qsa_block_topk(d_scores, d_steps, nq, max_blocks, cap, s, d_new + guard, nullptr);
+    ck(cudaDeviceSynchronize(), "sync");
+    std::vector<int32_t> ref(words), got(words), want(words);
+    std::memset(want.data(), 0xa5, words * 4);
+    ck(cudaMemcpy(ref.data(), d_ref, words * 4, cudaMemcpyDeviceToHost), "down");
+    ck(cudaMemcpy(got.data(), d_new, words * 4, cudaMemcpyDeviceToHost), "down");
+    cudaFree(d_steps); cudaFree(d_scores); cudaFree(d_ref); cudaFree(d_new);
+    for (int64_t i = 0; i < nq; ++i) {   // the processor's: the best complete blocks by key, the lower index first, then the unfinished block
+        const int64_t n_kv = steps[(size_t) (i * k::kStepCount + k::kStepNKv)], blocks = n_kv / R;
+        const float* row = scores.data() + i * max_blocks;
+        std::vector<int32_t> order((size_t) blocks);
+        for (int64_t b = 0; b < blocks; ++b) order[(size_t) b] = (int32_t) b;
+        std::stable_sort(order.begin(), order.end(), [&](int32_t x, int32_t y) {
+            return k::two_pass::order_key_host(row[x]) > k::two_pass::order_key_host(row[y]);
+        });
+        order.resize((size_t) std::min<int64_t>(blocks, s.idx_top_k / R));
+        std::sort(order.begin(), order.end());
+        int32_t* out = want.data() + guard + i * cap;
+        for (const int32_t b : order)
+            for (int64_t c = 0; c < R; ++c) *out++ = (int32_t) (b * R + c);
+        for (int64_t c = blocks * R; c < n_kv; ++c) *out++ = (int32_t) c;
+    }
+    int64_t bad_ref = 0, bad_new = 0, first = -1;
+    for (size_t i = 0; i < words; ++i) {
+        bad_ref += ref[i] != want[i];
+        bad_new += got[i] != want[i];
+        if (first < 0 && got[i] != want[i]) first = (int64_t) i - guard;
+    }
+    const std::string where = first >= 0 ? " (first: row " + std::to_string(first / cap) + ", word " + std::to_string(first % cap) + ")" : "";
+    std::printf("%s rows of %lld lengths side by side x %d kinds of special scores, capacity %lld: words that are not the processor's: "
+                "reference %lld, dispatched %lld%s\n", bad_ref || bad_new ? "FAIL" : "PASS", (long long) n_len, kKinds, (long long) capacity,
+                (long long) bad_ref, (long long) bad_new, where.c_str());
+    return bad_ref == 0 && bad_new == 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 2 && std::strcmp(argv[1], "--exp") == 0) {
+        if (!basalt::core::read_exp(argv[2])) return 2;
+        argv += 2;
+        argc -= 2;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--stream") == 0) return streaming_case(true) ? 0 : 1;
     if (argc > 1 && std::strcmp(argv[1], "--cluster-512k") == 0) {
         bool ok = true;
         for (const int64_t context : {9000, 262144, 524288}) {
@@ -265,11 +488,12 @@ int main(int argc, char** argv) {
         // 4,608 blocks), and the long contexts themselves.  For the partitioned select: one partition, both sides of
         // 16 partitions (262,144 cells: past it a level of merges), a last partition of fewer blocks than it keeps
         // (262,160 and 327,720 cells), and both sides of 256 partitions (4,194,304 cells: two levels of merges)
-        const int64_t cases[][2] = {{9000, 9000},     {135160, 135160}, {135176, 135176},   {2100, 262144},
+        const int64_t cases[][2] = {{2100, 36864},    {9000, 9000},     {135160, 135160}, {135176, 135176},   {2100, 262144},
                                     {9000, 262144},   {32768, 262144},  {262100, 262144},   {262144, 262144},
                                     {262160, 524288}, {300001, 524288}, {327720, 1048576},  {524288, 524288},
                                     {9000, 1048576},  {800003, 1048576}, {1048576, 1048576}};
-        bool ok = true;
+        bool ok = streaming_case();
+        for (const int64_t capacity : {36864, 135160, 135176, 262144}) ok = special_rows(capacity) && ok;   // the register kernel twice, then wide
         for (const auto& c : cases) {
             ok = run_case(c[0], 8, 3, c[1], false) && ok;     // a decode window's call
             ok = run_case(c[0], 64, 3, c[1], true) && ok;     // the prompt path's

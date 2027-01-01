@@ -1,14 +1,19 @@
 """A request's prompt: rendering, thinking switches, encoding, images and video, fitting, and its progress lines."""
 from __future__ import annotations
 
+import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
+from serve.api.grammar import tool_grammar_enabled
 from serve.engine.errors import EngineStarting, ModelBusy
-from serve.frontend import (EFFORT_TIERS, ToolsWithDeferred, effort_kwargs, images_of, mark_think_literals, media_of,
-                            unmark_think_literals)
-from serve.prompt import CTX_SLACK, PromptText, log_shortening, overflow_error, room_error
+from serve.frontend import (EFFORT_TIERS, IMAGE_OPTIONS, VIDEO_SAMPLING, ToolsWithDeferred, effort_kwargs, forced_call, images_of,
+                            mark_think_literals, media_of, unmark_think_literals)
+from serve.prompt import CTX_SLACK, PromptText, log_shortening, overflow_error, replace_surrogates, room_error
+from serve.prompt_prefix_cache import PromptPrefixCache
 from serve.engine.image_source import POLICY, USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
+from serve.engine.media_file import image_memo
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES, _unlink_quietly
 from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, slot_tag
 import json
@@ -16,6 +21,7 @@ import os
 from serve.frontend import literal_matcher
 from serve.prompt import PromptIds, reply_head
 from serve.service_core import _cut_after, _encode_cut, _message_text, _open_text
+from serve.util.client import check_client
 from serve.util.text import control_literals
 
 
@@ -24,8 +30,29 @@ OMITTED_IMAGE = "[image omitted: it could not be read]"
 OMITTED_VIDEO = "[video omitted: it could not be read]"
 
 
+@dataclass(frozen=True)
+class _DisabledTools:
+    """Declarations kept in the prompt prefix on a turn that cannot call them."""
+    declarations: list[dict]
+
+def _sizing_words(item: dict) -> str:
+    return "resize=0" if item.get("do_resize") is False else \
+        " ".join(f"{k}={item[k]}" for k in ("min_pixels", "max_pixels") if k in item)
+
+
 class ServicePrompt:
     """Service's prompt work: render and encode a request, place its media, fit it, note it and report progress."""
+
+    def chat_tools(self, choice, tools, raw_tools=None):
+        """Resolve tool choice once for prompt rendering, reply parsing and the forced opening."""
+        def opening(name):
+            if name and not (self.grammar_engine and tool_grammar_enabled(self.grammar, raw_tools, tools)):
+                return self.dialect.unguarded_opening(name, tools)
+            return self.dialect.forced_opening(name)
+
+        offered, force = forced_call(choice, tools, opening)
+        prompt_tools = _DisabledTools(tools) if tools and offered is None else tools
+        return prompt_tools, offered, force
 
     def continuation(self, messages, force=None, cont=None) -> str | None:
         """What a request continues, after llama.cpp's prefill-assistant (on by default, tools/server
@@ -57,6 +84,8 @@ class ServicePrompt:
         kwargs = self.minimal_off(kwargs)
         if kwargs.get("reasoning_effort") not in (None, ""):
             kwargs = dict(kwargs, reasoning_effort=self.dialect.effort_level(kwargs["reasoning_effort"]))
+        if self.terse and self.dialect.terse_block and "terse" not in kwargs:
+            kwargs = dict(kwargs, terse=True)              # the server's terse default; a request's own value wins
         return self.dialect.template_kwargs(kwargs)
 
     def effort_tiers(self) -> tuple[list[str], str | None]:
@@ -81,9 +110,16 @@ class ServicePrompt:
                 return kwargs, self.render_text(probe, None, kwargs)[0]
             except ValueError:
                 return kwargs, None
+
+        rejected = []
         levels: dict[str, str] = {}                  # rendered prompt -> the dialect's own tier name (highest first)
         for tier in EFFORT_TIERS:
             kwargs, rendered = request(tier)
+            native_kwargs = self.dialect.template_kwargs({"enable_thinking": True, "reasoning_effort": tier})
+            try:
+                self.template.render(probe, None, **native_kwargs)
+            except ValueError:
+                rejected.append(tier)
             if rendered is not None and kwargs.get("enable_thinking") is not False:
                 eff = kwargs.get("reasoning_effort")
                 native = self.dialect.effort_level(eff) if eff not in (None, "") else tier
@@ -97,7 +133,7 @@ class ServicePrompt:
         if none_same and default == "none":
             default = levels[request("none")[1]]
         result = ([*levels.values(), *([] if none_same else ["none"])], default)
-        self._effort_probe = (key, result)
+        self._effort_probe = (key, result, tuple(reversed(rejected)))
         return result
 
     def supported_efforts(self) -> list[str]:
@@ -110,6 +146,15 @@ class ServicePrompt:
         """The `reasoning` object of this model's row in /v1/models."""
         supported, default = self.effort_tiers()
         return {"supported_efforts": supported, "default_effort": default}
+
+    def effort_caps(self) -> dict:
+        """The reasoning-effort fields from llama.cpp's /props `chat_template_caps`."""
+        if not self.dialect.caps["supports_reasoning_effort"]:
+            return {"reasoning_effort_levels": [], "reasoning_effort_rejected": []}
+        supported = self.supported_efforts()
+        levels = [tier for tier in reversed(supported) if tier != "none"]
+        return {"reasoning_effort_levels": levels,
+                "reasoning_effort_rejected": list(self._effort_probe[2]) if levels else []}
 
     def render_prompt(self, messages, tools, kwargs, continued=None) -> str:
         """Render the template. With `effort_end`, a non-default effort is rendered as the default up to the answer
@@ -145,14 +190,22 @@ class ServicePrompt:
         off leaves it out. Its text is plain only where it spells a control text, so a reply cut short goes on from
         the whole cache (_exact_resume). A reply with no message before it has no header to follow: it goes on in
         its own turn, as with thinking on (a template refuses a conversation with no message)."""
-        if isinstance(tools, ToolsWithDeferred):      # the template takes only the tools that are not deferred
-            tools = tools.eager
         if continued == "content" and len(messages) > 1 and not self.thinking_on(kwargs):
             prompt, plain, cuts = self.render_text(messages[:-1], tools, kwargs)
             start = len(prompt)
-            prompt += _open_text(messages, continued)
+            prompt = replace_surrogates(prompt + _open_text(messages, continued))
             plain = [*plain, *self._literal_spans(prompt, [(start, len(prompt))])]
             return prompt, plain, [*cuts, *([start] if start else [])]
+        disabled = isinstance(tools, _DisabledTools)
+        if disabled:
+            tools = tools.declarations
+        if isinstance(tools, ToolsWithDeferred):      # the template takes only the tools that are not deferred
+            tools = tools.eager
+        if disabled and tools:
+            # State the restriction after the shared history, before any assistant prefill.
+            role = "system" if self.dialect.late_system else "user"
+            at = len(messages) - (1 if continued else 0)
+            messages = [*messages[:at], {"role": role, "content": "Do not call tools on this turn. Answer directly."}, *messages[at:]]
         segmented = getattr(self.template, "render_spans", None)
         if segmented is not None:
             args = self.template_args(kwargs)
@@ -163,12 +216,12 @@ class ServicePrompt:
                 plain, cuts = [(a, min(b, end)) for a, b in plain if a < end], [c for c in cuts if c < end]
             else:
                 prompt, plain, cuts = segmented(messages, tools=tools, **args)
+            prompt = replace_surrogates(prompt)
             return prompt, self._literal_spans(prompt, plain), cuts
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         prompt = self.render_prompt(marked, marked_tools, kwargs, continued)
-        if not changed:
-            return prompt, [], []
-        return *unmark_think_literals(prompt, self.literals), []
+        prompt, plain = unmark_think_literals(prompt, self.literals) if changed else (prompt, [])
+        return replace_surrogates(prompt), plain, []
 
     def _literal_spans(self, text: str, spans: list) -> list:
         """(Lapilli) Those of `spans` (the data segments of a prompt, ascending) in which a control text starts: the only ones
@@ -260,8 +313,7 @@ class ServicePrompt:
         return bool(state) and state.startswith("on")
 
     def _check_videos(self, items) -> None:
-        """Refuse, before anything is read, a request whose videos cannot reach the prompt; the sampling a part asks
-        for must be in range."""
+        """Check video support, sources and per-part options before reading any media."""
         if self.vision is None:
             _refuse_images("this server was started without image input (--vision), so it cannot read videos")
         if not self.dialect.video_pad:
@@ -276,6 +328,10 @@ class ServicePrompt:
                 _refuse_images(f"a video's fps must be a number above 0 and at most 60, not {fps!r}")
             if frames is not None and (isinstance(frames, bool) or not isinstance(frames, int) or not 4 <= frames <= 768):
                 _refuse_images(f"a video's max_frames must be a whole number from 4 to 768, not {frames!r}")
+            offset = item.get("timestamp_offset")
+            if offset is not None and (isinstance(offset, bool) or not isinstance(offset, (int, float))
+                                       or not 0 <= offset <= sys.float_info.max):
+                _refuse_images("a video's timestamp_offset must be a finite nonnegative number of seconds")
 
     def _video_state_check(self) -> None:
         """Refuse the video when the encoder process reads none (no FFmpeg found); the reason is its own."""
@@ -415,6 +471,19 @@ class ServicePrompt:
             _refuse_images("a system prompt cannot hold an image")
         if not all(images):
             _refuse_images(IMAGE_USAGE)
+        for item in media_of(messages):
+            if item["type"] != "image":
+                continue
+            lo, hi, resize = (item.get(k) for k in IMAGE_OPTIONS)
+            for name, n in (("min_pixels", lo), ("max_pixels", hi)):
+                if n is not None and (isinstance(n, bool) or not isinstance(n, int) or not 0 < n < 1 << 63):
+                    _refuse_images(f"an image's {name} must be a whole number above 0, not {n!r}")
+            if resize is not None and not isinstance(resize, bool):
+                _refuse_images(f"an image's do_resize must be true or false, not {resize!r}")
+            if lo is not None and hi is not None and lo > hi:
+                _refuse_images(f"an image's min_pixels ({lo}) is above its max_pixels ({hi})")
+            if resize is False and (lo is not None or hi is not None):
+                _refuse_images("an image with do_resize false takes no min_pixels or max_pixels")
 
     def count_media_tokens(self, messages, tools, kwargs, force, image_access, media, continued=None):
         """Count even an over-context prompt. No generation will consume the embeddings."""
@@ -457,21 +526,63 @@ class ServicePrompt:
             print(f"[server] images={len(images)} videos={len(videos)} image_tokens={tokens} "
                   f"vision_mode={self.vision.mode} media_ms={ms:.1f}", flush=True)
             # each video's marker becomes its groups' text before the prompt is tokenized
-            spliced = [self.dialect.video_text(r.times, r.rows) for r in results if not isinstance(r, int)] if videos else None
+            if videos:
+                spliced = []
+                for item, result in zip(media, results):
+                    if item["type"] == "video":
+                        offset = item.get("timestamp_offset")
+                        # Cached group times stay relative to the clip.
+                        times = [t + offset for t in result.times] if offset else result.times
+                        spliced.append(self.dialect.video_text(times, result.rows))
+        img_counts = tuple(r for r in results if isinstance(r, int)) if images else None
+        lead = self.tok.encode(self.dialect.nothink_lead + force, parse_special=True) \
+            if force and kwargs.get("enable_thinking", True) is False else []
+        if media and type(self).encode_prompt is ServicePrompt.encode_prompt and "encode_prompt" not in self.__dict__:
+            ids = self._encode_prompt_cached(messages, tools, kwargs, spliced, force, img_counts, continued)
+            images = []                                 # their rows are in place
+        else:
+            ids = self.encode_prompt(messages, tools, kwargs, spliced, continued=continued) + lead
         # (Lapilli) the reply's head is measured on the rendered prompt, before a forced call's opening ends it
-        ids = self.encode_prompt(messages, tools, kwargs, spliced, continued=continued)
         count, opens, _ = self._reply_head(kwargs) if continued is None else (0, [], "")
-        head = count if count and ids[len(ids) - count:] == opens else 0
-        if force and kwargs.get("enable_thinking", True) is False:
-            lead = self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
-            ids = ids + lead
-            head += len(lead) if head else 0
+        end = len(ids) - len(lead)
+        head = count + len(lead) if count and list(ids[max(0, end - count):end]) == list(opens) else 0
         if images:
-            ids = self._expand_images(ids, [r for r in results if isinstance(r, int)])
+            ids = self._expand_images(ids, list(img_counts))
         if head:
-            ids = PromptIds(ids)
+            if type(ids) is list:
+                ids = PromptIds(ids)
             ids.head = head
         return ids
+
+    def _encode_prompt_cached(self, messages, tools, kwargs, videos=None, force=None, img_counts=None, continued=None):
+        cache = getattr(self, "_prompt_prefix_cache", None)
+        if cache is None:
+            cache = PromptPrefixCache(max_entries=8)
+            self._prompt_prefix_cache = cache
+        kwargs = self.thinking_kwargs(kwargs)
+        prompt, plain, cuts = self.render_text(messages, tools, kwargs, continued)
+        if videos is not None:
+            prompt, plain, cuts = self._splice_videos(prompt, plain, cuts, videos)
+        tail_ids = ()
+        if force and kwargs.get("enable_thinking", True) is False:
+            tail_ids = tuple(self.tok.encode(self.dialect.nothink_lead + force, parse_special=True))
+        img_spec = None
+        if img_counts is not None:
+            pad = self.tok.encode(self.dialect.image_pad, parse_special=True)[0]
+            start = self.tok.encode(self.dialect.image_start, parse_special=True)[0] if self.dialect.image_start else None
+            literal = tuple(self.tok.encode(self.dialect.image_pad, parse_special=False))
+            img_spec = (pad, start, literal)
+        return cache.encode(
+            self.tok,
+            prompt,
+            plain,
+            cuts,
+            tail_ids=tail_ids,
+            img_counts=img_counts,
+            img_spec=img_spec,
+            expand_fn=lambda p, cnt: self.dialect.image_ids(self.tok, p, cnt),
+            refuse_fn=_refuse_images,
+        )
 
     def _expand_images(self, ids: list[int], counts: list[int]) -> list[int]:
         """Each image's pad expanded to one per image token; a pad not after <|vision_start|> is message text."""
@@ -516,6 +627,26 @@ class ServicePrompt:
             max_new = max(1, room)          # fit_max_tokens: shorten rather than 400
         return ids, self.thinking_on(kwargs, force), max_new
 
+    @staticmethod
+    def _set_reused_from_progress(s: dict, pp: dict) -> None:
+        """Record the active read's RESUME prefix count on `s` once, until DONE reports the final value."""
+        cache = pp.get("cache")
+        if s.get("reused") is None and isinstance(cache, int) and not isinstance(cache, bool) and cache >= 0:
+            s["reused"] = min(cache, int(s.get("prompt_tokens") or cache))
+
+    def _note_read_reused(self, st=None) -> None:
+        """Publish this thread's RESUME prefix count on `st` during prefill so /slots can distinguish
+        cached prefix tokens from newly read ones before the first generated token."""
+        progress = getattr(self.engine, "prompt_progress", None)
+        pp = (progress() or {}) if callable(progress) else {}
+        cache = pp.get("cache")
+        if not isinstance(cache, int) or isinstance(cache, bool) or cache < 0:
+            return
+        with self.status_lock:
+            s = self.status if st is None else st
+            if s.get("first_token") is None:
+                self._set_reused_from_progress(s, pp)
+
     def _note(self, n, evs, st=None, rate=None):
         with self.status_lock:
             s = self.status if st is None else st
@@ -531,8 +662,7 @@ class ServicePrompt:
                 ms = pp.get("ms")
                 s["prompt_ms"] = round(ms, 1) if isinstance(ms, (int, float)) else s.get("prompt_ms")
                 # the reused prefix as the engine's RESUME line said it, until its DONE line gives it
-                if s.get("reused") is None and isinstance(pp.get("cache"), int):
-                    s["reused"] = min(pp["cache"], int(s.get("prompt_tokens") or pp["cache"]))
+                self._set_reused_from_progress(s, pp)
             (self.rate if rate is None else rate).append((time.time(), n))   # live rate window
             for ev in evs:
                 if ev.kind == "reasoning":
@@ -594,6 +724,8 @@ class ServicePrompt:
                 slot = self._slot_of(cur)
                 prompt_tokens, started = cur.get("prompt_tokens", 0), cur.get("started", now)
             pr = getattr(self.engine, "progress", None)   # (position, prompt tokens); a reused prefix counts as read
+            if pr and not getattr(self.engine, "owns_progress", True):
+                pr = None   # a waiting slot also sends heartbeats while another slot reads
             done = f"{pr[0]}/{pr[1]}" if pr and pr[1] else f"{prompt_tokens}"   # as read
             # the engine's average over the tokens it read for this request (a reused prefix is not in it)
             pp = getattr(self.engine, "prefill_tok_s_mean", None) if pr and pr[1] else None
@@ -669,37 +801,40 @@ class ServicePrompt:
 
     def _encode_items(self, media, images, videos, image_access):
         # before the fifo: a slow source must not hold the turn
-        read = iter(self.vision.read(images, image_access)) if images else iter(())
-        datas, video_bytes = [], 0
-        for item in media:
-            if item["type"] == "image":
-                datas.append(next(read))
-            else:
-                data = self.vision.read_video(item["source"], image_access)
-                video_bytes += len(data)
-                if video_bytes > VIDEO_REQUEST_BYTES:
-                    raise ValueError(f"the request's videos are larger than {VIDEO_REQUEST_BYTES >> 20} MiB")
-                datas.append(data)
-        held = sum(len(d) for d in {id(d): d for d in datas}.values())
-        with self.images_lock:
-            if self.images_waiting + held > IMAGE_WAITING_BYTES:
-                raise ModelBusy("too many images are waiting to be encoded; try again shortly")
-            self.images_waiting += held
-        try:
-            # encode under the fifo: the encoder and a running engine must not use the GPU together
-            with self.fifo:
-                if getattr(self.vision, "in_engine", False) or self._vision_down():
-                    self.ensure_loaded()
-                started = time.monotonic()
-                if not videos:
-                    self.embeddings.path, results = self.vision.encode(datas)
+        with image_memo(self.vision):
+            read = iter(self.vision.read(images, image_access)) if images else iter(())
+            datas, video_bytes = [], 0
+            for item in media:
+                if item["type"] == "image":
+                    datas.append(next(read))
                 else:
-                    jobs = [(item["type"], data, None if item["type"] == "image" else
-                             {"max_tokens": self.video_max_tokens, **{k: item[k] for k in ("fps", "max_frames") if k in item}})
-                            for item, data in zip(media, datas)]
-                    self.embeddings.path, results = self.vision.encode_media(jobs)
-                ms = (time.monotonic() - started) * 1000
-        finally:
+                    data = self.vision.read_video(item["source"], image_access)
+                    video_bytes += len(data)
+                    if video_bytes > VIDEO_REQUEST_BYTES:
+                        raise ValueError(f"the request's videos are larger than {VIDEO_REQUEST_BYTES >> 20} MiB")
+                    datas.append(data)
+            held = sum(len(d) for d in {id(d): d for d in datas}.values())
             with self.images_lock:
-                self.images_waiting -= held
-        return results, ms
+                if self.images_waiting + held > IMAGE_WAITING_BYTES:
+                    raise ModelBusy("too many images are waiting to be encoded; try again shortly")
+                self.images_waiting += held
+            try:
+                # encode under the fifo: the encoder and a running engine must not use the GPU together
+                with self.fifo:
+                    check_client()                      # it may have left while it waited for this turn
+                    if getattr(self.vision, "in_engine", False) or self._vision_down():
+                        self.ensure_loaded()
+                    started = time.monotonic()
+                    sizes = [_sizing_words(item) if item["type"] == "image" else "" for item in media]
+                    if not videos and not any(sizes):
+                        self.embeddings.path, results = self.vision.encode(datas)
+                    else:
+                        jobs = [(item["type"], data, words or None if item["type"] == "image" else
+                                 {"max_tokens": self.video_max_tokens, **{k: item[k] for k in VIDEO_SAMPLING if k in item}})
+                                for item, data, words in zip(media, datas, sizes)]
+                        self.embeddings.path, results = self.vision.encode_media(jobs)
+                    ms = (time.monotonic() - started) * 1000
+            finally:
+                with self.images_lock:
+                    self.images_waiting -= held
+            return results, ms

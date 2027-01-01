@@ -2,12 +2,11 @@
 #include "models/mistral5/kernels/prompt_v70.hpp"
 
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -16,7 +15,7 @@ using basalt::kernels::f16_row, basalt::kernels::f32_from_f16;
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("mistral5 ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("mistral5 %s: %s", what, cudaGetErrorString(e));
 }
 
 // KERNEL: from here to the matching line the code also runs under an emulator.
@@ -129,14 +128,14 @@ void gdp_gate_norm_f16(const float* x, const float* gate, int64_t ld, const floa
 
 void latent_sum(const float* e, const int32_t* map, const float* w, int tokens, int k, int width, float* out, void* stream) {
     if (tokens <= 0) return;
-    if (k > kSlots || width > kColumns * kThreads) throw std::runtime_error("mistral5 latent_sum: at most 16 slots and 768 values a row");
+    if (k > kSlots || width > kColumns * kThreads) basalt::throw_runtime("mistral5 latent_sum: at most 16 slots and 768 values a row");
     latent_sum_kernel<<<(unsigned) tokens, kThreads, 0, (cudaStream_t) stream>>>(e, map, w, k, width, out);
     check("latent_sum");
 }
 
 void latent_norm_f16(const float* a, const float* b, int tokens, int width, const float* norm, float eps, uint16_t* out, void* stream) {
     if (tokens <= 0) return;
-    if (width > kColumns * kThreads) throw std::runtime_error("mistral5 latent_norm_f16: at most 768 values a row");
+    if (width > kColumns * kThreads) basalt::throw_runtime("mistral5 latent_norm_f16: at most 768 values a row");
     latent_norm_f16_kernel<<<(unsigned) tokens, kThreads, 0, (cudaStream_t) stream>>>(a, b, width, norm, eps, out);
     check("latent_norm_f16");
 }

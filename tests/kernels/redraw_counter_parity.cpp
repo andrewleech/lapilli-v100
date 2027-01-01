@@ -4,6 +4,7 @@
 //   - mask redraw (kRedrawMaskBit): P(y=1) ~ 0.35/0.60 = 0.5833
 //   - bias redraw (kRedrawBiasBit): P(y=1) ~ 0.35/0.60 = 0.5833
 //   - greedy redraw (temperature=0): token 1 with both counters
+// (Lapilli) and HeadDraws::redraw with the sampler a window of drawn drafts had: each row's pick is the one made without them.
 #include "basalt/core/head_draws.hpp"
 #include "basalt/kernels/sampler.hpp"
 
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <vector>
 
 namespace {
@@ -22,6 +24,72 @@ void check_cuda(cudaError_t e, const char* what) {
         std::fprintf(stderr, "CUDA error at %s: %s\n", what, cudaGetErrorString(e));
         std::exit(2);
     }
+}
+
+// (Lapilli) The model gives 0.50 / 0.20 / 0.30, the drafter drew token 2 from 0.50 / 0.10 / 0.40 for each of three rows, and the
+// grammar refuses it. Drawn again, a row gives token 0 with 0.50 / 0.70, as without drafts: one still tested by the window's
+// first draft would draw from what that draft leaves, 0.21 / 0.40.
+bool redraw_leaves_drafts(cudaStream_t s) {
+    constexpr int kVocab = 3, kRows = 3, kTrials = 4000;
+    std::vector<float> logits, q_p;
+    std::vector<int> q_ids;
+    const std::vector<int> drafts(kRows, 2);
+    for (int t = 0; t < kRows; ++t) {
+        for (const float p : {0.50f, 0.20f, 0.30f}) logits.push_back(std::log(p));
+        for (const float q : {0.50f, 0.10f, 0.40f}) q_p.push_back(q);
+        for (int v = 0; v < kVocab; ++v) q_ids.push_back(v);
+    }
+    std::vector<void*> taken;
+    const auto take = [&](size_t bytes) {
+        void* p = nullptr;
+        check_cuda(cudaMalloc(&p, bytes), "malloc redraw");
+        taken.push_back(p);
+        return p;
+    };
+    const auto on_card = [&](const auto& host) {
+        void* p = take(host.size() * sizeof(host[0]));
+        check_cuda(cudaMemcpy(p, host.data(), host.size() * sizeof(host[0]), cudaMemcpyHostToDevice), "copy redraw");
+        return p;
+    };
+    basalt::core::HeadRows rows;
+    rows.logits = static_cast<float*>(on_card(logits));
+    rows.stream = s;
+    basalt::kernels::SamplerParams plain;
+    plain.top_k = kVocab;
+    plain.top_p = 1.0f;
+    plain.min_p = 0.0f;
+    plain.temperature = 1.0f;
+    plain.greedy = false;
+    plain.seed = 987654321ull;
+    basalt::kernels::SamplerParams window = plain;
+    window.drafts = static_cast<int*>(on_card(drafts));
+    window.q_ids = static_cast<int*>(on_card(q_ids));
+    window.q_p = static_cast<float*>(on_card(q_p));
+    window.q_n = kVocab;
+    window.n_drawn = kRows;
+    auto* d_pick = static_cast<int32_t*>(take(sizeof(int32_t)));
+    basalt::core::HeadDraws draws;
+    draws.init(kVocab, take);
+    const uint32_t mask[1] = {0b011u};
+    int64_t differ = 0, first = 0, all = 0;
+    for (int i = 0; i < kTrials; ++i)
+        for (int row = 0; row < kRows; ++row, ++all) {
+            plain.counter = window.counter = 5000ull + (uint64_t) i * kRows;
+            int32_t a = -1, b = -1;
+            std::string err;
+            if (!draws.redraw(rows, row, plain, mask, nullptr, false, d_pick, &a, err) ||
+                !draws.redraw(rows, row, window, mask, nullptr, false, d_pick, &b, err)) {
+                std::printf("  redraw: %s\n", err.c_str());
+                return false;
+            }
+            differ += a != b;
+            first += b == 0;
+        }
+    for (void* p : taken) cudaFree(p);
+    const double share = (double) first / (double) all, due = 0.50 / 0.70;
+    std::printf("  a window's drafts:         %lld of %lld rows drawn again differ from the plain draw; P(y=0)=%.4f (err=%+.4f)\n",
+                (long long) differ, (long long) all, share, share - due);
+    return differ == 0 && std::fabs(share - due) < 0.02;
 }
 
 }  // namespace
@@ -112,11 +180,12 @@ int main() {
                     ref_m > 0 && std::fabs(p_m - target) < 0.015 &&
                     ref_b > 0 && std::fabs(p_b - target) < 0.015 &&
                     ref_g0 == 1 && ref_g1 == 1 && g0_1 == 1 && g1_1 == 1 && g0_2 == 0 && g1_2 == 0;
+    const bool drafts_left = redraw_leaves_drafts(s);
     cudaFree(d_logits);
     cudaFree(d_bias);
     cudaFree(d_mask);
     cudaFree(d_out);
     cudaStreamDestroy(s);
-    std::printf("redraw_counter_parity: %s\n", ok ? "PASS" : "FAIL");
-    return ok ? 0 : 1;
+    std::printf("redraw_counter_parity: %s\n", ok && drafts_left ? "PASS" : "FAIL");
+    return ok && drafts_left ? 0 : 1;
 }

@@ -11,6 +11,7 @@
 <link rel="preload" href="fonts/geist-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="web/lapilli.css">
 <link rel="stylesheet" href="web/lapilli-apropos.css">
+<link rel="stylesheet" href="web/lapilli-impression.css" media="print">
 <script>
   // the theme before the first paint: the saved choice, otherwise the system's
   try {
@@ -103,7 +104,7 @@
       <div class="saisie-zone">
         <form class="saisie" id="saisie-form" autocomplete="off">
           <div class="pieces" id="pieces" hidden></div>
-          <textarea id="saisie" rows="1" placeholder="Type a message…" data-fr-placeholder="Écris un message…" aria-label="Your message" data-fr-aria-label="Ton message"></textarea>
+          <textarea id="saisie" rows="1" dir="auto" placeholder="Type a message…" data-fr-placeholder="Écris un message…" aria-label="Your message" data-fr-aria-label="Ton message"></textarea>
           <div class="saisie__barre">
             <button type="button" class="btn btn--icone" id="btn-joindre" title="Attach a text file (or drop it here)" data-fr-title="Joindre un fichier texte (ou le déposer ici)" aria-label="Attach a text file" data-fr-aria-label="Joindre un fichier texte">
               <svg class="ic"><use href="web/lapilli-icons.svg#i-joindre"/></svg></button>
@@ -448,7 +449,6 @@
       </div>
     </div>
   </section>
-
 </main>
 
 <!-- ================================ About (v0.16: a window, lapilli-apropos.js and lapilli-apropos.css): a column (who it is, the search, the sections) and
@@ -842,7 +842,7 @@
             it off? Each browser goes back to its own conversations and images; those the server keeps stay there, and come back if you turn it on again.</span>
             <div class="offre__actions"><button type="button" class="btn btn--doux btn--petit" id="partage-garder" data-fr-texte="Annuler">Cancel</button><button type="button" class="btn btn--accent btn--petit" id="partage-eteindre" data-fr-texte="Éteindre">Turn off</button></div></div>
           <div class="champ" id="champ-cle" hidden>
-            <label class="champ__libelle" for="cle-api" data-fr-texte="Clé d&#x27;API">API key <output data-fr="si le serveur en demande une">the server requires one</output></label>
+            <label class="champ__libelle" for="cle-api" data-fr-texte="Clé d&#x27;API">API key <output data-fr="si le serveur en demande une">if the server requires one</output></label>
             <input class="entree" id="cle-api" type="password" autocomplete="off" placeholder="Paste the key here" data-fr-placeholder="Colle la clé ici">
           </div>
           <p class="doux petit" id="phrase-stockage" data-fr="Les conversations, les images, les réglages et la clé restent dans ce navigateur.">Conversations, images, settings and the key stay in this browser.</p>

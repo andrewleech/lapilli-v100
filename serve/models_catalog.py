@@ -12,10 +12,16 @@ of this list, never an address.
   are the Qwen4-35B-A3B pack's but for the experts it replaces, the vision tower's model name and the meta: its SHA-256
   here is the pack made from the published one. The Qwen4 with DFlash 2 was measured made from Basalt's first upload of the
   Qwen4-35B-A3B pack (c0bba5d2), whose meta named another license (the same tensors): its SHA-256 here is the pack made from
-  the pack of this list, the same bytes on two builds.
+  the pack of this list, the same bytes on two builds. The Qwen4 GPTQ 1207 is the GPTQ pack with a newer drafter: its SHA-256
+  here is the pack its "lighter" recipe made from that one; its "build" gives the same file.
 * A "copy" step copies the pack of another model as it is, for a step that adds to a pack (--into).
 * A source with an "offset" is its "size" bytes from there in the published file (a section of a newer pack, as its
   header places it; "header.bin" is that header), downloaded and checked as a file of its own.
+* "lighter": a second recipe for the same pack, byte for byte, taken in place of "build" when this server has every pack it
+  uses (in its model folder, or where its config names it): the Qwen4 with the drafter of 7 December is made from the GPTQ
+  pack of v0.12 to v0.18 with 0.3 GB, where "build" downloads up to 63 GB. Its "description" is the one the page then shows.
+* "replaced_by": a newer model of this list takes its place. Its pack is still served to who has it, under the same name and
+  with the same settings; the page no longer offers it to the others.
 * CONVERTER: the converter those SHA-256 were proven with (the files the release ships as tools/convert). A test fails
   when it changes: the built packs are then proven again with the new one.
 * In "args": {src:DIR} is the folder of the sources of that "dir" (a checkpoint's folder name goes into the pack's meta:
@@ -26,6 +32,24 @@ of this list, never an address.
   RAM it was measured with (a 96 GB machine shows about 90 GiB)."""
 
 HF = "https://huggingface.co/{repo}/resolve/{rev}/{path}"
+
+
+def _parts(repo: str, rev: str, path: str, folder: str, *parts: tuple) -> list[dict]:
+    """Sources that are pieces of one published file: (name, offset, size, SHA-256) each."""
+    return [{"repo": repo, "rev": rev, "path": path, "offset": at, "size": size, "sha256": sha, "dir": folder, "name": name}
+            for name, at, size, sha in parts]
+
+
+# the Qwen4's experts calibrated by GPTQ, in Basalt's newer pack, and its MTP drafter of 7 December 2026 (docs/mtp-graft.md)
+GPTQ_PARTS = _parts("jesdga/Qwen4-35B-A3B-Basalt", "1b3070221a6b6d8fd40a591049c0db298378ed5f", "Qwen4-35B-A3B-NVFP4.basalt", "gptq",
+                    ("header.bin", 0, 65536, "4ffad913b47912b3024d30b567c68ef08c6d8516d1058ffcca1966517d2ea211"),
+                    ("experts.section", 155189248, 18119557120, "eaab0e0a62f349fff69c8d7d283d9cd6f5ce75240a0b07ada3fc34b3bb9e3130"),
+                    ("meta.section", 34372321280, 11945199, "d166f6874408747ae07e3894e50acef3ae0863987f7fbd31ea328365c98fa92c"))
+MTP1207_PARTS = _parts("ezboarderz/Qwen4-35B-A3B-NVFP4-Basalt", "7dc76952e351fffafeb586392cbef14e0c8afa17",
+                       "NVIDIA-Qwen4-35B-A3B-NVFP4-mtp1207.basalt", "mtp1207",
+                       ("header.bin", 0, 65536, "1eac856920d66eb6d7aba13d832d10d8c4e4030546dcb762b4f977f63cf2fce7"),
+                       ("mtp-dense.bin", 44103106560, 69106688, "5c081e3d658b60df8e83ace9aefa2c83dda746a35bb485d2d1b881edfe662e7e"),
+                       ("mtp-experts.bin", 44174409728, 226492416, "6b8dae3e347b57abb63917562ae4262d826c4974b9879c8612ea9075f3728c8b"))
 
 # id (the name the API reports) -> the model
 MODELS = {
@@ -110,45 +134,14 @@ MODELS = {
     },
     "qwen4-35b-a3b-gptq": {
         "label": "Qwen4-35B-A3B, GPTQ",
-        "description": "The same model with its experts calibrated by GPTQ: answers closer to the full-precision model's (21% less divergence, measured here), at the same speed. Built here from the Qwen4-35B-A3B pack and about 18 GB of Basalt's newer pack.",
+        "description": "The same model with its experts calibrated by GPTQ: answers closer to the full-precision model's (21% less divergence, measured here), at the same speed. Qwen4-35B-A3B, GPTQ 1207 is made from this pack, with a newer drafter.",
         "pack": {
             "name": "Qwen4-35B-A3B-NVFP4-GPTQ.basalt",
             "size": 45373384990,
             "sha256": "d3709314569209c85d5669ab25610d458bc24dbefc298766f91070587c50bc6a"
         },
         "build": {
-            "sources": [
-                {
-                    "repo": "jesdga/Qwen4-35B-A3B-Basalt",
-                    "rev": "1b3070221a6b6d8fd40a591049c0db298378ed5f",
-                    "path": "Qwen4-35B-A3B-NVFP4.basalt",
-                    "offset": 0,
-                    "size": 65536,
-                    "sha256": "4ffad913b47912b3024d30b567c68ef08c6d8516d1058ffcca1966517d2ea211",
-                    "dir": "gptq",
-                    "name": "header.bin"
-                },
-                {
-                    "repo": "jesdga/Qwen4-35B-A3B-Basalt",
-                    "rev": "1b3070221a6b6d8fd40a591049c0db298378ed5f",
-                    "path": "Qwen4-35B-A3B-NVFP4.basalt",
-                    "offset": 155189248,
-                    "size": 18119557120,
-                    "sha256": "eaab0e0a62f349fff69c8d7d283d9cd6f5ce75240a0b07ada3fc34b3bb9e3130",
-                    "dir": "gptq",
-                    "name": "experts.section"
-                },
-                {
-                    "repo": "jesdga/Qwen4-35B-A3B-Basalt",
-                    "rev": "1b3070221a6b6d8fd40a591049c0db298378ed5f",
-                    "path": "Qwen4-35B-A3B-NVFP4.basalt",
-                    "offset": 34372321280,
-                    "size": 11945199,
-                    "sha256": "d166f6874408747ae07e3894e50acef3ae0863987f7fbd31ea328365c98fa92c",
-                    "dir": "gptq",
-                    "name": "meta.section"
-                }
-            ],
+            "sources": GPTQ_PARTS,
             "uses": [
                 "qwen4-35b-a3b"
             ],
@@ -175,7 +168,33 @@ MODELS = {
         },
         "licenses": [
             "apache-2.0"
-        ]
+        ],
+        "replaced_by": "qwen4-35b-a3b-gptq-1207"
+    },
+    "qwen4-35b-a3b-gptq-1207": {
+        "label": "Qwen4-35B-A3B, GPTQ 1207",
+        "description": "The same model with its experts calibrated by GPTQ: answers closer to the full-precision model's (21% less divergence, measured here). Its drafter is the newer one Qwen published on 7 December. Built here from the Qwen4-35B-A3B pack and about 18 GB of two newer packs.",
+        "pack": {
+            "name": "Qwen4-35B-A3B-NVFP4-GPTQ-1207.basalt",
+            "size": 45373385163,
+            "sha256": "0b6e2b414976e4aa69846aba5a9c5356d103f9d14ec59a2e498bcff5818fca02"
+        },
+        "build": {
+            "sources": [*GPTQ_PARTS, *MTP1207_PARTS],
+            "uses": ["qwen4-35b-a3b"],
+            "steps": [{"what": "pack", "args": ["--sections-from", "{pack:qwen4-35b-a3b}", "--experts-from", "{src:gptq}",
+                                                "--mtp-from", "{src:mtp1207}", "--out", "{pack}"]}]
+        },
+        "lighter": {
+            "description": "The GPTQ pack you have, with the newer drafter Qwen published on 7 December: the same answers, only how fast it writes changes. Built here from that pack: about 0.3 GB to download.",
+            "sources": MTP1207_PARTS,
+            "uses": ["qwen4-35b-a3b-gptq"],
+            "steps": [{"what": "pack", "args": ["--sections-from", "{pack:qwen4-35b-a3b-gptq}", "--mtp-from", "{src:mtp1207}",
+                                                "--out", "{pack}"]}]
+        },
+        "needs": {"gpus": 1, "ram_gib": 0},
+        "settings": {"gpu": "0"},
+        "licenses": ["apache-2.0"]
     },
     "qwen4-35b-a3b-dflash2": {
         "label": "Qwen4-35B-A3B, DFlash 2",
@@ -911,7 +930,7 @@ LICENSES = {
 
 # the converter the built packs' SHA-256 were proven with (serve/tests/test_models_install.py: converter_fingerprint)
 CONVERTER = {
-    "sha256": "8a1f0102dd7eebbabcccb293f7c39d3aae810257278a2df38597d8315e578daf",
+    "sha256": "959a8567c54ee9359732fd2e5b0732c16175bebdeaf6ca28a5e2903ebee53042",
     "files": 67,
     "proven": "DaisyRose, Tinfield, the DeepSeek Coder, Inkling 2 Mini with DFlash 2, Qwen4-35B-A3B GPTQ and Qwen4-35B-A3B with DFlash 2 built by About > Models, byte for byte"
 }

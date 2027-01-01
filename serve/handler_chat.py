@@ -14,17 +14,23 @@ from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
 from serve.config import checked_sampling
-from serve.frontend import anthropic_to_messages, forced_call
+from serve.frontend import anthropic_to_messages
 from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, openai_chunks, openai_collect
 from serve.api.responses import ResponsesError
 from serve.prompt import ContextOverflow, primed
 from serve.service import _debug_req
 from serve.api.structured import anthropic_format, check_format
+from serve.util.client import asked_by
 from serve.util.text import stop_strings
-from serve.handler_body import _checked_max_tokens, _clean_log_token, _err_type
+from serve.handler_body import _checked_max_tokens, _clean_log_token, _err_code, _err_type
 
 
 HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool names per service
+
+
+def json_bytes(obj) -> bytes:
+    # Keep lone surrogates in echoed request fields as JSON escapes and valid text as UTF-8.
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8", errors="backslashreplace")
 
 
 class ChatRoutes:
@@ -32,7 +38,8 @@ class ChatRoutes:
 
     def _openai(self, req):
         messages, tools, kw = self.svc.dialect.openai_to_messages(req)
-        tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
+        session = self._session_id(req)
+        prompt_tools, tools, force = self.svc.chat_tools(req.get("tool_choice"), tools, req.get("tools"))
         check_format(req.get("response_format"))
         kw.update(self.svc.dialect.format_kwargs(req.get("response_format")))
         self.svc.require_grammar(req.get("response_format"))
@@ -50,50 +57,59 @@ class ChatRoutes:
         cont = req.get("continue_final_message")          # llama.cpp's request field; absent: the server's setting
         if cont is not None and not isinstance(cont, bool):
             raise ValueError("continue_final_message: true or false")
-        self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req)
+        self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req, session)
         req[LOGPROBS_KEY] = checked_logprobs(req)         # and a bad logprobs / top_logprobs
         self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
-        with self._beating(req.get("stream"), messages):
+        with self._beating(req.get("stream"), messages), asked_by(self._client_cancel()):
             self.svc.load()
             req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
             self._lora_into(req, req)                                  # (Lapilli) and a bad lora
-            ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
+            kw, commit_date = self._session_date_kw(kw, req, session)
+            ids, thinking, max_new = self.svc.prepare(messages, prompt_tools, kw, max_new, force=force,
                                                  image_access=self._image_access(), fit=req.get("fit_max_tokens") is True,
                                                  cont=cont)
         _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
         cancel = self._client_cancel()
-        chunks = primed(self.svc.monitor.capture(
-            openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
-                          session=self._session_id(req), live=self.live, include_usage=include_usage,
-                          pin_session=self._pin_session()), "openai"), ids)
-        if not req.get("stream"):
-            return self._json(200, openai_collect(chunks))
-        self._sse()
-        try:
-            for c in chunks:
-                if c is None:
-                    self.wfile.write(b": keep-alive\n\n")      # SSE comment
+        generation = openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
+                                   session=session, live=self.live, include_usage=include_usage,
+                                   pin_session=self._pin_session(), on_taken=commit_date)
+        captured = self.svc.monitor.capture(generation, "openai")
+        with closing(generation), closing(captured):
+            chunks = primed(captured, ids)
+            with closing(chunks):
+                if not req.get("stream"):
+                    result = openai_collect(chunks)
                 else:
-                    self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
-                self.wfile.flush()
-            self.wfile.write(b"data: [DONE]\n\n")
-            self.wfile.flush()
-        except OSError:
-            cancel.set()                                 # client left: stop the engine
-            chunks.close()
-        except EngineDied as e:                          # mid-stream
-            err = {"error": {"type": "server_error", "message": self._died(e)}}
-            self.wfile.write(b"data: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
-            self.wfile.flush()
-        except ValueError as e:                          # engine ERR after the stream started: no 400 now
-            err = {"error": {"type": _err_type(e), "message": str(e)}}
-            self.wfile.write(b"data: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
-            self.wfile.flush()
+                    try:
+                        self._sse()
+                    except OSError:
+                        cancel.set()                                 # client left: stop the engine
+                        return
+                    more = getattr(self.svc.engine, "has_buffered_token", None)
+                    try:
+                        for c in chunks:
+                            if c is None:
+                                self.wfile.write(b": keep-alive\n\n")      # SSE comment
+                                self.wfile.flush()
+                                continue
+                            self.wfile.write(b"data: " + json_bytes(c) + b"\n\n")
+                            if more is None or not more():
+                                self.wfile.flush()
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                    except OSError:
+                        cancel.set()                                 # client left: stop the engine
+                    except EngineDied as e:                          # mid-stream
+                        self._json(503, {"error": {"type": "server_error", "message": self._died(e)}})
+                    except ValueError as e:                          # engine ERR after the stream started: no 400 now
+                        self._json(_err_code(e), {"error": {"type": _err_type(e), "message": str(e)}})
+        if not req.get("stream"):
+            return self._json(200, result)
 
     def _responses(self, req):
         """POST /v1/responses (serve/api/responses.py); after the stream starts, errors are response.failed."""
         try:
-            ids, thinking, tools, max_new, asm, req, force = self._responses_prepare(req)
+            ids, thinking, tools, max_new, asm, req, force, session, commit = self._responses_prepare(req)
         except ResponsesError as e:
             return self._json(e.status, e.body())
         except ModelBusy as e:
@@ -106,8 +122,8 @@ class ChatRoutes:
             yield from asm.start()
             done = None
             with closing(self.svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
-                                      session=self._session_id(req), live=self.live,
-                                      pin_session=self._pin_session())) as inference:
+                                      session=session, live=self.live,
+                                      pin_session=self._pin_session(), on_taken=commit)) as inference:
                 for kind, x in inference:
                     if kind == "ping":
                         yield None
@@ -155,9 +171,9 @@ class ChatRoutes:
         last = time.monotonic()
 
         def send(e):
-            self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
-                             json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+            self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " + json_bytes(e) + b"\n\n")
 
+        more = getattr(self.svc.engine, "has_buffered_token", None)
         try:
             self._sse()
             for e in items:
@@ -168,18 +184,21 @@ class ChatRoutes:
                         last = time.monotonic()
                     else:
                         self.wfile.write(b": keep-alive\n\n")
-                else:
-                    send(e)
-                    last = time.monotonic()
-                self.wfile.flush()
+                    self.wfile.flush()
+                    continue
+                send(e)
+                last = time.monotonic()
+                if more is None or not more():
+                    self.wfile.flush()
+            self.wfile.flush()
         except OSError:
             cancel.set()                                 # client left: stop the engine
         except EngineDied as e:                          # mid-stream: response.failed
-            self._responses_failed(asm, self._died(e), "server_error", send)
+            self._responses_failed(asm, 503, self._died(e), "server_error", send)
         except EngineError as e:                         # engine ERR after the stream started
-            self._responses_failed(asm, str(e), "server_error", send)
+            self._responses_failed(asm, 500, str(e), "server_error", send)
         except ValueError as e:                          # (Lapilli) it refused the request: the code its 400 has
-            self._responses_failed(asm, str(e), "context_length_exceeded" if "context" in str(e) else "invalid_prompt", send)
+            self._responses_failed(asm, 400, str(e), "context_length_exceeded" if "context" in str(e) else "invalid_prompt", send)
         finally:
             try:
                 items.close()
@@ -187,8 +206,9 @@ class ChatRoutes:
                 # A primed replay may never have started if writing the headers failed.
                 generation.close()
 
-    def _responses_failed(self, asm, message, code, send):
+    def _responses_failed(self, asm, status, message, code, send):
         e = asm.failed(message, code)
+        self.svc.monitor.json(status, e["response"])     # not _json: this API's own failure event goes out
         try:
             send(e)
             self.wfile.flush()
@@ -197,6 +217,7 @@ class ChatRoutes:
 
     def _responses_prepare(self, req):
         responses_api.check_request(req)
+        session = self._session_id(req)
         messages = responses_api.input_messages(req, self.svc.dialect.late_system)
         items = req.get("input")
         if (not getattr(self.svc, "foreign_compaction_noted", False) and isinstance(items, list)
@@ -206,7 +227,7 @@ class ChatRoutes:
         tools, names, skipped = responses_api.request_tools(req)
         tools, choice = responses_api.allowed_tool_choice(req.get("tool_choice"), tools, names)
         try:
-            tools, force = forced_call(choice, tools, self.svc.dialect.forced_opening)
+            prompt_tools, tools, force = self.svc.chat_tools(choice, tools, responses_api.given_tools(req)[0])
         except ValueError as e:
             raise ResponsesError(str(e), "tool_choice") from None
         kw = responses_api.template_kwargs(req)
@@ -252,7 +273,7 @@ class ChatRoutes:
             stop_strings(req)
         except ValueError as e:
             raise ResponsesError(str(e), "stop") from None
-        self._open_live(responses_api.new_id("resp"), req)
+        self._open_live(responses_api.new_id("resp"), req, session)
         include = req.get("include") if isinstance(req.get("include"), list) else []
         asm = self.asm = responses_api.Assembler(req, self.svc.reply_name(), 0, names,
                                                  "reasoning.encrypted_content" in include, rid=self.live.id)
@@ -260,9 +281,10 @@ class ChatRoutes:
         with self._beating(req.get("stream")):
             self.svc.load()
             self._lora_into(req, req)                              # (Lapilli) a bad lora is a 400 before streaming
+        kw, commit = self._session_date_kw(kw, req, session)
         try:
-            with self._beating(req.get("stream"), messages):
-                ids, thinking, max_new = self.svc.prepare(messages, tools, kw, req.get("max_output_tokens") or 0, force=force,
+            with self._beating(req.get("stream"), messages), asked_by(self._client_cancel()):
+                ids, thinking, max_new = self.svc.prepare(messages, prompt_tools, kw, req.get("max_output_tokens") or 0, force=force,
                                                      image_access=self._image_access(), fit=req.get("fit_max_tokens") is True)
         except ResponsesError:
             raise
@@ -271,11 +293,12 @@ class ChatRoutes:
                 from None
         _debug_req("responses", req, messages, tools, max_new, thinking, len(ids))
         asm.prompt_tokens = len(ids)
-        return ids, thinking, tools, max_new, asm, req, force
+        return ids, thinking, tools, max_new, asm, req, force, session, commit
 
     def _anthropic(self, req):
         messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked, self.svc.dialect.late_system)
-        tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # "any" / {"type": "tool", "name": N}
+        session = self._session_id(req)
+        prompt_tools, tools, force = self.svc.chat_tools(req.get("tool_choice"), tools, req.get("tools"))
         max_new = _checked_max_tokens(req, "max_tokens")           # 0/-1: the rest of the context
         response_format = anthropic_format(req)            # structured outputs
         kw.update(self.svc.dialect.format_kwargs(response_format))
@@ -292,40 +315,49 @@ class ChatRoutes:
         self.svc.require_more_samplers(req)              # likewise a sampler the server was not started for
         req[LOGPROBS_KEY] = checked_logprobs(req)         # Basalt's logprobs, as Chat Completions takes them
         stop_strings(req)                                 # likewise a bad stop
-        self._open_live("msg_" + uuid.uuid4().hex[:24], req)
+        self._open_live("msg_" + uuid.uuid4().hex[:24], req, session)
         self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
-        with self._beating(req.get("stream"), messages):
+        with self._beating(req.get("stream"), messages), asked_by(self._client_cancel()):
             self.svc.load()
             self._lora_into(req, req)                              # (Lapilli) a bad lora is a 400 before streaming
-            ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
+            kw, commit_date = self._session_date_kw(kw, req, session)
+            ids, thinking, max_new = self.svc.prepare(messages, prompt_tools, kw, max_new, force=force,
                                                  image_access=self._image_access(), fit=req.get("fit_max_tokens") is True)
         _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
         cancel = self._client_cancel()
-        events = primed(self.svc.monitor.capture(
-            anthropic_events(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
-                              session=self._session_id(req), live=self.live,
-                              pin_session=self._pin_session()), "anthropic"), ids)
-        if not req.get("stream"):
-            return self._json(200, anthropic_collect(events))
-        self._sse()
-        try:
-            for item in events:
-                if item is None:
-                    self.wfile.write(b": keep-alive\n\n")
+        generation = anthropic_events(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
+                                      session=session, live=self.live,
+                                      pin_session=self._pin_session(), on_taken=commit_date)
+        captured = self.svc.monitor.capture(generation, "anthropic")
+        with closing(generation), closing(captured):
+            events = primed(captured, ids)
+            with closing(events):
+                if not req.get("stream"):
+                    result = anthropic_collect(events)
                 else:
-                    name, e = item
-                    self.wfile.write(f"event: {name}\n".encode() + b"data: " +
-                                     json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
-                self.wfile.flush()
-        except OSError:
-            cancel.set()
-            events.close()
-        except EngineDied as e:                          # mid-stream: an Anthropic error event
-            err = {"type": "error", "error": {"type": "api_error", "message": self._died(e)}}
-            self.wfile.write(b"event: error\ndata: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\n")
-            self.wfile.flush()
-        except ValueError as e:                          # engine ERR after the stream started
-            message = e.anthropic_text() if isinstance(e, ContextOverflow) else str(e)
-            err = {"type": "error", "error": {"type": _err_type(e, "api_error"), "message": message}}
-            self.wfile.write(b"event: error\ndata: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\n")
-            self.wfile.flush()
+                    try:
+                        self._sse()
+                    except OSError:
+                        cancel.set()
+                        return
+                    more = getattr(self.svc.engine, "has_buffered_token", None)
+                    try:
+                        for item in events:
+                            if item is None:
+                                self.wfile.write(b": keep-alive\n\n")
+                                self.wfile.flush()
+                                continue
+                            name, e = item
+                            self.wfile.write(f"event: {name}\n".encode() + b"data: " + json_bytes(e) + b"\n\n")
+                            if more is None or not more():
+                                self.wfile.flush()
+                        self.wfile.flush()
+                    except OSError:
+                        cancel.set()
+                    except EngineDied as e:                          # mid-stream: an Anthropic error event
+                        self._json(503, {"type": "error", "error": {"type": "api_error", "message": self._died(e)}})
+                    except ValueError as e:                          # engine ERR after the stream started
+                        message = e.anthropic_text() if isinstance(e, ContextOverflow) else str(e)
+                        self._json(_err_code(e), {"type": "error", "error": {"type": _err_type(e, "api_error"), "message": message}})
+        if not req.get("stream"):
+            return self._json(200, result)

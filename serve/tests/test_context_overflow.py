@@ -1,6 +1,7 @@
 """A request over the context window is a 400 before any streaming, in the wording agent harnesses recognise."""
 import http.client
 import json
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -142,11 +143,12 @@ class RestartedMeanwhile(unittest.TestCase):
         """(Lapilli) The engine counts a text and dies; another request starts it again, and its window reads 0 while it loads: this one was
         refused as too long for a context of 0 tokens, a 400 that a client does not send again."""
         engine, text = ProcessEngine.__new__(ProcessEngine), PromptText(ByteTokenizer(), "hi")
-        engine.known_ctx, engine.max_context, engine.gen = CTX, 0, 1
-        done = dict.fromkeys(("_reset_read", "_reset_windows", "_send"), lambda *a: None)
-        with mock.patch.multiple(engine, alive=lambda: True, _hold_prompt=lambda ids, images: (7, 12), _generate_batched=lambda *a, **k: iter(()),
-                                 create=True, **done):
-            self.assertEqual((list(engine.generate_batched(text, 16, {}, None)), text.n), ([None], 12))
+        engine.known_ctx, engine.max_context, engine.gen, engine.batch = CTX, 0, 1, 0
+        engine.slot_cv = threading.Condition()
+        done = dict.fromkeys(("_reset_read", "_reset_windows", "_send", "_prefix_release", "_free_prompt"), lambda *a: None)
+        with mock.patch.multiple(engine, alive=lambda: True, _begin_prefix=lambda *a, expected_gen: ({"handle": 7}, 12),
+                                 _generate_batched=lambda *a, **k: iter(()), create=True, **done):
+            self.assertEqual((list(engine.generate_batched(text, 16, {}, threading.Event())), text.n), ([None], 12))
 
 
 if __name__ == "__main__":

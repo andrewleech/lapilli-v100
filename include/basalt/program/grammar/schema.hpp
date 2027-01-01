@@ -32,6 +32,7 @@ struct ToolGrammarOptions {
                                      ///< many (four in an object closed to undeclared keys); more keep the declared order
     bool multiple_calls = true;      ///< more than one call
     bool include_head = false;       ///< require call_head NAME call_join_end before the first call (eager forced choice)
+    bool take_head = false;          ///< the first call may come after its call_head NAME call_join_end (ToolForm::call_start)
     std::string answer_schema;       ///< a JSON schema: the root also takes one JSON value of it instead of calls
 };
 
@@ -47,6 +48,7 @@ struct RequestGrammar {
     bool must_call = false;                   ///< tool_choice "required": a block that opens must be a call
     bool calls = true;                        ///< {"kind":"text"} without "calls": false: every block of the reply is text
     bool think = true;                        ///< "think": false, the request's thinking is off
+    bool unique_json_keys = false;            ///< reject duplicate keys within each JSON object
 };
 
 /// Builds the grammar from the request's "grammar" JSON object:

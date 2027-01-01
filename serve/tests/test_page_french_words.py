@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import itertools
 import re
+import socket
 import threading
 import time
 import types
@@ -17,6 +18,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 from serve import router as R
+from serve.images import Images, ImagesConfig, Lane
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -157,6 +159,13 @@ class FrenchPageWords(unittest.TestCase):
                 ("MiB on the card", engine_line("src/models/gemma4/lora.cpp", "the adapter needs", "", "12", "7", lines=2))):
             with self.subTest(line=line):
                 self.assertSaidByOneForm(line if line.startswith("lora: ") else f"lora: {line}", says)
+
+    def test_an_images_port_that_another_server_has(self):
+        with socket.create_server(("127.0.0.1", 0)) as other:
+            images = types.SimpleNamespace(lanes=[Lane(ImagesConfig(server="sd-server", models="models/images", port=other.getsockname()[1]), 0, 0)])
+            with self.assertRaises(RuntimeError) as e:
+                Images.check_port(images)
+        self.assertSaidByOneForm(str(e.exception), "is already taken")
 
     def test_each_tooltip_placeholder_and_label_of_the_html_has_its_french(self):
         """(v0.18) As traduirePage puts them in place (data-fr-title...): the seed's "Random" and a few "Close" had none."""

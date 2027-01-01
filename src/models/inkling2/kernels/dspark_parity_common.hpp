@@ -5,12 +5,12 @@
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -147,6 +147,7 @@ inline std::vector<uint8_t> q8_0_rows(int64_t rows, int n, float scale, uint32_t
 void test_head();
 void test_head_batch();
 void test_head_base_batch();
+void test_head_stochastic();
 
 }  // namespace inkling2_dspark_parity_detail
 

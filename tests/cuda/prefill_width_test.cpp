@@ -17,6 +17,7 @@
 // steps of products, Q8_0 and BF16 matrices mixed, against the same products with nothing kept, with room for a whole step and
 // with too little; and rows known as FP16 images (Gemm::rows_at) against the same rows in BF16.
 #include "basalt/core/diag.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/volta_card.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
@@ -235,7 +236,7 @@ void kept_weights() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    basalt::core::diagnostics().exp["prefill_narrow"] = 2;   // the V100's own kernel at every width: the bits held here
+    basalt::core::diagnostic_names().exp["prefill_narrow"] = 2;   // the V100's own kernel at every width: the bits held here
     (void) argc;
     (void) argv;
     int devices = 0;

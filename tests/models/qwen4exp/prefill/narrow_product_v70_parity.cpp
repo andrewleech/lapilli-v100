@@ -9,6 +9,7 @@
 //      such entry: their scale and their sum with the values that lie there are exact.
 // Exit 77 without a V100, 1 on a difference.
 #include "basalt/core/diag.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
@@ -350,7 +351,7 @@ void shape(const Shape& s) {
 }  // namespace
 
 int main() {
-    basalt::core::diagnostics().exp["prefill_narrow"] = 2;   // the V100's own kernel at every width: the bits held here
+    basalt::core::diagnostic_names().exp["prefill_narrow"] = 2;   // the V100's own kernel at every width: the bits held here
     int devices = 0, major = 0, minor = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("no CUDA device: skipped\n");

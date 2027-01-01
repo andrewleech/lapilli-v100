@@ -170,7 +170,7 @@ class RestartWaiters(unittest.TestCase):
                               text=True)
 
         with mock.patch("serve.engine.lifeline.popen", refuse):
-            with self.assertRaisesRegex(RuntimeError, "exited before it was ready"):
+            with self.assertRaisesRegex(RuntimeError, r"exited \(code 0\) before it was ready"):
                 e.restart(tries=1)
         e.ctl.release()
         self.joined(threads)
@@ -249,7 +249,7 @@ class SlotsChange(unittest.TestCase):
     _start, launch, tearDown = RestartWaiters._start, RestartWaiters.start, RestartWaiters.tearDown
 
     def start(self, slots):
-        said = '" text_prompt=1" if fit >= 2 else ""'             # alone, the fake engine reads ids only, and a restart keeps what was said
+        said = '" text_prompt=1" if fit >= 2 or prefix and fit == 1 else ""'   # alone, the fake engine reads ids only, and a restart keeps what was said
         assert said in test_parallel.FAKE_BATCH
         with mock.patch.object(test_parallel, "FAKE_BATCH", test_parallel.FAKE_BATCH.replace(said, '""')):
             self.launch(slots)
@@ -353,7 +353,7 @@ class SlotsChange(unittest.TestCase):
             self.engine.proc.wait(timeout=10)
             exe, args, *rest = self.engine.spawn
             self.engine.spawn = (exe, page.with_choice(args, page.CHOICES["slots"], "1"), *rest)
-            real(*a)
+            return real(*a)
         self.svc._load_in_turn = ended_first
         with mock.patch.object(Adapters, "place_one", return_value=None):
             self.joined(self.later(lambda: self.raw("LONGREPLY", out, "one")), 15)

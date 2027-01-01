@@ -106,6 +106,12 @@ and fp16's 12,246; struct decode is 789 tok/s against 811 and 830.
 
 `gpu-mode peer` and `gpu-mode split` give the tokens of one card, greedy, at 65,536 context on conversation, struct, prose and a
 16,672-token prompt (`tools/gpu_identity.py` against `--gpu 0`): the second card runs the main card's kernels on the same rows.
+With `--kv nvfp4` a cell is 1,152 B in its own layout (512 bytes of K's E2M1 codes, 512 of V's and a 64-byte
+E4M3 scale block each), and the prompt split hands cells back in that layout. On a 5090 and 5060 Ti,
+`qwen35_prompt_split_test` matched the single-card state byte for byte and all 24 greedy tokens after a
+29,999-token read, including a restart after 8,192 tokens, with drafting on and off. At 32,768 context,
+`tools/gpu_identity.py` matched all 943 tokens against one card in each of `peer` and `split` with NVFP4 KV
+and `--spec 16` (300 each for conversation, struct and prose and 43 after the long prompt).
 
 ## Context past 262,144
 
@@ -136,10 +142,22 @@ distribution exactly. `sampler_drawn_parity` checks it on each sampler implement
 give a total-variation distance of 0.001 to 0.003 from p (the sampling noise) and keep the draft as often as the sum of
 min(p, q).
 
+(Lapilli) That test decides every row a draft was drawn for, also where the window holds other tokens than the drafts: a copy of
+earlier text, or what a grammar puts in the place of a draft it refuses. Basalt gives such copies up since 0.12.0 (`--exp
+drawn_rows=0`). Lapilli keeps them, and the widths that the drafts' chances suggest: worked out window by window on toy models,
+that leaves a reply within 0.013 points a token of p, the most where its text repeats itself (`drawn_rows_test` counts the tokens of both
+decode loops on such a model).
+Counted on a V100, lists copied at temperature 2: the copied token came out 1.1 points under its probability with one slot (355
+such tokens, z -0.5) and 1.8 under with four (1,002, z -1.3). In v0.18 it was 6.5 over (737 tokens, z +4.2) and 4.7 under (844,
+z -3.2). These counts kept the end of the reply among the tokens that could come out, which moves them by about 0.2 points at most.
+A second count leaves that end out and takes every token of such lists: the likeliest one came out 24.8 times in 100 for a
+probability of 25.0 with one slot (25,684 tokens, z -0.8) and 25.3 for 25.5 with four (24,465, z -0.8), and the 1,740 copied
+tokens 0.1 points under theirs (z -0.1). In v0.18, with one slot, the likeliest came out 28.7 times for 27.2 (22,891 tokens, z +5.5).
+
 Which tokens come out depends on the drafts, and so on the windows the draft policy picks from measured round times. With DFlash 2, a request
 with a `seed` keeps the plain rule instead (the drafter's best candidates, kept where the row's own draw is the draft), so its
-reply is the same at any window. Greedy requests, `top_k` 0 or above 64, lookup drafts and the MTP drafter also keep the
-plain rule, which is exact too.
+reply is the same at any window. Greedy requests, `top_k` 0 or above 64, lookup drafts ((Lapilli) past the rows tested as above)
+and the MTP drafter also keep the plain rule, which is exact too.
 
 ## UBTree verification
 

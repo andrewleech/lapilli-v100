@@ -32,7 +32,7 @@
 //   gguf                     every non-expert tensor of the source GGUFs (token_embd.weight,
 //                            per_layer_token_embd.weight, ...), raw bytes, each starting at a multiple of
 //                            kTensorAlign within the section; meta.tensors[name].offset is relative to the section
-//   engram                   an Engram table alone, rows of 256 values (IQ4_NL, Q5_K, Q6_K, MXFP4 or MXFP8);
+//   engram                   an Engram table alone, rows of 256 values (IQ4_NL, Q2_0, Q4_K, Q5_K, Q6_K, MXFP4 or MXFP8);
 //                            meta.engram has the geometry (type_id, row_values, row_bytes)
 //   mtp/dense, mtp/dense.index, mtp/experts, mtp/draft_vocab
 //                            the drafter (the files of an mtp runtime directory)
@@ -45,8 +45,8 @@
 namespace basalt::core {
 
 constexpr char kModelMagic[8] = {'B', 'A', 'S', 'A', 'L', 'T', 'M', 'F'};
-constexpr uint32_t kModelVersion = 3;         ///< what a writer writes, one file or parts
-constexpr uint32_t kModelVersionV2 = 2;       ///< read too: a pack of one file, never parts
+constexpr uint32_t kModelVersion = 3;         ///< what a writer writes for a pack in parts; read for one file too
+constexpr uint32_t kModelVersionV2 = 2;       ///< what a writer writes for a pack of one file (tools/model_file.py), never parts
 constexpr uint64_t kSectionAlign = 2ull << 20;
 constexpr uint64_t kHeaderBytes = 64ull << 10;
 constexpr uint64_t kTensorAlign = 4096;

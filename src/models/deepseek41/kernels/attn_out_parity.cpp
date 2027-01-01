@@ -9,6 +9,7 @@
 #include "test_util.hpp"
 
 #include <cuda_fp16.h>
+#include <random>
 
 using namespace basalt::models::deepseek41;
 using dstest::Dev;

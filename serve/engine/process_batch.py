@@ -4,16 +4,54 @@ from __future__ import annotations
 import itertools
 import queue
 import time
+from dataclasses import dataclass, field
 
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine.errors import EngineDied
 from serve.api.lora import key_of as lora_word
 from serve.engine.process_control import DeadlinePassed, ProgressDeadline, ProgressPump, _NO_LINE
 from serve.engine.process_lines import request_priority
-from serve.prompt import PromptText, head_key, room_error
+from serve.prompt import ADAPTER_KEY, PromptText, head_key, room_error
 
 
 SLOT_MARGIN = 8       # tokens the engine keeps free in a slot's context beyond prompt and answer
+SLOT_BEAT_S = 10.0    # heartbeat while waiting for admission to a busy batch
+
+
+@dataclass
+class BatchStats:
+    """The request owns its DONE figures, even when another thread closes its stream."""
+    last: dict = field(default_factory=dict)
+    request_passes: list | None = None
+    read_ms: float = 0.0
+    read_tokens: int | None = None
+    net_read: tuple[float, int] | None = None
+
+
+@dataclass
+class BatchRuns:
+    """Request counters that survive a handover from solo to a slot or back."""
+    last0: dict | None
+    state: object
+    carry: list[int] = field(default_factory=lambda: [0, 0, 0])  # accepted drafts, offered drafts, windows
+    first: list[int] = field(default_factory=list)              # initial cached prefix, furthest prompt position
+    totals: dict = field(default_factory=lambda: {
+        "prompt_tokens": None, "generated": 0, "decode_ms": 0.0, "carried_last": None,
+    })
+
+    def has_result(self) -> bool:
+        return isinstance(self.state.last, dict) and self.state.last is not self.last0
+
+
+@dataclass(frozen=True)
+class SlotDrain:
+    """Only this child can finish the interrupted slot, including the whole last BT window."""
+    slot: int
+    rid: int                      # (Lapilli) the request's number, for its BSTOP
+    owner: object
+    generation: int
+    prompt_size: int
+    received: int
 
 
 class EngineBatch:
@@ -27,6 +65,13 @@ class EngineBatch:
             ids = self.__dict__.setdefault("_batch_ids", itertools.count(1))
         return next(ids)
 
+    @property
+    def _batch_stats(self) -> BatchStats:
+        tl = self._tl
+        if not hasattr(tl, "stats"):
+            tl.stats = BatchStats()
+        return tl.stats
+
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None,
                          pin_session=False, stamps=None):
         """--batch: run solo (GEN) while alone, move to a batch slot (BGEN) when others arrive, and return to solo
@@ -35,23 +80,30 @@ class EngineBatch:
         goes to the engine once, as a text it tokenizes or as ids, and every run of the request names it by handle."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
-        self.progress = None
         self._reset_read()
         self._reset_windows()
-        handle, n = self._hold_prompt(ids, embeddings)
-        held = {"handle": handle, "gen": self.gen}      # the prompt on this engine process (a restart loses it)
+        permit = yield from self._reserve_prompt(cancel)
+        if permit is None:
+            return
+        held = None
         try:
+            held, n = self._begin_prefix(ids, embeddings, sampling, session, pin_session,
+                                         expected_gen=self.prompt_permits[permit])
+            held["permit"] = permit
             if isinstance(ids, PromptText):     # counted: an over-long prompt is refused here, before the stream starts
                 max_new = ids.settle(n, int(max_new), self.max_context or self.known_ctx)   # 0 while it starts again (Lapilli)
                 yield None
+            if not (yield from self._wait_prefix(held.get("flight"), cancel)):
+                return
             yield from self._generate_batched(ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
                                               pin_session=pin_session, stamps=stamps)
         finally:
-            if held["gen"] == self.gen and self.alive():
-                try:
-                    self._send(f"PFREE {held['handle']}")       # the engine drops the held prompt
-                except EngineDied:
-                    pass
+            try:
+                if held is not None:
+                    self._prefix_release(held)
+                    self._free_prompt(held)
+            finally:
+                self._release_prompt(permit)
 
     def _generate_batched(self, ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
                           pin_session=False, stamps=None):
@@ -69,17 +121,19 @@ class EngineBatch:
         meet, epoch = [], []          # per slot: the tokens of the prompt it covers, and the slot's epoch when it said so
         mine: tuple | None = None     # (Lapilli) the slot this request last ran in, and its epoch then: it holds the run
         turns = set()                 # a match of the latest turn belongs to this prompt and epoch only
+        adapter = (sampling or {}).get(ADAPTER_KEY) or ""
         handle = held["handle"]
 
         def attach(match: bool = True) -> None:       # the control lines are held: the prompt on this engine, and what its slots cover of it
             nonlocal handle, meet, epoch, turns
-            if held["gen"] != self.gen:             # the engine restarted while this request waited: hold it again
-                handle, _ = self._hold_prompt(ids, embeddings)
-                held.update(handle=handle, gen=self.gen)
-                meet, epoch, turns = [], [], set()
+            if held["gen"] != self.gen or getattr(self, "starting", False):
+                raise EngineDied("the engine restarted before this request reached its slot")
+            if handle != held["handle"]:
+                handle, meet, epoch, turns = held["handle"], [], [], set()
             if match and (not meet or epoch != self.slot_epoch):
                 snap = list(self.slot_epoch)
-                meet, turns = self._meet(handle, self.gen, lora_word(keys))
+                meet, turns = self._meet(handle, self.gen, adapter, lora_word(keys)) if adapter or lora_word(keys) else \
+                    self._meet(handle, self.gen)
                 epoch = snap
                 # (Lapilli) PMATCH compares the held prompt alone, not what this request wrote after it: without this, as soon as a neighbour
                 # ended, the slot that holds both looked like a longer conversation, and all of it was read again in another
@@ -96,9 +150,6 @@ class EngineBatch:
         def size() -> int:
             return n + len(extra)
 
-        def behind_read() -> bool:  # asked again at each look at the slot line: a read can give way, or end, meanwhile
-            return self._behind_read(size(), prio)
-
         def ref() -> str:           # where a GEN line has its ids
             return f"#{handle}" + ("+" + ",".join(str(int(t)) for t in extra) if extra else "")
 
@@ -110,6 +161,24 @@ class EngineBatch:
             meet[slot], epoch[slot] = self.slot_held[slot], self.slot_epoch[slot]
             mine = (slot, self.slot_epoch[slot])
 
+        def to_read() -> int:
+            return max(1, size() - (max(meets(), default=0) or self._held_of(held)))
+
+        def behind_read() -> bool:
+            # LEFT can arrive or a slot can change while this request waits in the slot line.
+            return held["gen"] != self.gen or self._behind_read(to_read(), prio)
+
+        def wake_slot():
+            with self.slot_cv:
+                self.slot_cv.notify_all()
+
+        def pass_room() -> int | None:       # what may still pass this read (None: nothing has)
+            return whole - passed if passed else None
+
+        def token(t):
+            self._prefix_ready(held)
+            pending.append(t)
+
         def sync_resume(base_out: int) -> None:
             nonlocal cap_limit, eff_prompt, eff_cap_seen, resume_synced
             if resume_synced:
@@ -120,6 +189,7 @@ class EngineBatch:
             resume_synced = True
             if pp.get("prompt"):
                 eff_prompt = max(1, int(pp["prompt"]) - base_out)
+                runs.totals["prompt_tokens"] = eff_prompt
             if pp.get("cap"):
                 cap_limit = min(cap_limit, base_out + int(pp["cap"]))
                 eff_cap_seen = True
@@ -127,31 +197,82 @@ class EngineBatch:
             stamp_eff()
 
         def stamp_eff() -> None:
-            if isinstance(self.last, dict) and self.last is not last0:
+            if runs.has_result():
+                last = runs.state.last
                 if eff_cap_seen:
-                    self.last["effective_cap"] = cap_limit
+                    last["effective_cap"] = cap_limit
                 if eff_prompt is not None:
-                    self.last["effective_prompt"] = eff_prompt
-        ok = yield from self._take_control(cancel, size(), priority=prio)
+                    last["effective_prompt"] = eff_prompt
+
+        holding, born = False, self.gen
+        # A failed start can replace the queues without advancing gen. Pin the child when we claim
+        # the slot, including a solo reservation that can turn into a batch slot.
+        run = None
+        slot, slot_gen, reserved, reserved_gen, rid = None, None, None, None, 0
+        solo_slot, run0, admit0, run_size, ctl_epoch = None, 0, 0, 0, 0
+        phase = "none"            # solo -> admit -> slot; "none" once the engine is done with it
+        ticket, place = None, None
+        callbacks = hasattr(cancel, "add_callback")
+
+        def owns(index, generation):    # caller holds slot_cv through the slot update
+            return (index is not None and self._run is run and self.gen == generation
+                    and not getattr(self, "starting", False))
+
+        def restarted():
+            nonlocal slot, slot_gen, reserved, reserved_gen, ticket, meet, epoch, turns, phase, mine
+            with self.slot_cv:
+                for owned, generation in ((slot, slot_gen), (reserved, reserved_gen)):
+                    if owns(owned, generation):
+                        self.slot_busy[owned] = False
+                slot, slot_gen, reserved, reserved_gen = None, None, None, None
+                if ticket is not None:
+                    self.admission.leave(ticket)
+                    ticket = None
+                if place is not None:
+                    self.admission.room_leave(place)
+                meet, epoch, turns, phase, mine = [], [], set(), "none", None
+                self._yielded = None
+                self.slot_cv.notify_all()
+
+        def take_control(after_epoch=None):
+            covered = max(meets(), default=0)       # what the slots said last, else the engine's answer to LEFT, when it comes
+            return (yield from self._take_prefix_control(cancel, max(1, size() - covered), covered == 0, held, ids, embeddings, sampling,
+                                                         session, pin_session, after_epoch=after_epoch,
+                                                         on_restart=restarted, priority=prio))
+
+        ok = yield from take_control()
         if not ok:
             return
         holding, born = True, self.gen                  # born: engine generation holding the control lines
-        slot, slot_gen, reserved, reserved_gen, rid = None, None, None, None, None
-        solo_slot, run0, admit0, run_size, ctl_epoch = None, 0, 0, 0, 0
-        phase = "none"            # solo -> admit -> slot; "none" once the engine is done with it
         stop_sent = False
         place = self.admission.arrive(prio)   # this request's place in the line for KV room
-        yields, solo_again = 0, 0
-        prio_yield = False        # the last BYIELD was for a higher-priority request (not counted in `yields`)
-        carry = [0, 0, 0]         # draft counts (accepted, offered) and windows of the runs before the current one
-        first, last0 = [], self.last   # reused prefix of the first run; `last` before this request's first DONE
+        solo_again = 0
+        whole, passed, passing = 0, 0, 0   # tokens this request had to read, of the reads that passed it, of the one passing now
+        ranked = False            # (Lapilli) the last BYIELD was for a higher-priority request: it counts in none of these
+        # _start clears batch while loading. Keep the request's counters through a restart or a
+        # close on another thread, without looking them up again on the thread doing the cleanup.
+        last0 = self.last
+        state = self
+        if self.batch:
+            state = self._tl.stats = BatchStats(last0, getattr(self._tl, "request_passes", None))
+        runs = BatchRuns(last0, state)
+
+        def gives_way(reading: int, free: int = 1, soon: bool = False) -> bool:
+            """This request's read of `reading` tokens gives way: to a request of a lower priority value always (Lapilli), to a
+            shorter one while the reads that passed it leave room, and not when it ends soon."""
+            nonlocal passing, ranked
+            ranked = self._higher_waiting(prio, free)
+            passing = 0 if ranked or soon else self._shorter_waiting(self._unread(reading), pass_room(), free, prio)
+            return ranked or passing > 0
+
         self.read_ms = 0.0             # the prompt-read time of every run this request makes
+        self.read_tokens = None        # ... and the prompt tokens read across every run
         self.net_read = None           # ... and the time and tokens of the runs that report a net read
         try:
             attach()
             while True:   # loops when a request alone in a slot returns to solo
                 if not holding:
-                    ok = yield from self._take_control(cancel, size(), priority=prio)
+                    ok = yield from take_control()
                     if not ok:
                         return
                     holding, born = True, self.gen
@@ -164,7 +285,9 @@ class EngineBatch:
                     # batch of one.
                     any_slot = bool(self.info.get("solo_any_slot"))
                     # a continuous engine runs every request in a slot (a lone one's window is the solo window)
-                    alone = not any(self.slot_busy) and self.waiting == 0 and (any_slot or not self.info.get("slot0_solo")) \
+                    alone = not any(self.slot_busy) and self.waiting == 0 and getattr(self, "prefix_waiting", 0) == 0 \
+                        and getattr(self, "prompt_waiting", 0) == 0 \
+                        and (any_slot or not self.info.get("slot0_solo")) \
                         and not self.info.get("continuous")
                     if alone and left > 1 and any_slot:
                         solo_meets = meets()
@@ -178,19 +301,20 @@ class EngineBatch:
                             self.note_slot_choice(solo_slot, solo_meets, size(), session, turns)
                             self.slot_busy[solo_slot] = True
                             self.claim_slot(solo_slot, session, prio)
-                            reserved, reserved_gen = solo_slot, self.gen
+                            reserved, reserved_gen, run = solo_slot, self.gen, self._run
                 if alone and left > 1:
                     if solo_slot is not None:
                         head = f"SGENI {solo_slot} {left}{gen_keys()} {embeddings}" if embeddings else \
                             f"SGEN {solo_slot} {left}{gen_keys()}"
                     else:
                         head = f"GENI {left}{gen_keys()} {embeddings}" if embeddings else f"GEN {left}{gen_keys()}"
-                    self._reset_read()
+                    self._start_read()
                     resume_synced = False
                     self._send(f"{head} {ref()}")
                     if stamps is not None:                  # a solo run reads the prompt at once
                         stamps.setdefault("admitted", time.time())
-                    run0, run_size, yield_sent = len(out), size(), False
+                    run0, run_size, yield_sent, reading = len(out), size(), False, to_read()
+                    whole = max(whole, reading)
                     if solo_slot is not None:
                         self._hold(solo_slot, 0)                # the run overwrites what the slot held
                     phase = "solo"
@@ -198,8 +322,9 @@ class EngineBatch:
                     self._ctl_erred = False
                     def others():       # a request waiting moves this one into a slot, if one can ever hold it; one of
                         with self.slot_cv:      # a higher priority value would wait for this one anyway
-                            return any(e[1] <= prio or not e[2] for e in self.wait_lens)
-                    for x in self._control(cancel, pending.append, stop_when=others, stop_soon=stop_soon,
+                            return (any(self._rank(e)[0] <= prio or not self._rank(e)[1] for e in self.wait_lens)
+                                    or getattr(self, "prefix_waiting", 0) > 0 or getattr(self, "prompt_waiting", 0) > 0)
+                    for x in self._control(cancel, token, stop_when=others, stop_soon=stop_soon,
                                            prompt_len=size()):
                         if pending:
                             sync_resume(run0)
@@ -208,9 +333,7 @@ class EngineBatch:
                             out.append(t)
                             yield t
                         if x is None:                       # heartbeat
-                            why = None if yield_sent or out or not can_yield() else \
-                                self._may_give_way(size(), yields, 2 if solo_slot is None else 1, prio)
-                            if why:
+                            if not yield_sent and not out and can_yield() and gives_way(reading, 2 if solo_slot is None else 1):
                                 if solo_slot is None:
                                     with self.slot_cv:      # slot the partial read will wait in
                                         yield_meets = meets()
@@ -221,15 +344,15 @@ class EngineBatch:
                                             self.note_slot_choice(reserved, yield_meets, size(), session, turns)
                                             self.slot_busy[reserved] = True
                                             self.claim_slot(reserved, session, prio)
-                                            reserved_gen = self.gen
+                                            reserved_gen, run = self.gen, self._run
                                 if reserved is not None:    # (a solo run in a slot parks its read in that slot)
                                     self._send(f"BYIELD {reserved}")
-                                    yield_sent, prio_yield = True, why == "priority"
+                                    yield_sent = True
                             yield None
                     phase = "none"                          # DONE was read
                     if self._yielded is None:
                         sync_resume(run0)
-                    self._note_first_reused(first, last0)
+                    self._note_first_reused(runs.first, runs.last0, runs.totals, base=runs.state.last)
                     while pending:
                         t = pending.pop(0)
                         out.append(t)
@@ -237,33 +360,44 @@ class EngineBatch:
                     if self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
                         slot, slot_gen, reserved, reserved_gen = reserved, reserved_gen, None, None
                     elif reserved is not None:              # did not give way: release the slot
-                        if self.gen == reserved_gen:
-                            self._solo_kept(solo_slot, run_size, out[run0:], cancelled=cancel.is_set())
-                            if solo_slot is not None:
-                                note(solo_slot)
-                                self.stamp_slot(stamps, solo_slot)
-                            with self.slot_cv:
+                        with self.slot_cv:
+                            if owns(reserved, reserved_gen):
+                                self._solo_kept(solo_slot, run_size, out[run0:], cancelled=cancel.is_set())
+                                if solo_slot is not None:
+                                    note(solo_slot)
+                                    self.stamp_slot(stamps, solo_slot)
                                 self.slot_busy[reserved] = False
                                 self.slot_cv.notify_all()
                         reserved, reserved_gen = None, None
                     if slot is None:
-                        finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
+                        finish = runs.state.last.get("finish") if runs.has_result() else None
                         left = cap_limit - len(out)
                         soft = stop_soon is not None and stop_soon.is_set()
                         if cancel.is_set() or soft or left <= 0 or finish in ("stop", "length", "error") or (out and out[-1] in self.eos_ids()):
-                            self._carry_run(carry, first, last0, True)
-                            stamp_eff()
                             return
-                        self._carry_run(carry, first, last0, False)
+                        self._carry_run(runs.carry, runs.first, runs.last0, False, totals=runs.totals, state=runs.state)
                         extra = list(out)                   # continues in a batch slot
-                ticket, beat = None, time.monotonic()
+                ticket = None
+                yielded_read = None
+                watching = False
+                slot_beat = time.monotonic() + SLOT_BEAT_S
                 try:
                     while True:
                         if slot is None:
                             # prefer the slot holding this prompt's start, else the longest unused
                             refresh = False
-                            with self.slot_cv:
-                                while True:
+                            while True:
+                                with self.slot_cv:
+                                    if cancel.is_set():
+                                        return
+                                    if held["gen"] != self.gen or getattr(self, "starting", False):
+                                        if ticket is not None:
+                                            self.admission.leave(ticket)
+                                            ticket = None
+                                        self.admission.room_leave(place)
+                                        refresh = True
+                                        self.slot_cv.notify_all()
+                                        break
                                     if any(not self.slot_busy[b] and self.slot_held[b] > 0
                                            and (b >= len(epoch) or epoch[b] != self.slot_epoch[b])
                                            for b in self.slot_order):
@@ -272,7 +406,7 @@ class EngineBatch:
                                     # a request not yet entitled to ask for room holds no place in the slot line
                                     if self.admission.room_may_ask(place, self.slot_ends, not any(self.slot_busy)):
                                         if ticket is None:
-                                            ticket = self.admission.join(prio, session if pin_session else None, behind_read)
+                                            ticket = self.admission.join(session if pin_session else None, behind_read, prio)
                                     elif ticket is not None:
                                         self.admission.leave(ticket)
                                         ticket = None
@@ -288,7 +422,7 @@ class EngineBatch:
                                             self.note_slot_choice(slot, cur_meets, size(), session, turns)
                                             self.slot_busy[slot] = True
                                             self.claim_slot(slot, session, prio)
-                                            slot_gen = self.gen
+                                            slot_gen, run = self.gen, self._run
                                             self.admission.leave(ticket)
                                             ticket = None
                                             self.slot_cv.notify_all()
@@ -301,25 +435,32 @@ class EngineBatch:
                                         self.ctl.release()
                                         holding = False
                                         self.slot_cv.notify_all()
-                                    self.slot_cv.wait(timeout=max(0.0, beat + self.WAIT_BEAT_S - time.monotonic()))
-                                    if cancel.is_set():
-                                        return
-                                    if time.monotonic() - beat >= self.WAIT_BEAT_S:
-                                        break           # (Lapilli) a heartbeat, sent without the lock
-                            if slot is None and not refresh:
-                                beat = time.monotonic()
+                                    if watching or not callbacks:
+                                        left_s = slot_beat - time.monotonic()
+                                        if left_s > 0:
+                                            self.slot_cv.wait(timeout=left_s if watching else min(0.5, left_s))
+                                            continue
+                                # Neither registration (which may wake immediately) nor a
+                                # heartbeat holds a lock. Recheck eligibility with the same ticket.
+                                if callbacks and not watching:
+                                    cancel.add_callback(wake_slot)
+                                    watching = True
+                                    continue
                                 yield None
-                                continue
+                                slot_beat = time.monotonic() + SLOT_BEAT_S
                             if refresh:
+                                if holding and (held["gen"] != self.gen or getattr(self, "starting", False)):
+                                    self._release_control()
+                                    holding = False
                                 if not holding:
-                                    ok = yield from self._take_control(cancel, size(), priority=prio)
+                                    ok = yield from take_control()
                                     if not ok:
                                         return
                                     holding, born = True, self.gen
                                 attach()
                                 continue
                         if not holding:                         # waited for the slot: take the control lines again
-                            ok = yield from self._take_control(cancel, size(), priority=prio)
+                            ok = yield from take_control()
                             if not ok:
                                 return
                             holding, born = True, self.gen
@@ -329,16 +470,24 @@ class EngineBatch:
                                 self._yielded = None
                                 continue
                         if self._yielded is not None:           # gave way: waiting requests go first
-                            self._hold(slot, self._yielded[1])
-                            note(slot)
-                            self._yielded = None
-                            yields += 0 if prio_yield else 1
-                            prio_yield = False
+                            with self.slot_cv:
+                                yielded, self._yielded = self._yielded, None
+                                if not owns(slot, slot_gen):
+                                    raise EngineDied("the engine restarted during the request")
+                                self._hold(slot, yielded[1])
+                                note(slot)
+                            # The next RESUME includes tokens this request already read before giving way.
+                            pp = self.prompt_progress()
+                            reached = max(yielded[1], pp.get("read", 0))
+                            # PP/PL and DONE prompt_ms share a clock, rounded to different precisions.
+                            elapsed = max(runs.state.read_ms, pp.get("ms", 0))
+                            yielded_read = (runs.first[0] if runs.first else pp.get("cache", 0), reached, elapsed)
+                            passed += 0 if ranked else max(passing, self.PASS_MIN)
                             self._release_control()
                             holding = False
                             with self.slot_cv:
                                 ctl_epoch = self.ctl_epoch
-                            ok = yield from self._take_control(cancel, size(), after_epoch=ctl_epoch, priority=prio)
+                            ok = yield from take_control(after_epoch=ctl_epoch)
                             if not ok:
                                 return
                             holding, born = True, self.gen
@@ -351,8 +500,6 @@ class EngineBatch:
                         left = cap_limit - len(out)
                         if left < 1 or room < 1:
                             if out or left < 1:
-                                self._carry_run(carry, first, last0, True)
-                                stamp_eff()
                                 return
                             raise room_error(size(), slot_ctx)
                         left = min(left, room)                  # the slot's room
@@ -367,7 +514,7 @@ class EngineBatch:
                         rid = self._next_rid()
                         head = (f"BGENI {slot} {rid} {left}{gen_keys()}{more} {embeddings}" if embeddings
                                 else f"BGEN {slot} {rid} {left}{gen_keys()}{more}")
-                        self._reset_read()
+                        self._start_read(yielded_read if not out else None)
                         resume_synced = False
                         admit0 = len(out)
                         self._send(f"{head} {ref()}")
@@ -375,6 +522,8 @@ class EngineBatch:
                         stamped = stamps is not None and "admitted" not in stamps
                         if stamped:
                             stamps["admitted"] = time.time()
+                        reading = to_read()
+                        whole = max(whole, reading)
                         self._hold(slot, 0)                     # admission overwrites the slot
                         phase = "admit"
                         self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
@@ -382,12 +531,15 @@ class EngineBatch:
                         asked = False
 
                         def ask_yield():    # a shorter or higher-priority request: the read gives way at its next chunk boundary
-                            nonlocal asked, prio_yield
-                            why = None if asked or not can_yield() else self._may_give_way(size(), yields, 1, prio)
-                            if why:
+                            nonlocal asked
+                            # A resumed request can have displayed more than the current engine has read.
+                            progress = self.progress
+                            if progress:
+                                self._prefix_read(held, progress[0])
+                            if not asked and can_yield() and gives_way(reading, soon=self._ends_soon(reading)):
                                 self._send(f"BYIELD {slot}")
-                                asked, prio_yield = True, why == "priority"
-                        for x in self._control(cancel, pending.append, idle=ask_yield, prompt_len=size()):
+                                asked = True
+                        for x in self._control(cancel, token, idle=ask_yield, prompt_len=size()):
                             if pending:
                                 sync_resume(admit0)
                             while pending:
@@ -398,12 +550,15 @@ class EngineBatch:
                                 ask_yield()
                                 yield None
                         if self._ctl_result and self._ctl_result[0] == "wait":
+                            self._prefix_release(held)
                             # no KV room for it now: the slot goes back and the request asks again once a slot ends
                             self._reset_read()
                             phase = "none"
                             if stamped:                         # it waits again: not admitted yet
                                 stamps.pop("admitted", None)
                             with self.slot_cv:
+                                if not owns(slot, slot_gen):
+                                    raise EngineDied("the engine restarted during the request")
                                 ends = self.slot_ends
                                 self.admission.room_refused(place, ends)
                                 self.slot_busy[slot] = False
@@ -426,17 +581,17 @@ class EngineBatch:
                                 # the engine holds a bounded number of prompts and newer requests' may have pushed this
                                 # one out while it waited: it is held again before the request asks again, and before
                                 # the old handle goes, so a read of it that gave way waits for the new one
-                                old = handle
-                                handle, _ = self._hold_prompt(ids, embeddings)
-                                held["handle"] = handle
-                                self._send(f"PFREE {old}")
+                                old_held = dict(held)
+                                handle, _, generation = self._hold_prompt(ids, embeddings, expected_gen=held["gen"])
+                                held.update(handle=handle, gen=generation)
+                                self._free_prompt(old_held)
                             continue
                         cont = bool(self._ctl_result and self._ctl_result[1])
                         yielded_here = (not cont and self._yielded is not None and self._yielded[0] == slot
                                         and not cancel.is_set())
                         if not yielded_here:
                             sync_resume(admit0)
-                        self._note_first_reused(first, last0)
+                        self._note_first_reused(runs.first, runs.last0, runs.totals, base=runs.state.last)
                         phase = "slot" if cont else "none"
                         # Count this admission's T before another request takes the control channel.
                         received = len(out) - admit0 + len(pending)
@@ -450,6 +605,8 @@ class EngineBatch:
                             self._yielded = None                # gave way, then cancelled: not the next admission's
                         break
                 finally:
+                    if watching:
+                        cancel.remove_callback(wake_slot)
                     with self.slot_cv:
                         if ticket is not None:
                             self.admission.leave(ticket)
@@ -458,27 +615,29 @@ class EngineBatch:
                 self._release_control()
                 holding = False
                 if not cont:
-                    self._carry_run(carry, first, last0, True)
-                    stamp_eff()
                     return
                 going_solo = False
                 slot_lp: list = []                       # BP lines waiting for their BT line
-                proc, q = self.proc, self.slot_q[slot]
+                # Slot numbers are reused after a restart. Keep the queue and every BSTOP on the same child.
+                if not owns(slot, slot_gen):
+                    raise EngineDied("the engine restarted during the request")
+                target = run.proc, run.wlock
                 clock = ProgressDeadline(self.silence_s)
-                pump = ProgressPump(q, clock, lambda: getattr(self, "batch_progress", 0.0))
+                pump = ProgressPump(run.slot_q[slot], clock, lambda: run.batch_progress)
                 beat = time.monotonic()
                 while True:
                     if not stop_sent and not going_solo and stop_soon is not None and stop_soon.is_set():
-                        self._send(f"BSTOP {slot} {rid}")       # the windows under way still come, then BDONE
+                        self._send(f"BSTOP {slot} {rid}", target=target)       # the windows under way still come, then BDONE
                         stop_sent = True
                     try:
                         line = pump.next()
                     except DeadlinePassed:
-                        phase = "none"
-                        raise self._batch_timeout(proc, f"the engine stopped answering batch slot {slot}")
+                        raise self._batch_timeout(target[0], f"the engine stopped answering batch slot {slot}")
+                    if self._run is not run:
+                        raise EngineDied("the engine restarted during the request")
                     if line is _NO_LINE:               # no line within the wait: heartbeat/cancel only
                         if cancel.is_set() and not stop_sent:
-                            self._send(f"BSTOP {slot} {rid}")
+                            self._send(f"BSTOP {slot} {rid}", target=target)
                             stop_sent = True
                         if time.monotonic() - beat >= 10.0:
                             beat = time.monotonic()
@@ -487,52 +646,62 @@ class EngineBatch:
                     beat = time.monotonic()
                     pump.note_line()
                     if line is None:
-                        phase = "none"
                         raise self._died()
                     if line.startswith("BP "):                  # a kept pick's logprobs, ahead of its BT line
                         slot_lp.append(logprob_line(line.split()[2:]))
                         continue
                     if line.startswith("BT "):
+                        self._prefix_ready(held)
                         f = line.split()
                         tokens = f[2:]
                         received += len(tokens)   # the consumer can close partway through this window
                         clock.window(len(tokens))           # a window with tokens: genuine progress
                         self._count_window(len(tokens))
                         lps, slot_lp[:] = list(slot_lp), []
-                        for k, t in enumerate(int(x) for x in tokens):   # a window's tokens for this slot, in order
-                            t = logprob_token(t, lps[k] if k < len(lps) else None)
-                            out.append(t)
-                            if cancel.is_set():
-                                if not stop_sent:
-                                    self._send(f"BSTOP {slot} {rid}")
-                                    stop_sent = True
-                                continue
-                            yield t
+                        tok_ids = [int(x) for x in tokens]
+                        burst_state = self._burst_state()
+                        n_tok = len(tok_ids)
+                        try:
+                            for k, t in enumerate(tok_ids):   # a window's tokens for this slot, in order
+                                t = logprob_token(t, lps[k] if k < len(lps) else None)
+                                out.append(t)
+                                if cancel.is_set():
+                                    if not stop_sent:
+                                        self._send(f"BSTOP {slot} {rid}", target=target)
+                                        stop_sent = True
+                                    continue
+                                burst_state.more = (k + 1 < n_tok)
+                                yield t
+                                if self._run is not run:      # a client may pause partway through a window
+                                    raise EngineDied("the engine restarted during the request")
+                        finally:
+                            burst_state.more = False
                         if not going_solo and not stop_sent and not cancel.is_set() and \
                                 self._may_go_solo(cap_limit - len(out), solo_again, embeddings):
-                            self._send(f"BSTOP {slot} {rid}")   # alone now: continue solo
+                            self._send(f"BSTOP {slot} {rid}", target=target)   # alone now: continue solo
                             going_solo = True
                     elif line.startswith("BDONE "):
-                        phase = "none"
                         f = line.split()
-                        self._note_bdone(slot, f)
-                        self._bdone_last(f)
-                        self._check_bdone(slot, f, received, cancel.is_set(), stop_sent or going_solo)
-                        # the slot holds the prompt and every token fed (all but the last)
-                        self._hold(slot, size() + received - 1 if received else 0, cancelled=cancel.is_set())
-                        note(slot)
-                        self.stamp_slot(stamps, slot)       # this request's next pass looks for its conversation here
+                        with self.slot_cv:
+                            if not owns(slot, slot_gen):
+                                raise EngineDied("the engine restarted during the request")
+                            phase = "none"
+                            self._note_bdone(slot, f)
+                            self._bdone_last(f)
+                            self._check_bdone(slot, f, received, cancel.is_set(), stop_sent or going_solo)
+                            # the slot holds the prompt and every token fed (all but the last)
+                            self._hold(slot, size() + received - 1 if received else 0, cancelled=cancel.is_set())
+                            note(slot)
+                            self.stamp_slot(stamps, slot)       # this request's next pass looks for its conversation here
                         again = (going_solo and f[3] == "cancel" and not cancel.is_set() and len(out) < cap_limit
                                  and not (out and out[-1] in self.eos_ids())
                                  and not (stop_soon is not None and stop_soon.is_set()))
-                        self._carry_run(carry, first, last0, not again)
-                        if not again:
-                            stamp_eff()
                         if again:
+                            self._carry_run(runs.carry, runs.first, runs.last0, False, totals=runs.totals, state=runs.state)
                             # continue on the solo path
-                            if self.gen == slot_gen:
-                                self.slot_used[slot] = time.time()
-                                with self.slot_cv:
+                            with self.slot_cv:
+                                if owns(slot, slot_gen):
+                                    self.slot_used[slot] = time.time()
                                     self.slot_busy[slot] = False
                                     self.slot_cv.notify_all()
                             slot, slot_gen = None, None
@@ -540,60 +709,114 @@ class EngineBatch:
                             solo_again += 1
                             break
                         return
+        except EngineDied:
+            if phase == "slot":                   # the admission DONE predates every BT window
+                phase = "none"
+                if runs.has_result():
+                    runs.state.last = self._slot_result(runs.state.last, received, "error")
+            raise
         finally:
-            # consumer left early or errored: keep engine and server in step
+            drain = None
+            delivered = len(out) - run0 if phase == "solo" else len(out) - admit0 if phase == "admit" else 0
             try:
-                if phase in ("solo", "admit") and (self.gen != born or not self.alive()):
-                    phase = "none"                      # engine gone: nothing to drain
-                if phase in ("solo", "admit") and self._ctl_erred:
-                    phase = "none"                      # it ended on the engine's ERR: no DONE to wait for
-                drained = phase in ("solo", "admit")    # this run's DONE is read below
-                admit_line = None
-                if phase == "solo":
-                    self._send("STOP")
-                    self._drain_control("DONE", born=born)
-                elif phase == "admit":
-                    self._send("STOP")
-                    admit_line = self._drain_control(("BADM", "BWAIT"), born=born)
-                    if admit_line and admit_line.startswith("BADM ") and admit_line.split()[2:3] in (["1"], ["2"]):
-                        sync_resume(admit0)
-                        # The control drain can consume the admission token before BADM.
-                        received = int(admit_line.split()[2] == "1")
-                        phase = "slot"
-                if drained and phase != "slot":
-                    waited = bool(admit_line and admit_line.startswith("BWAIT")) or bool(
-                        self._ctl_result and self._ctl_result[0] == "wait"
-                    )
-                    if not waited and self._yielded is None:
-                        sync_resume(run0 if phase == "solo" else admit0)
-                    self._carry_run(carry, first, last0, True)     # a request that ran in earlier runs too
-                    stamp_eff()
-            except EngineDied:
-                pass
-            if holding:
-                self._release_control()
-            if reserved is not None and self.gen == reserved_gen:
-                if reserved == solo_slot:
-                    self._solo_kept(solo_slot, run_size, out[run0:], cancelled=cancel.is_set())
+                # A closed stream can leave _control suspended. Clear before giving up control,
+                # never from a decoding slot while another request could be reading.
+                if phase in ("solo", "admit"):
+                    self._end_read()
+                # consumer left early or errored: keep engine and server in step
+                try:
+                    if phase in ("solo", "admit") and (self.gen != born or not self.alive()):
+                        phase = "none"                      # engine gone: nothing to drain
+                    if phase in ("solo", "admit") and self._ctl_erred:
+                        phase = "none"                      # it ended on the engine's ERR: no DONE to wait for
+                    drained = phase in ("solo", "admit")    # this run's DONE is read below
+                    admit_line = None
+                    if phase == "solo":
+                        self._send("STOP")
+                        self._drain_control("DONE", born=born, state=runs.state)
+                    elif phase == "admit":
+                        self._send("STOP")
+                        admit_line = self._drain_control(("BADM", "BWAIT"), born=born, state=runs.state)
+                        if admit_line and admit_line.startswith("BADM ") and admit_line.split()[2:3] in (["1"], ["2"]):
+                            sync_resume(admit0)
+                            # The control drain can consume the admission token before BADM.
+                            received = int(admit_line.split()[2] == "1")
+                            phase = "slot"
+                    if drained and phase != "slot":
+                        waited = bool(admit_line and admit_line.startswith("BWAIT")) or bool(
+                            self._ctl_result and self._ctl_result[0] == "wait"
+                        )
+                        if not waited and self._yielded is None:
+                            sync_resume(run0 if phase == "solo" else admit0)
+                except EngineDied:
+                    pass
+            finally:
+                if holding:
+                    self._release_control()
+                    holding = False
                 with self.slot_cv:
-                    self.slot_busy[reserved] = False
-                    self.slot_cv.notify_all()
-            if slot is not None and self.gen == slot_gen:
-                self.slot_used[slot] = time.time()
-                if phase == "slot":
-                    self._hold(slot, 0)
-                    f = self._release_slot_when_done(slot, rid, size(), wait_s=self.BDONE_WAIT_S, cancel=cancel,
-                                                     born=slot_gen, received=received)
-                    if f is not None:
-                        self._bdone_last(f)
-                        self._carry_run(carry, first, last0, True)
-                        stamp_eff()
-                    elif isinstance(self.last, dict):
-                        # the BDONE is still to come: the counts of the DONE before it are not this request's
-                        for k in ("drafts_accepted", "drafts_offered", "windows"):
-                            self.last.pop(k, None)
-                        carry[:] = [0, 0, 0]
-                else:
-                    with self.slot_cv:
-                        self.slot_busy[slot] = False
+                    if owns(reserved, reserved_gen):
+                        if reserved == solo_slot:
+                            self._solo_kept(solo_slot, run_size, out[run0:], cancelled=cancel.is_set())
+                        self.slot_busy[reserved] = False
                         self.slot_cv.notify_all()
+                    if owns(slot, slot_gen):
+                        self.slot_used[slot] = time.time()
+                        if phase == "slot":
+                            self._hold(slot, 0)
+                            drain = SlotDrain(slot, rid, run, slot_gen, size(), received)
+                        else:
+                            self.slot_busy[slot] = False
+                            self.slot_cv.notify_all()
+                    elif phase == "slot" and runs.has_result():
+                        # A restart while suspended at yield leaves only the old child's admission and BT windows.
+                        runs.state.last = self._slot_result(runs.state.last, received, "cancel")
+            # A restarted child cannot send DONE for a continuation. Count the tokens
+            # already delivered only if the last record still belongs to the previous pass.
+            if delivered and runs.state.last is runs.totals["carried_last"]:
+                runs.totals["generated"] += delivered
+                runs.state.last["finish"] = "cancel" if cancel.is_set() else "error"
+            # Wait outside slot_cv. The reader needs it to deliver BDONE.
+            self._finish_batch(runs, drain, cancel, stamp_eff)
+
+    def _finish_batch(self, runs: BatchRuns, drain: SlotDrain | None, cancel, stamp_eff) -> None:
+        """Settle the request once. A late BDONE owns only the final log, never the caller's next request."""
+        if drain is not None:
+            self._note_first_reused(runs.first, runs.last0, runs.totals, base=runs.state.last)
+
+            def incomplete(count, deferred):
+                if not runs.has_result():
+                    return None
+                runs.state.last = self._slot_result(runs.state.last, count, "cancel")
+                if deferred:
+                    stamp_eff()
+                    return self._defer_batch_log(runs)
+
+            fields = self._release_slot_when_done(
+                drain.slot, drain.rid, drain.prompt_size, wait_s=self.BDONE_WAIT_S, cancel=cancel,
+                born=drain.generation, received=drain.received, owner=drain.owner, on_incomplete=incomplete,
+            )
+            if fields is not None:
+                runs.state.last = self._bdone_last(fields, base=runs.state.last)
+        if not runs.totals.get("echoed") and runs.has_result():
+            self._carry_run(runs.carry, runs.first, runs.last0, True, totals=runs.totals, state=runs.state)
+            stamp_eff()
+
+    def _defer_batch_log(self, runs: BatchRuns):
+        """Snapshot the admission before adding earlier runs to the caller's known counts."""
+        admission = dict(runs.state.last)
+        read_ms, net_read, read_tokens = runs.state.read_ms, runs.state.net_read, runs.state.read_tokens
+        passes = getattr(runs.state, "request_passes", None)
+        prior_passes = list(passes or ())
+        if passes is not None:
+            passes.clear()
+        self._merge_final(runs.state.last, runs.first, runs.totals, read_ms, net_read)
+        runs.totals["echoed"] = True
+
+        def finish(fields, drained):
+            last = self._bdone_last(fields, base=admission) if fields else dict(admission, generated=drained)
+            self._merge_final(last, runs.first, runs.totals, read_ms, net_read)
+            self._carry_drafts(runs.carry, True, base=last)
+            self._echo_request(last, prompt_read=read_tokens, prior_passes=prior_passes)
+
+        return finish

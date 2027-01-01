@@ -63,6 +63,10 @@ function refusLu(e) {
   return `Le serveur a répondu ${e.statut}\u00a0: ${sansPoint(trServeur(sansPoint(e.detail)))}.`;
 }
 
+/** (v0.19) A streamed answer says why it ends (finish_reason), then "[DONE]". Without either the link was cut, the server gone in the middle
+ *  of a word, and the browser says nothing of it: what came is not all of the answer. */
+const fluxCoupe = () => new Error(tr("The link to the server was cut before the end.", "La liaison avec le serveur a été coupée avant la fin."));
+
 const Pause = (() => {
   let reprise = null;            // this page's Resume: {apres: null while it is asked, then the reading number at its answer}
   let avis = null;               // the toast of a message the pause refused

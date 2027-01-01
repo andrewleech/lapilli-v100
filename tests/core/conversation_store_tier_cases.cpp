@@ -1,6 +1,7 @@
 // tests/core/conversation_store_tier_cases.cpp - conversation_store_test cases for the tiers: a write within a write, the RAM tier to
 // the store, K/V left in files, read buffers lost and the compressed and fp16 pooled rows.
 #include "conversation_store_fixture.hpp"
+#include "../../src/core/conversation_store_format.hpp"
 
 using namespace basalt::core;
 
@@ -26,7 +27,7 @@ void write_within_a_write(const std::string& dir, uint64_t id) {
         std::thread([&] { elsewhere = st.writing_here(); }).join();
     }));
     CHECK(asked > 0 && here && !inner && !elsewhere && !st.writing_here());
-    CHECK(st.holds(x.live.ids, x.live.imgs, x.cvec) && !st.holds(y.live.ids, y.live.imgs, y.cvec));
+    CHECK(st.holds(x.live.ids, x.live.imgs, x.adapter) && !st.holds(y.live.ids, y.live.imgs, y.adapter));
     CHECK(st.write(source(y), err) && st.stats().files == 2);
     // the counters say which route the two conversations took: both were written from a source, so no image of
     // either was ever held, and the writer's queue never carried a byte of them
@@ -57,9 +58,9 @@ void ram_tier_to_store(const std::string& dir, uint64_t id) {
     CHECK(cache.put(image(s_ids, {7})) && cache.put(SavedConversation(b)));
     cache.put_slot(SavedConversation(c), 4);
     CHECK(cache.put(image(d_ids, {1000})) && cache.put(image(e_ids, {1000})) && cache.size() == 5);
-    const auto stored = [&](const SavedConversation& k) { return st.holds(k.live.ids, k.live.imgs, k.cvec); };
+    const auto stored = [&](const SavedConversation& k) { return st.holds(k.live.ids, k.live.imgs, k.adapter); };
     const auto parked = [&](const std::vector<int32_t>& ids) {
-        return cache.best(prompt_at(ids, ids.size()), {}, read_as(true)).tokens == (int64_t) ids.size();
+        return cache.best(prompt_at(ids, ids.size()), {}, 0).tokens == (int64_t) ids.size();
     };
     int asked = 0, waited = 0;
     auto moved = conversation_cache_to_store(cache, st, 4096, stored, [&] { return ++asked > 2; }, [&] { ++waited; });
@@ -69,7 +70,7 @@ void ram_tier_to_store(const std::string& dir, uint64_t id) {
     CHECK(asked == 3 && cache.size() == 3 && parked(s_ids) && !parked(b_ids) && !parked(c_ids) && parked(d_ids));
     CHECK(st.stats().written == 2 && st.queued_bytes() == 0 && cache.take_spilled().empty());
     const std::vector<int32_t> p = prompt_at(c_ids, c_ids.size());
-    const auto m = st.best(p.data(), p.size(), {}, read_as(true));
+    const auto m = st.best(p.data(), p.size(), {}, 0);
     SavedConversation got;
     CHECK(m.tokens == (int64_t) c_ids.size() && st.load(m, got, err));
     CHECK(same_state(got.live, c.live) && same_kv(got.kv, c.kv));
@@ -93,23 +94,23 @@ void ram_tier_to_store(const std::string& dir, uint64_t id) {
     moved = conversation_cache_to_store(cache, st, 4096, stored, [] { return false; });
     CHECK(!moved.admitted && moved.left == 0 && moved.written == 0 && moved.bytes == 0);
     CHECK(cache.size() == 3 && cache.bytes() == parked_bytes && parked(d_ids) && parked(e_ids));
-    CHECK(st.stats().written == 2 && !st.holds(d_ids, {}, read_as(true)));
+    CHECK(st.stats().written == 2 && !st.holds(d_ids, {}, 0));
     basalt::platform::remove_file(blocker);
     // nothing in the way: one write per call, e first (the longest parked), then d; the short one stays whatever the
     // condition
     moved = conversation_cache_to_store(cache, st, 4096, stored, [] { return false; });
     CHECK(!moved.admitted && moved.left == 1 && moved.written == 1 && cache.size() == 2 && parked(d_ids));
-    CHECK(st.holds(e_ids, {}, read_as(true)) && !st.holds(d_ids, {}, read_as(true)) && st.stats().written == 3);
+    CHECK(st.holds(e_ids, {}, 0) && !st.holds(d_ids, {}, 0) && st.stats().written == 3);
     moved = conversation_cache_to_store(cache, st, 4096, stored, [] { return false; });
     CHECK(!moved.admitted && moved.left == 1 && moved.written == 1 && cache.size() == 1 && parked(s_ids));
-    CHECK(st.holds(d_ids, {}, read_as(true)) && st.stats().written == 4);
+    CHECK(st.holds(d_ids, {}, 0) && st.stats().written == 4);
     // after its one write a call still gives up what the store holds already: f is written, e leaves without a write
     const std::vector<int32_t> f_ids = ids_of(9001, 6);
     {
         ConversationCache order(1ull << 30, 8);
         CHECK(order.put(image(f_ids, {1000})) && order.put(image(e_ids, {1000})));
         moved = conversation_cache_to_store(order, st, 4096, stored, [] { return false; });
-        CHECK(moved.left == 2 && moved.written == 1 && order.size() == 0 && st.holds(f_ids, {}, read_as(true)));
+        CHECK(moved.left == 2 && moved.written == 1 && order.size() == 0 && st.holds(f_ids, {}, 0));
     }
     // an idle slot's conversation whose write fails goes back as an idle slot's
     {
@@ -172,7 +173,7 @@ void put_room_names_the_check(const std::string& dir, uint64_t id) {
         CHECK(pinned.open(dir, id, later_bytes + (1ull << 20), err));
         CHECK(pinned.put(SavedConversation(x), 1ull << 30));
         pinned.flush();
-        const auto m = pinned.best(p.data(), p.size(), {}, read_as(true));
+        const auto m = pinned.best(p.data(), p.size(), {}, 0);
         SavedConversation part;
         std::unique_ptr<ConversationKvRead> kv;
         CHECK(m.tokens == (int64_t) xi.size() && pinned.load(m, part, err, &kv) && kv);
@@ -199,14 +200,14 @@ void kv_left_in_files(const std::string& dir, uint64_t id) {
         Store st;
         CHECK(st.open(dir, id, 1ull << 30, err));
         CHECK(st.put(SavedConversation(img), 1ull << 30));
-        const auto queued = st.best(prompt_at(ids, ids.size()).data(), ids.size() + 1, {}, read_as(true));
+        const auto queued = st.best(prompt_at(ids, ids.size()).data(), ids.size() + 1, {}, 0);
         CHECK(queued.tokens > 0);
         check_kv_read(st, queued);   // out of the write queue, when the writer has not reached it yet
         st.flush();
         std::vector<size_t> ends = c.checks;
         ends.push_back(c.tokens);
         for (size_t at : ends) {
-            const auto m = st.best(prompt_at(ids, at).data(), at + 1, {}, read_as(true));
+            const auto m = st.best(prompt_at(ids, at).data(), at + 1, {}, 0);
             if (m.tokens != (int64_t) at) continue;   // a state that is not stored
             check_kv_read(st, m);
             SavedConversation part;
@@ -227,7 +228,7 @@ void kv_left_in_files(const std::string& dir, uint64_t id) {
         CHECK(st.open(dir, id, later.bytes() + (1ull << 20), err));
         CHECK(st.put(SavedConversation(x), 1ull << 30));
         st.flush();
-        const auto m = st.best(p.data(), p.size(), {}, read_as(true));
+        const auto m = st.best(p.data(), p.size(), {}, 0);
         SavedConversation whole, part;
         std::unique_ptr<ConversationKvRead> kv;
         CHECK(m.tokens == (int64_t) ids.size() && st.load(m, whole, err) && st.load(m, part, err, &kv) && kv);
@@ -256,7 +257,7 @@ void kv_left_in_files(const std::string& dir, uint64_t id) {
         CHECK(st.open(dir, id, 1ull << 30, err));
         CHECK(st.put(SavedConversation(x), 1ull << 30));
         st.flush();
-        const auto m = st.best(p.data(), p.size(), {}, read_as(true));
+        const auto m = st.best(p.data(), p.size(), {}, 0);
         SavedConversation part;
         std::unique_ptr<ConversationKvRead> kv;
         CHECK(st.load(m, part, err, &kv) && kv);
@@ -298,7 +299,7 @@ void read_without_buffers(const std::string& dir, uint64_t id) {
     CHECK(st.open(dir, id, 1ull << 30, err));
     CHECK(st.put(SavedConversation(x), 1ull << 30));
     st.flush();
-    const auto m = st.best(p.data(), p.size(), {}, read_as(true));
+    const auto m = st.best(p.data(), p.size(), {}, 0);
     SavedConversation got;
     CHECK(m.tokens == (int64_t) ids.size() && st.load(m, got, err));
     CHECK(ConversationStoreFixture::lose_read_buffers(st) > 0);
@@ -329,7 +330,7 @@ void bad_block_after_its_reader_left(const std::string& dir, uint64_t id) {
     std::vector<std::string> blocks = files_of(dir, 'b');
     std::sort(blocks.begin(), blocks.end());
     const std::vector<int32_t> p = prompt_at(ids, ids.size()), q = prompt_at(y.live.ids, y.live.ids.size());
-    const auto m = st.best(p.data(), p.size(), {}, read_as(true));
+    const auto m = st.best(p.data(), p.size(), {}, 0);
     SavedConversation part;
     std::unique_ptr<ConversationKvRead> kv;
     CHECK(m.tokens == (int64_t) ids.size() && st.load(m, part, err, &kv) && kv);
@@ -342,7 +343,7 @@ void bad_block_after_its_reader_left(const std::string& dir, uint64_t id) {
     CHECK(st.stats().files == 1 && blocks.size() == 2 && both == blocks);   // y uses x's blocks
     CHECK(st.put(std::move(later), 1ull << 30));
     st.flush();
-    CHECK(st.stats().files == 2 && st.best(q.data(), q.size(), {}, read_as(true)).tokens == (int64_t) y.live.ids.size());
+    CHECK(st.stats().files == 2 && st.best(q.data(), q.size(), {}, 0).tokens == (int64_t) y.live.ids.size());
     std::FILE* f = blocks.empty() ? nullptr : basalt::platform::open_file_utf8(dir + "/" + blocks[0], "r+b");
     CHECK(f != nullptr);
     if (f) {
@@ -356,7 +357,7 @@ void bad_block_after_its_reader_left(const std::string& dir, uint64_t id) {
     CHECK(kv && !read_kv(*kv, part.kv, got, err));
     kv.reset();
     // left: x's next turn and its own blocks
-    CHECK(st.stats().files == 1 && st.best(q.data(), q.size(), {}, read_as(true)).tokens < (int64_t) y.live.ids.size());
+    CHECK(st.stats().files == 1 && st.best(q.data(), q.size(), {}, 0).tokens < (int64_t) y.live.ids.size());
     const std::vector<std::string> left = files_of(dir, 'b');
     CHECK(left.size() == 3);
     for (const std::string& b : blocks) CHECK(std::find(left.begin(), left.end(), b) == left.end());
@@ -418,14 +419,14 @@ void compressed_rows(const std::string& dir) {
     CHECK(st.open(dir, 77, 1ull << 30, err));
     std::vector<int32_t> p(ids.begin(), ids.begin() + 4200);
     p.push_back(-5);
-    auto m = st.best(p.data(), p.size(), {}, read_as(true));
+    auto m = st.best(p.data(), p.size(), {}, 0);
     CHECK(m.tokens == 4097);
     SavedConversation got;
     CHECK(st.load(m, got, err));   // odd: the last row of a ratio 2 layer is only half under the match
     check_at(got, 4097, src.checkpoints[0]);
     p.assign(ids.begin(), ids.begin() + 7000);
     p.push_back(-5);
-    m = st.best(p.data(), p.size(), {}, read_as(true));
+    m = st.best(p.data(), p.size(), {}, 0);
     CHECK(m.tokens == 5000);
     SavedConversation got2;
     CHECK(st.load(m, got2, err));
@@ -484,7 +485,7 @@ void fp16_pooled_rows(const std::string& dir) {
         // read from the write queue before flush (exercises kv_part_bytes on fp16 pooled rows)
         std::vector<int32_t> q(ids.begin(), ids.begin() + 4500);
         q.push_back(-5);
-        auto mq = st.best(q.data(), q.size(), {}, read_as(true));
+        auto mq = st.best(q.data(), q.size(), {}, 0);
         CHECK(mq.tokens == 4097);
         SavedConversation gotq;
         CHECK(st.load(mq, gotq, err));
@@ -497,37 +498,140 @@ void fp16_pooled_rows(const std::string& dir) {
     CHECK(st.open(dir, 88, 1ull << 30, err));
     std::vector<int32_t> p(ids.begin(), ids.begin() + 6000);
     p.push_back(-5);
-    auto m = st.best(p.data(), p.size(), {}, read_as(true));
+    auto m = st.best(p.data(), p.size(), {}, 0);
     CHECK(m.tokens == 5003);
     SavedConversation got;
     CHECK(st.load(m, got, err));
     check_at(got, 5003, src.checkpoints[1]);
     CHECK(st.stats().files == 1);
 }
-
-// Indexing a conversation another process placed leaves the loads' read buffers alone: the writer thread indexes while
-// the serving thread may be loading, and a load checks a piece's hash in its buffer before it copies the piece out.
-void index_leaves_the_loads_buffers(const std::string& dir, uint64_t id) {
+// One conversation read by the base model and with two adapters: each finds its own state alone, also after a reopen. The
+// base's file has the header it had before there were adapters: 1 beside the kind, no position.
+void kept_apart_by_adapter(const std::string& dir, uint64_t id) {
     std::string err;
-    std::vector<int32_t> ids(8192), other(8192), mine(4096);
-    for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i * 7 + 3), other[i] = (int32_t) (i * 5 + 1);
-    for (size_t i = 0; i < mine.size(); ++i) mine[i] = (int32_t) (i * 3 + 2);
-    {
-        Store a, b;
-        CHECK(b.open(dir, id, 1ull << 30, err) && b.put(image(ids, {}), 1ull << 30));
-        b.flush();
-        CHECK(a.open(dir, id, 1ull << 30, err) && a.holds(ids, {}, {}));
-        CHECK(b.put(image(other, {}), 1ull << 30));
-        b.flush();
-        CHECK(a.put(image(mine, {}), 1ull << 30));   // its write looks at what the other store placed
-        a.flush();
-        CHECK(a.holds(other, {}, {}));
-        CHECK(ConversationStoreFixture::read_buffers(a) == 0);   // no load has run
-        const std::vector<int32_t> p = prompt_at(other, other.size());
-        SavedConversation got;
-        CHECK(a.load(a.best(p.data(), p.size(), {}, {}), got, err));
-        CHECK(ConversationStoreFixture::read_buffers(a) > 0);
+    std::vector<int32_t> ids;
+    const uint64_t adapters[] = {0, 0x1111222233334444ull, 0xfeedfacecafebeefull};
+    std::vector<SavedConversation> runs;
+    for (uint64_t a : adapters) {
+        runs.push_back(shaped(kShapes[0], ids));   // other bytes in each
+        runs.back().adapter = a;
     }
+    const std::vector<int32_t> prompt = prompt_at(ids, ids.size());
+    for (int turn = 0; turn < 2; ++turn) {
+        Store st;
+        CHECK(st.open(dir, id, 1ull << 30, err));
+        for (size_t i = 0; i < runs.size(); ++i) {
+            const SavedConversation& r = runs[i];
+            if (turn == 0) {
+                CHECK(st.best(prompt.data(), prompt.size(), {}, r.adapter).tokens == 0 && !st.holds(r.live.ids, r.live.imgs, r.adapter));
+                CHECK(st.write(source(r), err));
+            }
+            const auto m = st.best(prompt.data(), prompt.size(), {}, r.adapter);
+            SavedConversation got;
+            CHECK(m.tokens == (int64_t) ids.size() && st.load(m, got, err) && got.adapter == r.adapter && same_kv(got.kv, r.kv));
+            size_t seen = 0;
+            st.each_live(r.adapter, [&](const std::vector<int32_t>&, const auto& imgs) { seen += imgs == r.live.imgs; });
+            CHECK(seen == 1);
+        }
+        CHECK(st.best(prompt.data(), prompt.size(), {}, 5).tokens == 0);
+    }
+    size_t base = 0;
+    for (const auto& [name, bytes] : dir_files(dir)) {
+        conversation_store_format::Header h;
+        if (bytes.size() < sizeof h) continue;
+        std::memcpy(&h, bytes.data(), sizeof h);
+        CHECK(h.one == 1);
+        base += h.file_kind == 0 && h.position == 0;
+    }
+    CHECK(base == 1);
     remove_dir(dir);
 }
+
+// (Lapilli) The header Lapilli v0.18 wrote, byte by byte at its own places, not through today's struct: format 2 as well, but
+// what stands in the word at 20 and in the one at 276 was the control vector (bit 0) with the adapters' mix (its low 31 bits
+// above it, the 32 left in the other), and a conversation's word at 264 stayed 0. `now`: the header of the same conversation as
+// it is written today, for what the two formats share.
+std::vector<uint8_t> v018_header(const conversation_store_format::Header& now, bool cvec, uint64_t mix, uint64_t key) {
+    std::vector<uint8_t> b(336, 0);
+    const auto u32 = [&](size_t at, uint32_t v) { for (int i = 0; i < 4; ++i) b[at + (size_t) i] = (uint8_t) (v >> (8 * i)); };
+    const auto u64 = [&](size_t at, uint64_t v) { for (int i = 0; i < 8; ++i) b[at + (size_t) i] = (uint8_t) (v >> (8 * i)); };
+    std::memcpy(b.data(), "BASALTCV", 8);
+    u32(8, 2);                                            // version
+    u32(12, 4096);                                        // header_bytes
+    u32(16, 0);                                           // file_kind: a conversation
+    u32(20, (cvec ? 1u : 0u) | (uint32_t) ((mix & 0x7FFFFFFFull) << 1));   // cvec
+    u64(24, now.identity);
+    u64(32, key);
+    u64(40, now.prefix_key);
+    u64(48, now.file_bytes);
+    for (int i = 0; i < 18; ++i) u64(56 + 8 * (size_t) i, (uint64_t) now.geometry[i]);
+    u64(200, (uint64_t) now.layer_lo);
+    u64(208, (uint64_t) now.layer_hi);
+    u64(216, (uint64_t) now.n_ids);
+    u64(224, (uint64_t) now.n_imgs);
+    u64(232, (uint64_t) now.n_checks);
+    u64(240, (uint64_t) now.n_kv);
+    u64(248, (uint64_t) now.block_cells);
+    u64(256, (uint64_t) now.n_blocks);
+    u64(264, 0);                                          // position: a block's index or a state's tokens, nothing here
+    u32(272, now.n_sections);
+    u32(276, (uint32_t) (mix >> 31));                     // pad
+    u64(280, now.table_offset);
+    u64(288, now.table_bytes);
+    u64(296, now.hash_offset);
+    u64(304, now.hash_count);
+    u64(312, now.table_hash);
+    u64(320, now.hashes_hash);
+    u64(328, conversation_store_hash(b.data(), b.size(), 7));   // header_hash, over the header with this word 0
+    return b;
+}
+
+// (Lapilli) A conversation v0.18 kept: the model alone's is the one written today, byte for byte, and is taken; one read with a
+// mix of adapters, or with the control vector off, is refused and its text read again, never taken for the base model's or an
+// adapter's. A mix whose low 31 bits are 0 leaves the word at 20 as the model alone's: its key refuses it.
+void mix_of_v018_is_refused(const std::string& dir, uint64_t id) {
+    namespace fmt = conversation_store_format;
+    static_assert(sizeof(fmt::Header) == 336 && kConversationFormat == 2, "another header: v0.18's files need another look");
+    std::string err;
+    std::vector<int32_t> ids;
+    const SavedConversation r = shaped(kShapes[0], ids);
+    const std::vector<int32_t> prompt = prompt_at(ids, ids.size());
+    struct Kept { bool cvec; uint64_t mix; bool taken; };
+    for (const Kept& kept : {Kept{true, 0, true}, Kept{false, 0, false}, Kept{true, 0x5A17, false}, Kept{true, (uint64_t{1} << 40) | 3, false},
+                             Kept{true, uint64_t{1} << 40, false}, Kept{false, 0x5A17, false}}) {
+        {
+            Store st;
+            CHECK(st.open(dir, id, 1ull << 30, err) && st.write(source(r), err));
+        }
+        int rewritten = 0;
+        for (const auto& [name, bytes] : dir_files(dir)) {
+            fmt::Header h;
+            if (bytes.size() < sizeof h) continue;
+            std::memcpy(&h, bytes.data(), sizeof h);
+            if (h.file_kind != 0) continue;
+            uint64_t seed = kept.cvec ? 1 : 2;   // v0.18's key: the control vector's seed, the mix hashed into it
+            if (kept.mix != 0) seed = conversation_store_hash(&kept.mix, sizeof kept.mix, seed);
+            const uint64_t key = fmt::key_from_ids_hash(conversation_store_hash(ids.data(), ids.size() * sizeof(int32_t), seed), ids.size(), r.live.imgs);
+            const std::vector<uint8_t> old = v018_header(h, kept.cvec, kept.mix, key);
+            CHECK((std::memcmp(old.data(), bytes.data(), old.size()) == 0) == kept.taken);   // the model alone: the same file
+            std::FILE* f = basalt::platform::open_file_utf8(dir + "/" + name, "r+b");
+            CHECK(f != nullptr && std::fwrite(old.data(), old.size(), 1, f) == 1);
+            if (f != nullptr) std::fclose(f);
+            ++rewritten;
+        }
+        CHECK(rewritten == 1);
+        {
+            Store st;
+            CHECK(st.open(dir, id, 1ull << 30, err));
+            for (const uint64_t adapter : {uint64_t{0}, kept.mix, uint64_t{0x5A17}, uint64_t{1}, uint64_t{2}}) {
+                const bool taken = kept.taken && adapter == 0;
+                CHECK(st.best(prompt.data(), prompt.size(), {}, adapter).tokens == (taken ? (int64_t) ids.size() : 0));
+                CHECK(st.holds(r.live.ids, r.live.imgs, adapter) == taken);
+            }
+            CHECK(st.stats().files == (kept.taken ? 1u : 0u));
+        }
+        remove_dir(dir);
+    }
+}
+
 }  // namespace conversation_store_test

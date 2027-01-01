@@ -6,6 +6,7 @@ reply segment, engines that take ids), and `+` gives the id list those paths ext
 """
 from __future__ import annotations
 
+import re
 import time
 
 from serve.engine.errors import KvRoomRefused, split_err
@@ -13,6 +14,7 @@ from serve.engine.errors import KvRoomRefused, split_err
 
 CTX_SLACK = 8               # the engine rejects prompt + max_new + 8 > context
 REPLY_KEY = "_reply"        # sampling key: the prompt's token count where the reply this request continues begins
+ADAPTER_KEY = ("adapter",)  # an adapter entry's engine name; no string, so that no request body can hold it
 CLIP_KEY = "_clip"          # an id continuation keeps the text prompt's permission to clip to the remaining room
 PRIMED_HOLD_S = 9.0         # (Lapilli) `primed` holds a stream back this long at most: under the first keep-alive of a wait (10 s)
 
@@ -59,6 +61,14 @@ def kv_room_error(message: str) -> KvRoomRefused:
     return KvRoomRefused(f"request exceeds the context window: {message}; requests are never truncated")
 
 
+_SURROGATES = re.compile(r"[\ud800-\udfff]")
+
+
+def replace_surrogates(text: str) -> str:
+    # One replacement per surrogate keeps character spans and cuts aligned.
+    return text if text.isascii() else _SURROGATES.sub("\ufffd", text)
+
+
 HEAD_MOST = 32              # a reply's first tokens are a few: past this, the template changed more than them
 _REPLIES = ("Answer", "1", "**A**", "`a`", "\u00c9")
 
@@ -103,14 +113,14 @@ class PromptIds(list):
 class PromptText:
     def __init__(self, tokenizer, text: str, plain=(), tail: str = "", clip: bool = False, cuts=()):
         self.tok = tokenizer
-        self.text = text            # what the engine tokenizes: the rendered prompt, then `tail`
-        self.body = text[:len(text) - len(tail)] if tail else text
-        self.tail = tail            # the forced opening of a call, encoded on its own like the engine does
+        self.text = replace_surrogates(text)    # what the engine tokenizes: the rendered prompt, then `tail`
+        self.body = self.text[:len(text) - len(tail)] if tail else self.text
+        self.tail = replace_surrogates(tail)    # the forced opening of a call, encoded on its own like the engine does
         self.plain = list(plain)    # character spans of `body` where special-token text stays text
         self.cuts = list(cuts)      # character offsets of `body` where tokenizing starts afresh (an encoder's segments)
         self.clip = clip            # max_new is a cap: cut to the room the context leaves
         self.head = 0               # (Lapilli) how many of its last tokens open the reply and change in the next turn (reply_head)
-        self.n: int | None = None   # prompt tokens, from the engine's PT line
+        self.n: int | None = None   # prompt tokens, from the engine's PT line or the server's own tokenizer
         self.max_new: int | None = None   # the answer cap the engine settled on
         self.asked_max_new: int | None = None   # an explicit cap eligible for fitting, for the shortening log
         self._ids: list[int] | None = None
@@ -210,14 +220,14 @@ class PromptText:
 
 
 def tokens_known(prompt) -> bool:
-    """False for a text prompt the engine has not counted yet."""
+    """False for a text prompt whose token count is not settled yet, by the engine's count or the server's own."""
     return not isinstance(prompt, PromptText) or prompt.n is not None
 
 
 def primed(events, prompt):
-    """`events` (a generator) advanced until the engine has counted a text prompt, so an error the count finds (a prompt
-    over the context) is raised before a stream's headers go out, as it was when the server counted the tokens. The
-    items read on the way are replayed first. A prompt that is not text needs no wait.
+    """`events` (a generator) advanced until a text prompt's token count is settled, so an error the count finds (a
+    prompt over the context) is raised before a stream's headers go out, as it was when the server counted the
+    tokens. The items read on the way are replayed first. A prompt that is not text needs no wait.
     (Lapilli) For PRIMED_HOLD_S at most: the engine counts a prompt when its turn comes, and a stream still held then would
     hold back the keep-alives of the wait. What the count finds after that ends the open stream (handler.py)."""
     if not isinstance(prompt, PromptText) or tokens_known(prompt):

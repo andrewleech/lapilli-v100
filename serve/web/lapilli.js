@@ -358,7 +358,7 @@ function loraFichiers(L) {
   return (L && L.files) || [];
 }
 // a long name in a list (which cannot go to the line): its start to a dash, then "…", then its end from a dash; the whole name in its title
-function nomCourt(n, max = 30) {
+function nomCourt(n, max = matchMedia("(max-width: 400px)").matches ? 24 : 30) {
   n = String(n || "");
   if (n.length <= max) return n;
   const tete = n.slice(0, Math.floor(max / 2)), queue = n.slice(-Math.floor(max / 2));
@@ -410,10 +410,9 @@ function dessinerLora(L, occupe) {
          `Aucun adaptateur dans ${chemin} pour l'instant\u00a0: mets-y un fichier GGUF ou un dossier PEFT, puis ferme «\u00a0À propos\u00a0» et rouvre-le.`));
   const verrou = $("m-lora-verrou");
   verrou.hidden = !fixe;
-  if (fixe) {
-    if (/gpu-mode pool/.test(L.locked)) phraseDrapeaux(verrou, tr("A model on several engines (", "Un modèle sur plusieurs moteurs ("), "--gpu-mode", tr(" pool) takes its adapters from the command line.", " pool) prend ses adaptateurs de la ligne de commande."));
-    else phraseDrapeaux(verrou, tr("Set on the server's command line or in its config file (", "Ce réglage vient de la ligne de commande ou du fichier de config du serveur ("), "--lora", tr("): change it there.", ")\u00a0: change-le là-bas."));
-  }
+  if (fixe && /gpu-mode pool/.test(L.locked)) phraseDrapeaux(verrou, tr("A model on several engines (", "Un modèle sur plusieurs moteurs ("), "--gpu-mode", tr(" pool) takes its adapters from the command line.", " pool) prend ses adaptateurs de la ligne de commande."));
+  else if (fixe && / its --adapter:/.test(L.locked)) phraseDrapeaux(verrou, tr("Every request of this model runs with the adapter of its ", "Chaque demande de ce modèle passe par l'adaptateur de son option "), "--adapter", tr(": it takes no other.", "\u00a0: il n'en prend pas d'autre."));
+  else if (fixe) phraseDrapeaux(verrou, tr("Set on the server's command line or in its config file (", "Ce réglage vient de la ligne de commande ou du fichier de config du serveur ("), "--lora", tr("): change it there.", ")\u00a0: change-le là-bas."));
   // the adapters
   const liste = $("m-lora-liste"), lang = document.documentElement.lang;
   const cleA = JSON.stringify([fixe ? 0 : b.adapters.length, fichiers.map((f) => [f.file, f.kind, f.refused]), b.adapters.map((a) => a.file), lang, gele]);
@@ -678,7 +677,8 @@ function dessinerReglagesMoteur() {
   else if (v.source === "command line") phraseDrapeaux($("m-vision-note"), tr("Set on the server's command line (", "Ce réglage vient de la ligne de commande du serveur ("), "--vision", tr("): change it there.", ")\u00a0: change-le là-bas."));
   else dire($("m-vision-note"), v.value === "on" ? tr(`Images can be attached in the chat: ${encodeur}`, `Tu peux joindre des images dans la discussion\u00a0: ${encodeur}`)
     : tr(`Images cannot be attached in the chat. Turned on, ${encodeur}`, `Tu ne peux pas joindre d'images dans la discussion. Une fois la lecture des images activée, ${encodeur}`));
-  // (v0.13) the drafts: rule "C", the same answers with or without them; off writes one token at a time
+  // (v0.13) the drafts: rule "C", they never choose a word; off writes one token at a time. (v0.19) Not "the same answers as without": with
+  // experts in RAM they stand elsewhere, and the processor and a card do not round alike
   const bb = $("m-brouillon");
   const brouillonLibre = !!b.available && b.source !== "command line";
   bb.setAttribute("aria-checked", String(!!b.available && voulu.drafts === "on"));
@@ -686,9 +686,9 @@ function dessinerReglagesMoteur() {
   if (!b.available) dire($("m-brouillon-note"), tr("This model writes one token at a time (no drafter).", "Ce modèle écrit un jeton à la fois (pas de brouillon)."));
   else if (b.source === "command line") phraseDrapeaux($("m-brouillon-note"), tr("Set on the server's command line or in its config file (", "Ce réglage vient de la ligne de commande ou du fichier de config du serveur ("), "--spec", tr("): change it there.", ")\u00a0: change-le là-bas."));
   else dire($("m-brouillon-note"), b.value === "on"
-    ? tr(`The model drafts several tokens at a time${b.window ? ` (up to ${nf(b.window)})` : ""} and keeps the ones it would have written: the answers are the same as without, only faster.`,
-         `Le modèle prépare plusieurs jetons à la fois${b.window ? ` (jusqu'à ${nf(b.window)})` : ""} et garde ceux qu'il aurait écrits\u00a0: les réponses sont les mêmes que sans, seulement plus rapides.`)
-    : tr("The model writes one token at a time: the same answers, written more slowly.", "Le modèle écrit un jeton à la fois\u00a0: les mêmes réponses, écrites plus lentement."));
+    ? tr(`The model drafts several tokens at a time${b.window ? ` (up to ${nf(b.window)})` : ""} and keeps the ones it would have written: the answers stay its own, only faster.`,
+         `Le modèle prépare plusieurs jetons à la fois${b.window ? ` (jusqu'à ${nf(b.window)})` : ""} et garde ceux qu'il aurait écrits\u00a0: les réponses restent les siennes, seulement plus rapides.`)
+    : tr("The model writes one token at a time: the answers stay its own, written more slowly.", "Le modèle écrit un jeton à la fois\u00a0: les réponses restent les siennes, écrites plus lentement."));
   let autre = false;                                   // (v0.14) a choice among those only some models have
   for (const [k, q] of Object.entries(CHOIX_MOTEUR)) {
     const o = m[k];
@@ -1110,8 +1110,8 @@ function ligneModele(l, enService) {
     const id = l.row.id;
     const charge = enService && enService !== id && l.serviceCharge;   // (v0.8) the model in service holds the cards (a lazy server's: none)
     q.textContent = l.conf === "use" && l.plusieurs ? phrasePlusieurs(id, l.e.cle) : l.conf === "remove"
-      ? tr(`Remove ${id}? Its file (${go(l.s && l.s.taille)}\u00a0GB) is deleted from the model folder; you can download it again below.`,
-        `Supprimer ${id}\u00a0? Son fichier (${go(l.s && l.s.taille)}\u00a0Go) est effacé du dossier des modèles\u00a0; tu pourras le retélécharger plus bas.`)
+      ? tr(`Remove ${id}? Its file (${go(l.s && l.s.taille)}\u00a0GB) is deleted from the model folder; ${l.s && l.s.suite}.`,
+        `Supprimer ${id}\u00a0? Son fichier (${go(l.s && l.s.taille)}\u00a0Go) est effacé du dossier des modèles\u00a0; ${l.s && l.s.suite}.`)
       : l.conf === "unload"
       ? tr(`Unload ${id}? Its memory on the GPUs is freed; the next message loads it again.`, `Décharger ${id}\u00a0? Sa mémoire sur les cartes est libérée\u00a0; le prochain message le recharge.`)
       : charge ? tr(`Switch to ${id}? The server unloads ${enService}, then loads ${id}; requests wait meanwhile.`, `Passer à ${id}\u00a0? Le serveur décharge ${enService}, puis charge ${id}\u00a0; les demandes attendent pendant ce temps.`)
@@ -1156,7 +1156,7 @@ function dessinerModeles(m) {
     // model in service
     const sup = Catalogue.suppression(row.id);
     const tient = actuel && ["loaded", "asleep", "loading"].includes(e.cle);
-    const s = !sup ? null : {taille: sup.size, interdit: bloque || tient || !sup.ok,
+    const s = !sup ? null : {taille: sup.size, suite: sup.suite, interdit: bloque || tient || !sup.ok,
       titre: pourquoi || (tient ? tr(`${row.id} is the model in service: switch to another model, or unload it, first.`,
         `Le modèle ${row.id} est celui en service\u00a0: passe à un autre modèle, ou décharge-le, d'abord.`)
         : !sup.ok ? Catalogue.raison(sup.why, [row.id, sup.label]) : tr(`Remove ${row.id} from the disk`, `Supprimer ${row.id} du disque`))};
@@ -1168,7 +1168,7 @@ function dessinerModeles(m) {
   for (const l of lignes) { l.serviceCharge = serviceCharge; l.plusieurs = !!m.loaded_models; }
   const boite = $("modeles-liste");
   const cle = LANGUE + JSON.stringify([enService, lignes.map((l) => [l.row.id, l.e.cle, l.e.texte, l.e.erreur || "", l.actuel, l.conf,
-    l.b && [l.b.quoi, l.b.interdit, l.b.titre], l.s && [l.s.interdit, l.s.titre, l.s.taille], (l.row.meta || {}).n_ctx, modalites(l.row)])]);
+    l.b && [l.b.quoi, l.b.interdit, l.b.titre], l.s && [l.s.interdit, l.s.titre, l.s.taille, l.s.suite], (l.row.meta || {}).n_ctx, modalites(l.row)])]);
   if (boite.dataset.cle !== cle) {
     const ouvre = confirmation && !boite.querySelector(".modele__confirmer");
     boite.dataset.cle = cle;
@@ -1240,8 +1240,8 @@ async function supprimerModele(nom) {
   try {
     const j = await Catalogue.demanderSuppression(s.id);
     ok = true;
-    texte = tr(`${nom} was removed: its file (${go(j.freed)}\u00a0GB) was deleted from the model folder. You can download it again below.`,
-      `${nom} est supprimé\u00a0: son fichier (${go(j.freed)}\u00a0Go) a été effacé du dossier des modèles. Tu peux le retélécharger plus bas.`);
+    texte = tr(`${nom} was removed: its file (${go(j.freed)}\u00a0GB) was deleted from the model folder.${s.offert ? " You can download it again below." : ""}`,
+      `${nom} est supprimé\u00a0: son fichier (${go(j.freed)}\u00a0Go) a été effacé du dossier des modèles.${s.offert ? " Tu peux le retélécharger plus bas." : ""}`);
   } catch (e) {
     texte = tr(`${nom} was not removed. ${Catalogue.raison(e.detail || e.message, [nom, s.label])}`, `${nom} n'a pas été supprimé. ${Catalogue.raison(e.detail || e.message, [nom, s.label])}`);
   }
@@ -1373,14 +1373,20 @@ async function relever() {
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) relever(); });
 
-function poserPastille(etat, texte, court = texte) {
+function poserPastille(etat, texte, court = texte, serres = []) {
   Object.assign($("pastille").dataset, {etat, dit: texte});     // the whole phrase, for the About window that opens later
   identiteApropos(etat, texte);
   // its first word in a piece of its own that does not shrink: on a narrow header the rest gives way ("Thinking ·…"),
   // never the word ("Thinki…"). A no-break space joins two words into one ("Au repos" in French: never "Au…"). `court`: what a
-  // phone's header says of a state whose first word says nothing alone ("Unreachable", not "Server unrea…")
-  const el = $("pastille-texte"), t = String(matchMedia("(max-width: 560px)").matches ? court : texte), i = t.search(/[ ·]/);
-  if (el.textContent === t) return;
+  // phone's header says of a state whose first word says nothing alone ("Unreachable", not "Server unrea…"). `serres` (v0.19): shorter
+  // ways to say it, tried in turn where the header has no room for it (five tabs on a phone)
+  const el = $("pastille-texte"), t = String(matchMedia("(max-width: 560px)").matches ? court : texte);
+  if (el._dit === t && el._large === innerWidth) return;
+  el._dit = t; el._large = innerWidth;
+  for (const x of [t, ...serres]) if (ecrirePastille(el, x)) return;
+}
+function ecrirePastille(el, t) {                    // whether all of it shows
+  const i = t.search(/[ ·]/);
   el.textContent = "";
   const mot = document.createElement("span");
   mot.className = "pastille__mot";
@@ -1391,7 +1397,9 @@ function poserPastille(etat, texte, court = texte) {
     reste.className = "pastille__reste";
     reste.textContent = t.slice(i);
     el.appendChild(reste);
+    return !(reste.scrollWidth > reste.clientWidth);
   }
+  return true;
 }
 // the share of the message already read, estimated: elapsed time times the mean speed of this read
 function partLue(live) {
@@ -1445,7 +1453,8 @@ function dessinerPastille(m) {
   if (live.queued > 0 && e !== "attente") t += tr(` · ${nf(live.queued)} waiting`, ` · ${nf(live.queued)} en attente`);
   const im = m.images, enAttente = im ? (im.job ? 1 : 0) + (im.queued || 0) : 0;   // images waiting for the GPUs
   if (enAttente) t += tr(` · ${nf(enAttente)} ${enAttente > 1 ? "images" : "image"} waiting`, ` · ${nf(enAttente)} ${enAttente > 1 ? "images" : "image"} en attente`);
-  poserPastille(e, t, !pret ? t : pret === "video" ? tr("Video model", "Mode vidéo") : tr("Image model", "Mode images"));
+  const mot = t.split(" · ")[0], serres = live.tok_s && t !== mot ? [`${mot} · ${nf(live.tok_s)}/s`, mot] : [];   // "Writing · 73.1 tok…" said neither
+  poserPastille(e, t, !pret ? t : pret === "video" ? tr("Video model", "Mode vidéo") : tr("Image model", "Mode images"), serres);
 }
 /** (v0.16) Beside the pill, the cards the model runs on: each one's VRAM in use with its bar, its power and its load, from the
  *  reading the page already takes each second (GET /metrics: hardware.gpus, the server's one-second sampler; engine.gpu_indices,
@@ -1879,6 +1888,7 @@ const Partage = (() => {
   let etat = null;               // /metrics conversations: {shared, period, rev}; null on a server without them
   let actif = false, attente = partageAttendu, periode = null, rev = null, occupe = false, enVol = false, echec = false;
   let revVu = 0;                 // the newest revision this page has seen (a reading older than it is dropped)
+  let absent = false, avisEnvoi = null;   // (v0.19) a send met no server: it goes when the server answers again; the toast that said so
   // the toasts of the last change of mode (on, its refusals; off): replaced by the next change, never two that contradict
   // each other (a phone showed "kept on the server", 5 s old, under "kept in each browser": seen on the real test)
   let annoncesMode = [];
@@ -2032,6 +2042,7 @@ const Partage = (() => {
     }
     if (aLire.length && (await charger(aLire)) && aLire.includes(courante)) dessinerFil();
     if (perdue) { perdue = false; garderConvs(); } dessinerConvs();
+    if (absent) Partage.envoyer(true);
   }
   async function suivre(f) {
     occupe = true;
@@ -2059,30 +2070,38 @@ const Partage = (() => {
       if (etat.shared && (!actif || etat.period !== periode)) suivre(() => entrer(etat));
       else if (!etat.shared && (actif || attente)) sortir();
       else if (actif && etat.rev !== rev) suivre(relire);
+      else if (actif && absent) this.envoyer(true);
     },
-    // garderConvs: what changed goes to the server (the open conversation too: some of its changes keep their time)
-    envoyer() {
+    // garderConvs: what changed goes to the server (the open conversation too: some of its changes keep their time).
+    // `retour` (v0.19): the server is back and gets what it could not take; a copy another device wrote there since stays (merge)
+    envoyer(retour = false) {
       const ecr = ecrite(), ouverte = convCourante();
+      if (retour) absent = false;
       for (const c of convs) {
         if (c.partielle) continue;
         const t = tenus.get(c.id);
-        if (t && t.modifie === c.modifie && c !== ecr && c !== ouverte) continue;
+        if (t && t.modifie === c.modifie && (retour || (c !== ecr && c !== ouverte))) continue;
         const deja = envois.get(c.id);
         if (deja) { deja.encore = true; continue; }
         const job = {encore: false};
         envois.set(c.id, job);
         (async () => {
           try {
+            let fusion = retour;
             do {
               job.encore = false;
               const quand = c.modifie;
-              const r = await api("put", {conversation: c});
+              const r = await api("put", {conversation: c, ...(fusion ? {merge: true} : {})});
+              if (r.kept !== "page" && !job.encore) break;
+              fusion = false;
               tenus.set(c.id, {modifie: quand, empreinte: r.empreinte || null});
               derniers.set(c.id, performance.now());
             } while (actif && convs.includes(c) && (job.encore || tenus.get(c.id).modifie !== c.modifie));
             echec = false;
+            if (avisEnvoi) { avisEnvoi.remove(); avisEnvoi = null; }
           } catch (e) {
-            if (!echec) { echec = true; annonce("erreur", tr("Conversation not saved on the server", "Conversation non enregistrée sur le serveur"), detail(e), 9000); }
+            absent ||= !e.statut || e.statut >= 502;      // no answer, or a proxy's that found none behind it
+            if (!echec) { echec = true; avisEnvoi = annonce("erreur", tr("Conversation not saved on the server", "Conversation non enregistrée sur le serveur"), detail(e), 9000); }
           } finally { envois.delete(c.id); }
         })();
       }
@@ -2188,11 +2207,11 @@ function garderConvs() {
   if (Partage.actif()) { Partage.envoyer(); memoire.ecrire("courante", courante); return; }   // the server keeps them (above)
   if (Partage.attente()) return;                    // its list has not come yet: nothing to keep here
   if (convs.length > MAX_CONVS) convs.length = MAX_CONVS;
-  let retirees = 0, imagesRetirees = 0;
-  while (!memoire.ecrire("conversations", convs, (imagesRetirees || avertiImages) && sansElles)) {
-    if (allegerImages()) { imagesRetirees++; continue; }
-    if (convs.length <= 1) { if (!avertiPlace) annonce("alerte", tr("Browser storage full", "Stockage du navigateur plein"), tr("This conversation will not be kept after the page is closed.", "Cette conversation ne sera pas gardée une fois la page fermée."), 8000); avertiPlace = true; break; }
-    convs.pop(); retirees++;
+  let retirees = 0, imagesRetirees = 0, premiere = true;
+  tropGrandes.delete(convs[0]);                     // the one just written is tried again
+  for (; !memoire.ecrire("conversations", placees(), (imagesRetirees || avertiImages) && sansElles); premiere = false) {
+    if (premiere && tropGrande(convs[0])) { if (!avertiPlace) annonce("alerte", tr("Browser storage full", "Stockage du navigateur plein"), tr("This conversation will not be kept after the page is closed.", "Cette conversation ne sera pas gardée une fois la page fermée."), 8000); avertiPlace = true; }
+    else if (allegerImages()) imagesRetirees++; else if (retirerAncienne()) retirees++; else break;
   }
   if (memoire.bloquee && !avertiPlace) { avertiPlace = true; annonce("alerte", tr("Conversations not kept", "Conversations pas gardées"), memoire.dit(), 8000); }
   if (retirees && !averti) { averti = true; annonce("alerte", tr("Made room in the browser", "Place libérée dans le navigateur"), tr(`Oldest conversations removed: ${nf(retirees)}.`, `Conversations les plus anciennes retirées\u00a0: ${nf(retirees)}.`), 8000); }
@@ -2212,7 +2231,7 @@ function dessinerConvs() {
     if (j !== avant) { h += `<div class="convs__jour">${esc(j)}</div>`; avant = j; }
     h += `<div class="conv${c.id === courante ? " conv--active" : ""}" data-id="${esc(c.id)}">` +
       `<button type="button" class="conv__ouvrir" data-ouvrir="${esc(c.id)}" title="${esc(c.titre)}"${c.id === courante ? ' aria-current="true"' : ""}>` +
-      `<span class="conv__titre">${esc(c.titre)}</span><span class="conv__heure">${esc(heure(c.modifie))}</span></button>` +
+      `<span class="conv__titre" dir="auto">${esc(c.titre)}</span><span class="conv__heure">${esc(heure(c.modifie))}</span></button>` +
       `<button type="button" class="conv__suppr" data-suppr="${esc(c.id)}" title="${tr("Delete conversation", "Supprimer la conversation")}" aria-label="${tr(`Delete conversation: ${esc(c.titre)}`, `Supprimer la conversation\u00a0: ${esc(c.titre)}`)}">${ic("corbeille", "ic ic--p")}</button></div>`;
   }
   liste.innerHTML = h;
@@ -2461,13 +2480,15 @@ function planCompaction(c, mode, arrivant = 0, messages = c && c.messages, besoi
 }
 async function lireFlux(r, surObjet) {          // the objects of a streamed answer, one per "data:" line
   const lecteur = r.body.getReader(), dec = new TextDecoder();
-  let tampon = "";
+  let tampon = "", fini = false;
   const traiter = (ligne) => {
-    if (!ligne.startsWith("data:")) return;
+    if (!ligne.startsWith("data:")) return;                     // ": keep-alive" while a long message is being read
     const donnee = ligne.slice(5).trim();
+    if (donnee === "[DONE]") fini = true;
     if (!donnee || donnee === "[DONE]") return;
     let j;
     try { j = JSON.parse(donnee); } catch (e) { return; }
+    if (j.choices && j.choices[0] && j.choices[0].finish_reason) fini = true;
     surObjet(j);
   };
   for (;;) {
@@ -2478,7 +2499,8 @@ async function lireFlux(r, surObjet) {          // the objects of a streamed ans
     while ((k = tampon.indexOf("\n")) >= 0) { const ligne = tampon.slice(0, k).trim(); tampon = tampon.slice(k + 1); traiter(ligne); }
   }
   tampon += dec.decode();
-  if (tampon.trim()) traiter(tampon.trim());
+  if (tampon.trim()) traiter(tampon.trim());                    // a last line without a line ending
+  if (!fini) throw fluxCoupe();
 }
 // how many tokens the server counts in a text (its /tokenize, no engine work); null when it cannot say. A text past
 // COMPACTION.COMPTE_MAXI is estimated instead.
@@ -2751,7 +2773,7 @@ function majCompaction(m) {
   if (rep._texte !== texte) {
     rep._texte = texte;
     rep.innerHTML = leger ? `<p>${tr("The thinking of the responses above is no longer sent to the model. Every message stays as written.", "La réflexion des réponses ci-dessus n'est plus envoyée au modèle. Chaque message reste tel quel.")}</p>`
-      : m.texte ? enHtml(m.texte) : "";
+      : m.texte ? enHtml(m.texte) : ""; dansSonSens(rep);
   }
   const meta = leger ? [quand(m.temps)] : [m.ecrits != null ? tr(`${nf(m.ecrits)} tokens`, `${nf(m.ecrits)}\u00a0jetons`) : null, m.duree != null ? tr(`${nf(m.duree, 1)} s`, `${nf(m.duree, 1)}\u00a0s`) : null,
     m.gardes != null ? tr(`${nf(m.gardes)} ${m.gardes === 1 ? "step" : "steps"} kept as written`, `${nf(m.gardes)} ${m.gardes < 2 ? "étape gardée telle quelle" : "étapes gardées telles quelles"}`) : null, quand(m.temps)];
@@ -2801,7 +2823,7 @@ function dessinerJauge() {
   puce.dataset.niveau = haut ? "haut" : "";
   puce.title = connu ? tr(`Context: ${environ ? "about " : ""}${nf(utilise)} of ${nf(total)} tokens`, `Contexte\u00a0: ${environ ? "environ " : ""}${nf(utilise)} sur ${nf(total)}\u00a0jetons`) : tr("Context", "Contexte");
   $("jauge-arc").style.strokeDasharray = `${pct} 100`;
-  $("jauge-texte").textContent = tr(`${connu && environ ? "~" : ""}${pct}%`, `${connu && environ ? "~" : ""}${pct}\u00a0%`);
+  ecrire($("jauge-texte"), tr(`${connu && environ ? "~" : ""}${pct}%`, `${connu && environ ? "~" : ""}${pct}\u00a0%`));
   $("o-jauge").textContent = connu ? tr(`${environ ? "about " : ""}${nf(utilise)} / ${nf(total)} tokens`, `${environ ? "environ " : ""}${nf(utilise)} / ${nf(total)}\u00a0jetons`) : "";
   $("jauge-barre-boite").dataset.niveau = haut ? "haut" : "";
   $("jauge-barre").style.width = `${pct}%`;
@@ -2877,7 +2899,7 @@ function elementMessage(m, i) {
     }
     if (m.texte) {
       const b = document.createElement("div");
-      b.className = "bulle";
+      b.className = "bulle"; b.dir = "auto";
       // what was said: in French, « ? » does not begin a line (a typed message may be code, and stays as it is)
       b.textContent = m.parle ? m.texte.replace(/ (?=[?!:;»%])/g, "\u00a0").replace(/« /g, "«\u00a0") : m.texte;
       el.appendChild(b);
@@ -2892,7 +2914,7 @@ function elementMessage(m, i) {
   el.className = "msg msg--lapilli";
   el.innerHTML = `<div class="msg__avatar"><img src="web/lapilli-logo.svg" alt=""></div><div class="msg__contenu">` +
     `<details class="reflexion" hidden><summary>${ic("reflexion", "ic ic--p")}<span class="reflexion__titre"></span>${ic("chevron", "ic ic--p chevron")}</summary>` +
-    `<div class="reflexion__corps"></div></details>` +
+    `<div class="reflexion__corps" dir="auto"></div></details>` +
     `<div class="reponse md"></div><div class="outils" hidden></div><div class="activite" hidden></div><div class="fin" hidden></div>` +
     `<div class="msg__meta"><span class="meta-texte morceaux--propres"></span><span class="meta-actions">` +
     `<button type="button" class="btn btn--icone" data-copier-msg title="${tr("Copy response", "Copier la réponse")}" aria-label="${tr("Copy response", "Copier la réponse")}">${ic("copier")}</button>` +
@@ -2917,8 +2939,8 @@ function majReflexion(el, m, vivant) {
   const enTrain = vivant && !m.texte && !aDesOutils(m) && !m.erreur;   // a tool call ends the thinking
   det.dataset.vivant = enTrain ? "1" : "0";
   const s = enTrain && enCours && enCours.debutRefl ? (performance.now() - enCours.debutRefl) / 1000 : m.reflexionS;
-  el.querySelector(".reflexion__titre").textContent = enTrain ? tr(`Thinking${s != null ? ` · ${nf(s, 0)} s` : ""}`, `Réflexion${s != null ? ` · ${nf(s, 0)}\u00a0s` : ""}`)
-    : m.reflexionS != null ? tr(`Thought for ${nf(m.reflexionS, 1)} s`, `A réfléchi pendant ${nf(m.reflexionS, 1)}\u00a0s`) : tr("Thinking", "Réflexion");
+  ecrire(el.querySelector(".reflexion__titre"), enTrain ? tr(`Thinking${s != null ? ` · ${nf(s, 0)} s` : ""}`, `Réflexion${s != null ? ` · ${nf(s, 0)}\u00a0s` : ""}`)
+    : m.reflexionS != null ? tr(`Thought for ${nf(m.reflexionS, 1)} s`, `A réfléchi pendant ${nf(m.reflexionS, 1)}\u00a0s`) : tr("Thinking", "Réflexion"));
   const corps = el.querySelector(".reflexion__corps");
   if (det.open) {
     const enBas = corps.scrollHeight - corps.scrollTop - corps.clientHeight < 40;
@@ -2932,32 +2954,38 @@ function majReflexion(el, m, vivant) {
     if (det.open && !det.dataset.touchee) { det._auto = true; det.open = false; }
   }
 }
-// the blocks that did not change stay the same elements: what a hand does on them (a copy button, a link, a selection) outlives the next words
-function ecrireBlocs(el, html) {
-  const neuf = el.cloneNode(false);
-  neuf.innerHTML = html;
-  const a = [...el.childNodes], b = [...neuf.childNodes];
-  b.forEach((x, i) => { if (!a[i]) el.append(x); else if (!x.isEqualNode(a[i])) a[i].replaceWith(x); });
+// (v0.19) words written many times a second where a hand clicks: when they change, and in the text that is there. Safari loses a click when
+// the text it began on is replaced before the button is let go
+function ecrire(el, texte) {
+  const t = el.firstChild;
+  if (!t || t !== el.lastChild || t.data == null) el.textContent = texte; else if (t.data !== texte) t.data = texte;
+}
+// what did not change stays the same elements, in a list or a table too: what a hand does on them (a button, a link, a selection) outlives the next words
+function ecrireBlocs(el, html, sens) { const neuf = el.cloneNode(false); neuf.innerHTML = html; if (sens) dansSonSens(neuf); ecrireDans(el, neuf); }
+function ecrireDans(el, neuf) {
+  const a = [...el.childNodes], b = [...neuf.childNodes], seul = (x) => x.cloneNode(false);
+  b.forEach((x, i) => { const y = a[i], u = y && y.data, v = x.data; let n = 0;
+    if (!y) el.append(x); else if (x.isEqualNode(y)) return;
+    else if (u && v) { while (n < u.length && u[n] === v[n]) n++; y.replaceData(n, u.length - n, v.slice(n)); }   // words: their end only ("**bo", then bold)
+    else if (seul(x).isEqualNode(seul(y))) ecrireDans(y, x); else y.replaceWith(x);
+  });
   for (const x of a.slice(b.length)) x.remove();
 }
 function majLapilli(el, m, vivant) {
   majReflexion(el, m, vivant);
   majOutils(el, m, vivant);
   const rep = el.querySelector(".reponse"), outils = aDesOutils(m);
-  rep.classList.remove("curseur-ecriture");
+  for (const x of [rep, ...rep.querySelectorAll(".curseur-ecriture")]) { x.classList.remove("curseur-ecriture"); if (!x.className) x.removeAttribute("class"); }
   if (!m.texte && !m.erreur && (vivant || outils)) {
-    rep.innerHTML = "";                              // nothing written (yet): the activity line, or the tool call, says what is going on
-    rep.hidden = true;
+    rep.innerHTML = ""; rep.hidden = true;           // nothing written (yet): the activity line, or the tool call, says what is going on
   } else {
     rep.hidden = false;
-    ecrireBlocs(rep, enHtml(m.texte || "") + (m.erreur ? `<div class="erreur-msg">${ic("erreur")}<span>${esc(m.erreur)}</span></div>` : ""));
-    if (vivant && !outils) {                         // the cursor at the end of the last text block (not during a tool call)
-      const dernier = [...rep.querySelectorAll("p, li, h1, h2, h3, h4, td")].pop();
-      if (dernier) dernier.classList.add("curseur-ecriture"); else rep.classList.add("curseur-ecriture");
+    ecrireBlocs(rep, enHtml(m.texte || "") + (m.erreur ? `<div class="erreur-msg">${ic("erreur")}<span>${esc(m.erreur)}</span></div>` : ""), true);
+    if (vivant && !outils) {                         // the cursor after the last words, lit while they come: its blink starts again. Not during a tool call
+      ([...rep.querySelectorAll("p, li, h1, h2, h3, h4, td")].pop() || rep).classList.add("curseur-ecriture");
+      for (const x of rep.getAnimations({subtree: true})) x.currentTime = 0;
     }
-    if (!m.texte && !m.erreur) {
-      rep.innerHTML = `<p class="doux">${m.arretee ? tr("Stopped before writing a response.", "Arrêté avant d'écrire une réponse.") : !m.meta ? tr("Response interrupted: the page was reloaded while it was being written.", "Réponse interrompue\u00a0: la page a été rechargée pendant son écriture.") : tr("No written response.", "Aucune réponse écrite.")}</p>`;
-    }
+    if (!m.texte && !m.erreur) rep.innerHTML = `<p class="doux">${m.arretee ? tr("Stopped before writing a response.", "Arrêté avant d'écrire une réponse.") : !m.meta ? tr("Response interrupted: the page was reloaded while it was being written.", "Réponse interrompue\u00a0: la page a été rechargée pendant son écriture.") : tr("No written response.", "Aucune réponse écrite.")}</p>`;
   }
   const fin = el.querySelector(".fin"), notes = [];
   // a notice's buttons as one group: they go to the next line together, on the right
@@ -3676,14 +3704,7 @@ async function demander(c, rattrapage = false, suite = null) {
     if (!r.ok) throw await refus(r);
     enCours.phase = "lecture";
     activite();
-    const lecteur = r.body.getReader(), dec = new TextDecoder();
-    let tampon = "";
-    const traiter = (ligne) => {
-      if (!ligne.startsWith("data:")) return;                   // ": keep-alive" while a long message is being read
-      const donnee = ligne.slice(5).trim();
-      if (!donnee || donnee === "[DONE]") return;
-      let j;
-      try { j = JSON.parse(donnee); } catch (e) { return; }
+    await lireFlux(r, (j) => {
       if (j.error) throw new Error(trServeur(j.error.message) || tr("The engine reported an error.", "Le moteur a signalé une erreur."));
       if (j.usage) usage = j.usage;
       if (j.timings) timings = j.timings;
@@ -3723,20 +3744,7 @@ async function demander(c, rattrapage = false, suite = null) {
         enCours.phase = "outil";
       }
       if (d.reasoning_content || d.content || d.tool_calls) peindreBientot();
-    };
-    for (;;) {
-      const {value, done} = await lecteur.read();
-      if (done) break;
-      tampon += dec.decode(value, {stream: true});
-      let k;
-      while ((k = tampon.indexOf("\n")) >= 0) {
-        const ligne = tampon.slice(0, k).trim();
-        tampon = tampon.slice(k + 1);
-        traiter(ligne);
-      }
-    }
-    tampon += dec.decode();
-    if (tampon.trim()) traiter(tampon.trim());                  // a last line without a line ending
+    });
   } catch (e) {
     if (e.name === "AbortError") m.arretee = true;
     // the engine's own words for a context that is full: the 27B's next draft block no longer fits and it fails
@@ -3873,7 +3881,7 @@ function exporter() {
 (function demarrer() {
   ouvrirConvs(etroit() ? false : memoire.lire("panneau", true));
   chargerTiroir();
-  occupe(false);
+  occupe(false); ajusterSaisie();
   dessinerConvs();
   dessinerFil();
   montrerVue(location.hash.slice(1) || "discussion", {chargement: true});

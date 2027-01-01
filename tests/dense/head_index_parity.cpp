@@ -14,11 +14,11 @@
 #include "basalt/kernels/dense_mmvq.hpp"
 #include "basalt/kernels/head_index_build.hpp"
 #include "basalt/kernels/head_recent.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>

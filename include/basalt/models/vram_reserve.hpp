@@ -36,10 +36,17 @@ inline constexpr VramReserveDefault kQwen4A3bReserve = {
 inline constexpr int kQwen4expSmallCardReserveMib = 300;
 
 inline constexpr VramReserveDefault kHy4flashReserve = {
-    "hy4flash", 1536, 512,
-    "the 41-layer graph capture, `dfly` and the `mmq` prefill scratch on one card; on a layer split each card runs half "
-    "the layers and only the head card runs the drafter, so a card takes a third of it",
-    "1536 on Hy4-flash with one card, 512 a card on a split"};
+    "hy4flash", 512, 512,
+    "the 41-layer graph capture beside kModuleRoom (512 MiB); dfly weights and the shared prompt scratch are already "
+    "allocated before the expert tier opens, and extra sessions draw from the KV pool",
+    "512 MiB on Hy4-flash (on a V100 1536, or 512 a card on a split)"};
+/// (Lapilli) Hy4-flash's default on a V100 that holds every layer, alone or beside a card of experts: v0.18's. A prompt under 1,024 tokens takes its
+/// buffers, 1.26 MiB a token, from the free memory. Under Windows a V100 has no virtual memory, so the expert copies cannot lend it a part of their
+/// room: with 512 MiB a prompt past some 450 tokens was read in pieces, and each piece streams the experts of the RAM again.
+inline constexpr int kHy4flashV100ReserveMib = 1536;
+constexpr int hy4flash_vram_reserve_mib(int cards, bool v100) {
+    return v100 && cards == 1 ? kHy4flashV100ReserveMib : default_vram_reserve_mib(kHy4flashReserve, cards);
+}
 
 inline constexpr VramReserveDefault kGemma4Reserve = {
     "gemma4", 1024, 1024,

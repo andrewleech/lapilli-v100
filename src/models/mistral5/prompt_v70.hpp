@@ -5,8 +5,9 @@
 // narrow_product, the experts' MXFP4 through prefill::v70::experts.  The router reads its rows in two parts, near fp32.  A row's numbers
 // depend on nothing beside it: neither the chunk's width, nor the card's tile, nor the other rows.
 //
-// The experts are not staged: each card computes the ones it holds, the second one through the tier's share (prefill::PeerShare), whose rows
-// come back summed by token.  A chunk needs them all on the cards (ready()); else the prompt is read in decode windows.
+// Two V100s stage no expert: each computes the ones it holds, the second one through the tier's share (prefill::PeerShare), whose rows come back
+// summed by token.  A chunk needs them all on the cards (ready()); else the prompt is read in decode windows.  One V100 reads those it holds in
+// place, and those in RAM where PromptPath copies them, in two halves of a staging buffer, a layer ahead of the one that runs.
 //
 // A block takes them in four steps, its mixer and its shared MLP between them, so that this card waits neither for the host to sort the router's
 // choices nor for the second card: route, the mixer, hand_out, own, the MLP, finish.
@@ -26,10 +27,11 @@
 namespace basalt::models::mistral5 {
 
 struct Work;
+class PromptPath;
 
 class PromptV70 {
 public:
-    explicit PromptV70(Mistral5Model& m);
+    PromptV70(Mistral5Model& m, PromptPath* path);
     ~PromptV70();
     PromptV70(const PromptV70&) = delete;
     PromptV70& operator=(const PromptV70&) = delete;
@@ -38,8 +40,10 @@ public:
     static int widest();
     /// The pinned lists of a chunk of `rows` rows.
     bool init(int rows, std::string& err);
-    /// Every expert is on a card that computes it.
+    /// Every expert is on a card that computes it, or comes to the only card for the chunk (stages()).
     bool ready() const;
+    /// One card, with experts in RAM: a chunk copies them in, however many rows it has.
+    bool stages() const;
     /// The path's buffers are laid out: `act` for a product's input rows when it does not write the update, `out_act` when it does; `tok`
     /// and `map` hold a chunk's (row, slot) pairs.  False: the layout has no room for fp16 rows.
     bool open(const Work& w, uint16_t* act, uint16_t* out_act, int32_t* tok, int32_t* map);
@@ -61,6 +65,7 @@ public:
 private:
     struct Lists;
     Mistral5Model& m_;
+    PromptPath* path_ = nullptr;
     std::unique_ptr<Lists> l_;
     const Work* w_ = nullptr;
     uint16_t *act_ = nullptr, *out_act_ = nullptr;

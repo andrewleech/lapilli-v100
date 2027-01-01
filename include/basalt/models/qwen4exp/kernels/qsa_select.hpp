@@ -47,6 +47,10 @@ bool qsa_block_scores_tc(const float* pooled, int64_t pooled_stride, const float
 /// arithmetic. False (nothing launched) on another geometry or a card without tensor cores.
 /// Whether qsa_block_scores_bf16 runs on the current device for these shapes (it opts in its shared memory once per device).
 bool qsa_block_scores_bf16_ready(const QsaShapes& s);
+/// Select directly from streaming BF16 scores. A declined shape launches nothing.
+bool qsa_prompt_stream(const float* pooled, int64_t stride, const float* query, const int32_t* steps, const int32_t* host,
+                       int64_t rows, int64_t pitch, int64_t cap, const QsaShapes& s, float* scores, int32_t* ids,
+                       void* scratch, uint64_t bytes, void* stream);
 bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
 
@@ -61,6 +65,21 @@ uint64_t qsa_block_topk_part_scratch_bytes(int64_t nq, int64_t max_blocks);
 bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                          const QsaShapes& s, int32_t* ids, void* scratch, uint64_t scratch_bytes, void* stream,
                          int64_t active_blocks);
+
+/// Opt-in SM70 A3B prompt scorer. Pack completed keys and queries once per chunk in attention workspace.
+/// Scores are for qsa_block_topk only: blocks near the cutoff are recomputed with FP32 warp arithmetic,
+/// others keep approximate scores. `steps` and `scores` start at the batch; `start` indexes the packed chunk.
+/// Preparation returns false without launching when the geometry, device or workspace is unsuitable.
+struct QsaVoltaScores {
+    const float *pooled, *q;
+    void* scratch;
+    int keys, queries;
+    int64_t pooled_stride;   ///< floats between pooled key rows
+};
+bool qsa_volta_prepare(QsaVoltaScores& plan, const float* pooled, int64_t pooled_stride, const float* q, int64_t keys,
+                       int64_t queries, const QsaShapes& s, void* scratch, uint64_t bytes, void* stream);
+void qsa_volta_scores(const QsaVoltaScores& plan, const float* dead, const int32_t* steps, int start, int count,
+                      int64_t stride, int64_t active, float* scores, void* stream);
 
 /// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,

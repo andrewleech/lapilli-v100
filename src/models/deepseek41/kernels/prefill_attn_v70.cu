@@ -26,6 +26,7 @@
 // SOFTWARE.
 #include "basalt/models/deepseek41/prefill_attn.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
+#include "basalt/throw.hpp"
 #include "cache_rows.cuh"
 
 #include <cuda_fp16.h>
@@ -33,8 +34,6 @@
 #include <mma.h>
 
 #include <atomic>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::deepseek41 {
 namespace {
@@ -238,7 +237,7 @@ __global__ void __launch_bounds__(256) mqa_tc_merge(const float* o_part, const f
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+    if (e != cudaSuccess) basalt::throw_runtime("%s: %s", what, cudaGetErrorString(e));
 }
 
 template <bool kWindow, bool kPacked>
@@ -273,7 +272,7 @@ void sparse_mqa_tc_v70(const MqaArgs& a, float* workspace, void* stream) {
     const bool packed = a.win_type == LatentType::Fp8;
     if (a.n_tokens < 1 || a.n_sel > 512 || a.n_sel < 0 || (a.win_type != LatentType::Fp8 && a.win_type != LatentType::F16) ||
         (a.sel && a.n_sel > 0 && a.comp_type != (packed ? LatentType::Fp4 : LatentType::F16)))
-        throw std::invalid_argument("sparse_mqa_tc_v70: arguments");
+        basalt::throw_invalid("sparse_mqa_tc_v70: arguments");
     cudaStream_t s = (cudaStream_t) stream;
     const bool sparse = a.sel != nullptr && a.n_sel > 0;
     const int nw = (kAttnWindow + kKeys - 1) / kKeys, ns = sparse ? (a.n_sel + kKeys - 1) / kKeys : 0;

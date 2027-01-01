@@ -54,10 +54,12 @@ and check that the name does not end in `.txt`. Paste the following into the fil
 }
 ```
 
-| System | Start the server |
-| --- | --- |
-| Windows | `.\bin\basalt.exe serve --config basalt_config.json` |
-| Linux | `./bin/basalt serve --config basalt_config.json` |
+Run the [configuration check](configuration/config-check.md) first. Fix any reported settings before starting the server.
+
+| System | Check the file | Start the server |
+| --- | --- | --- |
+| Windows | `.\bin\basalt.exe config check basalt_config.json` | `.\bin\basalt.exe serve --config basalt_config.json` |
+| Linux | `./bin/basalt config check basalt_config.json` | `./bin/basalt serve --config basalt_config.json` |
 
 `max-context` is the longest conversation, in tokens. Without it Lapilli's server starts at 65,536, or at the model's own
 length when that is shorter.

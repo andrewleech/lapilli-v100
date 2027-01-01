@@ -121,7 +121,8 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
     const std::string& path = range.path;
     const uint64_t offset = range.offset, file_bytes = range.size();
     uint64_t whole = 0;
-    if (!platform::file_size(path, whole)) return fail("cannot open " + path);
+    if (range.file) whole = range.file->size();
+    else if (!platform::file_size(path, whole)) return fail("cannot open " + path);
     if (file_bytes < 32 || offset > whole || file_bytes > whole - offset || (uint64_t) (size_t) file_bytes != file_bytes)
         return fail("cannot read " + path);
     size_ = (size_t) file_bytes;
@@ -129,7 +130,7 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
     // refuses them, and a platform with no unbuffered descriptor, is mapped instead
     {
         constexpr size_t kAlign = 4096, kChunk = 16u << 20;
-        const int dfd = platform::open_unbuffered(path);
+        const int dfd = range.file ? platform::open_unbuffered(range.file->fd()) : platform::open_unbuffered(path);
         void* mem = nullptr;
         if (dfd >= 0 && offset % kAlign == 0 && size_ <= SIZE_MAX - (kAlign - 1))
             mem = basalt::platform::alloc_aligned((size_ + kAlign - 1) / kAlign * kAlign, kAlign);
@@ -151,7 +152,8 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
         platform::MapOptions window;   // only the projector's bytes: a section of a pack must not map the whole pack
         window.offset = offset;
         window.bytes = file_bytes;
-        auto m = platform::MappedFile::open_ro(path, &why, window);
+        auto m = range.file ? platform::MappedFile::open_ro_fd(range.file->fd(), path, &why, window)
+                            : platform::MappedFile::open_ro(path, &why, window);
         if (!m) return fail("cannot map " + path);
         mapping_ = std::move(*m);
         map_ = const_cast<uint8_t*>(mapping_.data());
@@ -206,6 +208,7 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
                           kv.count("clip.vision.projector.scale_factor") ? int_param("clip.vision.projector.scale_factor", 2, false) : 2,
                           false);
     hp_.min_pixels = int_param("clip.vision.image_min_pixels", 0, false);
+    hp_.max_pixels = int_param("clip.vision.image_max_pixels", 0, false);
     projector_ = projector;
     hp_.proj = int_param("clip.vision.projection_dim", 0);
     hp_.eps = (float) num("clip.vision.attention.layer_norm_epsilon", 1e-6, false);
@@ -215,7 +218,7 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
         return false;
     }
     if (hp_.patch <= 0 || hp_.embd <= 0 || hp_.ffn <= 0 || hp_.layers <= 0 || hp_.heads <= 0 || hp_.merge <= 0 ||
-        hp_.proj <= 0 || hp_.embd % hp_.heads != 0 || hp_.image_size < 0 || hp_.min_pixels < 0 ||
+        hp_.proj <= 0 || hp_.embd % hp_.heads != 0 || hp_.image_size < 0 || hp_.min_pixels < 0 || hp_.max_pixels < 0 ||
         !std::isfinite(hp_.eps) || hp_.eps < 0.f || !std::isfinite(hp_.rope_theta) || hp_.rope_theta < 0.f) {
         return fail("invalid projector hyper-parameters");
     }

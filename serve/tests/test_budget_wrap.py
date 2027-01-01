@@ -191,8 +191,27 @@ class BudgetWrap(unittest.TestCase):
         self.assertEqual(code, 200, b)
         msg = b["choices"][0]["message"]
         budget, kept = self.clipped_budget(), len(self.thinking(msg))
-        self.assertTrue(budget < kept <= budget + WRAP_SOFT_MAX, (budget, kept))
+        self.assertTrue(budget < kept <= budget + self.answer_reserve() // 8, (budget, kept))
         self.assertEqual(msg["content"], WindowEngine.ANSWER)
+
+    def answer_reserve(self):
+        return self.svc.answer_reserve(CTX - CTX_SLACK - self.engine.counted)
+
+    def test_what_a_fast_engine_writes_before_it_stops_is_kept(self):
+        """At 400 tokens a second it writes 35 to 40 more: thrown away, a model with a running state read its whole thinking again."""
+        self.start(WindowEngine)
+        self.engine.THOUGHT = WindowEngine.THOUGHT * 5
+        self.chat(max_tokens=20)
+        for past in (WRAP_SOFT_MAX, WRAP_SOFT_MAX + 8, self.answer_reserve() // 8):
+            with self.subTest(past):
+                self.engine.WINDOW, self.engine.passes = self.clipped_budget() + past, []
+                code, b = self.chat()
+                self.assertEqual(code, 200, b)
+                msg = b["choices"][0]["message"]
+                self.assertEqual((len(self.thinking(msg)), msg["content"]), (self.engine.WINDOW, WindowEngine.ANSWER))
+                self.assert_extends()
+        code, b = self.chat(reasoning_budget_tokens=100)        # a budget the request asks for stays exact
+        self.assertEqual((code, len(self.thinking(b["choices"][0]["message"]))), (200, 100), b)
 
     def test_soft_stops_need_no_live_tracker(self):
         self.start(WindowEngine)

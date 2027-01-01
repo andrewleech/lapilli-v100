@@ -3,7 +3,7 @@
 // sum (every output of a small chunk, a spread sample of a large one: max abs error, and max error relative to the sum of the absolute terms). Each chunk's logits also
 // print a checksum, to compare two builds of the kernel. --embd N picks the width (3072 default, 5120 the other many-token
 // kernel); --bench T [--reps N] times a T-token call; --exp NAME=V sets a gate (router_3072: which launches a 3072-wide gate takes).
-#include "basalt/core/diag.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "basalt/kernels/router.hpp"
 
 #include <cuda_runtime.h>

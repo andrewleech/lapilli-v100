@@ -2,8 +2,10 @@
 // load error and shipped profiles, and the flags each model reports as lossy. Linking the models needs the CUDA runtime,
 // so this runs where that is installed; no GPU work. ctest passes the repo's data/profiles as the first argument.
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/shipped_profile.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/kv_formats.hpp"
@@ -14,6 +16,7 @@
 #include "basalt/program/grammar/grammar.hpp"
 #include "basalt/program/grammar/schema.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
+#include "../core/model_file_fixture.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -66,6 +69,9 @@ int main(int argc, char** argv) {
     expect("qwen35moe", true);
 #else
     expect("qwen35moe", false);
+    const std::string omitted = model::unavailable_architecture("qwen35moe");
+    check(omitted.find("deprecated") != std::string::npos && omitted.find("Qwen4-35B-A3B") != std::string::npos,
+          "the omitted deprecated model names its successor");
 #endif
 #ifdef BASALT_MODEL_HY4FLASH
     expect("hy4flash", true);
@@ -115,6 +121,60 @@ int main(int argc, char** argv) {
     expect("museglimmer", false);
 #endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
+    if (const model::ModelAdapter* hy4 = model::find_adapter("hy4flash")) {
+        check(hy4->shipped_profiles("hy4flash-42x512") == std::vector<std::string>{"hy4flash-42x512.prof"},
+              "hy4flash 42 x 512 ships its routing order");
+        check(hy4->shipped_profiles("hy41flash-42x512") == std::vector<std::string>{"hy41flash-42x512.prof"},
+              "hy41flash 42 x 512 ships its own routing order");
+        const auto parse_meta = [&](const std::string& text) {
+            core::Json j;
+            std::string perr;
+            check(core::parse_json(text.data(), text.size(), j, perr), "parse test pack metadata");
+            return j;
+        };
+        const core::Json hy4_meta = parse_meta(
+            R"({"gguf_kv":{"general.architecture":"hy4flash","hy_v4_flash.block_count":42,"hy_v4_flash.expert_count":512},"hf_config":{}})");
+        const core::Json hy4_other_rank = parse_meta(
+            R"({"gguf_kv":{"general.architecture":"hy4flash","hy_v4_flash.block_count":42,"hy_v4_flash.expert_count":512},"hf_config":{"dfly_logit_correction_rank":64}})");
+        const core::Json hy41_meta = parse_meta(
+            R"({"gguf_kv":{"general.architecture":"hy4flash","hy_v4_flash.block_count":42,"hy_v4_flash.expert_count":512},"hf_config":{"dfly_logit_correction_rank":128}})");
+        const core::Json hy41_other_shape = parse_meta(
+            R"({"gguf_kv":{"general.architecture":"hy4flash","hy_v4_flash.block_count":42,"hy_v4_flash.expert_count":256},"hf_config":{"dfly_logit_correction_rank":128}})");
+        check(model::resolve_profile_key(hy4_meta, *hy4) == "hy4flash-42x512",
+              "Hy4-flash metadata resolves to hy4flash-42x512");
+        check(model::resolve_profile_key(hy4_other_rank, *hy4) == "hy4flash-42x512",
+              "Hy4-flash with non-128 rank stays on hy4flash-42x512");
+        check(model::resolve_profile_key(hy41_meta, *hy4) == "hy41flash-42x512",
+              "Hy4.1-flash metadata resolves to hy41flash-42x512");
+        check(model::resolve_profile_key(hy41_other_shape, *hy4) == "hy4flash-42x256",
+              "non-42x512 geometry is not overridden to hy41flash-42x512");
+        if (argc >= 2) {
+            const std::string pdir = argv[1];
+            check(core::missing_shipped_profile(pdir, hy4->shipped_profiles("hy4flash-42x512")).empty(),
+                  "hy4flash: shipped profile is in data/profiles");
+            check(core::missing_shipped_profile(pdir, hy4->shipped_profiles("hy41flash-42x512")).empty(),
+                  "hy41flash: shipped profile is in data/profiles");
+            std::string prof, perr;
+            check(model::resolve_shipped_profile(hy4_meta, *hy4, pdir, prof, perr) &&
+                      prof == pdir + "/hy4flash-42x512.prof",
+                  "Hy4-flash auto-selects hy4flash-42x512.prof");
+            prof.clear();
+            perr.clear();
+            check(model::resolve_shipped_profile(hy41_meta, *hy4, pdir, prof, perr) &&
+                      prof == pdir + "/hy41flash-42x512.prof",
+                  "Hy4.1-flash auto-selects hy41flash-42x512.prof");
+            prof = "/custom/explicit.prof";
+            perr.clear();
+            check(model::resolve_shipped_profile(hy41_meta, *hy4, pdir, prof, perr) &&
+                      prof == "/custom/explicit.prof",
+                  "explicit --expert-profile is preserved for Hy4.1-flash");
+            prof.clear();
+            perr.clear();
+            check(!model::resolve_shipped_profile(hy41_meta, *hy4, pdir + "/nonexistent_dir", prof, perr) &&
+                      perr.find("hy41flash-42x512.prof") != std::string::npos,
+                  "missing Hy4.1-flash shipped profile reports hy41flash-42x512.prof");
+        }
+    }
     if (const model::ModelAdapter* ds = model::find_adapter("deepseek41")) {
         model::Started started;
         check(ds->start({}, started).status == model::Status::Error, "deepseek41 start without a path is an error");
@@ -185,9 +245,39 @@ int main(int argc, char** argv) {
                   one[0].effect == "--route-tail-skip 7 drops low-ranked missed experts",
               "qwen4exp --route-tail-skip 7 is lossy, with its warning");
         const auto all = lossy_of(*q, {"--relaxed-drafting", "--route-prior", "1.5", "--route-tail-skip"});
-        check(all.size() == 3 && all[0].flag == "--relaxed-drafting" && all[1].effect == "--route-prior 1.5 changes expert routing" &&
-                  all[2].effect == "--route-tail-skip 9 drops low-ranked missed experts",
-              "qwen4exp: every lossy flag, bare ones at their defaults, in the warning order");
+        check(all.size() == 2 && all[0].effect == "--route-prior 1.5 changes expert routing" &&
+                  all[1].effect == "--route-tail-skip 9 drops low-ranked missed experts",
+              "qwen4exp: every lossy flag, bare ones at their defaults, in the warning order; --relaxed-drafting, which changes nothing, is none");
+        // (Lapilli) a pack that routes eight of 256 experts: its own k, and no prior
+        core::fixture::TempDir packs;
+        const auto routing = [&](int tail_skip, float prior) {
+            const auto p = q->make_options();
+            p->model = core::fixture::write_model(packs.path / "qwen4-35b.basalt",
+                {{"meta", R"({"gguf_kv":{"qwen4exp.expert_count":256,"qwen4exp.expert_used_count":8}})"}});
+            p->route.tail_skip = tail_skip;
+            p->route.prior = prior;
+            return std::pair{q->finish_flags(*p).value_or(0), p->lossy};
+        };
+        const auto [code, own] = routing(model::RouteFlags::kTailSkipBare, model::RouteFlags::kPriorBare);
+        check(code == 0 && own.size() == 1 && own[0].effect == "--route-tail-skip 7 drops low-ranked missed experts",
+              "qwen4exp: on 256 experts, eight a token, the bare tail skip is 7 and the prior is off");
+        check(routing(8, 0.0f).first == 2, "qwen4exp: a tail skip that would drop nothing is refused with the numbers that do");
+        // (Lapilli) several slots load every kernel at start only where a prompt can be read beside the windows: never while the MTP drafts
+        using Secs = std::vector<core::fixture::Sec>;
+        const auto beside = [&](Secs secs, int spec) {
+            secs.push_back({"meta", "{}"});
+            const auto p = q->make_options();
+            p->model = core::fixture::write_model(packs.path / "drafters.basalt", secs);
+            p->spec_given = spec >= 0;
+            p->spec = std::max(spec, 0);
+            return q->reads_beside(*p);
+        };
+        const Secs mtp = {{"mtp/dense", "x"}, {"mtp/dense.index", "x"}, {"mtp/experts", "x"}};
+        Secs both = mtp;
+        both.push_back({"dflash2", "x"});
+        check(!beside(mtp, -1) && beside(mtp, 0), "qwen4exp: a pack that drafts with its MTP reads no prompt beside the windows, --spec 0 does");
+        check(beside({}, -1) && beside({{"dflash2", "x"}}, -1), "qwen4exp: a pack without an MTP reads beside them");
+        check(beside(both, -1) == (core::kCudaCC != 70), "qwen4exp: with both drafters a V100 takes the MTP");
     }
     // the routing flags of every mixture-of-experts model: the bare prior is the model's own; the tail skip needs the pack's
     // experts per token, so without a pack it is refused
@@ -266,10 +356,10 @@ int main(int argc, char** argv) {
         {"qwen35", dense_kv, k8v5},
         {"qwen35moe", dense_kv, k8v5},
         {"deepseek41", {"fp8", "fp16"}, {}},
-        {"hy4flash", {"fp16", "fp8", "f32"}, {}},
+        {"hy4flash", {"fp16", "fp8", "int8", "nvfp4", "f32"}, {"int8", "nvfp4"}},
         {"inkling2", ink_kv, {}},
         {"ernie55", {"fp8", "fp16"}, {}},
-        {"gemma4", {"fp16", "fp8"}, {}},
+        {"gemma4", {"fp16", "fp8", "nvfp4"}, {}},
         {"glm5next", {}, {}},
         {"mistral5", {"fp8", "int8"}, {}},
         {"museglimmer", {"fp16", "fp8", "int8", "nvfp4"}, {}},

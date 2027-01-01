@@ -146,10 +146,18 @@ const Catalogue = (() => {
   }
   // (v0.16) translated first, then made a sentence: a name the page knows keeps its case (the server's words, with or without their period)
   const raison = (t, noms) => phrase(trServeur(t), noms);
-  // the catalog's row of the model the server serves as `nom`, when the page may delete its pack: {id, label, size, ok, why}
+  // (v0.19) what comes after a Remove, asked before it: the pack is offered again (`ou`: where); an older version ("replaced_by") is
+  // not, and the newer one is made from its file with far less to download
+  const apresSuppression = (r, ou) => {
+    const n = r.replaced_by && ligne(r.replaced_by);
+    return !n ? ou : n.state === "absent" ? tr(`if you want ${n.label}, download that one first: it is made from this file`, `si tu veux ${n.label}, télécharge-le d'abord\u00a0: il se construit à partir de ce fichier`)
+      : tr(`${n.label} takes its place`, `${n.label} prend sa place`);
+  };
+  // the catalog's row of the model the server serves as `nom`, when the page may delete its pack: {id, label, size, ok, why, suite}
   function suppression(nom) {
     const r = etat && etat.models.find((x) => x.state === "served" && x.name === nom);
-    return r && (r.removable || r.remove_why) ? {id: r.id, label: r.label, size: r.size, ok: !!r.removable, why: r.remove_why || ""} : null;
+    return r && (r.removable || r.remove_why) ? {id: r.id, label: r.label, size: r.size, ok: !!r.removable, why: r.remove_why || "", offert: !r.replaced_by,
+      suite: apresSuppression(r, tr("you can download it again below", "tu pourras le retélécharger plus bas"))} : null;
   }
   async function supprimerTuile(id) {
     const r = ligne(id), nom = r ? r.label : id;
@@ -270,8 +278,9 @@ const Catalogue = (() => {
         const c = document.createElement("div");
         c.className = "offre__confirmer";
         const q = document.createElement("span");
-        q.textContent = tr(`Remove ${r.label}? Its file (${go(r.size)}\u00a0GB) is deleted from the model folder; you can download it again here.`,
-          `Supprimer ${r.label}\u00a0? Son fichier (${go(r.size)}\u00a0Go) est effacé du dossier des modèles\u00a0; tu pourras le retélécharger ici.`);
+        const suite = apresSuppression(r, tr("you can download it again here", "tu pourras le retélécharger ici"));
+        q.textContent = tr(`Remove ${r.label}? Its file (${go(r.size)}\u00a0GB) is deleted from the model folder; ${suite}.`,
+          `Supprimer ${r.label}\u00a0? Son fichier (${go(r.size)}\u00a0Go) est effacé du dossier des modèles\u00a0; ${suite}.`);
         a.append(boutonTuile("garder", tr("Cancel", "Annuler"), tr("Cancel", "Annuler")),
           boutonTuile("confirmer", tr("Remove", "Supprimer"), tr(`Remove ${r.label}`, `Supprimer ${r.label}`), false, "btn--accent"));
         c.append(q, a);

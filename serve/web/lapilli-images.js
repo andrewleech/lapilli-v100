@@ -241,11 +241,11 @@ const Imagier = (() => {
       const plan = planDe(m);
       b.disabled = !m.available && !plan;
       b.classList.toggle("im-modele--absent", !m.available);
-      b.querySelector(".im-modele__pas").textContent = m.kind === "video" ? tr(`video · ${nf(etapesDe(k))} steps`, `vidéo · ${nf(etapesDe(k))}\u00a0étapes`) : tr(`${nf(etapesDe(k))} steps`, `${nf(etapesDe(k))}\u00a0étapes`);
+      ecrire(b.querySelector(".im-modele__pas"), m.kind === "video" ? tr(`video · ${nf(etapesDe(k))} steps`, `vidéo · ${nf(etapesDe(k))}\u00a0étapes`) : tr(`${nf(etapesDe(k))} steps`, `${nf(etapesDe(k))}\u00a0étapes`));
       const aide = b.querySelector(".im-modele__aide");
-      if (m.available) aide.textContent = trServeur(m.description);
+      if (m.available) ecrire(aide, trServeur(m.description));
       else if (plan) ecrireBlocs(aide, morceaux([tr("Not installed yet", "Pas encore installé"), tr(`${gb(plan.download)} to download`, `${gb(plan.download)} à télécharger`)]));
-      else aide.textContent = tr("Its files are not on the server.", "Ses fichiers ne sont pas sur le serveur.");
+      else ecrire(aide, tr("Its files are not on the server.", "Ses fichiers ne sont pas sur le serveur."));
     }
     cocher($("im-modele"), reglages.modele);
     dessinerInstallation();
@@ -1493,8 +1493,8 @@ const Imagier = (() => {
       reprendre();
     });
   }
-  function lireNote() {                                // the card the images are made on
-    $("im-moteur-note").textContent = etat && etat.card != null ? tr(`GPU ${etat.card}`, `Carte ${etat.card}`) : "";
+  function lireNote(c = String(etat?.card ?? ""), s = c.includes(",") ? "s" : "") {      // the card the images are made on, or several ("0, 1")
+    $("im-moteur-note").textContent = c && tr(`GPU${s} ${c}`, `Carte${s} ${c}`);
   }
 
   // the tab is shown: the server's state again, and the gallery as other tabs may have left it

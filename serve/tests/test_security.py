@@ -1,6 +1,7 @@
 """The Host check (DNS rebinding) and Origin check for requests without an API key, against the mock engine."""
 from __future__ import annotations
 
+import ast
 import base64
 import contextlib
 import hashlib
@@ -8,6 +9,7 @@ import http.client
 import io
 import json
 import os
+import re
 import socket
 import sys
 import tempfile
@@ -19,7 +21,8 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
-from serve.handler import CONTROL_BODY_MAX, POST_ONLY_PATHS, Server, make_handler, serve  # noqa: E402
+from serve.handler import (CONFIG_ROUTES, CONTROL_BODY_MAX, FILE_BODY_ROUTES, MODEL_PATHS, OWN_PAGE_ROUTES, POST_ONLY_PATHS,  # noqa: E402
+                           Server, make_handler, own_page_what, serve)
 from serve.handler_chat import HOSTED_TOOLS_NOTED_MAX  # noqa: E402
 from serve.security import (allowed_hosts_of, api_key_from_file, api_key_of, host_allowed, host_name,  # noqa: E402
                             host_names_for, key_matches, origin_allowed, page_origin, page_scripts)
@@ -42,7 +45,7 @@ class Scripts(HTMLParser):
         if tag == "script":
             src = dict(attrs).get("src")
             self.reading = src is None
-            (self.written if self.reading else self.files).append(src or "")
+            (self.written if self.reading else self.files).append((src or "").partition("?v=")[0])       # web_files.page's version
 
     def handle_data(self, data):
         if self.reading:
@@ -422,6 +425,71 @@ class OverHttp(unittest.TestCase):
                            f"Content-Length: {CONTROL_BODY_MAX + 1}\r\n\r\n").encode())
                 head = s.recv(4096)
             self.assertTrue(head.startswith(b"HTTP/1.0 413"), (path, head[:80]))
+
+    def test_lapilli_routes_check_csrf_before_reading_body_and_cap_size(self):
+        # (Lapilli) the page's own routes, exact paths and prefix families alike, are own-page and JSON
+        # only before the body is read and under a body cap, as the control routes above
+        self.start()
+        exact = ("/api/models/install", "/api/models/install/cancel", "/api/models/install/clear", "/api/models/remove",
+                 "/api/update-check", "/api/voice", "/api/voice/sample", "/api/voice/install", "/api/voice/install/cancel",
+                 "/api/voice/remove", "/api/voice/people", "/api/voice/people/sound", "/api/voice/people/remove",
+                 "/api/images/install", "/api/images/install/cancel", "/api/images/jobs", "/api/images/jobs/abc-123/cancel",
+                 "/api/engine-settings")
+        prefix = ("/api/galerie/list", "/api/galerie/fichier", "/api/galerie/put", "/api/galerie/bogus",
+                  "/api/conversations/list", "/api/conversations/put", "/api/conversations/bogus")
+        for path in exact + prefix:
+            # non-JSON form POST must get 415 (not 400 from JSON parse)
+            self.assertEqual(self.req("POST", path, b"a=1",
+                                      {"Content-Type": "application/x-www-form-urlencoded"})[0], 415, path)
+            # foreign Origin with huge Content-Length is rejected before reading the body
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+                s.sendall((f"POST {path} HTTP/1.0\r\nHost: 127.0.0.1:{self.port}\r\n"
+                           f"Content-Type: application/json\r\nOrigin: http://evil.example.com\r\n"
+                           f"Content-Length: 100000000\r\n\r\n").encode())
+                head = s.recv(4096)
+            self.assertTrue(head.startswith(b"HTTP/1.0 403"), (path, head[:80]))
+            # oversized body gets 413: past 64 KiB, and past the server's own limit where the body carries files
+            limit = self.svc.max_payload if path in FILE_BODY_ROUTES else CONTROL_BODY_MAX
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+                s.sendall((f"POST {path} HTTP/1.0\r\nHost: 127.0.0.1:{self.port}\r\n"
+                           f"Content-Type: application/json\r\n"
+                           f"Content-Length: {limit + 1}\r\n\r\n").encode())
+                head = s.recv(4096)
+            self.assertTrue(head.startswith(b"HTTP/1.0 413"), (path, head[:80]))
+        # /api/voice/talk is handled upstream, not by the JSON gate: a foreign, non-JSON request reaches
+        # _voice_talk (404 on this server, which has no voice), never 403/415 from the own-page gate
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+            s.sendall((f"POST /api/voice/talk HTTP/1.0\r\nHost: 127.0.0.1:{self.port}\r\n"
+                       f"Content-Type: text/plain\r\nOrigin: http://evil.example.com\r\n"
+                       f"Content-Length: 100000000\r\n\r\n").encode())
+            head = s.recv(4096)
+        self.assertTrue(head.startswith(b"HTTP/1.0 404"), head[:80])
+
+    def test_a_body_that_carries_files_is_read_whole(self):
+        # (Lapilli) a conversation with its pictures, a gallery item, a recorded voice, the pictures an image starts from:
+        # read past 64 KiB (this server has none of these stores: it says so, and not that the body is too large)
+        self.start()
+        for path in sorted(FILE_BODY_ROUTES):
+            with self.subTest(path=path):
+                code, body, _ = self.req("POST", path, {"x": "a" * (1 << 20)}, {"Content-Type": "application/json"})
+                self.assertEqual(code, 404, body)
+
+    def test_every_route_of_the_page_is_checked_before_its_body(self):
+        # (Lapilli) the routes written in do_POST: one that is no API's (/v1/, llama.cpp's and KoboldCpp's names) is the page's, so in
+        # the table of the early check; and the table names none that is gone
+        tree = ast.parse((ROOT / "serve/handler.py").read_text(encoding="utf-8"))
+        post = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "do_POST")
+        written = {n.value for n in ast.walk(post) if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                   and re.fullmatch(r"/[\w.-]+(/[\w.-]*)*", n.value)} | set(CONFIG_ROUTES)
+        self.assertGreater(len(written), 60)                                    # they are read, not missed
+        own_check = {"/api/voice/talk", "/api/voice/talk/"}                        # _voice_talk checks the origin itself
+        pieces = {"/cancel", "/api/images/jobs/"}                                  # the two ends of /api/images/jobs/ID/cancel
+        page = {r for r in written if not r.startswith("/v1/") and r not in MODEL_PATHS} - own_check - pieces
+        self.assertEqual({r for r in page if own_page_what(r) is None}, set())
+        self.assertEqual({r for r in OWN_PAGE_ROUTES if r not in written}, set())
+        self.assertEqual({r for r in FILE_BODY_ROUTES if own_page_what(r) is None}, set())
+        for path in ("/api/images/jobs/", "/api/images/jobs/abc", "/api/voice/talk", "/api/galerie", "/v1/chat/completions"):
+            self.assertIsNone(own_page_what(path), path)
 
     def test_html_pages_name_who_may_frame_them(self):
         # a foreign site must not frame the page (its buttons load, unload and reset the server); the server's own

@@ -1,6 +1,7 @@
 """A request's wait for its turn: the VRAM resize queue and the single-stream FIFO, with keep-alives."""
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 
@@ -163,11 +164,11 @@ class ServiceTurn:
     def page_lora_view(self) -> dict | None:
         """(Lapilli, v0.16) GET /api/engine-settings "lora": whether this model takes adapters (its engine's word: INFO lora=,
         kept from its last start while it does not run; None before its first), why not, whether the page may change them
-        (`locked`: the command line's or a pool's), the adapters folder and its files, each judged once here
+        (`locked`: the command line's, a pool's, or --adapter's), the adapters folder and its files, each judged once here
         (serve/api/lora.py folder_entries), the page's kept adapters, and what serves now: each adapter placed (rank and
         VRAM as the engine said), the names they give the model, the VRAM the engine sets aside for them, and what the last
         start left out. None for a model whose page has no such settings."""
-        from serve.api.lora import (LOCKED_COMMAND_LINE, LOCKED_POOL, cannot_apply, folder_entries, kept_mib,
+        from serve.api.lora import (LOCKED_ADAPTED, LOCKED_COMMAND_LINE, LOCKED_POOL, cannot_apply, folder_entries, kept_mib,
                                     places_of)
         ps = self.page_settings or {}
         lp = ps.get("lora")
@@ -181,7 +182,8 @@ class ServiceTurn:
             places = lp.get("places")
         available = None if places is None else places > 0
         why_not = None if available is not False else cannot_apply({} if places == -1 else {"lora": places})
-        locked = LOCKED_COMMAND_LINE if lp.get("source") == "command line" else LOCKED_POOL if lp.get("pool") else None
+        locked = LOCKED_COMMAND_LINE if lp.get("source") == "command line" else LOCKED_POOL if lp.get("pool") else \
+            LOCKED_ADAPTED if lp.get("adapted") else None
         lora = self.lora
         return {"available": available, "why_not": why_not, "source": lp.get("source"), "locked": locked,
                 "folder": lp.get("folder"),
@@ -199,7 +201,7 @@ class ServiceTurn:
         names; this model's own, its file's and those POST /v1/load_lora_adapter gave), 8 adapters at most with the API's,
         and the room the command line keeps (--lora-vram-mib). The kept form; LoraError (400, 404, 409) says why not."""
         from pathlib import Path as P
-        from serve.api.lora import (LOCKED_COMMAND_LINE, LOCKED_POOL, MOST_LOADED, Adapters, check_page, mib,
+        from serve.api.lora import (LOCKED_ADAPTED, LOCKED_COMMAND_LINE, LOCKED_POOL, MOST_LOADED, Adapters, check_page, mib,
                                     need_bytes, refused_file, size_of)
         ps = self.page_settings or {}
         lp = ps.get("lora")
@@ -209,6 +211,8 @@ class ServiceTurn:
             raise LoraError(f"lora: {LOCKED_COMMAND_LINE}")
         if lp.get("pool"):
             raise LoraError(f"lora: {LOCKED_POOL}")
+        if lp.get("adapted"):
+            raise LoraError(f"lora: {LOCKED_ADAPTED}")
         view = self.page_lora_view()
         if view["available"] is None:
             raise LoraError("lora: what this model takes is known once it has loaded: load it first")
@@ -447,16 +451,15 @@ class ServiceTurn:
         elif ran:
             eng.unload()
         eng.spawn = (eng.spawn[0], args) + tuple(eng.spawn[2:])
-        if "vision" in job:
-            self._set_engine_vision(job["vision"] == "on")
         self.lora = lora
-        if not ran:
-            return before, None
         tries = self.start_tries
         self.start_tries = 1                             # a context that does not fit is said at once, not three times
         self.lora_strict = "lora" in job                 # (v0.16) an adapter the engine refuses fails the Apply
         try:
-            self.ensure_loaded(ctl_held=True)
+            if "vision" in job:                          # (v0.19) makes a folder: a full disk is a failure as the others
+                self._set_engine_vision(job["vision"] == "on")
+            if ran:
+                self.ensure_loaded(ctl_held=True)
         except Exception as e:                           # EngineStartError, GpuBusy, EngineDied: back to what ran
             return before, e
         finally:
@@ -624,12 +627,39 @@ class ServiceTurn:
             return True
         return False
 
-    def _load_in_turn(self, par, turn) -> None:
-        """(Lapilli) ensure_loaded under the FIFO, which `turn` holds already unless `par`. An engine that turns out to run one request at a
-        time (the page's "Requests served at once", changed since _wait_turn) leaves it to this one until its end."""
-        if par:
-            self.fifo.acquire()
-            turn.callback(self.fifo.release)
-        self.ensure_loaded()
-        if par and getattr(self.engine, "batch", 0):
-            turn.close()
+    def _load_in_turn(self, par, turn, place=None):
+        """(Lapilli) ensure_loaded under the FIFO, which `turn` holds already unless `par`, yielding ("ping", None) keep-alives while it
+        lasts. An engine that turns out to run one request at a time (the page's "Requests served at once", changed since _wait_turn)
+        leaves it to this one until its end."""
+        with contextlib.ExitStack() as start:            # of its own: `turn` also holds what lasts as long as the request
+            if par:
+                while not self.fifo.acquire(timeout=QUEUE_BEAT_S, place=place):
+                    yield "ping", None
+                start.callback(self.fifo.release)
+            if self._ready():
+                self.ensure_loaded()
+            else:                                        # the engine ended while the request waited: minutes, for a large model
+                yield from self._load_beating()
+            if par and not getattr(self.engine, "batch", 0):
+                turn.enter_context(start.pop_all())
+
+    def _load_beating(self):
+        """ensure_loaded in a thread, with keep-alives until its end; what it raises is raised here."""
+        failed = []
+
+        def load():
+            try:
+                self.ensure_loaded()
+            except BaseException as e:
+                failed.append(e)
+        loading = threading.Thread(target=load, daemon=True)
+        loading.start()
+        try:
+            loading.join(QUEUE_BEAT_S)
+            while loading.is_alive():
+                yield "ping", None
+                loading.join(QUEUE_BEAT_S)
+        finally:                                         # the client left: the turn is this load's until its end all the same
+            loading.join()
+        if failed:
+            raise failed[0]

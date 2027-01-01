@@ -5,6 +5,9 @@ catalog files, the Turbo's own schedule kept, the base's steps and guidance); a 
 from __future__ import annotations
 
 import base64
+import contextlib
+import dataclasses
+import io
 import os
 import http.client
 import json
@@ -13,6 +16,7 @@ import sys
 import subprocess
 import tempfile
 import time
+import types
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -112,10 +116,30 @@ class Checks(unittest.TestCase):
         self.assertEqual((p["width"], p["height"], p["count"], p["model"]), (1536, 1024, 2, "turbo"))
         self.assertEqual(openai_params({"prompt": "a", "model": "qwen-image-2.1"})["model"], "base")
         self.assertEqual(openai_params({"prompt": "a", "model": "qwen-image-edit-2511"})["model"], "edit-2511")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            for name, m in images_mod.MODELS.items():        # as the page writes it, and as its own API does
+                if m.get("kind") != "video":
+                    self.assertEqual([openai_params({"prompt": "a", "model": x})["model"] for x in (name, m["label"], m["label"].lower())], [name] * 3)
+            openai_params({"prompt": "a"})
+        self.assertEqual(out.getvalue(), "")
+        with contextlib.redirect_stdout(out):                # OpenAI's own names: a program made for it sends them, whatever answers
+            self.assertEqual(openai_params({"prompt": "a", "model": "dall-e-3"})["model"], "turbo")
+        self.assertIn("'dall-e-3'", out.getvalue())
+        self.assertIn("Qwen Image 2.1 Turbo", out.getvalue())
         with self.assertRaisesRegex(ImagesError, "response_format"):
             openai_params({"prompt": "a", "response_format": "url"})
         with self.assertRaisesRegex(ImagesError, "size"):
             openai_params({"prompt": "a", "size": "big"})
+
+    def test_images_card(self):
+        from serve.tests.test_config import parse
+        for given, want in ((1, "1"), ("0,1", "0,1"), ("0, 1", "0,1")):      # a number in the file still works
+            self.assertEqual(str(parse([], {"server": {"images-card": given}})[0].images_card), want)
+        self.assertEqual(parse([])[0].images_card, "0")
+        for bad in ("x", "0,", "0,0", "-1"):
+            with self.assertRaises((SystemExit, ValueError), msg=bad):
+                parse(["--images-card=" + bad])
 
 
 class CardComputeCap(unittest.TestCase):
@@ -143,7 +167,34 @@ class CardComputeCap(unittest.TestCase):
             self.assertIsNone(self.run_with(**kw)[0], kw)
 
 
-class Switch(unittest.TestCase):
+class Ports(unittest.TestCase):
+    def neighbours(self, n: int) -> int:
+        """`n` ports in a row, held until the test ends; the first of them."""
+        while True:
+            with contextlib.ExitStack() as held:
+                first = held.enter_context(socket.create_server(("127.0.0.1", 0))).getsockname()[1]
+                with contextlib.suppress(OSError, OverflowError):
+                    for i in range(1, n):
+                        held.enter_context(socket.create_server(("127.0.0.1", first + i)))
+                    self.addCleanup(held.pop_all().close)
+                    return first
+
+    def test_the_ports_that_a_refusal_names_are_free(self):
+        """The other Lapilli may have two cards for its images, and so two ports: the one after its first is taken too."""
+        for theirs, mine in ((1, "0"), (2, "0"), (3, "0"), (1, "0,1"), (2, "0,1"), (3, "0,1")):
+            with self.subTest(theirs=theirs, mine=mine):
+                cfg = ImagesConfig(server="sd-server", models="models/images", port=self.neighbours(theirs), card=mine)
+                lanes = [images_mod.Lane(cfg, int(card), i) for i, card in enumerate(mine.split(","))]
+                with self.assertRaisesRegex(RuntimeError, f"^port {cfg.port} is already taken") as e:
+                    Images.check_port(types.SimpleNamespace(lanes=lanes))
+                named = int(str(e.exception).split("--images-port ")[1].split(",")[0])
+                self.assertEqual([p for p in range(named, named + len(lanes)) if images_mod.port_taken(p)], [])
+
+
+class Bench(unittest.TestCase):
+    """A chat model, the images beside it and the fake sd-server; no test of its own, so that none runs once in each class."""
+    CARD = 1
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
@@ -161,7 +212,7 @@ class Switch(unittest.TestCase):
         self.router = Router([self.svc])
         # the base interpreter: a venv's python.exe on Windows only LAUNCHES it, as a child (its reads would not be the
         # process's own, as sd-server.exe's are)
-        self.images = Images(ImagesConfig(server=[getattr(sys, "_base_executable", sys.executable), str(FAKE)], models=str(self.models), card=1,
+        self.images = Images(ImagesConfig(server=[getattr(sys, "_base_executable", sys.executable), str(FAKE)], models=str(self.models), card=self.CARD,
                                           port=free_port(), log=str(root / "sd.log"), ffmpeg=FFMPEG), self.router)
         self.svc.release_gpu = self.images.release_gpu
 
@@ -183,6 +234,8 @@ class Switch(unittest.TestCase):
         self.assertTrue(self.images.wait(job, 60), job.view(with_images=False))
         return job
 
+
+class Switch(Bench):
     def test_lapilli_starts_the_image_server_on_a_v100_only(self):
         # (Lapilli) a card that reports another compute capability is refused before sd-server starts; a V100 starts it
         with mock.patch.object(images_mod, "card_compute_cap", return_value="8.9") as asked:
@@ -231,6 +284,22 @@ class Switch(unittest.TestCase):
         self.assertEqual(base["sample_params"], {"sample_steps": 40, "guidance": {"txt_cfg": 6.0}})
         self.assertEqual((base["ref_images"], base["negative_prompt"]), ([REF], "blurry"))
 
+    def test_one_card_asks_it_the_same_to_the_byte(self):
+        """--images-card takes several cards: with one, the requests, the command line and the environment are those of before."""
+        self.run_job(count=3, seed=7)
+        self.run_job(model="base", seed=-1, negative_prompt="blurry")
+        files = lambda name: (f'{{"diffusion_model": "diffusion_models/{name}-Q8_0.gguf", "llm": "text_encoders/Qwen3VL-8B-Instruct-Q8_0.gguf", '
+                              '"llm_vision": "text_encoders/mmproj-Qwen3VL-8B-Instruct-F16.gguf", "vae": "vae/qwen_image_2.1_vae_bf16.safetensors"}')
+        start, *asked = self.notes()                        # the bytes read, then written again: json gives the same ones
+        self.assertEqual([json.dumps(n["img_gen"]) for n in asked], [
+            '{"prompt": "a fox", "width": 1024, "height": 1024, "seed": 7, "preview": "proj", "preview_interval": 1, "output_format": "png", '
+            f'"model": {{"recipe": "qwen-image-21-turbo", "models": {files("qwen_image_2.1_turbo")}}}, "batch_count": 3}}',
+            '{"prompt": "a fox", "width": 1024, "height": 1024, "seed": -1, "preview": "proj", "preview_interval": 1, "output_format": "png", '
+            f'"model": {{"recipe": "qwen-image-21", "models": {files("qwen_image_2.1")}}}, "batch_count": 1, "negative_prompt": "blurry", '
+            '"sample_params": {"sample_steps": 40, "guidance": {"txt_cfg": 6.0}}}'])
+        self.assertEqual(start, {"argv": ["--model-dir", str(self.models), "--listen-ip", "127.0.0.1", "--listen-port", str(self.images.cfg.port),
+                                          "-W", "1024", "-H", "1024"], "cuda_visible_devices": "1", "ggml_cuda_p2p": False})
+
     def test_a_cancel_reaches_sd_server(self):
         job = self.images.submit(check({"prompt": "a fox"}))
         deadline = time.time() + 30
@@ -252,6 +321,25 @@ class Switch(unittest.TestCase):
             self.assertTrue(self.images.wait(job, 10), "the job keeps the cards for ever")
         self.assertEqual((job.state, self.images.making()), ("cancelled", False))
         self.assertEqual(self.run_job().state, "completed")      # the next one starts another sd-server
+
+    def test_two_servers_with_one_images_port(self):
+        """Two Lapilli on one machine, each with its Images tab: sd-server shares its port, so the second one's started too, and each image
+        went to either. It is refused, before the chat model leaves the card."""
+        self.run_job(prompt="the first server's")
+        self.svc.release_gpu = None                          # a chat model on its card again, sd-server left where it is
+        self.engine.restart()
+        first, port = self.images, self.images.cfg.port
+        self.images = Images(dataclasses.replace(first.cfg, card=0), self.router)
+        try:
+            job = self.run_job(prompt="the second server's")
+            self.assertEqual((job.state, job.error), ("failed", f"port {port} is already taken, maybe by another Lapilli: restart this server "
+                                                                f"with --images-port {port + 1}, for example"))
+            self.assertEqual([n["img_gen"]["prompt"] for n in self.notes() if "img_gen" in n], ["the first server's"])
+            self.assertTrue(self.engine.alive())
+            first.stop()                                     # the port it leaves is free at once
+            self.assertEqual(self.run_job().state, "completed")
+        finally:
+            first.close()
 
     def test_a_model_installed_during_an_image_is_there_for_the_next_one(self):
         """sd-server knows the files that were there when it started: one at work when an install ends starts again after its image."""
@@ -520,7 +608,171 @@ class Switch(unittest.TestCase):
         self.assertFalse(self.images.state()["models"]["turbo"]["edit"])
 
 
-class Routes(Switch):
+
+class TwoCards(Bench):
+    """--images-card 0,1: an sd-server on each card, batches shared, queued jobs side by side."""
+    CARD = "0,1"
+
+    def setUp(self):
+        for what in (mock.patch.object(images_mod, "card_compute_cap", return_value="7.0"),      # whatever this machine's cards are
+                     mock.patch("serve.util.vram.free_mib", return_value=32_000)):
+            what.start()
+            self.addCleanup(what.stop)
+        super().setUp()
+        for lane in self.images.lanes:                  # the port after a free one may be another test's
+            lane.port = free_port()
+
+    def until(self, what):
+        end = time.monotonic() + 30
+        while not what():
+            self.assertLess(time.monotonic(), end, "still waiting after 30 s")
+            time.sleep(0.01)
+
+    def bodies(self):
+        return [n["img_gen"] for n in self.notes() if "img_gen" in n]
+
+    def test_a_batch_is_shared_between_the_cards(self):
+        job = self.run_job(count=3, seed=10)
+        self.assertEqual((job.state, len(job.images)), ("completed", 3), job.error)
+        self.assertEqual(sorted((b["seed"], b["batch_count"]) for b in self.bodies()), [(10, 2), (12, 1)])
+        starts = [n for n in self.notes() if "argv" in n]
+        self.assertEqual(sorted(n["cuda_visible_devices"] for n in starts), ["0", "1"])
+        self.assertEqual(len({n["argv"][n["argv"].index("--listen-port") + 1] for n in starts}), 2)
+        with self.svc.fifo:
+            self.svc.ensure_loaded()
+        self.assertFalse(any(lane.alive() for lane in self.images.lanes))
+        self.assertTrue(self.engine.alive())
+
+    def test_one_image_uses_one_card_and_the_one_that_has_the_model(self):
+        self.run_job()
+        self.run_job(model="base", count=1)
+        self.assertEqual(sum("argv" in n for n in self.notes()), 1)
+
+    def test_queued_jobs_run_side_by_side(self):
+        jobs = [self.images.submit(check({"prompt": "a fox"})) for _ in range(2)]
+        for j in jobs:
+            self.assertTrue(self.images.wait(j, 60))
+            self.assertEqual(j.state, "completed", j.error)
+        self.assertLess(max(j.started for j in jobs), min(j.finished for j in jobs))
+
+    def test_a_waiting_chat_goes_before_the_next_queued_job(self):
+        first = self.images.submit(check({"prompt": "a fox"}))
+        self.until(lambda: first.parts)
+        turn = self.router.join(self.svc)
+        second = self.images.submit(check({"prompt": "a fox"}))
+        self.assertTrue(self.router.wait(turn, 60))
+        self.assertEqual((first.state, second.started), ("completed", None))
+        self.router.leave(turn)
+        self.assertTrue(self.images.wait(second, 60))
+        self.assertGreaterEqual(second.started, first.finished)
+
+    def test_cancel_stops_both_shares(self):
+        job = self.images.submit(check({"prompt": "a fox", "count": 4}))
+        self.until(lambda: len(job.parts) == 2 and all(x.remote for x in job.parts))
+        self.images.cancel(job.id)
+        self.assertTrue(self.images.wait(job, 30))
+        self.assertEqual(job.state, "cancelled")
+        self.assertGreaterEqual(sum("cancel" in n for n in self.notes()), 2)
+
+    def test_a_cancel_one_card_does_not_hear_stops_its_sd_server_alone(self):
+        stuck, other = [self.images.submit(check({"prompt": p})) for p in ("never ends", "a fox")]
+        self.until(lambda: stuck.state == other.state == "generating")
+        with mock.patch.object(images_mod, "CANCEL_S", 1):
+            self.images.cancel(stuck.id)
+            self.assertTrue(self.images.wait(stuck, 30), "the job keeps its card for ever")
+        self.assertTrue(self.images.wait(other, 30))
+        self.assertEqual((stuck.state, other.state), ("cancelled", "completed"), other.error)
+        self.assertEqual([lane.alive() for lane in self.images.lanes], [False, True])
+
+    def test_a_model_installed_during_an_image_waits_for_an_sd_server_that_knows_it(self):
+        """The idle card's sd-server started before the install ended: it would refuse the new model's files."""
+        turbo = self.models / "diffusion_models/qwen_image_2.1_turbo-Q8_0.gguf"
+        turbo.unlink()
+        self.assertEqual(self.run_job(model="base", count=2).state, "completed")      # an sd-server on each card
+        first = self.images.submit(check({"prompt": "a fox", "model": "base"}))
+        self.until(lambda: first.state == "generating")
+        turbo.write_bytes(b"x")                             # the install puts its last file, then says so
+        self.images._installed()
+        job = self.run_job(model="turbo")
+        self.assertEqual((first.state, job.state, job.error), ("completed", "completed", None))
+
+    def test_a_card_that_fails_fails_the_batch_and_the_next_job_runs(self):
+        with mock.patch.object(images_mod, "card_compute_cap", side_effect=lambda c: "8.9" if c == 1 else "7.0"):
+            job = self.run_job(count=2)
+        self.assertEqual(job.state, "failed")
+        self.assertIn("card 1 reports 8.9", job.error)
+        self.assertEqual(self.run_job(count=2).state, "completed")
+
+    def side_by_side(self, *asked):
+        """Jobs at work at the same time, each on its card."""
+        jobs = [self.images.submit(check({"prompt": "a fox", **x})) for x in asked]
+        self.until(lambda: all(j.parts and j.parts[0].remote for j in jobs))
+        self.assertEqual([j.state for j in jobs], ["generating"] * len(jobs))
+        self.assertEqual(sorted(j.parts[0].lane.card for j in jobs), [0, 1])
+        return jobs
+
+    @unittest.skipUnless(FFMPEG, "ffmpeg is needed for the video tests (LAPILLI_TEST_FFMPEG)")
+    def test_a_video_beside_an_image(self):
+        models_dir(Path(self.tmp.name), video=True)
+        video, image = self.side_by_side({"model": "wan22-5b", "width": 832, "height": 480, "frames": 9}, {})
+        for job in (video, image):
+            self.assertTrue(self.images.wait(job, 60))
+            self.assertEqual(job.state, "completed", job.error)
+        self.assertEqual((video.video[4:8], video.images, image.video, len(image.images)), (b"ftyp", [], None, 1))
+        self.assertEqual({x.loaded_kind for x in self.images.lanes}, {"video", "image"})
+
+    def test_a_cancel_of_one_of_two_jobs(self):
+        kept, dropped = self.side_by_side({}, {})
+        self.images.cancel(dropped.id)
+        for job, state in ((dropped, "cancelled"), (kept, "completed")):
+            self.assertTrue(self.images.wait(job, 60))
+            self.assertEqual(job.state, state, job.error)
+        self.assertEqual([x.alive() for x in self.images.lanes], [True, True])
+
+    def test_an_sd_server_that_dies_during_a_batch(self):
+        """The job fails and says it, the other card's share ends at once; the next batch starts that sd-server again, and it alone."""
+        job = self.images.submit(check({"prompt": "a fox", "count": 4}))
+        self.until(lambda: len(job.parts) == 2 and all(x.remote for x in job.parts))
+        dead = job.parts[1].lane
+        dead.proc.kill()
+        self.assertTrue(self.images.wait(job, 30))
+        self.assertEqual((job.state, job.error, job.images), ("failed", "the image server stopped during the job", []))
+        self.assertEqual((job.parts[0].state, sum("cancel" in n for n in self.notes())), ("cancelled", 1))
+        self.assertEqual([x.alive() for x in self.images.lanes], [x is not dead for x in self.images.lanes])
+        self.assertEqual(self.run_job(count=2).state, "completed")
+        self.assertEqual([n["cuda_visible_devices"] for n in self.notes() if "argv" in n][2:], [str(dead.card)])
+
+    def test_the_images_of_a_batch_keep_their_order(self):
+        job = images_mod.Job(id="x", params={"count": 3})
+        first, last = job.parts = [images_mod.Part(job, 0, 2), images_mod.Part(job, 2, 1)]
+        first.images, last.images = ["1", "2"], ["3"]
+        self.images._part_done(last, "completed", None)         # the last card is done first
+        self.assertFalse(job.done.is_set())
+        self.images._part_done(first, "completed", None)
+        self.assertEqual((job.state, job.images), ("completed", ["1", "2", "3"]))
+
+    def test_the_tab_names_every_card(self):
+        self.assertEqual(self.images.state()["card"], "0, 1")
+
+    def test_each_card_has_its_log(self):
+        """Two programs that write one file overwrite each other on Windows; and the error names the log to read."""
+        logs = [Path(self.tmp.name) / name for name in ("sd.log", "sd.card1.log")]
+        self.assertEqual(self.run_job(count=2).state, "completed")
+        for lane, log in zip(self.images.lanes, logs):
+            self.assertEqual(log.read_text().strip(), f"listening on port {lane.port}")
+        self.images.stop()
+        self.images.lanes[1].cfg = dataclasses.replace(self.images.cfg, server=[sys.executable, "-c", "raise SystemExit(7)"])
+        job = self.run_job(count=2)
+        self.assertEqual((job.state, job.error), ("failed", f"the image server stopped at start (exit code 7, log {logs[1]})"))
+
+    def test_the_batch_progress_counts_every_image(self):
+        job = images_mod.Job(id="x", params={"count": 4})
+        job.parts = [images_mod.Part(job, 0, 2, progress={"pass": 2, "completed": 3}), images_mod.Part(job, 2, 2, progress={"pass": 1, "completed": 5})]
+        self.images._merge(job)
+        self.assertEqual((job.progress["pass"], job.progress["completed"]), (2, 5))
+
+
+class Routes(Bench):
     def setUp(self):
         super().setUp()
         self.router.images = self.images
@@ -627,9 +879,9 @@ class Routes(Switch):
         self.assertLess(abs(v["now"] - time.time()), 5)    # the server's clock, for the page's timings
 
     def test_openai_generations(self):
-        code, out = self.call("POST", "/v1/images/generations", {"prompt": "a fox", "size": "512x512", "n": 2})
+        code, out = self.call("POST", "/v1/images/generations", {"prompt": "a fox", "size": "512x512", "n": 2, "model": "dall-e-3"})
         self.assertEqual(code, 200, out)
-        self.assertEqual(len(out["data"]), 2)
+        self.assertEqual((len(out["data"]), out["model"]), (2, "turbo"))           # the one that made them, whatever was asked
         base64.b64decode(out["data"][0]["b64_json"], validate=True)
         # the address the page gives, opened in a browser: it says which method it takes, never that it does not exist
         code, out = self.call("GET", "/v1/images/generations")

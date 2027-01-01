@@ -15,8 +15,8 @@ namespace basalt::kernels {
 // Shapes use GGUF order: n_in is the contiguous reduction dimension, n_out is
 // the weight row count, and ncols is the activation column/token count, 1..8
 //. Columns are contiguous: activation column j is x + j * n_in
-// (its Q8_1 blocks at j * n_in / 32) and output column j is y + j * n_out. See
-// native_mmvq_set_multi_exact for how ncols > 1 relates to ncols == 1.
+// (its Q8_1 blocks at j * n_in / 32) and output column j is y + j * n_out. Every
+// column is bitwise equal to a single-column call.
 // n_in must be a positive multiple of 32 for quantization/Q4_0/Q5_0/Q8_0/IQ4_NL,
 // 64 for Q2_0, or 256 for the other formats. n_out must be positive. Weights remain
 // unmodified row-major GGUF blocks: Q3_K=110, Q4_K=144, Q5_K=176, Q6_K=210 and
@@ -26,33 +26,15 @@ namespace basalt::kernels {
 // Input floats must be finite, and their block scales/sums representable in FP16.
 std::size_t native_q8_1_bytes(int n_in, int ncols = 1);
 
-// Layout for ncols > 1. false: llama.cpp's generic multi-column table (upstream), equal to ncols == 1 to
-// float rounding, speed not yet measured. true (default): the ncols == 1 layout, every column bitwise equal to a
-// single-column call. Set before
-// graph capture; captured graphs keep the kernels they captured.
-void native_mmvq_set_multi_exact(bool exact);
-bool native_mmvq_multi_exact();
-
-// BASALT_MULTI_V70=R (read at startup; R = 1, 2 or 4 rows a warp; auto: on for compute capability 7.x, 4 rows a warp
+// (Lapilli) BASALT_MULTI_V70=R (read at startup; R = 1, 2 or 4 rows a warp; auto: on for compute capability 7.x, 4 rows a warp
 // from 5 columns and 2 below; unset or 0: off, the default; the setter overrides it, for tests, -1 giving the choice to
 // the device): ncols > 1 Q5_K calls take the V100 layout, which reads each slot's activations once for R rows. Equal to
-// ncols == 1 to float rounding only, so with it on the multi_exact contract does not hold for Q5_K (a row's result then
+// ncols == 1 to float rounding only, so with it on a column's bits are not a single-column call's for Q5_K (a row's result then
 // depends on the window width): off by default. Set before graph capture.
 void native_mmvq_set_multi_v70(int rows);
-// A model's default for the same layout (-1: the device decides), kept only while BASALT_MULTI_V70 is unset: one model
+// (Lapilli) A model's default for the same layout (-1: the device decides), kept only while BASALT_MULTI_V70 is unset: one model
 // turns it on at load; the other models keep it off.
 void native_mmvq_default_multi_v70(int rows);
-
-// MMVQ_MMA=1 (read at startup; the setter overrides it, for tests): ncols > 1 IQ4_XS calls in exact mode
-// run on int8 tensor cores where the device has them (int8 MMA), every column still bitwise equal to a
-// single-column call. Set before graph capture; captured graphs keep the kernels they captured.
-void native_mmvq_set_mma(bool on);
-bool native_mmvq_mma();
-// Whether the current device runs the tensor-core kernel.
-bool native_mmvq_mma_available();
-// Tensor-core launches so far in this process (tests: proof that the path ran).
-long native_mmvq_mma_launches();
-
 // One quantization may serve multiple weight matrices sharing the same input.
 // Q8_1 stores FP16 scale and FP16 warp sum of the ORIGINAL float inputs; it does
 // not reconstruct that sum from the quantized integers.

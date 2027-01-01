@@ -264,6 +264,13 @@ class ExpertsGraft(unittest.TestCase):
         self.assertIn("already holds sections of another pack", self.graft(third, self.dir / "again.basalt", base=out, fails=True))
         self.assertEqual(self.left("again"), [])
 
+    def test_what_a_run_cut_short_left_does_not_stop_the_next_one(self):
+        out = self.dir / "model.basalt"
+        out.with_name("model.basalt.partial").write_bytes(b"half a pack")
+        self.graft(self.newer, out)
+        self.assertTrue(ModelFile(str(out)).verify("experts"))
+        self.assertEqual(self.left("model"), ["model.basalt"])
+
     def test_the_output_is_never_one_of_its_inputs_nor_overwritten_unasked(self):
         self.assertIn("is a file it reads", self.graft(self.newer, self.base, "--force", fails=True))
         self.assertIn("is a file it reads", self.graft(self.newer, self.newer, "--force", fails=True))

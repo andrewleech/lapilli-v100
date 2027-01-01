@@ -15,6 +15,13 @@ using namespace detail;
 void Prefill::Run::Chunk::Experts::Group::launch_v70() {
     if (stream_all && gg_nslots > 0) cudaStreamWaitEvent(m.cs, m.copied[gg_slots[gg_nslots - 1]], 0);   // in order: the last copy covers the others
     v70::experts(vg, (const uint16_t*) m.Xq, m.src_dev, (uint16_t*) m.H, m.Dm, m.cs);
+    if (chunk.expert_steps) {   // an adapter's factors for them: their hidden rows are still in H, one expert after the other
+        int64_t at = 0;
+        for (int q = 0; q < vg.n; at += vg.rows[q++])
+            if (vg.rows[q] > 0)
+                chunk.adapt_experts(l, &vg_e[q], 1, vg.rows[q], nullptr, (const uint16_t*) m.H + at * FF, basalt::adapter::Num::F16, 0,
+                                    m.Dm + (int64_t) vg.row[q] * N, nullptr, v70::kHiddenScale);
+    }
     vg.n = 0;
     if (gg_nslots == 0) return;
     const int rel = gg_slots[gg_nslots - 1];
@@ -41,6 +48,7 @@ bool Prefill::Run::Chunk::Experts::Group::walk_v70() {
     const auto add = [&](size_t j, const uint8_t* b) {
         core::progress_beat();   // as compute(): one expert is progress
         const size_t e = (size_t) order[j];
+        vg_e[vg.n] = order[j];
         vg.add(b, m.off[e], m.cnt[e]);
     };
     const auto resident = [&](int32_t e) { return m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0; };

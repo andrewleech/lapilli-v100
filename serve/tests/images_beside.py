@@ -1,5 +1,5 @@
 """(Lapilli) The Images tab beside the chat models, for the tests: its jobs, its queue and its worker are the real ones (serve/images.py),
-sd-server is a flag; the chat models run on the scripted engines of test_co_resident. What both sides start and end goes to `events`."""
+sd-server is a flag, one on each of its cards; the chat models run on the scripted engines of test_co_resident. What both sides start and end goes to `events`."""
 from __future__ import annotations
 
 import threading
@@ -12,7 +12,7 @@ from serve.images_cards import give_cards
 from serve.tests import test_co_resident
 from serve.tests.test_co_resident import CardEngine, CoResident
 
-ME = "images"                                           # sd-server, in `events`
+ME = "images"                                           # sd-server, in `events`; "images 0", "images 1" with several cards
 CARD_MIB, ENGINE_MIB = 32_000, 20_000                   # a card, and what an engine or the image server holds of it
 
 
@@ -55,36 +55,65 @@ class SlotEngine(CardEngine):
             yield event
 
 
-class Tab(I.Images):
-    """The tab on one card. While `free` is clear, the image being made goes on; one whose server was stopped meanwhile fails."""
+class Flag(I.Lane):
+    """One card's sd-server."""
+    up = False
 
-    def __init__(self, router, card: int, events: list):
-        self.up, self.events, self.free = False, events, threading.Event()
+    def __init__(self, tab, lane, who):
+        super().__init__(lane.cfg, lane.card, lane.port - lane.cfg.port)
+        self.tab, self.who = tab, who
+
+    def alive(self) -> bool:
+        return self.up
+
+    def check_port(self) -> None:
+        """It has no port: that of the machine these tests run on may be a real image server's."""
+
+    def start(self) -> None:
+        self.tab.events.append(("start", self.who))
+        self.up, self.state = True, "ready"
+
+    def stop(self) -> None:
+        if self.up:
+            self.tab.events.append(("end", self.who))
+        self.up, self.state = False, "stopped"
+
+
+class Tab(I.Images):
+    """The tab on its card, or on several. While `free` is clear, the images being made go on, but for those of the jobs in `let`; one whose
+    server was stopped meanwhile fails."""
+    LANE = Flag
+
+    def __init__(self, router, card, events: list):
+        self.events, self.free, self.let = events, threading.Event(), set()
         self.free.set()
         super().__init__(I.ImagesConfig(server="sd-server", models="models", card=card), router)
+        self.lanes = [self.LANE(self, x, f"{ME} {x.card}" if len(self.lanes) > 1 else ME) for x in self.lanes]
+
+    @property
+    def up(self) -> bool:
+        return self._alive()
 
     def files(self) -> dict:
         return {"turbo": {"diffusion_model": "t", "llm": "l", "vae": "v"}}
 
-    def _alive(self) -> bool:
-        return self.up
-
-    def _start(self) -> None:
-        self.events.append(("start", ME))
-        self.up, self.server_state = True, "ready"
-
-    def stop(self) -> None:
-        if self.up:
-            self.events.append(("end", ME))
-        self.up, self.server_state = False, "stopped"
-
-    def _generate(self, job) -> None:
-        self.events.append(("image", job.id.split("-")[1]))
+    def _generate(self, lane, part) -> tuple:
+        job, n = part.job, number(part.job)
+        if not lane.alive():
+            job.state = "starting"
+            lane.start()
+        lane.model = job.params["model"]
+        self.events.append(("image", f"{n} on {lane.card}" if len(self.lanes) > 1 else n))
         job.state = "generating"
-        while not self.free.wait(0.01):
+        while not self.free.wait(0.01) and n not in self.let:
             if job.cancel:
-                return self._finish(job, "cancelled", "cancelled")
-        self._finish(job, *(("completed",) if self.up else ("failed", "the image server stopped")))
+                return "cancelled", "cancelled"
+        return ("completed", None) if lane.alive() else ("failed", "the image server stopped")
+
+
+def number(job) -> str:
+    """A job's number, in the order they were asked for."""
+    return job.id.split("-")[1]
 
 
 class Beside(CoResident):
@@ -113,7 +142,7 @@ class Beside(CoResident):
             give_cards(self.router, s)                  # as serve/server.py does for each model
 
     def free_mib(self, card):
-        held = sum(e.up and not e.asleep and card in e.cards for e in self.engines.values()) + (self.tab.up and card == self.CARD)
+        held = sum(e.up and not e.asleep and card in e.cards for e in self.engines.values()) + any(x.up and x.card == card for x in self.tab.lanes)
         return CARD_MIB - ENGINE_MIB * held - self.voice_mib.get(card, 0)
 
     def tearDown(self):
@@ -129,14 +158,14 @@ class Beside(CoResident):
         self.assertEqual(self.loaded(), list(names))
         del self.events[:]
 
-    def image(self):
+    def image(self, count=1):
         """A job as the page asks for one."""
-        return self.tab.submit(I.check({"prompt": "a fox"}))
+        return self.tab.submit(I.check({"prompt": "a fox", "count": count}))
 
-    def making(self):
+    def making(self, count=1):
         """A job whose image goes on until `self.tab.free` is set."""
         self.tab.free.clear()
-        job = self.image()
+        job = self.image(count)
         self.wait_until(lambda: job.state == "generating" or job.done.is_set())
         self.assertEqual((job.state, job.error), ("generating", None))
         return job

@@ -42,6 +42,11 @@ function trN(n, enUn, enPlus, frUn, frPlus) {
   return n === 1 ? enUn : enPlus;
 }
 
+/** (v0.19) Arabic and Hebrew, whatever the page's language: a block of `el` that has some goes the way of its first letters. */
+function dansSonSens(el) {
+  for (const x of el.children) if (/[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]/.test(x.textContent)) x.dir = "auto";
+}
+
 /** The HTML's French texts, put in place once, before the other scripts read the page. */
 function traduirePage(racine = document) {
   if (LANGUE !== "fr") return;
@@ -93,8 +98,12 @@ const SERVEUR_FR = [
    () => "Un mélange d'experts\u00a0: 35\u00a0milliards de paramètres, 3\u00a0milliards actifs, avec réflexion et outils, lecture des images\u00a0; son brouillon écrit plusieurs jetons à la fois."],
   [/^Qwen's mixture of experts: 35 billion parameters, 3 billion active, with thinking and tools, image input; its drafter writes several tokens at a time\. The pack as Basalt publishes it\.$/,
    () => "Le mélange d'experts de Qwen\u00a0: 35\u00a0milliards de paramètres, 3\u00a0milliards actifs, avec réflexion et outils, lecture des images\u00a0; son brouillon écrit plusieurs jetons à la fois. Le paquet tel que Basalt le publie."],
-  [/^The same model with its experts calibrated by GPTQ: answers closer to the full-precision model's \(21% less divergence, measured here\), at the same speed\. Built here from the Qwen4-35B-A3B pack and about 18 GB of Basalt's newer pack\.$/,
-   () => "Le même modèle avec ses experts calibrés par GPTQ\u00a0: des réponses plus proches de celles du modèle en pleine précision (21\u00a0% d'écart en moins, mesuré ici), à la même vitesse. Construit ici à partir du paquet de Qwen4-35B-A3B et d'environ 18\u00a0Go du paquet plus récent de Basalt."],
+  [/^The same model with its experts calibrated by GPTQ: answers closer to the full-precision model's \(21% less divergence, measured here\), at the same speed\. Qwen4-35B-A3B, GPTQ 1207 is made from this pack, with a newer drafter\.$/,
+   () => "Le même modèle avec ses experts calibrés par GPTQ\u00a0: des réponses plus proches de celles du modèle en pleine précision (21\u00a0% d'écart en moins, mesuré ici), à la même vitesse. Qwen4-35B-A3B, GPTQ 1207 se construit à partir de ce paquet, avec un brouillon plus récent."],
+  [/^The same model with its experts calibrated by GPTQ: answers closer to the full-precision model's \(21% less divergence, measured here\)\. Its drafter is the newer one Qwen published on 7 December\. Built here from the Qwen4-35B-A3B pack and about 18 GB of two newer packs\.$/,
+   () => "Le même modèle avec ses experts calibrés par GPTQ\u00a0: des réponses plus proches de celles du modèle en pleine précision (21\u00a0% d'écart en moins, mesuré ici). Son brouillon est le plus récent, publié par Qwen le 7\u00a0décembre. Construit ici à partir du paquet de Qwen4-35B-A3B et d'environ 18\u00a0Go de deux paquets plus récents."],
+  [/^The GPTQ pack you have, with the newer drafter Qwen published on 7 December: the same answers, only how fast it writes changes\. Built here from that pack: about 0\.3 GB to download\.$/,
+   () => "Le paquet GPTQ que tu as, avec le brouillon plus récent publié par Qwen le 7\u00a0décembre\u00a0: les mêmes réponses, seule la vitesse d'écriture change. Construit ici à partir de ce paquet\u00a0: environ 0,3\u00a0Go à télécharger."],
   [/^The same model with RadixArk's block drafter, which it starts with: JSON is written much faster than with its own drafter, prose a little slower \(measured on a V100\)\. Made here from the Qwen4-35B-A3B pack, which stays the one advised\.$/,
    () => "Le même modèle avec le brouillon par blocs de RadixArk, avec lequel il démarre\u00a0: le JSON s'écrit bien plus vite qu'avec son propre brouillon, la prose un peu moins vite (mesuré sur une V100). Construit ici à partir du paquet de Qwen4-35B-A3B, qui reste le conseillé."],
   [/^Thinking Machines Lab's mixture of experts: 26\.2 billion parameters, 3\.4 billion active, image input\.$/,
@@ -234,6 +243,8 @@ const SERVEUR_FR = [
    () => "les adaptateurs viennent de la ligne de commande du serveur ou de son fichier de config (--lora)\u00a0: change-les là"],
   [/^lora: the adapters of a model on several engines \(--gpu-mode pool\) are set on its command line$/,
    () => "les adaptateurs d'un modèle sur plusieurs moteurs (--gpu-mode pool) se donnent sur sa ligne de commande"],
+  [/^lora: every request of this model runs with the adapter of its --adapter: it takes no other$/,
+   () => "chaque demande de ce modèle passe par l'adaptateur de son option --adapter\u00a0: il n'en prend pas d'autre"],
   [/^lora: what this model takes is known once it has loaded: load it first$/,
    () => "les adaptateurs que ce modèle accepte se sauront quand il aura chargé\u00a0: charge-le d'abord"],
   [/^lora: this model takes no adapters$/, () => "ce modèle ne prend pas d'adaptateurs"],
@@ -367,6 +378,8 @@ const SERVEUR_FR = [
   [/^prompt: (\d+) characters at most$/, (n) => `la description fait au plus ${Number(n).toLocaleString("fr-FR")}\u00a0caractères`],
   [/^the image server stopped at start \(exit code (-?\d+|None), log (.+)\)$/s,
    (c, f) => `le serveur d'images s'est arrêté au démarrage (code de sortie ${c}, journal ${f})`],
+  [/^port (\d+) is already taken, maybe by another Lapilli: restart this server with (--images-port \d+), for example$/,
+   (p, o) => `le port ${p} est déjà pris, peut-être par un autre Lapilli\u00a0: relance ce serveur avec ${o}, par exemple`],
   [/^the image server did not answer within (\d+) s$/, (n) => `le serveur d'images n'a pas répondu en ${n}\u00a0s`],
   [/^Lapilli is for V100 cards only \(compute capability 7\.0\): card (\d+) reports (.+)$/s,
    (n, c) => `Lapilli n'est fait que pour les V100 (capacité de calcul 7.0)\u00a0: la carte ${n} annonce ${c}`],

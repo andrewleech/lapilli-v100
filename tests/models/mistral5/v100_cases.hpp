@@ -19,7 +19,8 @@ struct Kernel {
     const char* needs;   ///< what a V100 has not; nullptr once the kernel has a path there: all its cases play
 };
 inline constexpr Kernel kScanPrompt{"gdp_scan_prompt", nullptr};   // gdp_scan_v70.cuh
-inline constexpr Kernel kIdxPanels{"idx_panels, idx_panel_scores", "FP8 tensor cores"};
+inline constexpr Kernel kScanTc{"gdp_scan_tc_prompt", "16 x 8 x 16 tensor cores"};   // refused there: the engine takes gdp_scan_prompt
+inline constexpr Kernel kIdxPanels{"idx_panels, idx_panel_scores, idx_panel_select", "FP8 tensor cores"};
 inline constexpr Kernel kMxfp8Products{"native_mxfp8_mmvq, native_mxfp8_mmvq_rows, mx_screen_top1", "16 x 8 x 16 tensor cores"};
 inline constexpr Kernel kPromptExperts{"prefill::mxfp8::run", "block-scaled FP8 tensor cores"};
 inline constexpr Kernel kBlockScaledPeak{"bench_mma_peak", "the block-scaled FP8 tensor cores it measures"};

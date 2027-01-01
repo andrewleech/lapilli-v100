@@ -119,6 +119,53 @@ class QueueKeepAlive(unittest.TestCase):
         self.assertTrue(lock.acquire(blocking=False))
         lock.release()
 
+    def starting(self, svc, error=None) -> threading.Event:
+        """The engine ended while the request waited: at its turn it starts again, until the event given back is set."""
+        ended = threading.Event()
+
+        def start(ctl_held=False):
+            ended.wait(5)
+            if error is not None:
+                raise error
+        for name, how in (("loaded", {"side_effect": ended.is_set}), ("ensure_loaded", {"side_effect": start})):
+            p = patch.object(svc, name, **how)
+            p.start()
+            self.addCleanup(p.stop)
+        return ended
+
+    def test_a_request_whose_engine_starts_again_pings(self):
+        """A model of 60 GB takes minutes to load: a client that gives up after a minute without a word left before its answer."""
+        for mode in ("chat", "raw"):
+            for several in (False, True):                       # of an engine of several slots, one request at a time starts it
+                with self.subTest(mode=mode, several=several):
+                    svc, tok = service("</think>\n\nok")
+                    svc.engine.batch = 2 if several else 0
+                    ended, kinds = self.starting(svc), []
+                    for kind, _ in run(svc, tok) if mode == "chat" else svc.run_raw(tok.encode("hi"), 200, {}, threading.Event()):
+                        kinds.append(kind)
+                        if len(kinds) == 3:
+                            ended.set()
+                    self.assertEqual((kinds[:3], kinds[-1], svc.fifo.locked(), svc.status["queued"]), (["ping"] * 3, "done", False, 0))
+
+    def test_an_engine_that_does_not_start_again_says_why(self):
+        svc, tok = service("ok")
+        ended = self.starting(svc, EngineError("not enough VRAM"))
+        with self.assertRaisesRegex(EngineError, "not enough VRAM"):
+            for _ in run(svc, tok):
+                ended.set()
+        self.assertFalse(svc.fifo.locked())
+
+    def test_a_client_that_leaves_during_the_start_keeps_the_turn_until_its_end(self):
+        """The next request would start a second engine beside the one that loads."""
+        svc, tok = service("ok")
+        ended = self.starting(svc)
+        gen = run(svc, tok)
+        self.assertEqual(next(gen)[0], "ping")
+        self.assertTrue(svc.fifo.locked())
+        threading.Timer(0.1, ended.set).start()
+        gen.close()
+        self.assertEqual((ended.is_set(), svc.fifo.locked()), (True, False))
+
     def test_a_request_closed_while_waiting_is_no_longer_queued(self):
         svc, tok = service("ok")
         svc.fifo.acquire()

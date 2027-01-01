@@ -32,8 +32,10 @@
 #ifndef __device__
 #define __device__
 #endif
+#ifndef __VECTOR_TYPES_H__   // CUDA's own, when the build's precompiled header brings them
 struct uint2 { unsigned x, y; };
 struct alignas(16) uint4 { unsigned x, y, z, w; };
+#endif
 #endif
 
 #if defined(__CUDA_ARCH__)
@@ -158,6 +160,10 @@ V70_FN uint2 table16(unsigned q, unsigned t0, unsigned t1, unsigned t2, unsigned
 }
 /// the fp16 high bytes of the FP4 codes' doubled values (0 1 2 3 4 6 8 12, then negative)
 V70_FN uint2 fp4_codes(unsigned q) { return table16(q, 0x42403C00u, 0x4A484644u, 0xC2C0BC00u, 0xCAC8C6C4u); }
+/// those of the four low nibbles of q, one a byte in their order
+V70_FN unsigned fp4_low(unsigned q) {
+    return perm(perm(0x42403C00u, 0x4A484644u, q), perm(0xC2C0BC00u, 0xCAC8C6C4u, q), 0x3210u | ((q & 0x8888u) >> 1));
+}
 /// IQ4's values plus 128
 V70_FN uint2 nl_codes(unsigned q) { return table16(q, 0x3F2D1801u, 0x766A5D4Fu, 0xA6998D81u, 0xF1D9C5B5u); }
 
@@ -418,9 +424,14 @@ struct Format<GGML_TYPE_MXFP4> {   // {E8M0 scale; 32 E2M1 codes, the low nibble
     // NORMAL: a block whose scale is under 2^-19 reads as zeros. Some of its values would be subnormal in fp16, and what the tensor cores do
     // with those is not specified (PTX ISA, mma).
     template <bool NORMAL = false>
+    static V70_FN unsigned factor(unsigned scale) {   // 64 2^(scale - 128), twice: the fp16 of exponent e
+        const int e = (int) scale - 107;
+        return (e >= 31 ? 0x7BFFu : e > 0 ? (unsigned) e << 10 : !NORMAL && e > -10 ? 0x400u >> (1 - e) : 0u) * 0x00010001u;
+    }
+    template <bool NORMAL = false>
     static V70_FN void emit(const unsigned (&r)[WORDS], int i, uint4 (&o)[4]) {
-        const int n = 8 * (i & 3), e = (int) ((r[0] >> n) & 0xFFu) - 107;   // 64 2^(scale - 128): the fp16 of exponent e
-        const unsigned s = (e >= 31 ? 0x7BFFu : e > 0 ? (unsigned) e << 10 : !NORMAL && e > -10 ? 0x400u >> (1 - e) : 0u) * 0x00010001u;
+        const int n = 8 * (i & 3);
+        const unsigned s = factor<NORMAL>((r[0] >> n) & 0xFFu);
         V70_UNROLL
         for (int h = 0; h < 2; ++h) {
             const uint2 a = fp4_codes(shift(r[2 * h], r[2 * h + 1], n + 8)), b = fp4_codes(shift(r[2 * h + 1], r[2 * h + 2], n + 8));
@@ -651,6 +662,50 @@ struct Row {
         uint4 o[4];
         emit(i, o);
         put(o);
+    }
+};
+
+/// An MXFP4 matrix [out, cols] stored by columns (kernels::cpu::mxfp4_permute_down_colmajor): for each 32 columns the scales of the `out` rows,
+/// then the columns, out / 2 bytes each, byte 32 c + k with the codes of rows 64 c + k (the low four bits) and 64 c + 32 + k. A warp's 32 rows
+/// are the low codes, or the high ones, of 32 bytes in each column: a lane takes sixteen of these rows in two columns, and gives them pairs of
+/// the values Row gives, the same bits.
+struct Columns {
+    using F = rows::Format<GGML_TYPE_MXFP4>;
+    const uint8_t *scales, *codes;   // of the matrix's first 32 columns
+    int out;
+    unsigned high;                   // 0: the bytes' low codes; 4: the high ones
+    uint4 e, a, b;                   // the rows' scales; their codes in the two columns
+
+    /// m: the matrix; row0: the warp's first row, a multiple of 32; half: which sixteen of its rows; pair: which two columns of a step's 32
+    V70_FN void at(const uint8_t* m, int out_rows, int row0, int half, int pair) {
+        out = out_rows, high = row0 & 32 ? 4 : 0;
+        scales = m + row0 + 16 * half;
+        codes = m + out + (size_t) (2 * pair) * (out / 2) + row0 / 64 * 32 + 16 * half;
+    }
+    V70_FN void load(int i) {
+        const size_t step = (size_t) i * out * F::BLOCK;
+        e = *reinterpret_cast<const uint4*>(scales + step);
+        a = *reinterpret_cast<const uint4*>(codes + step);
+        b = *reinterpret_cast<const uint4*>(codes + step + out / 2);
+    }
+    /// `put` gets each of the sixteen rows (0 to 15) with its two values
+    template <class Put>
+    V70_FN void give(Put&& put) const {
+        const unsigned es[4] = {e.x, e.y, e.z, e.w}, as[4] = {a.x, a.y, a.z, a.w}, bs[4] = {b.x, b.y, b.z, b.w};
+        V70_UNROLL
+        for (int g = 0; g < 4; ++g) {   // four rows: their codes' fp16 high bytes in either column, then a row's two side by side
+            const unsigned va = codes4(as[g]), vb = codes4(bs[g]), v01 = rows::perm(va, vb, 0x5140), v23 = rows::perm(va, vb, 0x7362);
+            V70_UNROLL
+            for (int k = 0; k < 4; ++k)
+                put(4 * g + k, rows::mul2(rows::perm(0, k < 2 ? v01 : v23, k & 1 ? 0x7060 : 0x5040), F::factor<>((es[g] >> (8 * k)) & 0xFFu)));
+        }
+    }
+
+private:
+    /// fp4_codes of the four bytes' low codes, or of their high ones
+    V70_FN unsigned codes4(unsigned v) const {
+        const unsigned c = (v >> high) & 0x0F0F0F0Fu, q = c | c >> 4;   // two codes a byte, in bytes 0 and 2
+        return rows::fp4_low(rows::perm(q, 0, 0x4420));
     }
 };
 

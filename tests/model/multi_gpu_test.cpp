@@ -4,6 +4,7 @@
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/peer_hooks.hpp"
 #include "basalt/model/split_hooks.hpp"
+#include "basalt/core/ram_load.hpp"
 
 #include <cstdio>
 #include <string>
@@ -156,7 +157,7 @@ int main() {
         CHECK(cut.error.empty() && cut.first[1] == 20 && cut.need[0] == 12 * GiB);
         s.room = {12 * GiB, 4 * GiB};
         CHECK_EQ(split_cut(c, s).error, "gpu-mode split: GPU 1 (RTX 5060 Ti) takes layers 20-47 with the cards before it full and "
-                                        "needs 15.0 GiB, 4.0 GiB free; lower its gpu-share, max-context or parallel");
+                                        "needs 15.0 GiB, 4.0 GiB free; lower its gpu-share, max-context or max-running");
         CHECK_EQ(gpu_start_line(c), "gpus: split; RTX 5090 (nvidia-smi 0) main; RTX 5060 Ti (nvidia-smi 1) split (main card first)");
         c.given = {0.5, 0.5};
         s.room = spec.room;
@@ -181,7 +182,7 @@ int main() {
         GpuCards c = two(GpuMode::Split);
         c.given = {0.4, 0.6};
         CHECK_EQ(split_cut(c, spec).error, "gpu-mode split: GPU 1 (RTX 5060 Ti) takes layers 18-47 at share 0.60 and needs 16.0 GiB, "
-                                           "14.0 GiB free; lower its gpu-share, max-context or parallel");
+                                           "14.0 GiB free; lower its gpu-share, max-context or max-running");
     }
     {
         // a big main card and a small peer: with free-VRAM shares a third
@@ -477,6 +478,19 @@ int main() {
         none.rooms = {0, 40};
         CHECK(!none.peer_open(two(GpuMode::Peer), err) && !none.placed &&
               err == "gpu-mode peer: GPU 1 (RTX 5060 Ti) would hold nothing: no room for an expert; use gpu 0");
+        // Pin-map headroom leaves room for the pinned RAM tier's page tables before peers are dealt.
+        FakePeer headroom = f;
+        headroom.placed = false;
+        headroom.opened.clear();
+        headroom.rooms = {0, 50 + 5 * 1000};
+        CHECK(headroom.peer_open(two(GpuMode::Peer), err, basalt::core::pin_mapping_bytes(256 * 1024)) && headroom.got.homes == 4);
+    }
+    {
+        // Pin-map reservation is capped by the resident budget and by the compact expert set.
+        const uint64_t room = 100 * GiB;
+        CHECK(basalt::core::pin_map_reserve_bytes(room, 0, 40 * GiB) == basalt::core::pin_mapping_bytes(40 * GiB));
+        CHECK(basalt::core::pin_map_reserve_bytes(room, 8 * GiB, 40 * GiB) == basalt::core::pin_mapping_bytes(8 * GiB));
+        CHECK(basalt::core::pin_map_reserve_bytes(room, 0, 200 * GiB) == basalt::core::pin_mapping_bytes(room));
     }
 
     // ---- the split hooks' driver: the cut by the shares, --diag-gpu-same, a refusal, the parts
@@ -508,7 +522,7 @@ int main() {
         d.given = {0.5, 0.5};
         CHECK(!big.split_open(d, err) && !big.placed &&
               err == "gpu-mode split: GPU 1 (RTX 5060 Ti) takes layers 24-47 at share 0.50 and needs 24.0 GiB, 14.0 GiB free; lower "
-                     "its gpu-share, max-context or parallel");
+                     "its gpu-share, max-context or max-running");
         // not split mode: nothing happens
         FakeSplit idle;
         idle.spec = f.spec;

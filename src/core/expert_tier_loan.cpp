@@ -39,6 +39,8 @@ bool ExpertTier::lend_block(uint64_t bytes, uint64_t beside, std::function<bool(
     if (bytes == 0 || !give_back || !block_loans()) return no("it makes no such loan");
     if (tier_failed_ || lent_per_layer_ > 0 || !cache_.valid()) return no("it is closed");
     if (!recall_block()) return no("another prompt is reading in it");
+    if (ext_lent_bytes_) return no("its slots beside the arena are on loan");
+    if (has_deferred_restore() && !finish_deferred_restore(/*cancel_queued=*/true)) return no("its experts could not come back");
     const uint64_t arena = (uint64_t) cache_.full_bytes();
     if (bytes >= arena) return no("it has " + mib(arena) + " in all");
     const uint64_t front = (arena - bytes) / kLoanStep * kLoanStep;
@@ -47,7 +49,7 @@ bool ExpertTier::lend_block(uint64_t bytes, uint64_t beside, std::function<bool(
     uint64_t free_b = 0, total_b = 0;
     std::string e;
     if (!core::device_memory(-1, free_b, total_b, e)) return no(e);
-    free_b += ext_per_layer_ ? (uint64_t) ext_.bytes() : 0;   // the slots beside the arena go back below
+    free_b += ext_per_layer_ ? (uint64_t) ext_.mapped_bytes() : 0;   // the slots beside the arena go back below
     if (free_b < beside) return no(mib(free_b) + " free beside it, " + mib(beside) + " wanted");
     if (lent_bytes_) {   // a loan that ended without a reclaim: its slots are empty
         lent_bytes_ = 0;
@@ -66,6 +68,7 @@ bool ExpertTier::lend_block(uint64_t bytes, uint64_t beside, std::function<bool(
     keep_hottest(keep, nullptr, 0);
     if (tier_failed_) return no("its experts could not move");
     shrink();
+    ++backing_epoch_;
     live_ = std::move(keep);
     lent_bytes_ = arena - front;
     loan_owner_ = std::move(give_back);

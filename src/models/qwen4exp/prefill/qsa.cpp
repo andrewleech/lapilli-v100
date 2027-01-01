@@ -1,4 +1,5 @@
 #include "run.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
@@ -41,6 +42,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err)) return false;
     if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err)) return false;
+    using basalt::models::qwen4exp::Proj;
+    const int64_t KVW = s.n_head_kv * s.head_dim;
+    adapt(v.layer(), {{Proj::Q, m.Qf, 2 * ZV}, {Proj::K, m.Kc, KVW}, {Proj::V, m.Vc, KVW}}, m.mixed_h);
     norm_rope(m.Kc, 512, 256, m.Kc, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0, basalt::kernels::rope_scaling(),
               m.cs);
     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
@@ -113,7 +117,19 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     const uint64_t tp_bytes = (uint64_t) T * ZV * sizeof(float);
     const int64_t tp_nbid = (int64_t) m.steps_host[(size_t) ((T - 1) * basalt::kernels::kStepCount +
                                                              basalt::kernels::kStepNBid)];
-    const bool tp_ok = !tp_off && IDXD == 128 && tp_nbid + 1 >= tp::kMinBlocks &&
+    // Opt-in: the cutoff repair uses a conservative HMMA error model, not a hardware rounding guarantee.
+    // Like two-pass selection, borrow the (as yet unwritten) attention output. Short tails of long prompts
+    // may not have room for the packed prefix, in which case the ordinary FP32 path remains available.
+    static const bool v70_enabled = [] {
+        const char* e = std::getenv("BASALT_QSA_V70");
+        return e && std::strcmp(e, "64") == 0;
+    }();
+    basalt::kernels::QsaVoltaScores v70;
+    const bool use_v70 = v70_enabled && models::qwen4exp::shape_index() == models::qwen4exp::kA3bShape &&
+                         st.kv_int8 && !st.kv_hybrid && !st.kv_q4 && !st.kv_k8v5 &&
+                         basalt::kernels::qsa_volta_prepare(v70, st.idx_pooled, st.idx_pooled_stride, m.q_idx, tp_nbid, T, s,
+                                                           m.attn, tp_bytes, m.cs);
+    const bool tp_ok = !use_v70 && !tp_off && IDXD == 128 && tp_nbid + 1 >= tp::kMinBlocks &&
                        basalt::kernels::qsa_two_pass_keys(st.idx_pooled, st.idx_pooled_stride, tp_nbid, m.sel_batch, m.max_blocks, m.attn,
                                                           tp_bytes, m.cs);
     for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
@@ -126,10 +142,13 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                              basalt::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
                                                                         steps0, nb, m.sel_batch, m.max_blocks, s,
                                                                         m.sel_scores, m.attn, tp_bytes, m.cs, active);
+        if (use_v70)
+            basalt::kernels::qsa_volta_scores(v70, st.idx_dead, steps0, (int) t0, (int) nb, m.max_blocks,
+                                               active, m.sel_scores, m.cs);
         // the scores on tensor cores (3xTF32: FP32-level, not bitwise)
-        if (!tp_call && !basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
-                                                                         steps0, nb, m.max_blocks, s, m.sel_scores,
-                                                                         m.cs, active))
+        else if (!tp_call && !basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
+                                                                    steps0, nb, m.max_blocks, s, m.sel_scores,
+                                                                    m.cs, active))
             basalt::kernels::qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ, steps0, nb,
                                               m.max_blocks, s, m.sel_scores, m.cs, active);
         basalt::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
@@ -205,6 +224,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
     }
     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
+    adapt(v.layer(), {{Proj::O, m.bo, N}}, m.attn_h);
     ++qsa_index;
     return true;
 }

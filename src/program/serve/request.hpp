@@ -1,14 +1,17 @@
 // src/program/serve/request_base.hpp - one request's state and the phases every model shares.
 #pragma once
 
+#include "prefix_anchor.hpp"
 #include "state.hpp"
+
+#include <span>
 
 namespace basalt::program::serve {
 
 class Request {
 public:
     explicit Request(Runtime& runtime) : runtime_(runtime) {}
-    virtual ~Request() = default;
+    virtual ~Request();
     Flow execute();
 
 protected:
@@ -54,9 +57,13 @@ protected:
     /// that continues in a new run (a batch slot, the solo path again) draws what it would have drawn without the move.
     int64_t reply_drawn() const { return req_reply > 0 && req_reply < n ? n - req_reply : 0; }
     std::string req_grammar_text{};   // grammar=<compact ASCII JSON, spaces as \u0020>: the request's grammar (--grammar on)
-    int req_cvec{};
-    std::string req_lora_text{};   ///< (Lapilli) lora=n:force,...: the adapters this request runs with
+    uint64_t req_adapter{};        ///< the adapter it runs with (ModelSession::adapter_id)
+    bool req_decode_only{};        ///< adapter applies only during decode (prompts run neutrally on base)
+    bool decode_adapter_on{};      ///< true while req_adapter is active on the session for decode
+    std::optional<ConvCheckpoint> neutral_snap{};   ///< neutral prompt snapshot at n - 1 for decode-only restore
+    std::string req_lora_text{};   ///< (Lapilli) lora=n:force,...: the mix of placed adapters this request runs with (lora_book.hpp)
     LoraMix req_lora = lora_none();
+    bool mixes() const { return !lora_empty(req_lora); }   ///< (Lapilli) it runs such a mix, and none of the engine's --adapter
     float req_relax{};
     int req_ppl{};
     int req_ppl_t{};
@@ -78,11 +85,12 @@ protected:
     basalt::program::ScriptGuard script_guard{};
     bool grammar_dead{};   // the grammar allowed no token: the reply ends as an error
     int64_t grammar_resamples{};
-    basalt::program::PplGate* ppl{};
+    basalt::program::PplGate::Session* ppl{};
+    std::unique_ptr<basalt::program::PplGate::Session> ppl_own{};
     bool bad{};
     std::vector<int32_t> ids32{};
     Clock::time_point r0{};
-    basalt::core::ReadAs want_cvec{};   ///< what the cells this request reads and writes are to be written with
+    uint64_t want_adapter{};       ///< what the cells it reads and writes are read with (adapter_wanted)
     int slot_b{};
     bool in_slot{};
     bool slot_swapped{};
@@ -107,7 +115,9 @@ protected:
     int own_slot{};
     basalt::core::ConversationCache::Match parked{};
     std::optional<basalt::core::SavedConversation> incoming{};
-    bool incoming_lent{};   ///< `incoming` is another conversation that shares this prompt's start: it goes back to the cache
+    bool incoming_lent{};   ///< the incoming RAM image remains available to other requests
+    void return_incoming();
+    void put_incoming_back();
     /// The incoming image's K/V while a disk read has left it in its files (see disk_kv_in_files).
     std::unique_ptr<basalt::core::ConversationKvRead> incoming_kv{};
     /// The incoming image goes, with what holds its K/V.
@@ -119,6 +129,8 @@ protected:
     bool in_live{};
     basalt::core::ConversationStore::Match on_disk{};
     bool from_disk{};
+    bool room_admitted_{true};
+    int64_t admit_reused_{-1};   ///< prefix tokens already known reused when admit_room() runs (-1: query held_tokens)
     Clock::time_point restore_t0{};
     int64_t read_from{};
 
@@ -165,10 +177,11 @@ protected:
     int64_t media_at{};
     int64_t head_at{-1};   ///< (Lapilli) where the reply's first tokens begin (head=K, prompt_parts.hpp reply_head_at); -1: not set apart
     int64_t media_prefix_at{};
+    std::vector<int64_t> shared_at;
     /// Whether the read stops at `to` to save a conversation checkpoint.
     bool part_checkpoint(int64_t to) const {
         return to == turn_at || to == root_at || to == document_at || to == media_at || to == media_prefix_at ||
-               stride_checkpoint(to);
+               stride_checkpoint(to) || std::binary_search(shared_at.begin(), shared_at.end(), to);
     }
     /// The read's stops inside its long text parts (stride_stops), ascending.
     std::vector<int64_t> stride_at{};
@@ -190,11 +203,15 @@ protected:
     Clock::time_point read_t0{};   ///< the RESUME that starts the read: the net read's clock starts here
     /// The net prompt read: from that RESUME to the read's end, without the restore's time.
     double read_ms{};
-    bool starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs);
+    bool starts_with(std::span<const int32_t> pre, const std::vector<ImgKey>& pre_imgs);
+    /// How a held conversation and its pictures meet this prompt; `shared`: the ids the two share from the start.
+    HeldMeet meets(std::span<const int32_t> held, const std::vector<ImgKey>& held_imgs, int64_t& shared) const;
     /// The prompt, with the ids a held conversation wrote standing for the tokens that spell the same bytes.
     void respell_prompt();
     /// (Lapilli) Whether the live conversation, displaced, is to go to the one place in RAM (Runtime::untiered).
     bool takes_place();
+    /// respell_prompt() has moved the pictures (`req_imgs`): a request's own list of them follows.
+    virtual void place_media() {}
     Flow restore();
     Flow parse();
     Flow prepare_prompt();
@@ -229,6 +246,8 @@ protected:
     virtual Flow set_sampling() = 0;
     virtual void limit_parts() {}
     virtual void prompt_parts_begin() {}
+    virtual void prompt_sfx_begin() {}
+    virtual void prompt_sfx_end() {}
     virtual Flow read_to(int64_t to) = 0;
     virtual Flow prompt_end() { return Flow::proceed; }
     /// A template whose turn token opens the user's turn: the turn's checkpoint sits before the prompt's last token.
@@ -240,12 +259,18 @@ protected:
     /// The spacing of the checkpoints inside a long prompt part (ModelSession::prompt_checkpoint_rows); 0: none.
     virtual int64_t prompt_checkpoint_rows() const { return 0; }
     // ---- restoring a conversation: what it does to the model's sessions.  Per request.
-    /// `cvec=0|1`: whether this request runs the control vector the engine loaded (on when the key is absent); (Lapilli)
-    /// `lora=`: the adapters it runs with, as the key of their files and forces.
-    virtual basalt::core::ReadAs cvec_wanted() const { return {req_cvec != 0, runtime_.lora.key(req_lora)}; }
-    /// Switch the loaded vector to `want_cvec`, and (Lapilli) the session's adapters to the request's, before the prompt is
-    /// read; false (the reason in runtime_.err) when the session refuses the adapters.
-    virtual bool set_cvec() { return true; }
+    /// The adapter this request's prompt and caches key to, 0 when it runs on base or is decode-only. (Lapilli) With a mix, the
+    /// key of its files and forces.
+    virtual uint64_t adapter_wanted() const { return mixes() ? runtime_.lora.key(req_lora) : req_decode_only ? 0 : req_adapter; }
+    /// Tell the session which adapter to run with.
+    virtual void set_adapter(uint64_t id) { (void) id; }
+    /// (Lapilli) The session's mix becomes the request's (none: the model alone), before the prompt is read; false (the reason
+    /// in runtime_.err) when the session refuses it.
+    virtual bool set_lora() { return true; }
+    /// Snapshot the neutral running state at `to` before enabling a decode-only adapter.
+    virtual bool capture_neutral_snap(int64_t to, ConvCheckpoint& out) { (void) to; (void) out; return false; }
+    /// Restores `neutral_snap` (or falls back to an earlier neutral checkpoint / clears live) and resets adapter to 0.
+    void restore_decode_only_neutral();
     virtual void select_view() {}
     virtual bool slot_draft_in(int) { return true; }
     virtual void drop_stale_reuse() {}

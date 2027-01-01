@@ -137,7 +137,8 @@ bool Prefill::set_peer(core::PeerExperts* peer, std::string& err) {
     Impl& m = *impl_;
     if (peer == nullptr || !peer->valid()) { m.pp.reset(); return true; }
     // The peer takes the rows of the routed-only chunks (below stream_all_min()) up to kPeerSlowRows tokens
-    // (kPeerNoFp4Rows for an NVFP4 pack on a card without FP4 tensor cores): the activations and result rows cross
+    // (kPeerNoFp4Rows for an NVFP4 pack on a card without FP4 tensor cores; (Lapilli) all of them where the two cards are
+    // alike, set_peer_alike): the activations and result rows cross
     // through host staging (cudaMemcpyPeerAsync) and the streamed ring stays off.
     if (!mmq_plan().any) { err = "prefill peer: needs the MMQ prompt path"; return false; }
     auto pp = std::make_unique<PeerPrefill>();

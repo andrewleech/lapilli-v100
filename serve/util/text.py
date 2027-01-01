@@ -10,12 +10,17 @@ IM_END = "<|im_end|>"
 _HALF = re.compile("[\ud800-\udfff]")
 
 
+def half_escaped(text: str | bytes) -> bool:
+    """(Lapilli) Whether JSON text holds an escape that may be half of an emoji."""
+    return any(half in text for half in (("\\ud", "\\uD") if isinstance(text, str) else (b"\\ud", b"\\uD")))
+
+
 def read_json(text: str | bytes, **options):
     """(Lapilli) json.loads for what a client or a model wrote, half of an emoji alone (`\\ud83d`: what a JavaScript client
     sends when it cuts a text in the middle of one, what a model writes when it stops there) read as U+FFFD. UTF-8 has no
     bytes for it: the request was refused, and each later one of its conversation, or the whole reply was lost."""
     value = json.loads(text, **options)
-    if any(half in text for half in (("\\ud", "\\uD") if isinstance(text, str) else (b"\\ud", b"\\uD"))):
+    if half_escaped(text):
         plain = json.dumps(value, ensure_ascii=False)
         if _HALF.search(plain):
             value = json.loads(_HALF.sub("\ufffd", plain))
@@ -86,12 +91,13 @@ class Detokenizer:
         self.tok, self.ids, self.sent = tok, [], 0
         self.marks = marks or {}
         self.inc = codecs.getincrementaldecoder("utf-8")(errors="replace") if hasattr(tok, "token_bytes") else None
+        self._pending = False
 
     def pending(self) -> bool:
         """A character is split across the tokens so far: its first bytes are held."""
         if self.inc is not None:
             return bool(self.inc.getstate()[0])
-        return self.tok.decode(self.ids).endswith("\ufffd")
+        return self._pending
 
     def push(self, t: int) -> str:
         mark = self.marks.get(t)
@@ -99,14 +105,16 @@ class Detokenizer:
             if self.inc is not None:
                 return self.inc.decode(b"", final=True) + mark
             held = self.tok.decode(self.ids)[self.sent:]
-            self.ids, self.sent = [], 0
+            self.ids, self.sent, self._pending = [], 0, False
             return held + mark
         if self.inc is not None:
             return self.inc.decode(self.tok.token_bytes(t))
         self.ids.append(t)
         text = self.tok.decode(self.ids)
         if text.endswith("�"):
+            self._pending = True
             return ""
+        self._pending = False
         delta, self.sent = text[self.sent:], len(text)
         return delta
 

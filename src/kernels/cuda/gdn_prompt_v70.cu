@@ -486,11 +486,19 @@ void run(float* state, float* hist, const float* qkv, const float* conv_w, const
 
 }  // namespace
 
+uint64_t gdn_work_bytes_v70(int64_t T, int v_heads) {
+    const uint64_t blocks = (uint64_t) (T + CK - 1) / CK;
+    const uint64_t packet = sizeof(Packet<1>) + (uint64_t) (v_heads / HK - 1) * sizeof(Head);   // Packet<v_heads / HK>
+    return blocks * HK * packet;
+}
+static_assert(sizeof(Packet<2>) == sizeof(Packet<1>) + sizeof(Head) && sizeof(Packet<3>) == sizeof(Packet<1>) + 2 * sizeof(Head));
+
 void gdn_recurrence_v70(float* state, float* history, const float* qkv, const float* conv_w, const float* gate, const float* beta,
                         const float* z, const float* gamma, float eps, void* work, float* y, uint16_t* y16, int64_t T, void* stream,
                         GdnGate act, float* yn, int v_heads) {
     if (T <= 0) return;
-    if (v_heads == 32) run<32>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, y, y16, T, (cudaStream_t) stream, act, yn);
+    if (v_heads == 16) run<16>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, y, y16, T, (cudaStream_t) stream, act, yn);
+    else if (v_heads == 32) run<32>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, y, y16, T, (cudaStream_t) stream, act, yn);
     else run<48>(state, history, qkv, conv_w, gate, beta, z, gamma, eps, work, y, y16, T, (cudaStream_t) stream, act, yn);
 }
 

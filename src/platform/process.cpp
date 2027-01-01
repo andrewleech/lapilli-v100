@@ -2,19 +2,20 @@
 #include "basalt/platform/process.hpp"
 
 #include "basalt/core/progress.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <chrono>
 #include <climits>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -56,6 +57,12 @@ namespace {
 #if defined(_WIN32)
 // Ctrl+C reaches the replacement too. Keep the launcher and its job alive while the child shuts down.
 BOOL WINAPI replacement_interrupt(DWORD event) { return event == CTRL_C_EVENT; }
+
+std::atomic<void (*)()> console_end_fn{nullptr};
+BOOL WINAPI console_end(DWORD) {
+    if (auto fn = console_end_fn.exchange(nullptr)) fn();
+    return FALSE;   // the default follows: the process ends
+}
 
 /// The command line CreateProcessW wants: UTF-16, in a buffer it is allowed to write into.
 std::vector<wchar_t> command_line(const std::vector<std::string>& argv) {
@@ -413,6 +420,20 @@ void child_close(Child& c) {
 #endif
 }
 
+void arm_hard_exit_deadline(int code, int timeout_ms) noexcept {
+    static std::atomic<bool> armed{false};
+    if (armed.exchange(true, std::memory_order_acq_rel)) return;
+    if (timeout_ms <= 0) hard_exit(code);
+    try {
+        std::thread([code, timeout_ms]() noexcept {
+            std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
+            hard_exit(code);
+        }).detach();
+    } catch (...) {
+        hard_exit(code);
+    }
+}
+
 namespace {
 Child g_stop_child;   // the child a stop signal ends: the run's engine, while it is running
 
@@ -438,7 +459,7 @@ void ignore_broken_pipe() {
 }
 
 namespace {
-std::atomic<bool> g_crash_logged{false};
+std::atomic<bool> g_crash_logged{false}, g_crash_written{false};
 
 struct CrashBuf {
     char data[512];
@@ -541,7 +562,18 @@ void write_crash_backtrace() noexcept {
     const int n = ::backtrace(frames, 24);
     if (n > 0) ::backtrace_symbols_fd(frames, n, STDERR_FILENO);
 #endif
+    g_crash_written.store(true);
 }
+
+#if defined(_WIN32)
+/// (Lapilli) Ends a process that crashed, with the status Windows would have given it. Its error report would read the
+/// whole process first: tens of GB of RAM, and the cards' memory, stay taken for a minute. A debugger gets the crash.
+void end_crashed(DWORD status) noexcept {
+    if (IsDebuggerPresent()) return;
+    for (int i = 0; i < 100 && !g_crash_written.load(); ++i) Sleep(10);   // another thread crashed first: its line
+    hard_exit(static_cast<int>(status));
+}
+#endif
 
 void on_terminate() noexcept {
     if (!g_crash_logged.exchange(true, std::memory_order_relaxed)) {
@@ -601,7 +633,8 @@ LONG WINAPI on_win_exception(EXCEPTION_POINTERS* ep) noexcept {
         write_crash_line(b);
         write_crash_backtrace();
     }
-    return EXCEPTION_CONTINUE_SEARCH;   // the system's own crash handling and the exit status stay as they were
+    if (ep != nullptr && ep->ExceptionRecord != nullptr) end_crashed(ep->ExceptionRecord->ExceptionCode);
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 void on_win_abort(int) noexcept {
@@ -613,6 +646,7 @@ void on_win_abort(int) noexcept {
         write_crash_line(b);
         write_crash_backtrace();
     }
+    end_crashed(0xC0000409u);   // what abort() ends with there
 }
 #else
 const char* posix_signal_name(int sig) noexcept {
@@ -698,6 +732,15 @@ int spawn_and_wait(const std::vector<std::string>& argv) {
     Child c;
     c.id = (int64_t) pid;
     return child_wait(c, -1);
+#endif
+}
+
+void on_console_end(void (*fn)()) {
+#if defined(_WIN32)
+    console_end_fn.store(fn);
+    (void) SetConsoleCtrlHandler(console_end, TRUE);
+#else
+    (void) fn;
 #endif
 }
 

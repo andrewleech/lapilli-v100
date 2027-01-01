@@ -19,8 +19,7 @@ import re
 from serve import frontend
 from serve.frontend import Event, ToolCall
 from serve.models import Dialect
-from serve.prompt import PromptText
-from serve.util.text import read_json
+from serve.prompt import PromptText, replace_surrogates
 
 BOS = "<bos>"                           # the template's bos_token: the prompt opens with it
 CHANNEL = "<|channel>"
@@ -41,9 +40,10 @@ OWN_TOKENS = (BOS, EOS, "<pad>", TURN, END_TURN, "<|think|>", CHANNEL, CLOSE, "<
               RESPONSE, "<tool_response|>", QUOTE, IMAGE, IMAGE_PAD, IMAGE_END, "<|audio>", "<|audio|>", "<audio|>", "<|video|>")
 MARK0 = 0xF2500                         # the marks of the dialect's own tokens while a message is rendered
 _NUMBER = re.compile(r"-?\d+(\.\d+)?([eE][+-]?\d+)?")
+_UNICODE_ESCAPE = re.compile(r"u[0-9a-fA-F]{0,4}")
+_STRING_BODY = re.compile(r'(?:[^"\\]+|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*')    # the inside of a JSON string
+_CUT_ESCAPE = re.compile(r"(?:\\(?:u[0-9a-fA-F]{0,3})?)?")    # nothing, or an escape still arriving
 _WORDS = {"true": True, "false": False, "null": None}
-_TEXT = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"', re.S)     # (Lapilli) a JSON string
-_BLANKS = re.compile(r"[ \t\r\n]*")
 
 
 def _colon(s: str, i: int):
@@ -57,75 +57,131 @@ def _colon(s: str, i: int):
     return None
 
 
-def _skip(s: str, i: int) -> int:
-    return _BLANKS.match(s, i).end()
+def _skip_ws(s: str, i: int) -> int:
+    while i < len(s) and s[i].isspace():
+        i += 1
+    return i
 
 
-def _value(s: str, i: int):
-    """(value, end) of the value written at `s[i:]`, or None while the text may still grow into one. A bare value ends
-    before the `,`, `}` or `]` that follows it. Text that cannot be a value is a ValueError. (Lapilli) The model's own
-    notation and JSON, the call grammar's for nested values (schema.cpp), are both read, in any mix."""
-    i = _skip(s, i)
-    if i >= len(s):
+def _json_str(s: str, i: int):
+    """Parse a JSON double-quoted string at `s[i:]`, returning (value, end) or None if incomplete. (Lapilli) A line break the
+    model wrote as it is stays one, and half of an emoji alone is U+FFFD: the call was dropped, or its reply lost."""
+    try:
+        value, end = json.JSONDecoder(strict=False).raw_decode(s, i)
+        return replace_surrogates(value), end
+    except json.JSONDecodeError as e:
+        if e.pos >= len(s) or "Unterminated string" in e.msg:
+            return None
+        # At a chunk boundary the decoder can require one more character even after the fourth hex digit.
+        if e.msg == r"Invalid \uXXXX escape" and _UNICODE_ESCAPE.fullmatch(s, e.pos):
+            return None
+        raise ValueError(f"invalid JSON string: {e.msg}") from e
+
+
+def _key(s: str, i: int):
+    """(key, colon) of the object key at `s[i:]` (with `s[colon] == ':'`), or None while it may still arrive;
+    ValueError when malformed or not followed by `:`."""
+    if s.startswith(QUOTE, i):
+        j = s.find(QUOTE, i + len(QUOTE))
+        if j < 0:
+            return None
+        key, pos = s[i + len(QUOTE):j], j + len(QUOTE)
+    elif len(s) - i < len(QUOTE) and QUOTE.startswith(s[i:]):
         return None
+    elif s[i] == '"':
+        r = _json_str(s, i)
+        if r is None:
+            return None
+        key, pos = r
+    else:
+        j = _colon(s, i)
+        if j is None:
+            return None
+        key, pos = s[i:j].strip(), j
+    pos = _skip_ws(s, pos)
+    if pos >= len(s):
+        return None
+    if s[pos] != ":":
+        raise ValueError("an object key is not followed by :")
+    return key, pos
+
+
+class _Value:
+    """One argument's value, read as its text arrives: `read` goes on where the last call stopped, so each item of a
+    long array or object is read once."""
+
+    def __init__(self):
+        self.at = 0
+        self.open: list = []            # the arrays and objects not closed yet, outermost first
+        self.key = ""                   # of the innermost object: the key its next value belongs to
+        self.want = "value"             # value | item (or the container's end) | after (a comma or that end)
+        self.seen = 0                   # how far the arriving JSON string has been checked
+
+    def _put(self, value) -> None:
+        if isinstance(self.open[-1], list):
+            self.open[-1].append(value)
+        else:
+            self.open[-1][self.key] = value
+
+    def _arriving(self, s: str) -> bool:
+        """Whether the JSON string at `s[self.at]` is good so far and not closed, reading only its new text; anything
+        else is left to the decoder."""
+        self.seen = _STRING_BODY.match(s, max(self.seen, self.at + 1)).end()
+        return _CUT_ESCAPE.fullmatch(s, self.seen) is not None
+
+    def read(self, s: str):
+        """(value, end) once `s`, which only grows between calls, holds it whole, else None; text that cannot be a
+        value is a ValueError."""
+        while True:
+            self.at = _skip_ws(s, self.at)
+            if self.at >= len(s):
+                return None
+            c = s[self.at]
+            if self.want != "value":
+                top = self.open[-1]
+                if c == ("]" if isinstance(top, list) else "}"):
+                    self.open.pop()
+                    self.at += 1
+                    if not self.open:
+                        return top, self.at
+                    self.want = "after"
+                    continue
+                if self.want == "after":
+                    if c != ",":
+                        raise ValueError("an array item is followed by neither , nor ]" if isinstance(top, list) else
+                                         "an object value is followed by neither , nor }")
+                    self.at, self.want = self.at + 1, "item"
+                    continue
+                if isinstance(top, dict):
+                    r = _key(s, self.at)
+                    if r is None:
+                        return None
+                    self.key, self.at, self.want = r[0], r[1] + 1, "value"
+                    continue
+            if c in "[{":
+                new = [] if c == "[" else {}
+                if self.open:
+                    self._put(new)
+                self.open.append(new)
+                self.at, self.want = self.at + 1, "item"
+                continue
+            if c == '"' and self._arriving(s):
+                return None
+            r = _scalar(s, self.at)
+            if r is None or not self.open:
+                return r
+            self._put(r[0])
+            self.at, self.want = r[1], "after"
+
+
+def _scalar(s: str, i: int):
+    """(value, end) of the string, number or word written at `s[i:]`, or None while the text may still grow into one.
+    A bare value ends before the `,`, `}` or `]` that follows it. Text that cannot be a value is a ValueError."""
     if s.startswith(QUOTE, i):
         j = s.find(QUOTE, i + len(QUOTE))
         return None if j < 0 else (s[i + len(QUOTE):j], j + len(QUOTE))
     if s[i] == '"':
-        m = _TEXT.match(s, i)
-        return None if m is None else (read_json(m.group(), strict=False), m.end())
-    if s[i] == "[":
-        pos, items = i + 1, []
-        while True:
-            pos = _skip(s, pos)
-            if pos >= len(s):
-                return None
-            if s[pos] == "]":
-                return items, pos + 1
-            r = _value(s, pos)
-            if r is None:
-                return None
-            items.append(r[0])
-            pos = _skip(s, r[1])
-            if pos >= len(s):
-                return None
-            if s[pos] == ",":
-                pos += 1
-            elif s[pos] != "]":
-                raise ValueError("an array item is followed by neither , nor ]")
-    if s[i] == "{":
-        pos, obj = i + 1, {}
-        while True:
-            pos = _skip(s, pos)
-            if pos >= len(s):
-                return None
-            if s[pos] == "}":
-                return obj, pos + 1
-            if s.startswith(QUOTE, pos) or s[pos] == '"':
-                r = _value(s, pos)
-                if r is None:
-                    return None
-                key, pos = r[0], _skip(s, r[1])
-            else:
-                j = _colon(s, pos)
-                if j is None:
-                    return None
-                key, pos = s[pos:j].strip(), j
-            pos = _skip(s, pos)
-            if pos >= len(s):
-                return None
-            if s[pos] != ":":
-                raise ValueError("an object key is not followed by :")
-            r = _value(s, pos + 1)
-            if r is None:
-                return None
-            obj[key], pos = r[0], _skip(s, r[1])
-            if pos >= len(s):
-                return None
-            if s[pos] == ",":
-                pos += 1
-            elif s[pos] != "}":
-                raise ValueError("an object value is followed by neither , nor }")
+        return _json_str(s, i)
     ends = [k for k in (s.find(c, i) for c in ",}]") if k >= 0]
     if not ends:
         return None
@@ -178,8 +234,8 @@ class Gemma4Parser:
         self.args: dict = {}
         self.first = True               # no argument written yet
         self.key = ""
+        self.value = _Value()
         self._str_chunks: list[str] = []
-        self.read = 0                   # (Lapilli) the characters of a value already found to need more
 
     # ------------------------------------------------------------------ helpers
     def _args(self, out: list, piece: str) -> None:
@@ -313,33 +369,28 @@ class Gemma4Parser:
                 self._end(out)
             return True
         if sub == "key":
+            self.buf = self.buf.lstrip()
+            if not self.buf:
+                return False
             if self.buf.startswith("}"):
                 self.buf = self.buf[1:]
                 self._end(out)
                 return True
-            if self.buf.startswith(QUOTE):
-                j = self.buf.find(QUOTE, len(QUOTE))
-                colon = j + len(QUOTE)
-                if j < 0 or colon >= len(self.buf):
-                    return False
-                key = self.buf[len(QUOTE):j]
-            elif QUOTE.startswith(self.buf):
-                return False
-            else:
-                try:
-                    colon = _colon(self.buf, 0)
-                except ValueError:
-                    self._drop()
-                    return True
-                if colon is None:
-                    return False
-                key = self.buf[:colon]
-            if self.buf[colon] != ":":
+            try:
+                r = _key(self.buf, 0)
+            except ValueError:
                 self._drop()
                 return True
-            self.key, self.buf, self.sub, self.read = key, self.buf[colon + 1:], "value", 0
+            if r is None:
+                return False
+            key, colon = r
+            self.key, self.buf, self.sub = key, self.buf[colon + 1:], "value"
+            self.value = _Value()
             return True
         if sub == "value":
+            self.buf = self.buf.lstrip()
+            if not self.buf:
+                return False
             if self.buf.startswith(QUOTE):
                 self._args(out, ("" if self.first else ",") + _encode_json_str(self.key) + ':"')
                 self.first = False
@@ -348,14 +399,8 @@ class Gemma4Parser:
                 return True
             if QUOTE.startswith(self.buf):
                 return False
-            # (Lapilli) a list or an object is whole once its bracket closes: until one comes, nothing is read again
-            closing = {"[": "]", "{": "}"}.get(self.buf[0])
-            if self.read and closing and self.buf.find(closing, self.read) < 0:
-                self.read = len(self.buf)
-                return False
-            self.read = len(self.buf)
             try:
-                r = _value(self.buf, 0)
+                r = self.value.read(self.buf)
             except ValueError:
                 self._drop()
                 return True
@@ -384,7 +429,7 @@ class Gemma4Parser:
             self.buf, self.sub = self.buf[end + len(QUOTE):], "after"
             return True
         if sub == "after":
-            self.buf = self.buf.lstrip()    # (Lapilli) JSON may leave a blank behind a value
+            self.buf = self.buf.lstrip()
             if not self.buf:
                 return False
             if self.buf[0] == ",":

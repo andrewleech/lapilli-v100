@@ -6,9 +6,10 @@
 // each array whole when a session opens, after the tier has taken its slots: what the tier leaves has to hold every slot's whole
 // context and state, or the start ends out of memory at its second slot.
 //
-// On V100s no expert is copied in for a prompt chunk: nothing is left free for the staging of those off the main card, and with two of them
-// the second one computes the rows of its own, through buffers that come before its slots (share_prompt). The main card's buffers of a chunk
-// are kept only while the cards hold every expert. With --vision the room of a picture always is: its encode finds it free or is refused.
+// One V100 copies the experts it lacks in for a prompt chunk and is sized as any other card. On two of them none is copied in: nothing is left
+// free for the staging of those off the main card, and the second one computes the rows of its own, through buffers that come before its slots
+// (share_prompt). Their main card's buffers of a chunk are kept only while the cards hold every expert. With --vision the room of a picture
+// always is: its encode finds it free or is refused.
 //
 // The bytes are the published pack's (its geometry below), worked out by hand from the caches' rows and the state's arrays. The
 // shared scratch follows the card's multiprocessors: read from the model (batch_bytes), not written here.
@@ -26,6 +27,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 using namespace basalt;
 using namespace basalt::models::mistral5;
@@ -43,7 +45,6 @@ void check(bool ok, const char* what, uint64_t got, uint64_t want) {
 void same(const char* what, uint64_t got, uint64_t want) { check(got == want, what, got, want); }
 void count(const char* what, int64_t got, int64_t want) { same(what, (uint64_t) got << 20, (uint64_t) want << 20); }   // (prints as it is)
 
-constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kGraphs = 64 * kMiB;    // a slot's window graphs, in its state
 constexpr uint64_t kModules = 256 * kMiB;  // the kernel modules' room
 
@@ -80,6 +81,15 @@ constexpr Row kRowsWant[] = {
 // A slot's fixed region: the DeltaProduct states and records, the logits, the last states, the picks (and the drafter's own rows).
 constexpr uint64_t state_bytes(bool mtp, int rows) { return (rows == kSoloRows ? 229585152ull : 143208704ull) + (mtp ? 2048 : 0); }
 
+// size_start for the experts of the release on a card of 32 GB, one of them two cards' when the mode says so.
+constexpr uint64_t kSlot = 3342336;   // a 768 x 4,096 MXFP4 expert
+Sizing sized(const Geometry& g, bool mtp, int drafts, int64_t context, model::LoadRequest req, bool vmm, bool v100) {
+    req.gpus.cards.resize(req.gpus.mode == program::GpuMode::One ? 1 : 2);
+    std::vector<ExpertLayer> layers((size_t) (g.n_moe + (mtp ? 1 : 0)));
+    for (ExpertLayer& l : layers) l.blob_bytes = kSlot;
+    return size_start(g, KvFmt::Fp8, mtp, drafts, context, req, layers, 28ull << 30, vmm, v100);
+}
+
 void run(const Geometry& g, const Row& r, int slots, program::GpuMode mode, bool vmm) {
     const int drafts = r.mtp ? kMaxDrafts : 0;
     g_case = std::string(r.mtp ? "drafter, " : "no drafter, ") + std::to_string(r.context) + " tokens, " + std::to_string(slots) +
@@ -87,8 +97,9 @@ void run(const Geometry& g, const Row& r, int slots, program::GpuMode mode, bool
     model::LoadRequest req;
     req.sessions = slots;
     req.gpus.mode = mode;
-    const Sizing z = size_start(g, KvFmt::Fp8, r.mtp, drafts, r.context, req, vmm);
-    const int rows = slots == 1 && r.mtp && mode == program::GpuMode::One ? kSoloRows : kRows;
+    const Sizing z = sized(g, r.mtp, drafts, r.context, req, vmm, true);
+    const int rows = verify_window_rows(req, drafts);
+    if (slots > 1 || !r.mtp) count("rows of a window that is not one slot's with the drafter", rows, kRows);
     same("rows of a window", (uint64_t) z.verify_rows * kMiB, (uint64_t) rows * kMiB);
     const uint64_t half = kMiB / 2, state = state_bytes(r.mtp, rows) + kGraphs;
     const uint64_t cells = (slots == 1 ? r.one : vmm ? r.four_grown : r.four_whole) * half;
@@ -100,15 +111,24 @@ void run(const Geometry& g, const Row& r, int slots, program::GpuMode mode, bool
     same("lendable", z.lendable, tail);
 
     // what the tier keeps free (tier_reserve): the copies' and the homes' reserve
-    const uint64_t slot = 3342336;   // a 768 x 4,096 MXFP4 expert
-    const core::ExpertTier::Reserve res = tier_reserve(g, z, r.context, slot, true);
+    const core::ExpertTier::Reserve res = tier_reserve(z);
     for (const bool v100 : {false, true}) {
-        const core::ExpertTier::Reserve k = tier_reserve(g, z, r.context, slot, v100);
+        const Sizing s = sized(g, r.mtp, drafts, r.context, req, vmm, v100);
+        const core::ExpertTier::Reserve k = tier_reserve(s);
+        const bool one = mode == program::GpuMode::One, v100s = v100 && !one;   // two V100s copy no expert in for a chunk
+        same("the same need on any card", s.need, z.need);
         same("free beside copies", k.copies, z.need - tail);
-        same("free beside homes", k.homes, z.need + PromptPath::reserve_bytes(g, r.context));
-        same("staging of an expert off the card", k.per_off, v100 ? 0 : 2 * slot);
-        same("kept while every expert is on a card", k.whole, v100 ? k.homes - k.copies - tail : 0);
-        same("free beside a short prompt", k.beside_homes, k.homes - kModules);
+        // (one card's lone text session keeps no room for a chunk when the staging cannot fit beside it)
+        same("free beside homes", k.homes, z.need + (v100s ? PromptPath::reserve_bytes(g, r.context) : s.prompt_room));
+        same("staging of an expert off the card", k.per_off, v100s || !s.prompt_room ? 0 : 2 * kSlot);
+        same("kept while every expert is on a card", k.whole, v100s ? k.homes - k.copies - tail : 0);
+        // copies of the experts in RAM fill one card's idle room for a prompt, whose read closes them; beside a second card it stays free
+        same("free beside a short prompt", k.beside_homes, (one ? k.copies : k.homes) - kModules);
+    }
+    if (mode == program::GpuMode::One) {   // one V100 is sized as any other card
+        const core::ExpertTier::Reserve other = tier_reserve(sized(g, r.mtp, drafts, r.context, req, vmm, false));
+        check(res.copies == other.copies && res.homes == other.homes && res.per_off == other.per_off && res.whole == other.whole &&
+                  res.beside_homes == other.beside_homes, "one V100 against another card", res.homes, other.homes);
     }
 
     // the sessions' own cudaMallocs without virtual memory (Session::init: the cells of every position, then the fixed region)
@@ -140,9 +160,9 @@ int main() {
         model::LoadRequest req;
         req.sessions = 4;
         req.gpus.mode = program::GpuMode::Peer;
-        const Sizing learns = size_start(g, KvFmt::Fp8, false, 0, 32768, req, true);
+        const Sizing learns = sized(g, false, 0, 32768, req, true, true);
         req.diag_tier_frozen = true;
-        const Sizing frozen = size_start(g, KvFmt::Fp8, false, 0, 32768, req, true), whole = size_start(g, KvFmt::Fp8, false, 0, 32768, req, false);
+        const Sizing frozen = sized(g, false, 0, 32768, req, true, true), whole = sized(g, false, 0, 32768, req, false, true);
         same("need", frozen.need, learns.need + 3 * (state_bytes(false, kRows) + kGraphs));
         same("cells without virtual memory", whole.cells, 4 * 172 * kMiB);
     }
@@ -152,9 +172,13 @@ int main() {
         model::LoadRequest req;
         req.sessions = 4;
         req.gpus.mode = program::GpuMode::Peer;
-        const Sizing asked = size_start(g, KvFmt::Fp8, false, 0, 32768, req);
-        same("need", asked.need, size_start(g, KvFmt::Fp8, false, 0, 32768, req, core::vmm::supported()).need);
-        const core::ExpertTier::Reserve one = tier_reserve(g, asked, 32768, 3342336), two = tier_reserve(g, asked, 32768, 3342336, basalt::volta::card());
+        req.gpus.cards.resize(2);
+        std::vector<ExpertLayer> layers((size_t) g.n_moe);
+        for (ExpertLayer& l : layers) l.blob_bytes = kSlot;
+        const Sizing asked = size_start(g, KvFmt::Fp8, false, 0, 32768, req, layers, 28ull << 30);
+        const Sizing told = sized(g, false, 0, 32768, req, core::vmm::supported(), basalt::volta::card());
+        same("need", asked.need, told.need);
+        const core::ExpertTier::Reserve one = tier_reserve(asked), two = tier_reserve(told);
         same("staging", one.per_off, two.per_off);
         same("a chunk's buffers", one.whole, two.whole);
     }
@@ -174,24 +198,23 @@ int main() {
         constexpr uint64_t kSet = 55 * 55 * 4 * 2048, kOutside = 69844992, kLayer = 109068288;
         constexpr uint64_t kEncode = kSet * (4 + 4 * 2 + 3 * 4) + kOutside + 2 * kLayer + 32 * kMiB;
         g_case = "--vision";
-        same("the encoder's weights", ImageEncoder::staged_bytes(g), kOutside + 30 * kLayer);
-        same("the encoder's buffers", encoder_bytes(g), kEncode);
+        same("the encoder's weights", ImageEncoder::staged_bytes_full(g), kOutside + 30 * kLayer);
+        same("the encoder's buffers", ImageEncoder::region_bytes(g), kEncode);
         for (const Row& r : kRowsWant)
             for (const int slots : {1, 4}) {
                 g_case = "--vision, " + std::to_string(r.context) + " tokens, " + std::to_string(slots) + (slots > 1 ? " slots" : " slot");
                 model::LoadRequest req;
                 req.sessions = slots;
                 req.gpus.mode = program::GpuMode::Peer;
-                const Sizing blind = size_start(g, KvFmt::Fp8, r.mtp, r.mtp ? kMaxDrafts : 0, r.context, req, false);
+                const Sizing blind = sized(g, r.mtp, r.mtp ? kMaxDrafts : 0, r.context, req, false, true);
                 req.vision = true;
-                const Sizing z = size_start(g, KvFmt::Fp8, r.mtp, r.mtp ? kMaxDrafts : 0, r.context, req, false);
-                const core::ExpertTier::Reserve k = tier_reserve(g, z, r.context, 3342336, true);
-                const core::ExpertTier::Reserve n = tier_reserve(g, blind, r.context, 3342336, true);
+                const Sizing z = sized(g, r.mtp, r.mtp ? kMaxDrafts : 0, r.context, req, false, true);
+                const core::ExpertTier::Reserve k = tier_reserve(z), n = tier_reserve(blind);
                 same("need", z.need, blind.need);
                 same("free while every expert is on a card", k.homes, n.homes);
                 same("free beside homes, an expert in RAM", k.homes - k.whole, z.need + kEncode + kModules);
                 same("the same without --vision", n.homes - n.whole, z.need);
-                same("on another card", tier_reserve(g, z, r.context, 3342336, false).whole, 0);
+                same("on another card", tier_reserve(sized(g, r.mtp, r.mtp ? kMaxDrafts : 0, r.context, req, false, false)).whole, 0);
             }
     }
     // the second card's share of a prompt chunk: two V100s in gpu-mode peer
@@ -255,11 +278,10 @@ int main() {
     // a conversation parked with one --kv is read again, not mounted, under the other: the cells have the same size, not the same number
     same("a cell's row in FP8 and INT8", kv_row_bytes(KvFmt::Fp8), kv_row_bytes(KvFmt::Int8));
     count("parked cells name their format", cell_format(KvFmt::Fp8) != cell_format(KvFmt::Int8), 1);
-    // the refusal of a context that does not fit counts the reserve in what is missing and sends nobody to a --kv that frees nothing
-    count("the refusal of one slot", context_refusal(262144, 27000 * kMiB, 2560 * kMiB, 28000 * kMiB, 1) ==
-          "--max-context 262144 needs 29560 MiB (2560 MiB of it VRAM reserve), 28000 MiB available; lower --max-context", 1);
-    count("the refusal of four slots", context_refusal(262144, 27000 * kMiB, 2560 * kMiB, 28000 * kMiB, 4) ==
-          "--max-context 262144 needs 29560 MiB (2560 MiB of it VRAM reserve), 28000 MiB available; lower --max-context or --max-running", 1);
+    // the refusal of a context that does not fit names fewer slots only where each one holds its whole context
+    count("the way out of one slot", refusal_way_out(1, false)[0] == 0, 1);
+    count("of four slots", std::string(refusal_way_out(4, false)) == " or --max-running", 1);
+    count("of four slots with virtual memory", refusal_way_out(4, true)[0] == 0, 1);
     std::printf("%s (%d checks, %d failed)\n", g_fail ? "FAILURES" : "ok", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

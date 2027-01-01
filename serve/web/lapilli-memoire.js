@@ -46,13 +46,19 @@ const memoire = {
     if (serveur.manque()) return tr("Your last changes are not on the server: reloading loses them.",
       "Tes derniers changements ne sont pas sur le serveur\u00a0: en rechargeant, tu les perds.");
     if (serveur.actif() || serveur.attente()) return tr("Your conversations are kept by the server.", "Tes conversations sont gardées par le serveur.");
-    return this.pleine ? tr("Browser storage is full: reloading loses what it could not keep.",
+    return this.pleine || convs.some((c) => tropGrandes.has(c)) ? tr("Browser storage is full: reloading loses what it could not keep.",
       "Stockage du navigateur plein\u00a0: en rechargeant, tu perds ce qu'il n'a pas pu garder.")
       : this.bloquee ? tr("This browser blocks storage: reloading loses the conversations of this page.",
         "Ce navigateur bloque le stockage\u00a0: en rechargeant, tu perds les conversations de cette page.")
         : tr("Your conversations stay in this browser.", "Tes conversations restent dans ce navigateur.");
   },
 };
+
+/* (v0.19) What is typed and not sent yet: this tab keeps it when the page is reloaded (F5, a new version of it). */
+try { document.getElementById("saisie").value = sessionStorage.getItem("lapilli.saisie") || ""; } catch (e) { /* this browser blocks storage */ }
+addEventListener("pagehide", () => {
+  try { sessionStorage.setItem("lapilli.saisie", $("saisie").value); } catch (e) { /* the same, or longer than there is room for */ }
+});
 
 /** False in a browser that hides from a page what it draws, against trackers (Firefox's resistFingerprinting, on in LibreWolf): what is
  *  read back is noise, and no error says so. An image is then used as its file is. */
@@ -61,6 +67,23 @@ const toileFidele = () => {
   cx.fillStyle = "#404040"; cx.fillRect(0, 0, 4, 1);
   return cx.getImageData(0, 0, 4, 1).data.every((v, i) => i % 4 === 3 || Math.abs(v - 64) < 9);
 };
+
+/* (v0.19) A conversation that has no room here even alone, its images apart (a very long text; another program of this address, which takes
+ * the room), with what this browser last kept of it, or null. The others keep their place: to remove them would not make enough. */
+const tropGrandes = new WeakMap(), placees = () => convs.map((c) => (tropGrandes.has(c) ? tropGrandes.get(c) : c)).filter((c) => c);
+function tropGrande(c) {
+  const la = memoire.lire("conversations", []), sansImages = (cle, v) => (cle === "image" ? null : v);
+  if (!c || JSON.stringify([c], sansImages).length <= JSON.stringify(la).length || memoire.ecrire("conversations", [c], sansImages)) return false;
+  tropGrandes.set(c, la.find((x) => x.id === c.id) || null);
+  return true;
+}
+/** The oldest one gives its place up: false when there is one left. */
+function retirerAncienne() {
+  const l = convs.filter((c) => tropGrandes.get(c) !== null), c = l.pop();
+  if (!l.length) return false;
+  if (tropGrandes.has(c)) tropGrandes.set(c, null); else convs.splice(convs.indexOf(c), 1);
+  return true;
+}
 
 /** What another tab of this browser wrote joins this page's conversations. Each tab writes its whole list: the last one to write dropped
  *  what the others had begun. One this page is writing stays as it is here, and one missing there stays too: that tab may not know it (a
@@ -87,7 +110,7 @@ function joindreConvs(autres) {
 function relireConvs() {
   const {vieille, liste} = memoire.conversations();
   joindreConvs(liste);
-  if (vieille && !Partage.actif() && !Partage.attente()) memoire.ecrire("conversations", convs, avertiImages && sansElles);   // (as garderConvs)
+  if (vieille && !Partage.actif() && !Partage.attente()) memoire.ecrire("conversations", placees(), avertiImages && sansElles);   // (as garderConvs)
 }
 addEventListener("storage", (e) => {
   if (typeof convs === "undefined") return;          // lapilli.js, still on its way, reads them all as it starts

@@ -1,10 +1,12 @@
 // src/models/inkling2/session_decode.cpp - a session's decode windows, the batch driver's hooks, sampling and the drafter's calls.
 #include "models/inkling2/session_internal.hpp"
+#include "basalt/model/drawn_rows.hpp"
 
 namespace basalt::models::inkling2 {
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "inkling2: an empty window"};
+    if (r.pos < 0 || r.pos > cells_valid_) return {model::Status::Error, "inkling2: the window starts past valid cells"};
     if (stale_ && r.pos > 0) return stale();
     if (m_.wedged()) return wedged();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "inkling2: the window runs past the context"};
@@ -24,8 +26,9 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     }
     if (!admit(err)) return {model::Status::Error, "inkling2: " + err};
     const Admitted held{*this};
+    cells_valid_ = r.pos;
     hist_.resize((size_t) r.pos);
-    if (r.pos == 0) stale_ = true;
+    stale_ = true;
     capture_ms_ = 0.0;
     for (int t0 = 0; t0 < r.n_tokens; t0 += kWindowRows) {
         const int n = std::min(kWindowRows, r.n_tokens - t0);
@@ -59,6 +62,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             cudaMemcpyAsync(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, stream_);
     }
     if (const model::Result done = end_call("the window failed"); !done.ok()) return done;
+    cells_valid_ = r.pos + r.n_tokens;
     stale_ = false;
     if (heat_tally_ && !m_.submit_loan(r.pos + kLoanLagRows)) return wedged();
     return {};
@@ -107,6 +111,10 @@ int Session::window_limit(int64_t pos) const {
 }
 
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
+    if (r.pos < 0 || r.pos > cells_valid_) {
+        err = "the window starts past valid cells";
+        return false;
+    }
     if (stale_) {
         err = stale().message;
         return false;
@@ -129,14 +137,27 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     if (!check(err)) return false;
     ++sh_->logits_gen;
     tally_dirty_ = true;
+    batch_cells_.clear();
+    for (int i = 0; i < v.n; ++i)
+        batch_cells_.emplace_back(static_cast<Session*>(v.ss[i]), v.reqs[i].pos + v.reqs[i].n_tokens);
+    for (int i = 0; i < v.n; ++i) {
+        Session& s = *static_cast<Session*>(v.ss[i]);
+        s.cells_valid_ = v.reqs[i].pos;
+        s.stale_ = true;
+    }
     held.passed = true;
     return true;
 }
 
 bool Session::batch_end(std::optional<cudaError_t> synced) {
-    if (synced) return complete(*synced);
-    release();
-    return false;
+    const bool ok = synced && complete(*synced);
+    if (!synced) release();
+    for (const auto& [s, end] : batch_cells_) {
+        if (ok) s->cells_valid_ = end;
+        s->stale_ = !ok;
+    }
+    batch_cells_.clear();
+    return ok;
 }
 
 bool Session::batch_forward(const model::BatchView& v, std::string&) {
@@ -255,7 +276,10 @@ model::Result Session::copy_logits(int row, float* out) {
 }
 
 model::Result Session::set_history(const int32_t* tokens, int64_t n) {
-    hist_.assign(tokens, tokens + n);
+    if (n < 0 || n > m_.context() || (n > 0 && !tokens)) return {model::Status::Error, "inkling2: invalid history"};
+    if (n == 0) hist_.clear();
+    else hist_.assign(tokens, tokens + n);
+    cells_valid_ = std::min(cells_valid_, n);
     return {};
 }
 
@@ -374,9 +398,13 @@ bool Session::draw_setup(const model::DecodeRequest& r, int t0, int rows, std::s
     }
     sampling_ = sp;
     has_sampling_ = true;
-    const int drawn_n = (r.drawn_drafts && t0 == 0 && rows > 1 && !sp.greedy && sp.temperature > 0.0f && sp.draw_drafts)
-                            ? dspark_.drawn_prefix(r.tokens + 1, rows - 1)
-                            : 0;
+    int drawn_n = (r.drawn_drafts && t0 == 0 && rows > 1 && !sp.greedy && sp.temperature > 0.0f && sp.draw_drafts)
+                      ? dspark_.drawn_prefix(r.tokens + 1, rows - 1)
+                      : 0;
+    if (r.drawn_rows && t0 == 0) {   // (Lapilli) every row a draft was drawn for, a window of one row too
+        const int made = dspark_.take_drawn(r.pos, r.tokens[0]);
+        drawn_n = std::min(rows, model::drawn_rows(r, dspark_.ids_host(), made));
+    }
     if (drawn_n > 0) {
         sampling_.drafts = dspark_.ids_dev();
         sampling_.q_ids = dspark_.q_ids_dev();

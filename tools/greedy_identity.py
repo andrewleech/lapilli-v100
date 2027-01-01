@@ -12,9 +12,9 @@ check that its expert count ("peer GPU 1: N experts" in both logs) matches.
 
 --slots: one build, one engine with batch slots. Each prompt runs alone as a solo request, then alone in every slot, then
 all prompts together with the prompt-to-slot order rotated through every slot; each run is compared token by token with
-the solo one. A slot reads its prompt through the batched prompt path, so BASE_SLOTS sets `--short-read 0` (for the models
-that take it) and the solo request reads it that way too (a short read through the decode windows is a different computation, see
-docs/precision/qwen38-flash-next.md#prefill).
+the solo one. BASE_SLOTS sets `--short-read 0` (for the models that take it), so that every prompt goes through the batched
+prompt path, alone or in a slot: a short read goes through the decode windows, a different computation, and those of a lone
+request are not those of a slot (see docs/precision/qwen38-flash-next.md#prefill).
 
 Prints "GREEDY IDENTICAL" (exit 0) or "GREEDY DIFFERS" with the first difference (exit 1); exit 2 when an engine fails.
 """
@@ -55,6 +55,15 @@ def model_arch(model_path: str) -> str | None:
     except (OSError, ValueError, KeyError, struct.error):
         return None
     return (meta.get("gguf_kv") or {}).get("general.architecture")
+
+
+def arch_fixtures(folder: Path, arch: str | None) -> Path:
+    """The architecture's own fixtures under `folder`, or `folder` when it has none. The folders carry Basalt's names,
+    which leave out the dash a GGUF's architecture can have (glm5-next)."""
+    for name in (arch, arch.replace("-", "")) if arch else ():
+        if (folder / name).is_dir():
+            return folder / name
+    return folder
 
 
 def for_arch(args: list[str], arch: str | None) -> list[str]:
@@ -98,6 +107,32 @@ def set_args(args: list[str], extra: list[str]) -> list[str]:
     return out
 
 
+def solo_reply(lines, tokens: int) -> list[int]:
+    """Only compare complete replies, including an early EOS or a context-limited RESUME."""
+    got: list[int] = []
+    cap = tokens
+    for line in lines:
+        f = line.split()
+        if not f:
+            continue
+        if f[0] == "RESUME" and len(f) >= 4:
+            if not f[3].isdigit() or not 0 < int(f[3]) <= tokens:
+                raise RuntimeError(f"bad generation budget: {line.strip()}")
+            cap = int(f[3])
+        elif f[0] == "T":
+            if len(f) != 2 or not f[1].isdigit() or len(got) >= cap:
+                raise RuntimeError(f"bad token: {line.strip()}")
+            got.append(int(f[1]))
+        elif f[0] == "DONE":
+            if (not got or len(f) < 6 or f[1] != str(len(got)) or f[5] not in ("stop", "length")
+                    or (f[5] == "length" and len(got) != cap)):
+                raise RuntimeError(f"incomplete reply ({len(got)} tokens, cap {cap}): {line.strip()}")
+            return got
+        elif f[0] in ("ERR", "FATAL"):
+            raise RuntimeError(line.strip())
+    raise RuntimeError("engine ended before DONE")
+
+
 def run(label: str, engine_bin: str, args: list[str], prompts: list[str], tokens: int, logs: Path) -> list[list[int]] | None:
     """One engine session over the prompts: the generated ids of each, or None when the engine failed."""
     err = open(logs / f"{label}.err", "w")
@@ -113,22 +148,13 @@ def run(label: str, engine_bin: str, args: list[str], prompts: list[str], tokens
         for ids in prompts:
             proc.stdin.write(f"GEN {tokens} temperature=0 {ids}\n")
             proc.stdin.flush()
-            got: list[int] = []
-            for line in proc.stdout:
-                if line.startswith("T "):
-                    got.append(int(line.split()[1]))
-                elif line.startswith("DONE"):
-                    break
-                elif line.startswith("ERR"):
-                    print(f"{label}: {line.strip()}", file=sys.stderr)
-                    return None
-            else:
-                return None
-            out.append(got)
+            out.append(solo_reply(proc.stdout, tokens))
         proc.stdin.write("QUIT\n")
         proc.stdin.flush()
-        proc.wait(timeout=120)
-        return out
+        return out if proc.wait(timeout=120) == 0 else None
+    except RuntimeError as exc:
+        print(f"{label}: {exc}", file=sys.stderr)
+        return None
     except (BrokenPipeError, subprocess.TimeoutExpired):
         return None
     finally:
@@ -174,11 +200,7 @@ class Engine:
 
     def gen(self, ids: str, tokens: int) -> list[int]:
         self.send(f"GEN {tokens} temperature=0 {ids}")
-        got: list[int] = []
-        while not (line := self.read()).startswith("DONE"):
-            if line.startswith("T "):
-                got.append(int(line.split()[1]))
-        return got
+        return solo_reply(iter(self.read, ""), tokens)
 
     def batch(self, placement: dict[int, str], tokens: int) -> dict[int, list[int]]:
         """The prompts of `placement` ({slot: ids}) admitted in that order and decoded together until each is done."""
@@ -264,10 +286,8 @@ def main(argv: list[str] | None = None) -> int:
     if not ((a.slots is not None and a.ref is None) or (a.slots is None and a.ref is not None and a.new is not None)):
         ap.error("give REF_BIN NEW_BIN, or --slots BIN")
 
-    fixtures = Path(a.fixtures)
     arch = model_arch(a.model)
-    if arch and (fixtures / arch).is_dir():
-        fixtures = fixtures / arch
+    fixtures = arch_fixtures(Path(a.fixtures), arch)
     prompts = []
     for name in PROMPTS:
         path = fixtures / f"{name}.ids"

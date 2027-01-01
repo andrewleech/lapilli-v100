@@ -25,7 +25,6 @@ namespace v70 = basalt::prefill::v70;
 
 namespace {
 
-constexpr int kTypeMxfp4 = 39;
 
 [[noreturn]] void failed(const std::string& what) { throw std::runtime_error("mistral5 prompt (V100): " + what); }
 void ck(cudaError_t e, const char* what) {
@@ -79,7 +78,7 @@ struct PromptV70::Lists {
     bool shared = false;
 };
 
-PromptV70::PromptV70(Mistral5Model& m) : m_(m), l_(std::make_unique<Lists>()) {}
+PromptV70::PromptV70(Mistral5Model& m, PromptPath* path) : m_(m), path_(path), l_(std::make_unique<Lists>()) {}
 
 PromptV70::~PromptV70() {
     if (l_->ids) cudaFreeHost(l_->ids);
@@ -126,12 +125,20 @@ bool PromptV70::init(int rows, std::string& err) {
     return true;
 }
 
+bool PromptV70::stages() const {
+    const core::ExpertTier* tier = m_.tier();
+    return tier && tier->peers().empty() && m_.experts_off();
+}
+
 bool PromptV70::ready() const {
     const core::ExpertTier* tier = m_.tier();
-    if (!tier || tier->sparse_down()) return false;
+    if (!tier) return false;
     const Geometry& g = m_.geo();
+    const bool one = tier->peers().empty();   // those in RAM are copied in for the chunk (PromptPath::begin)
+    if (!one && tier->sparse_down()) return false;   // (the second card's share reads a down matrix in the pack's order only)
     for (int l = 0; l < g.n_moe; ++l) {
-        if (tier->fmt(l).down_sectors) return false;   // (the kernels read a down matrix in the pack's order only)
+        if (tier->fmt(l).down_sectors) return false;   // (no kernel here reads that order)
+        if (one) continue;
         const prefill::PeerShare* share = tier->share_for(l);
         for (int e = 0; e < g.n_expert; ++e) {
             const core::ExpertTier::Source s = tier->locate(l, e);
@@ -145,12 +152,14 @@ bool PromptV70::open(const Work& w, uint16_t* act, uint16_t* out_act, int32_t* t
     const Geometry& g = m_.geo();
     const int64_t R = w.R, E = g.n_embd, LT = g.n_latent;
     w_ = &w, act_ = act, out_act_ = out_act, tok_ = tok, map_ = map;
+    l_->group.down_by_columns = m_.tier()->sparse_down();
     // The hidden rows lie before the experts' rows, and before the update an MLP's second product writes; the other rows in halves of a
     // buffer of the model's width.
     const auto floats = [&](const float* to) { return (int64_t) ((reinterpret_cast<intptr_t>(to) - reinterpret_cast<intptr_t>(w.proj)) / 4); };
     hidden_rows_ = floats(w.ex_rows) * 2 / g.n_ff_exp;
     if (!std::exchange(told_, true))
-        basalt::log::info("basalt mistral5", "prompt path: chunks of %lld rows, each card computing the experts it holds", (long long) R);
+        basalt::log::info("basalt mistral5", "prompt path: chunks of %lld rows, %s", (long long) R,
+                          stages() ? "the experts in RAM copied in a layer ahead" : "each card computing the experts it holds");
     return R * g.n_used <= l_->pairs && hidden_rows_ >= R && floats(w.upd) * 2 >= R * std::max(g.n_ff, g.n_ff_exp) &&
            floats(w.latn) >= 0 && floats(w.latn) + R * LT / 2 <= floats(w.ex_rows) && out_act == reinterpret_cast<uint16_t*>(w.xa) + R * E &&
            act == reinterpret_cast<uint16_t*>(w.upd) && (int64_t) g.n_head * g.head_dim <= 2 * E &&
@@ -188,6 +197,7 @@ void PromptV70::route(const MoeWeights& mw, const float* x, int rows, float* out
     const int K = g.n_used, LT = g.n_latent, NE = g.n_expert;
     const int64_t E = g.n_embd, R = w.R, pairs = (int64_t) rows * K;
     l.mw = &mw, l.rows = rows, l.out = out, l.shared = false;
+    if (path_) path_->v70_first(rows, st);   // the first layer's experts come in beside the mixer
     l.x16 = reinterpret_cast<uint16_t*>(out), l.sum_away = out + R * LT, l.lat = out + R * (E / 2), l.sum_here = l.lat + R * LT;
     v70::rows_f16(x, l.x16, rows * E, st);
     few_rows(mw.lat_down, l.x16, rows, l.lat, LT, st);
@@ -212,6 +222,9 @@ void PromptV70::hand_out(cudaStream_t st) {
     const int64_t rows = l.rows, pairs = rows * K;
     const core::ExpertTier& tier = *m_.tier();
     prefill::PeerShare* const share = tier.share_for(layer);
+    const bool staged = path_ && path_->v70_stages();
+    // where an expert lies on this card, its copy in the staging with those the tier holds; null: on the second card
+    const auto here = [&](int e) { return staged ? path_->v70_expert(layer, e) : tier.locate(layer, e).dev; };
     ck(cudaEventSynchronize(l.chosen), "the router");
 
     // each expert's rows together, their tokens rising
@@ -227,10 +240,11 @@ void PromptV70::hand_out(cudaStream_t st) {
         for (int e = 0; e < NE; ++e) {
             const int64_t n = l.next[(size_t) e];
             if (n == 0) continue;
-            const core::ExpertTier::Source s = tier.locate(layer, e);
-            if ((s.dev == nullptr) != (pass == 1)) continue;
-            if (!s.dev && !(s.peer && share)) failed("expert " + std::to_string(e) + " of layer " + std::to_string(layer) + " is on no card");
-            (s.dev ? l.here : l.away).push_back({s.dev ? s.dev : s.peer, all, (int32_t) n});
+            const uint8_t* const dev = here(e);
+            if ((dev == nullptr) != (pass == 1)) continue;
+            const uint8_t* const peer = dev ? nullptr : tier.locate(layer, e).peer;
+            if (!dev && !(peer && share)) failed("expert " + std::to_string(e) + " of layer " + std::to_string(layer) + " is on no card");
+            (dev ? l.here : l.away).push_back({dev ? dev : peer, all, (int32_t) n});
             all += n;
         }
         if (pass == 0) mine = all;
@@ -240,7 +254,7 @@ void PromptV70::hand_out(cudaStream_t st) {
         size_t a = 0, b = 0;
         for (int e = 0; e < NE; ++e) {
             if (l.next[(size_t) e] == 0) continue;
-            const bool dev = tier.locate(layer, e).dev != nullptr;
+            const bool dev = here(e) != nullptr;
             l.next[(size_t) e] = dev ? l.here[a++].first : l.away[b++].first;
         }
     }
@@ -276,6 +290,7 @@ void PromptV70::own(cudaStream_t st) {
     const Work& w = *w_;
     Lists& l = *l_;
     v70::Group& group = l.group;
+    if (path_) path_->v70_wait(l.mw->layer, st);
     int64_t held = 0;
     const auto launch = [&] {
         if (group.n > 0) v70::experts(group, l.x16, tok_, reinterpret_cast<uint16_t*>(w.proj), w.ex_rows, st);
@@ -287,6 +302,7 @@ void PromptV70::own(cudaStream_t st) {
         held += a.n;
     }
     launch();
+    if (path_) path_->v70_done(l.mw->layer, l.rows, st);
     latent_sum(w.ex_rows, map_, w.rw, l.rows, g.n_used, g.n_latent, l.sum_here, st);
 }
 
@@ -300,6 +316,27 @@ void PromptV70::finish(cudaStream_t st) {
     auto* const lat16 = reinterpret_cast<uint16_t*>(w_->latn);   // over the MLP's hidden rows, which have been read
     latent_norm_f16(l.sum_here, l.shared ? l.sum_away : nullptr, l.rows, g.n_latent, l.mw->lat_norm, g.rms_eps, lat16, st);
     few_rows(l.mw->lat_up, lat16, l.rows, l.out, g.n_embd, st);
+}
+
+// ---- one V100 copies the experts it lacks in from RAM, a layer ahead of the one that runs, as PromptPath::experts does on other cards
+const uint8_t* PromptPath::v70_expert(int l, int e) const {
+    return static_cast<const uint8_t*>(up_h_[(size_t) l * (size_t) m_.geo().n_expert + (size_t) e]);
+}
+
+void PromptPath::v70_first(int rows, cudaStream_t st) {
+    std::string err;
+    if (std::exchange(first_pending_, false) && !issue(0, rows, st, err)) failed(err);
+}
+
+void PromptPath::v70_wait(int l, cudaStream_t st) {
+    if (staging_) ck(cudaStreamWaitEvent(st, copied_[l % banks_], 0), "the experts' copies");
+}
+
+void PromptPath::v70_done(int l, int rows, cudaStream_t st) {
+    if (!staging_ || hold_) return;   // a later chunk of the pass still reads them
+    ck(cudaEventRecord(done_[l % banks_], st), "the experts' staging");
+    std::string err;
+    if (l + 1 < m_.geo().n_moe && !issue(l + 1, rows, st, err)) failed(err);
 }
 
 }  // namespace basalt::models::mistral5

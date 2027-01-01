@@ -129,9 +129,10 @@ const Apropos = (() => {
       lien(r).tabIndex = actif ? 0 : -1;
     }
     $("ap-barre-titre").textContent = nomDe(id);
-    memoire.ecrire("apropos.rubrique", id);
+    const nom = attendue || id;      // (v0.19) not the one shown meanwhile: a second F5, before the awaited one is there, still goes to it
+    memoire.ecrire("apropos.rubrique", nom);
     if (!o.liste) d.dataset.ecran = "rubrique";
-    const h = `#apropos/${id}`;
+    const h = `#apropos/${nom}`;
     if (location.hash !== h && !(o.liste && TEL.matches)) {
       if (o.pousser && TEL.matches) {
         if (!pousses) avant = location.hash;                    // the window's first step (it came from an address)
@@ -351,9 +352,9 @@ const Apropos = (() => {
     const el = $(`ap-p-${id}`);
     if (!el) return;
     el.hidden = !p;
-    if (!p) { delete el.dataset.genre; el.textContent = ""; el.removeAttribute("title"); return; }
+    if (!p) { delete el.dataset.genre; ecrire(el, ""); el.removeAttribute("title"); return; }
     if (p.genre) el.dataset.genre = p.genre; else delete el.dataset.genre;
-    el.textContent = p.genre === "point" || p.genre === "occupe" || p.genre === "anneau" ? "" : (p.texte || "");
+    ecrire(el, p.genre === "point" || p.genre === "occupe" || p.genre === "anneau" ? "" : (p.texte || ""));
     el.style.setProperty("--p", String(Math.max(0, Math.min(100, p.p || 0))));
     if (p.titre) el.title = p.titre; else el.removeAttribute("title");
   }

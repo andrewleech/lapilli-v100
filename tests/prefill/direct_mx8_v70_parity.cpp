@@ -14,6 +14,7 @@
 // (4) How many values differ from that product of cuBLAS's: printed, not judged, the order of its sums being its own.
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/mx8_v70.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/prefill/direct_product_v70.hpp"
 
 #include <cublas_v2.h>
@@ -21,7 +22,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>

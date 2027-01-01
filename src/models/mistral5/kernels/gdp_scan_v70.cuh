@@ -128,7 +128,7 @@ bool gdp_scan_prompt_v70(const float* conv, int64_t ld, const float* ab, int64_t
     case 2: launch(gdp_scan_prompt_v70_kernel<2, kScanV70Warps>); break;
     case 3: launch(gdp_scan_prompt_v70_kernel<3, kScanV70Warps>); break;
     case 4: launch(gdp_scan_prompt_v70_kernel<4, kScanV70Warps>); break;
-    default: throw std::runtime_error("mistral5 gdp_scan_prompt: 1 to 4 Householder steps");
+    default: basalt::throw_runtime("mistral5 gdp_scan_prompt: 1 to 4 Householder steps");
     }
     check("gdp_scan_prompt");
     return true;

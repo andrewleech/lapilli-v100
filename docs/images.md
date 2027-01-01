@@ -15,7 +15,17 @@ loads the chat model again, or wakes it when it was [parked in RAM](configuratio
 With several models loaded at once ([`--max-loaded-models`](configuration/models.md#several-models-loaded-at-once) 2 or more), a job
 takes only the card `sd-server` runs on (`--images-card`). The models on that card finish the answers they are writing, then leave it;
 the models on the other cards go on answering and loading. A message for a model of that card waits for the job to end. A model spread
-over several cards, or a pool, leaves them all.
+over several cards, or a pool, leaves them all. With several cards given to `--images-card`, a job takes them all.
+
+With several cards given to `--images-card` (`0,1`), one `sd-server` runs on each of them:
+
+- a batch of images is shared between the cards, and the jobs of the queue run side by side; one image, or one video, takes one card;
+- a message that comes meanwhile waits for the jobs being made, and is answered before the next one begins;
+- a card where the voice, or another program, holds the memory that the model's files need makes no image, unless the other cards have
+  no more room than it: the console says so, and the jobs wait for the other cards. Left to choose its place, the voice keeps off all
+  the cards of the images;
+- each `sd-server` reads the model's files for itself, with its own working set (`--images-cap-gib` is for each of them), and writes its
+  own log: `sd-server.log` for the first card, `sd-server.card1.log` for card 1 as a second one.
 
 Back to the [README](../README.md).
 
@@ -159,9 +169,9 @@ bin\basalt.exe serve models\Qwen3.8-27B-QUASAR-NVFP4.basalt --gpu 0 --kv int8 --
 | `--images-server EXE` | `sd-server`: the Images tab and `POST /v1/images/generations` (default: `bin\sd-server.exe` when it is there; `off`: no tab) |
 | `--images-models DIR` | the model folder of step 3 (default: `models\images\`) |
 | `--images-ffmpeg EXE` | `ffmpeg`: the video models need it (default: the one Install put in the model folder, else the system's) |
-| `--images-card N` | the one card `sd-server` may use (default 0) |
-| `--images-port PORT` | `sd-server`'s port, on `127.0.0.1` only (default 8099) |
-| `--images-cap-gib GIB` | Windows: a hard cap on `sd-server`'s working set, from its start (default 40) |
+| `--images-card N[,N]` | the card `sd-server` may use (default 0), or several (`0,1`): one `sd-server` on each, on the next ports; a batch of images is shared between them, and queued jobs run side by side |
+| `--images-port PORT` | `sd-server`'s port, on `127.0.0.1` only (default 8099), the first of them with several cards; two servers on one machine need ports of their own |
+| `--images-cap-gib GIB` | Windows: a hard cap on the working set of `sd-server`, of each one with several cards, from its start (default 40) |
 
 Keep the model files on an SSD: a job reads the files of its model at start (about 35 GiB for LTX-2.3).
 
@@ -196,7 +206,8 @@ advance from its size, and the page counts it down.
 
 ## The API
 
-- `POST /v1/images/generations`, in OpenAI's form: it waits for its job and returns the pictures.
+- `POST /v1/images/generations`, in OpenAI's form: it waits for its job and returns the pictures. `model` is `turbo`, the fast
+  one, or `base`, the finer one; another name, OpenAI's own among them, gets the fast one, and the answer's `model` says so.
 - `GET /api/images`: what the tab can do (its models, their limits) and the recent jobs; `POST /api/images/jobs` starts a job,
   `GET /api/images/jobs/<id>` follows it, `POST /api/images/jobs/<id>/cancel` stops it. A video's MP4 is at
   `/api/images/jobs/<id>/video`.

@@ -1,5 +1,4 @@
-// src/program/serve/batch_identity.hpp - which request of a batch slot a BGEN starts and a BSTOP ends, and which one a STOP
-// is for.
+// src/program/serve/batch_identity.hpp - which request of a batch slot a BGEN starts and a BSTOP ends.
 #pragma once
 
 #include <charconv>
@@ -25,19 +24,31 @@ inline bool parse_batch_identity(const char* text, int& slot, uint64_t& rid, con
     return true;
 }
 
-/// (Lapilli) `line`, as the input thread reads it, told to the STOP flag. A STOP sets it and goes no further (true). A
-/// request's line (GEN, SGEN, BGEN and their kinds) clears it: a STOP read before it was for an earlier request, one read
-/// after it is for this one, even while the command thread is still busy after the one before (its conversation on the way
-/// to disk or RAM, its tiers' last copies) and has not begun it.
+/// (Lapilli) The images' own STOP. `line`, as the input thread reads it: a STOP read after the images' line (ENC and its kinds), and
+/// before any request's, is for the images alone, and the answers under way go on (true: it goes no further). `enc_last` is the
+/// reader's: whether the images' line came after the last request's.
 template <class Flag>
-bool takes_stop(const std::string& line, Flag& stop) {
+bool takes_image_stop(const std::string& line, Flag& enc_stop, bool& enc_last) {
     if (line == "STOP") {
-        stop = true;
-        return true;
+        if (enc_last) enc_stop = true;
+        return enc_last;
     }
     const size_t at = !line.empty() && (line[0] == 'S' || line[0] == 'B') ? 1 : 0;
-    if (line.compare(at, 3, "GEN") == 0) stop = false;
+    if (line.compare(at, 3, "GEN") == 0) enc_last = false;
+    else if (line.compare(0, 3, "ENC") == 0) {
+        enc_stop = false;
+        enc_last = true;
+    }
     return false;
+}
+
+/// (Lapilli) The lines that answer an ENC of `asked` pictures (an ENCV asks for one): the refusal alone, or a line for each picture that was
+/// read (`lines`), then "ENC ERR stopped" when a STOP left some out. The server reads no further than the last line it waits for: one more, of a STOP
+/// seen after the last picture, would answer its next ENC.
+inline std::vector<std::string> enc_answer(std::vector<std::string> lines, size_t asked, const std::string& refused, bool stopped) {
+    if (!refused.empty()) return {"ENC ERR " + refused};
+    if (stopped && lines.size() < asked) lines.push_back("ENC ERR stopped");
+    return lines;
 }
 
 /// The request each slot holds now. A stop names its request: one for an earlier request of the slot does not match

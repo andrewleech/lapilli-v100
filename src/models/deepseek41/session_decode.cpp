@@ -1,5 +1,6 @@
 // src/models/deepseek41/session_decode.cpp - Session drafting and decode windows, row resampling, logprobs, device bias and mask, and the draw prepare.
 #include "models/deepseek41/session_internal.hpp"
+#include "basalt/model/drawn_rows.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -128,6 +129,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     LossyWindow lossy(*this);
     in_prompt_ = false;
     if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};
+    if (!prefillp::may_decode(r.pos, whole_from_)) return {model::Status::Error, kSkippedRows};
     if (r.row_tokens) {
         if (r.n_tokens > kMaxWindow) return {model::Status::Error, "deepseek41: the decode window is too long"};
         std::string err;
@@ -251,8 +253,10 @@ bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
     const bool have_drawn = last_drawn_.drawn && r.tokens != nullptr && last_drawn_.pos == r.pos &&
                             last_drawn_.anchor == r.tokens[0];
     last_drawn_.drawn = false;   // single-use: never pair an older proposal with a later window
-    if (r.drawn_drafts && r.row_tokens && r.n_tokens > 1 && !sampling_.greedy &&
-        sampling_.temperature > 0.0f && sampling_.draw_drafts && have_drawn) {
+    if (r.drawn_rows) {   // (Lapilli) every row a draft was drawn for, a window of one row too
+        if (have_drawn) drawn_n = model::drawn_rows(r, last_drawn_.token, std::min(last_drawn_.n, kDsparkBlock));
+    } else if (r.drawn_drafts && r.row_tokens && r.n_tokens > 1 && !sampling_.greedy &&
+               sampling_.temperature > 0.0f && sampling_.draw_drafts && have_drawn) {
         const int lim = std::min(r.n_tokens - 1, std::min(last_drawn_.n, kDsparkBlock));
         while (drawn_n < lim && last_drawn_.token[drawn_n] == r.tokens[1 + drawn_n]) ++drawn_n;
     }

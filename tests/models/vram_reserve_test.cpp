@@ -22,7 +22,7 @@ int main(int argc, char** argv) {
     // what each model resolves an unset value to, one card
     struct Want { const VramReserveDefault* d; int mib; int split; };
     const Want want[] = {{&kQwen4expReserve, 700, 700}, {&kQwen4A3bReserve, 544, 544}, {&kGemma4Reserve, 1024, 1024}, {&kInkling2Reserve, 1024, 1024},
-                         {&kHy4flashReserve, 1536, 512}, {&kGlm5nextReserve, 0, 0}, {&kDeepseek41Reserve, 0, 0},
+                         {&kHy4flashReserve, 512, 512}, {&kGlm5nextReserve, 0, 0}, {&kDeepseek41Reserve, 0, 0},
                          {&kErnie55Reserve, 0, 0}, {&kMistral5Reserve, 512, 512}, {&kQwen35Reserve, 0, 0}};
     for (const Want& w : want) {
         const std::string n = w.d->arch;
@@ -32,6 +32,9 @@ int main(int argc, char** argv) {
               n + ": unset resolves to the default");
         check(resolve_vram_reserve(true, 333, w.mib, 0).mib == 333, n + ": a value given is kept");
     }
+    // (Lapilli) Hy4-flash on a V100: v0.18's default where one card holds the layers, the table's on a split
+    check(hy4flash_vram_reserve_mib(1, true) == 1536 && hy4flash_vram_reserve_mib(2, true) == 512, "hy4flash: unset, on a V100: 1536, 512 on a split");
+    check(hy4flash_vram_reserve_mib(1, false) == 512 && hy4flash_vram_reserve_mib(2, false) == 512, "hy4flash: unset, on another card: 512");
     // the floors on top of the defaults
     check(resolve_vram_reserve(false, 0, kQwen4expReserve.mib, kFloor).mib == 700, "qwen4exp: the default clears the platform floor");
     check(resolve_vram_reserve(true, 64, kQwen4expReserve.mib, kFloor).mib == kFloor, "qwen4exp: a value under the floor is raised");
@@ -76,6 +79,8 @@ int main(int argc, char** argv) {
         check(std::string(kHy4flashReserve.docs).find(std::to_string(kHy4flashReserve.mib)) != std::string::npos &&
               std::string(kHy4flashReserve.docs).find(std::to_string(kHy4flashReserve.split_card_mib)) != std::string::npos,
               "docs: Hy4-flash's one-card and split values are the table's");
+        check(std::string(kHy4flashReserve.docs).find(std::to_string(kHy4flashV100ReserveMib)) != std::string::npos,
+              "docs: Hy4-flash's value on a V100 is the table's");
         check(kGemma4Reserve.mib == 1024 && std::string(kGemma4Reserve.docs).find("1 GiB") != std::string::npos,
               "docs: Gemma 4 and Inkling's 1 GiB is the table's");
     }

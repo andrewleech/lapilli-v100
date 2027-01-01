@@ -1,5 +1,5 @@
 """(Lapilli, v0.18) Cards that the router lends for a while (Router.lend). With several chat models loaded at once (--max-loaded-models), an
-image job borrows the card of the image server, and that one only (serve/images_cards.py, on_lent_cards): the models of the other cards
+image job borrows the cards of the image server, and those only (serve/images_cards.py, on_lent_cards): the models of the other cards
 go on serving and loading meanwhile. With one at a time, a job borrows every card: only the router's books say which requests came before
 it, and that their answers have ended (those of an engine of several slots, --max-running, hold no fifo).
 
@@ -144,6 +144,14 @@ class CardLoans:
                 raise why
             loan.held = self._idle(loan) and not self.loaded_on(loan)
             return loan.held
+
+    def beside(self, loan: Loan, take):
+        """Another job on cards that are had, beside one that goes on: what `take` gives, or None when a request waits for these cards, or
+        when the server takes none (paused, asleep, stopping). In one step with the books, as lend."""
+        with self.cv:
+            if self._closed() is None and not any(self._on(t.svc, loan) for t in self.queue):
+                return take()
+        return None
 
     def give_back(self, loan: Loan) -> None:
         """The cards are the chat models' again: the requests that waited for them go."""

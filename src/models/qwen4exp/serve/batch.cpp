@@ -4,6 +4,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/decode_host_timing.hpp"
 #include "basalt/core/window_clock.hpp"
+#include "basalt/model/drawn_rows.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
 
@@ -177,24 +178,27 @@ bool Engine::round_begin(int running, std::string& e) {
         // held captures nothing)
         int why = 0, why_v = -1, why_r = 0;
         if (!pipe_batch_on || n_stages != 2) why = 1;
-        else if (std::any_of(vis_slot.begin(), vis_slot.end(), [](const SlotVision& s) { return !s.imgs.empty(); })) why = 2;
-        else if (xq_stage != 0 || ba_job || !pending.empty()) why = 3;
-        else if (!pipe_experts_home()) why = 7;
+        else if (xq_stage != 0 || ba_job || !pending.empty()) why = 2;
+        else if (!pipe_experts_home()) why = 6;
         else {
             basalt::core::Verifier* const vs[4] = {chains_[0].v0, chains_[0].v1, chains_[1].v0, chains_[1].v1};
+            const int narrow = serial_rows();   // every row count of the ordinary windows; the wide ones are the pipeline's alone
             for (int k = 0; k < 4 && why == 0; ++k) {
-                if (!vs[k]->zero_doorbell()) why = 4;
-                else if (vs[k]->batch_streamed()) why = 5;
+                if (!vs[k]->zero_doorbell()) why = 3;
+                else if (vs[k]->batch_streamed()) why = 4;
                 else
-                    for (int R = 1; R <= ver.max_t() && why == 0; ++R)
-                        if (!vs[k]->batch_rows_held(R)) { why = 6; why_r = R; }
+                    for (int R = 1; R <= narrow && why == 0; ++R)
+                        if (!vs[k]->batch_rows_held(R)) { why = 5; why_r = R; }
                 if (why != 0) why_v = k;
             }
+            // the wider windows need theirs too: with one gone (evicted for room) the pipeline goes on with the ordinary rows
+            for (int k = 0; k < 4 && why == 0 && pipe_wide_; ++k)
+                for (int R = narrow + 1; R <= ver.max_t() && pipe_wide_; ++R)
+                    if (!vs[k]->batch_rows_held(R)) pipe_drop_wide("a wide window's graphs were evicted");
         }
         pipe_ok_ = why == 0;
         if (pipe_batch_on && !o.diag_batch_check && why != pipe_why_) {   // once per change
-            static const char* const text[8] = {"on", "off: no second chain", "off: pictures are loaded (the image positions reach one chain)",
-                                                "off: an expert swap is in flight", "off: a verifier's windows ring the host (not zero-doorbell)",
+            static const char* const text[7] = {"on", "off: no second chain", "off: an expert swap is in flight", "off: a verifier's windows ring the host (not zero-doorbell)",
                                                 "off: a slot's K/V is streamed", "off: a row count's graphs are not captured",
                                                 "off: experts are out of VRAM"};
             basalt::log::info("basalt batch", "pipe batch: %s (verifier %d of A0 A1 B0 B1, rows %d)", text[why], why_v, why_r);
@@ -212,6 +216,18 @@ bool Engine::round_begin(int running, std::string& e) {
 bool Engine::slot_windows(Session* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e) {
     WinArgs w;
     return slot_windows_s0(ss, reqs, n, 0, w, e) && slot_windows_s1(w, e);
+}
+
+uint64_t Session::adapter_id(const std::string& name, bool& known) const {
+    return basalt::adapter::id_of(e_.g.adapters, name, known);
+}
+
+bool Session::adapter_decode_only(uint64_t id) const {
+    return basalt::adapter::decode_only_of(e_.g.adapters, id);
+}
+
+void Session::set_adapter(uint64_t id) {
+    if (e_.g.adapters != nullptr) e_.slot_adapter[(size_t) b_] = e_.g.adapters->by_id(id);
 }
 
 bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequest* reqs, int n, int c, WinArgs& w, std::string& e) {
@@ -251,21 +267,26 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
             sp.q_p = nullptr;
             sp.q_n = 0;
             const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
-            if (df_on && draw_scale > 0.0f && sp.draw_drafts && !sp.greedy && sp.temperature > 0.0f && r.drawn_drafts &&
-                r.n_tokens > 1 && drawn[i].valid && (!pipe_batch_on || drawn[i].bank == (c & 1)) &&
-                drawn[i].pos == r.pos && drawn[i].anchor == r.tokens[0] &&
-                r.n_tokens - 1 <= drawn[i].n && r.n_tokens - 1 <= s.n_dr_) {
-                bool match = true;
-                for (int j = 0; j < r.n_tokens - 1; ++j)
-                    if (r.tokens[j + 1] != s.dr_[j]) { match = false; break; }
-                if (match) {
-                    sp.n_drawn = r.n_tokens - 1;
+            if (df_on && draw_scale > 0.0f && sp.draw_drafts && !sp.greedy && sp.temperature > 0.0f &&
+                drawn[i].valid && (!pipe_batch_on || drawn[i].bank == (c & 1)) &&
+                drawn[i].pos == r.pos && drawn[i].anchor == r.tokens[0]) {
+                const int made = std::min(drawn[i].n, s.n_dr_);
+                int rows = 0;
+                if (r.drawn_rows) {   // (Lapilli) every row a draft was drawn for, whatever the window's tokens
+                    rows = basalt::model::drawn_rows(r, s.dr_, made);
+                    sp.drafts = dflash2.keep_slot_drafts(s.b_, s.dr_, rows);
+                } else if (r.drawn_drafts && r.n_tokens - 1 <= made && std::equal(r.tokens + 1, r.tokens + r.n_tokens, s.dr_)) {
+                    rows = r.n_tokens - 1;
+                }
+                if (rows > 0) {
+                    sp.n_drawn = rows;
                     sp.q_ids = dflash2.slot_q_ids_dev(s.b_, drawn[i].bank);
                     sp.q_p = dflash2.slot_q_p_dev(s.b_, drawn[i].bank);
                     sp.q_n = dflash2.config().top_k;
                 }
             }
             ch.v0->set_slot_sampling(s.b_, sp);
+            if (g.adapters != nullptr) ch.v0->set_slot_adapter(s.b_, adapter_of(s.b_));
         }
         lens[i] = r.n_tokens;
         pos[i] = r.pos;
@@ -303,13 +324,22 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
         drive.d.layers = 0;
         drive.d.experts = 0;
         drive.d.failed = false;
+        drive.d.row_adapter = nullptr;
+        if (adapter_of(slots[0]) >= 0 && g.adapters->experts()) {
+            row_adapter.clear();
+            for (int i = 0; i < n; ++i) row_adapter.insert(row_adapter.end(), (size_t) lens[i], adapter_of(slots[i]));
+            drive.d.adapters = g.adapters;
+            drive.d.row_adapter = row_adapter.data();
+        }
     }
-    if (!finish_loan_return(!ver.loan_cpu_misses(R), e)) return false;
+    // A multi-slot server waits for the whole publication, never routing around a missing expert.
+    if (!finish_loan_return(o.batch > 1 || !ver.loan_cpu_misses(R), e)) return false;
     w.n = n;
     w.R = R;
     w.w0 = Clock::now();
     if (!ch.v0->run_slot_segs_one(slots, lens, n, tok, pos, win_pool_fn, w.chain != 0 ? (void*) &split_drive_b : win_pool_user, ch.out, e)) {
         if ((!w.piped || !ch.v0->zero_doorbell()) && drive.d.failed && drive.d.fail) e = drive.d.fail;
+        if (!w.piped && drive.d.failed) ch.v0->fold_revoke_window();   // the verifier confirmed a window whose pool failed
         return false;
     }
     return true;
@@ -327,6 +357,7 @@ bool Engine::slot_windows_s1(WinArgs& w, std::string& e) {
     const bool rang = !w.piped || !(ch.v0->zero_doorbell() && ch.v1->zero_doorbell());   // a piped window that rang the host
     if (!ok || (rang && drive.d.failed)) {
         if (rang && drive.d.failed && drive.d.fail) e = drive.d.fail;
+        if (rang && drive.d.failed) ch.v0->fold_revoke_window();   // the verifier confirmed a window whose pool failed
         return false;
     }
     if (loan_return_.active()) note_loan_window();
@@ -334,6 +365,7 @@ bool Engine::slot_windows_s1(WinArgs& w, std::string& e) {
     const int n = w.n;
     ch.rows = R;
     ch.segs = n;
+    if (ch.v0->fold_on()) ch.ticket = ch.v0->fold_ticket();
     if (!w.piped) measure_link(w.chain);
     bt_run += std::chrono::duration<double, std::milli>(Clock::now() - w.w0).count();
     ++bt_windows;

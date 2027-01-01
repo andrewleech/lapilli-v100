@@ -8,10 +8,14 @@
 // segment's attention reading and writing its own session's caches.
 #pragma once
 
+#include "basalt/core/cell_copy.hpp"
+
 #include "basalt/core/capture_or_direct.hpp"   // (Lapilli) a window whose graph finds no memory
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/expert_map.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/graph.hpp"
 #include "basalt/kernels/dense_mmvq.hpp"   // (Lapilli, V100) the drafter's head: the index's activations
 #include "basalt/core/head_draws.hpp"
@@ -49,6 +53,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::models::gemma4 {
@@ -151,6 +156,7 @@ protected:
     cudaStream_t batch_stream() const override { return stream_; }
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override;
+    bool batch_end(std::optional<cudaError_t> synced) override;
     bool batch_forward(const model::BatchView& v, std::string&) override;
     void batch_take(const model::BatchView& v, int i) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
@@ -159,7 +165,7 @@ protected:
 public:
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
-    model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override;
+    model::Result encode_image(const uint8_t* data, size_t bytes, const vision::ImageSizing&, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override;
     void images_done() override { m_.encoder().release(); }
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                      const model::PrefillCallbacks&) override;
@@ -194,15 +200,21 @@ public:
     // session_state.cpp
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
+    int64_t checkpoint_lag_rows() const override { return kChunk; }
     model::Result running_restored(int64_t pos, const uint8_t*) override;
 
-    int cell_format() const { return m_.kv_type() == KvType::F8 ? 1 : 3; }   // 3: fp16, 1: E4M3
+    int cell_format() const { return m_.kv_type() == KvType::F4 ? 5 : m_.kv_type() == KvType::F8 ? 1 : 3; }   // 3: fp16, 1: E4M3, 5: NVFP4
     size_t cell_bytes(int l) const;
     size_t cells_bytes(int64_t positions) const override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    bool copies_cells() const override { return true; }
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
+    uint64_t kv_room_wanted(int64_t positions) override;
+    void kv_room_take() override;
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     int prefill_window_rows() const override { return pooled_.empty() ? 0 : kChunk; }
@@ -216,6 +228,7 @@ public:
     std::vector<CardExperts> experts_by_card() const override;
 
 private:
+    bool cells_plan(const Session& from, int64_t positions, core::CellCopyPlan& plan) const;
     static model::Result stale() {
         return {model::Status::Error, "gemma4: a failed read left the conversation's state unknown: start it over or restore a checkpoint"};
     }
@@ -312,6 +325,8 @@ private:
     cudaEvent_t stage_ev_[kStage] = {};
     uint64_t stage_n_ = 0;
     std::vector<int32_t> hist_;
+    int64_t cells_valid_ = 0;                // completed contiguous cells; history alone does not establish them
+    std::vector<std::pair<Session*, int64_t>> batch_cells_;
     bool stale_ = false;
     core::HeadDraws draws_;                  // the request's bias and the requests on the last window's head rows
     int32_t* d_hist_ = nullptr;

@@ -439,7 +439,7 @@ class FakeAdmission:
     def room_may_ask(self, *args):
         return True
 
-    def join(self, priority=0, pinned_session=None, blocked=None):   # (Lapilli) AdmissionQueue.join's priority
+    def join(self, session, blocked=None, priority=0):              # (Lapilli) AdmissionQueue.join's priority
         return 1
 
     def may_go(self, ticket, busy):

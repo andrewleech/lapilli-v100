@@ -1,0 +1,44 @@
+/* (Lapilli, v0.19) What Ctrl+P puts on paper, loaded for print alone (lapilli.html): the whole conversation, or the whole of the view shown,
+   dark on white whatever the theme, without what is only there to be clicked. The page itself is as high as the window: printed as it
+   is, one sheet had what the screen showed. */
+:root, [data-theme="dark"] {
+  --fond: #fff; --surface: #fff; --surface-2: #f3f1ed; --surface-3: #ebe7e1; --ligne: #cfc8bd; --ligne-douce: #e3ded6; --moi-fond: #f3f1ed;
+  --encre: #1c1917; --encre-2: #292524; --encre-douce: #57504a; --accent: #c2410c; --accent-vif: #ea580c; --accent-texte: #b23a0b;
+  --attente-teinte: #fff5e1; --attente-texte: #8a4b00; --danger-teinte: #fdecec; --danger-texte: #b91c1c;
+  --code-fond: #fff; --code-encre: #1c1917; --code-tete: #57504a; color-scheme: light;
+}
+*, *::before, *::after { animation: none !important; transition: none !important; box-shadow: none !important; }
+
+/* the sheets take the height they need */
+html, body { height: auto; }
+body, .vue--discussion, .fil-col, .fil, .msg, .msg__contenu, .outils, .fin, .imagier { display: block; }
+body, .vue--defile, .fil-defile, .code-bloc, .code-bloc pre, .md-table-defile { overflow: visible; }
+.reflexion__corps, .outil__corps, .compaction__corps > .reponse { max-height: none; overflow: visible; }
+.corps, .vue, .fil-col { position: static; }
+.fil, .moniteur, .imagier { max-width: none; min-height: 0; padding: 0 1px; }
+.entete, .convs, .voile, .saisie-zone, .vers-bas, .tiroir, .annonces, .infobulle, .msg__avatar, .meta-actions, .fin-note__actions, .chevron,
+.code-bloc__tete .btn, .reflexion:not([open]), .im-creer, .sous-onglets { display: none !important; }
+
+/* the conversation */
+.msg { margin: 0 0 22px; }
+.msg--compaction { padding: 0; }
+.msg__contenu > * + *, .outils > * + *, .fin > * + *, .msg--moi > * + * { margin-top: 8px; }
+.msg--moi :is(.pieces-msg, .images-msg) { max-width: none; }
+.msg--moi .bulle { width: fit-content; margin-left: auto; border: 1px solid var(--ligne); }
+.md h2::before, .md ul > li::before { -webkit-print-color-adjust: exact; print-color-adjust: exact; }      /* a background, which browsers leave out */
+.md table { font-size: 12.5px; }
+.md th, .md td { padding: 6px 10px !important; }
+.code-bloc pre code { white-space: pre-wrap; overflow-wrap: anywhere; }                 /* nothing scrolls on paper */
+.code-bloc pre code [class] { color: inherit !important; background: none !important; }    /* its colors are made for a dark background */
+.code-bloc__tete { border-bottom-color: var(--ligne-douce); }
+.md :is(h1, h2, h3, h4, h5, h6), .code-bloc__tete, .msg--moi .bulle { break-after: avoid; }
+.msg__meta { min-height: 0; break-before: avoid; }
+.md tr, .md img, .image-msg, #vue-moniteur .carte { break-inside: avoid; }
+.md p, .md li { orphans: 3; widows: 3; }
+
+/* About is a window over the page, and so is an image opened in full: they are printed alone */
+body:has(.reglages[open], .visionneuse, .im-visionneuse:not([hidden])) .corps { display: none; }
+.reglages[open] { position: static; width: auto; height: auto; overflow: visible; }
+.reglages__cadre, .reglages__panneau { display: block; height: auto; }
+.reglages__cote, .reglages__barre { display: none; }
+.reglages__defile { overflow: visible; padding: 0 1px; }

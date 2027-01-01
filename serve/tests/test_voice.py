@@ -624,6 +624,18 @@ class Cards(Case):
             v.mouths["*", "qwen3"] = ((), types.SimpleNamespace(card=1, engine="qwen3"), runs)
             self.assertEqual(v.cards()[1].free_mib, 28000 + 2900 + 1800)
 
+    def test_every_card_of_the_images_is_held(self):
+        """--images-card as the command line gives it: a text, which no card's number equals."""
+        from serve.config import build_parser
+        r = OneRouter(Svc([2]))
+        v = Voice(VoiceConfig(str(self.dir), "speech"), r, self.dir / "kept.json")
+        self.addCleanup(v.close)
+        for words, held in (([], {0, 2}), (["--images-card", "1"], {1, 2}), (["--images-card", "0,1"], {0, 1, 2})):
+            card = build_parser().parse_args(words).images_card
+            r.images = types.SimpleNamespace(files=lambda: {"turbo": {}}, cfg=types.SimpleNamespace(card=card))
+            with self.subTest(words=words):
+                self.assertEqual(v._held(), held)
+
     def test_before_the_models_are_checked(self):
         v = Voice(VoiceConfig(str(self.dir)), OneRouter(), self.dir / "kept.json")
         self.addCleanup(v.close)

@@ -7,7 +7,9 @@
 #include "qsa_select_scores.cuh"
 #include "qsa_select_seg.cuh"
 #include "qsa_select_topk.cuh"
+#include "qsa_select_topk_v70.cuh"
 
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/progress.hpp"
@@ -256,7 +258,7 @@ bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const flo
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                         const QsaShapes& s, int32_t* ids, void* stream) {
     if (nq <= 0) return;
-    if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s)) {
+    if (s.idx_block != R || cap < qsa_selection_capacity(s)) {
         basalt::log::error("basalt", "qsa_block_topk: unsupported geometry or cap");
         core::end_engine(1);
     }
@@ -395,7 +397,7 @@ bool launch_cluster_size(const float* scores, const int32_t* steps, int64_t nq, 
 bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                          const QsaShapes& s, int32_t* ids, void* stream, int cluster_size, bool one_wave_only) {
     if (nq <= 0) return true;
-    if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s) || nq > 65535 || max_blocks <= 0) return false;
+    if (s.idx_block != R || cap < qsa_selection_capacity(s) || nq > 65535 || max_blocks <= 0) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
     const ClusterCaps cc = cluster_caps_for_device(dev);
@@ -422,12 +424,22 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     if (topk_cluster_launch(scores, steps, nq, max_blocks, cap, s, ids, stream, 0, true)) return;
     const int64_t reach = max_blocks;
     const int64_t fit = (int64_t) TK_T * TK_PER;
+    static const bool v70 = core::exp_flag("qsa_topk_v70", core::kCudaCC == 70 ? 1 : 0) != 0;
+    if (v70 && s.idx_block == R && cap >= qsa_selection_capacity(s)) {   // (Lapilli) a V100's own pair, at every size of a batch
+        if (reach > fit)
+            block_topk_v70_wide_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        else
+            block_topk_v70_kernel<TK_PER><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_topk: %s", cudaGetErrorString(e)); core::end_engine(1); }
+        return;
+    }
     constexpr int64_t kWideMinBlocks = 4608;   // a prompt batch below ~18K cells is faster on the reference kernel
     if (reach > fit && active_blocks > 0 && active_blocks < kWideMinBlocks) {
         qsa_block_topk_ref(scores, steps, nq, max_blocks, cap, s, ids, stream);
         return;
     }
-    if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s)) {
+    if (s.idx_block != R || cap < qsa_selection_capacity(s)) {
         basalt::log::error("basalt", "qsa_block_topk: unsupported geometry or cap");
         core::end_engine(1);
     }

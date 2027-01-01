@@ -26,8 +26,8 @@ refuses it.
   router ranks by: the log probability for a softmax router (Flash-Next), the biased score `s + bias` for a sqrt-softplus or
   sigmoid one (DeepSeek, Hy4, ERNIE-5.5). The weights stay the router's own scores of the picked experts, normalised over the picks as the
   model normalises them. LAMBDA is in (0, 16]; the flag alone is each model's own default (0.5 on Flash-Next, 0.1 on
-  DeepSeek, 0.01 on Hy4, 0.05 on ERNIE-5.5), since the scores' scales differ. On Qwen4-35B-A3B it changes nothing: its biased pick is
-  written for 512 experts, ten a token, and that model has 256, eight a token.
+  DeepSeek, 0.01 on Hy4, 0.05 on ERNIE-5.5), since the scores' scales differ. Qwen4-35B-A3B turns it off, and its start says so: the
+  biased pick is written for 512 experts, ten a token, and that model has 256, eight a token.
 
 "Held" means a main-card slot or a second card's. Both flags are off for prompts and for the drafters' own routing, and off when
 every expert is held by a GPU (nothing to skip). DeepSeek and Hy4 read which experts are held at the start of each decode window,
@@ -98,6 +98,16 @@ for quick checks and reproducing those numbers.
   (used from 1,024-token chunks) and split prompt across cards the gate does not reach; those are measured separately
   ([Flash-Next prefill](qwen38-flash-next.md#prefill)). Inkling 2 Mini's halves run its FP4 experts.
 - **Determinism:** two runs of one build match row for row, with the tiers pinned (see [greedy identity](#greedy-identity)).
+- **Batch slots:** `tools/ppl_gate.py --parallel N` scores the chunks N at a time in batch slots (waves of `BGEN` requests with
+  `--max-running N`). Requests that get `BWAIT` retry in submission order after the admitted slots finish. An entire round
+  waiting, five minutes without an admission or slot completion, or missing or duplicate scores fails the run. Each chunk
+  must cover the same positions in `rows.tsv` as in a solo run, once per pass. Only `ppl=K` rows identify their chunk.
+  Use a solo `GEN` for `score=N`. A batch slot rejects it before writing any text or binary rows.
+- **Paired report:** `tools/concurrent_kld.py suite OUT.json` writes the fixed-window manifest (the bench fixtures plus
+  degenerate controls, deterministic by seed), and `concurrent_kld.py report --base DIR --arm NAME=DIR` summarises each arm's
+  `rows.tsv` paired against the base run on their common rows (the paired row count, the mean paired |ΔKLD| and the identical-row
+  percentage beside each arm's own summary). Repeated passes pair in order. The report and `ppl_gate.py --diff` stop when a
+  pair has another target token or another reference.
 
 ### The BF16 reference
 

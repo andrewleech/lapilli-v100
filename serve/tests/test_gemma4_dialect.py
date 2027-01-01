@@ -6,10 +6,11 @@ import random
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from serve.engine.mock import MockEngine
 from serve.frontend import openai_to_messages
-from serve.models import dialect_for
+from serve.models import dialect_for, gemma4
 from serve.models.gemma4 import (BOS, CALL, CALL_END, CHANNEL, CLOSE, END_TURN, EOS, HEAD, IMAGE, IMAGE_END, IMAGE_PAD,
                                  OWN_TOKENS, QUOTE, RESPONSE, Gemma4, Gemma4Parser)
 from serve.prompt import PromptText
@@ -306,6 +307,51 @@ class Parse(unittest.TestCase):
                     (body, chunk),
                 )
 
+    def test_top_level_whitespace_and_json_quoted_keys(self):
+        for body, args in (
+            ('city:<|"|>Paris<|"|>, n:3', {"city": "Paris", "n": 3}),
+            (' tool_names : ["alert"] , opts : {} ', {"tool_names": ["alert"], "opts": {}}),
+            ("   ", {}),
+            (' <|"|>a b<|"|> : <|"|>x<|"|> , <|"|>c<|"|> : 2 ', {"a b": "x", "c": 2}),
+            ('"tool_names": ["alert"], "count": 2', {"tool_names": ["alert"], "count": 2}),
+            (r'"caf\u00e9" : "r\u00e9sum\u00e9" , "a:b,c" : 1', {"café": "résumé", "a:b,c": 1}),
+            (r'"\uD83D\ude00": true', {"\U0001f600": True}),
+            ('a: 1, ', {"a": 1}),
+        ):
+            for chunk in splits(body):
+                events = parse(call("enable_tools", body), chunk)
+                streamed = "".join(e.text for e in events if e.kind == "tool_args")
+                self.assertEqual(json.loads(streamed), args, (body, chunk))
+                self.assertEqual(
+                    [(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
+                    [("enable_tools", args)],
+                    (body, chunk),
+                )
+        # Whitespace before a canonical string value still streams incrementally.
+        events = parse(call("f", 'a: <|"|>one two<|"|>'), 1)
+        pieces = [e.text for e in events if e.kind == "tool_args"]
+        self.assertGreater(len(pieces), 5)
+        self.assertEqual(json.loads("".join(pieces)), {"a": "one two"})
+        # Non-streaming tool collection produces the same arguments.
+        non_stream = parse(call("enable_tools", ' "tool_names" : ["alert"] , opts : {} '), 3, stream_tools=False)
+        self.assertEqual([(e.kind, e.call.name, e.call.arguments) for e in non_stream],
+                         [("tool_call", "enable_tools", {"tool_names": ["alert"], "opts": {}})])
+
+    def test_malformed_and_truncated_top_level_quoted_keys(self):
+        for body, args in ((r'"\u12zz":1', "{"), ('"a" 1', "{"), ('<|"|>a<|"|> 1', "{"), ('a:1, "b" 2', '{"a":1')):
+            reply = "Before." + call("f", body) + "After."
+            for chunk in splits(reply):
+                events = parse(reply, chunk)
+                self.assertEqual("".join(e.text for e in events if e.kind == "tool_args"), args, (body, chunk))
+                self.assertFalse([e for e in events if e.kind == "tool_call"], body)
+                self.assertEqual("".join(e.text for e in events if e.kind == "content"), "Before.After.", (body, chunk))
+        head = CALL + "call:f{"
+        for cut, want in (('a:1, "b', '{"a":1'), ('a:1, "b" ', '{"a":1'), ('a:1, <|"|>b<|"|> ', '{"a":1'), ('a: ', "{")):
+            for chunk in splits(cut):
+                events = parse(head + cut, chunk)
+                self.assertEqual("".join(e.text for e in events if e.kind == "tool_args"), want, (cut, chunk))
+                self.assertFalse([e for e in events if e.kind == "tool_call"], cut)
+
     def test_a_string_is_streamed_as_it_arrives(self):
         reply = call("f", 'a:<|"|>one two<|"|>')
         events = parse(reply, 1)
@@ -395,6 +441,21 @@ class Parse(unittest.TestCase):
             self.assertEqual(json.loads(streamed), {"text": payload, "n": 7}, chunk)
             calls = [(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"]
             self.assertEqual(calls, [("f", {"text": payload, "n": 7})], chunk)
+
+    def test_a_long_list_argument_is_read_once(self):
+        items = [{"id": i, "tags": ["a", "b"]} for i in range(300)]
+        body = "[" + ",".join('{id:%d,tags:[%sa%s,"b"]}' % (i, QUOTE, QUOTE) for i in range(300)) + "]"
+        with mock.patch("serve.models.gemma4._scalar", wraps=gemma4._scalar) as scalar:
+            got = merged(parse(call("f", "x:" + body), 8, tools=[{"name": "f", "parameters": {}}]))
+        self.assertEqual(got[-1], ("call", "f", {"x": items}))
+        self.assertLess(scalar.call_count, 10 * len(items))         # three values an item, each looked at a few times
+
+    def test_a_long_string_in_a_list_is_decoded_once(self):
+        item = 'say "hi" \\ 😀\n' * 100
+        with mock.patch("serve.models.gemma4._json_str", wraps=gemma4._json_str) as decode:
+            got = merged(parse(call("f", "x:[" + json.dumps(item) + "]"), 3, tools=[{"name": "f", "parameters": {}}]))
+        self.assertEqual(got[-1], ("call", "f", {"x": [item]}))
+        self.assertEqual(decode.call_count, 1)
 
     def test_truncated_and_aborted_long_string_tool_argument(self):
         # Truncated mid-string (and mid-QUOTE): the call stays open where the string was cut.

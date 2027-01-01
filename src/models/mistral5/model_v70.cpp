@@ -3,11 +3,11 @@
 
 #include "basalt/kernels/mx8_v70.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <vector>
 
 namespace basalt::models::mistral5 {

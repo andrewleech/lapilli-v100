@@ -78,11 +78,7 @@ public:
         return {{"<|endoftext|>", "<|user|>", "<|observation|>"}, "<|assistant|>", "<|image|>", "<|video|>", "", ""};
     }
 
-    // The name follows `<tool_call>` with nothing between them, so it is delimited by the `<arg_key>` that opens the
-    // first parameter; a parameter's name ends at the `<arg_value>` that opens its value, and both string and
-    // non-string values are written the same way. GLM writes one `<tool_call> .. </tool_call>` block per call.
-    // (Lapilli) `<arg_key>` opens each parameter, and a call without any has none: as `fn_mid` it stood once in every call,
-    // so a second parameter was written without it, which no reader finds.
+    // Each parameter opens with `<arg_key>`. A call without parameters closes right after the function name.
     program::grammar::ToolForm tool_form() const override {
         program::grammar::ToolForm f;
         f.call_open = "<tool_call>";

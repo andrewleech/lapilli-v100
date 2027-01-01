@@ -31,6 +31,8 @@
 // reference rounds to bf16 at every step; a draft only changes the speed (the target verifies every row).
 #pragma once
 
+#include "basalt/core/cell_copy.hpp"
+
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/elastic_array.hpp"
@@ -50,6 +52,7 @@
 #include <cstdio>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::prefill::mmq {
@@ -200,6 +203,13 @@ public:
         while (k < lim && ids_h_[k] == drafts[k]) ++k;
         return k;
     }
+    /// (Lapilli) The drafts drawn after `anchor` at `pos` by the last solo block, for one window (DecodeRequest::drawn_rows):
+    /// their count, 0 when there are none for that place or a window has had them.
+    int take_drawn(int64_t pos, int32_t anchor) {
+        const bool here = std::exchange(drawn_active_, false) && block_pos_ == pos && block_anchor_ == anchor;
+        return here ? drawn_n_ : 0;
+    }
+    const int32_t* ids_host() const { return ids_h_; }
     /// Whether the last completed solo draft block was drawn stochastically and matches `drafts[0..n)`.
     bool drawn_ready(const int32_t* drafts, int n) const { return n > 0 && drawn_prefix(drafts, n) == n; }
     const int32_t* ids_dev() const { return ids_d_; }
@@ -225,6 +235,8 @@ public:
     bool save_cells(std::vector<core::ConversationKv>& kv, int64_t positions, void* stream) const;
     /// Restores from kv[at..]; `at` moves past what it read. False when kv holds no drafter cells of that shape.
     bool restore_cells(const std::vector<core::ConversationKv>& kv, size_t& at, int64_t positions, void* stream);
+    bool cells_plan(const DsparkHook& from, int64_t positions, core::CellCopyPlan& plan, int device,
+                    cudaStream_t to_stream, cudaStream_t from_stream) const;
 
 private:
     friend class DsparkBatch;
@@ -325,6 +337,7 @@ public:
     model::Result draft(DsparkHook* const* hooks, const int32_t* anchors, const int64_t* pos, const int* n, int count,
                         void* stream);
     model::Result take(int slot, int pending, int32_t* ids, float* conf, int max_n, int& n);
+    void* pending_stream() const;
 
 private:
     void* dev(size_t bytes, bool& ok);

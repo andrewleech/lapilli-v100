@@ -258,6 +258,19 @@ class RouteTest(unittest.TestCase):
         self.assertEqual(self.post("/api/conversations/share", {"on": False})[1]["shared"], False)
         self.assertEqual(self.post("/api/conversations/get", {"ids": ["a1"]})[0], 409)
 
+    def test_a_long_conversation_is_kept_whole(self):
+        # the page sends a conversation with its pictures in it: far more than the 64 KiB of the other routes
+        self.post("/api/conversations/share", {"on": True})
+        long = conv("a1", 1000)
+        long["messages"] = [*long["messages"], {"role": "user", "content": "one more", "images": ["data:image/png;base64," + "iVBO" * (1 << 18)]}]
+        self.assertGreater(len(json.dumps(long)), 1 << 20)
+        code, body = self.post("/api/conversations/put", {"conversation": long})
+        self.assertEqual((code, body.get("kept")), (200, "page"), body)
+        self.assertEqual(self.post("/api/conversations/get", {"ids": ["a1"]})[1]["conversations"], [long])
+        with mock.patch.object(P, "MAX_BYTES", 1 << 20):
+            code, body = self.post("/api/conversations/put", {"conversation": {**long, "modifie": 2000}})
+        self.assertEqual((code, body["error"]["message"]), (413, "a conversation holds at most 1 MB on the server, its images included"))
+
     def test_a_title_cut_in_the_middle_of_an_emoji_is_kept(self):
         # the page cuts a title at 80 of JavaScript's characters, an emoji being two of them
         self.post("/api/conversations/share", {"on": True})

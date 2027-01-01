@@ -8,6 +8,8 @@
 // --rows N ...: only the Flash-Next's shapes, 64 experts of N rows a launch, as a prompt's, twenty launches each
 // --gateless N ...: the same for Mistral 5's
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/cpu/mxfp4_avx512.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_v70.hpp"
 #include "mmq_random_blocks.hpp"
@@ -15,7 +17,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -310,6 +311,22 @@ void check(const Pack& p, std::mt19937& rng) {
         const std::vector<float> o = down(card.out.as<float>() + (size_t) r * p.embd, (size_t) p.embd);
         diff += std::memcmp(o.data(), a.data() + (size_t) r * p.embd, o.size() * 4) != 0;
     }
+    // the same experts with down's matrix by columns, in the engine's order: the same bits
+    if (p.dt == GGML_TYPE_MXFP4 && basalt::kernels::cpu::mxfp4_sparse_down_fits(p.embd, p.ff)) {
+        std::vector<uint8_t> turned = p.blobs;
+        for (int e = 0; e < E; ++e) basalt::kernels::cpu::mxfp4_permute_down_colmajor(turned.data() + p.stride * (size_t) e + p.down_at, p.embd, p.ff);
+        up(card.blobs.p, turned.data(), turned.size());
+        ck(cudaMemset(card.out.p, 0, (size_t) R * p.embd * 4), "memset");
+        v70::Group g = card.group(c, 0, E);
+        g.down_by_columns = true;
+        v70::experts(g, card.x16.as<uint16_t>(), card.src.as<int32_t>(), card.h16.as<uint16_t>(), card.out.as<float>(), nullptr);
+        ck(cudaDeviceSynchronize(), "down by columns");
+        const std::vector<float> o = down(card.out.as<float>(), (size_t) R * p.embd);
+        size_t other = 0;
+        for (size_t i = 0; i < a.size(); ++i) other += std::memcmp(&a[i], &o[i], 4) != 0;
+        if (other) std::printf("down by columns: %zu values of %zu differ\n", other, a.size());
+        diff += other;
+    }
     // random blocks mix scales of twelve binades in a row: their sums cancel more, and the same roundings weigh more
     const bool bad = !(own.first < (quantized(p.gt) && quantized(p.ut) && quantized(p.dt) ? 4e-3 : 8e-3)) || diff != 0;
     fails += bad;
@@ -345,14 +362,18 @@ int main(int argc, char** argv) {
                 for (int k = 1; k < 4; ++k)
                     for (int e = 0; e < E; ++e) g.add(g.blob[e], g.row[e], g.rows[e]);
                 const auto go = [&] { v70::experts(g, card.x16.as<uint16_t>(), card.src.as<int32_t>(), card.h16.as<uint16_t>(), card.out.as<float>(), nullptr); };
-                go();
-                ck(cudaDeviceSynchronize(), "sync");
-                const auto a = std::chrono::steady_clock::now();
-                for (int k = 0; k < 20; ++k) go();
-                ck(cudaDeviceSynchronize(), "sync");
-                const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - a).count() / 20;
-                const double fl = 8.0 * c.bounds.back() * (gateless ? 2 : 3) * p.ff * p.embd;
-                std::printf("%4d rows an expert, %d experts: %7.0f us, %5.1f an expert (%4.1f TFLOP/s)\n", N, g.n, us, us / g.n, fl / us * 1e-6);
+                for (int turn = 0; turn < (gateless ? 2 : 1); ++turn) {   // then down's matrices by columns
+                    g.down_by_columns = turn == 1;
+                    go();
+                    ck(cudaDeviceSynchronize(), "sync");
+                    const auto a = std::chrono::steady_clock::now();
+                    for (int k = 0; k < 20; ++k) go();
+                    ck(cudaDeviceSynchronize(), "sync");
+                    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - a).count() / 20;
+                    const double fl = 8.0 * c.bounds.back() * (gateless ? 2 : 3) * p.ff * p.embd;
+                    std::printf("%4d rows an expert, %d experts%s: %7.0f us, %5.1f an expert (%4.1f TFLOP/s)\n", N, g.n, turn ? ", down by columns" : "", us,
+                                us / g.n, fl / us * 1e-6);
+                }
             }
             return 0;
         }

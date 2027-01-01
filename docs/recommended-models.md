@@ -23,13 +23,17 @@ an indexer), 256 experts of which 8 are chosen for each token and a shared one b
 and the model's own MTP drafter in the pack. Its n-gram table stays on the disk and is read at every token: keep the pack on
 an NVMe drive.
 
-Two packs of the same model, at the same speed. Pick one:
+Two packs of the same model. Take the second one, or the first if you want nothing to be built:
 
 - **Qwen4-35B-A3B**: the pack as Basalt published it. Nothing to build.
-- **Qwen4-35B-A3B, GPTQ**: the same pack with the experts of Basalt's newer pack, calibrated by GPTQ. Its answers are closer
-  to the full-precision model's: over 417 conversations, a divergence (KLD) of 0.0702 against 0.0892, and the same first
-  token as the full model 93.7% of the time against 92.9%. It writes and reads at the speed of the first one. About,
-  **Models**, builds it from the first pack and about 18 GB of the newer one.
+- **Qwen4-35B-A3B, GPTQ 1207**: the same pack with the experts of Basalt's newer pack, calibrated by GPTQ, and the newer
+  drafter Qwen published on 7 December 2026. Its answers are closer to the full-precision model's: over 417 conversations, a
+  divergence (KLD) of 0.0702 against 0.0892, and the same first token as the full model 93.7% of the time against 92.9%. The
+  drafter changes no answer, only how fast it is written. About, **Models**, builds it from the first pack and about 18 GB of
+  two newer ones.
+
+If you have **Qwen4-35B-A3B, GPTQ**, the pack of Lapilli v0.12 to v0.18, it runs as before, under the same name. About,
+**Models**, makes the new one from it with 0.3 GB to download; you can then remove the older one there.
 
 About, **Models**, also builds **Qwen4-35B-A3B, DFlash 2**, the same pack with RadixArk's DFlash 2 block drafter added, and starts it with that drafter:
 JSON is written much faster, prose a little slower ([What's new in v0.16](whats-new/v0.16.md#whats-new-in-v016)).
@@ -49,18 +53,20 @@ hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --revision 48
 bin\basalt.exe serve models\Qwen4-35B-A3B-NVFP4.basalt --gpu 0 --port 8080
 ```
 
-**The GPTQ pack by hand**: Basalt's converter takes every section of the first pack and the `experts` section of the newer
-one (the same size and layout), and notes in the pack's metadata where its experts come from. The page downloads only the
-three parts it needs (18.1 GB: the header, the experts and the metadata); by hand, the whole newer pack (34.4 GB) gives the
-same file:
+**The GPTQ 1207 pack by hand**: the converter takes every section of the first pack, the `experts` section of Basalt's newer
+one (the same size and layout) and the drafter of a third pack, and notes in the pack's metadata where they come from. The
+page downloads only the parts it needs (18.4 GB). By hand, take the whole newer pack (34.4 GB) and the
+[three parts of the drafter](mtp-graft.md#the-drafter-of-7-december-2026) (0.3 GB, into `checkpoints\mtp1207`); the file is the
+same:
 
 ```bat
 hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --revision 1b3070221a6b6d8fd40a591049c0db298378ed5f --local-dir checkpoints\qwen4-gptq
-.venv\Scripts\python tools\convert\convert.py --sections-from models\Qwen4-35B-A3B-NVFP4.basalt --experts-from checkpoints\qwen4-gptq\Qwen4-35B-A3B-NVFP4.basalt --out models\Qwen4-35B-A3B-NVFP4-GPTQ.basalt
-bin\basalt.exe serve models\Qwen4-35B-A3B-NVFP4-GPTQ.basalt --gpu 0 --port 8080
+.venv\Scripts\python tools\convert\convert.py --sections-from models\Qwen4-35B-A3B-NVFP4.basalt --experts-from checkpoints\qwen4-gptq\Qwen4-35B-A3B-NVFP4.basalt --mtp-from checkpoints\mtp1207 --out models\Qwen4-35B-A3B-NVFP4-GPTQ-1207.basalt
+bin\basalt.exe serve models\Qwen4-35B-A3B-NVFP4-GPTQ-1207.basalt --gpu 0 --port 8080
 ```
 
-The finished pack is 45,373,384,990 bytes (SHA-256 `d3709314…`), the one About, **Models**, builds.
+The finished pack is 45,373,385,163 bytes (SHA-256 `0b6e2b41…`), the one About, **Models**, builds. From the GPTQ pack of v0.12
+to v0.18, `--sections-from models\Qwen4-35B-A3B-NVFP4-GPTQ.basalt --mtp-from checkpoints\mtp1207` gives the same file.
 
 **How close to the full model**: two full-precision references (vLLM and transformers, BF16) agree with each other within a
 KLD of 0.023. To tell the engine from the pack, the reference was also run with the weights read from the pack: the rounding
@@ -225,6 +231,11 @@ bin\basalt.exe serve models\DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS.basal
 The finished pack is 192,059,655,012 bytes, in 14 sections. Its expert ranking for 192 experts, derived from the base model's
 by `tools/profiles/derive_pruned_profile.py`, is in `data/profiles/`. A V100 has no FP8: the cache is fp16.
 
+**The full model, with 192 GB of RAM.** The 384 experts of a layer do not fit in 96 GB. With 192, one V100 runs a ready pack, with nothing
+to build: [DeepSeek-V4.1-Flash 1214, `IQ2_XXS`, by dbirks](https://huggingface.co/dbirks/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Basalt)
+(258.6 GB, its drafter included). nebod99 measured 38.8 tokens/s after a short prompt
+([the report, with the command](community/one-v100-deepseek-1214.md)). It has not been run on the machine Lapilli is developed on.
+
 ## Qwen3.8-Flash-Next, on two V100s
 
 A mixture of experts: 48 layers (36 Gated DeltaNet, 12 QSA attention) of 512 experts, 10 chosen for each token, an MTP drafter
@@ -276,7 +287,7 @@ Ecosystem Open-Weight License, a modified MIT: its commercial terms are in the c
 - **Download**: [jesdga/Mistral-5-Nano-Basalt](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) · [direct
   link](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt/resolve/main/Mistral-5-Nano-Preview-MXFP4.basalt) · or About, **Models**
 - **Needs**: two V100 32 GB, which hold every expert, up to the longest context with one conversation at a time; the engine and its server
-  took 6 GB of RAM here (3.4 with image input off). One V100 (`--gpu 0`) writes almost as fast with 21.6 GiB of experts in RAM, and reads prompts about seven times slower
+  took 6 GB of RAM here (3.4 with image input off). One V100 (`--gpu 0`) writes almost as fast with 21.6 GiB of experts in RAM, and reads prompts more slowly
 
 ```bat
 hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --local-dir models

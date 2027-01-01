@@ -2,7 +2,8 @@
 #include "models/qwen4exp/adapter.hpp"
 
 #include "basalt/core/cuda_cc.hpp"
-#include "basalt/core/diag.hpp"
+#include "basalt/core/diag_names.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
@@ -10,7 +11,6 @@
 #include "basalt/models/qwen4exp/options.hpp"
 
 #include <algorithm>
-#include <cstdio>
 #include <cstdlib>
 #include <sstream>
 #include <string>
@@ -18,8 +18,27 @@
 namespace basalt::models::qwen4exp {
 namespace {
 constexpr float kRelaxedDraftingDefault = 0.5f;
-constexpr int kTopK = 10;                // the routed experts per token
+constexpr int kExperts = 512, kTopK = 10;   // Flash-Next's: a layer's experts, and the routed ones per token
 constexpr float kRoutePriorBare = 0.5f;  // --route-prior alone: on the log probability
+
+/// (Lapilli) The two routing flags on the experts of the pack itself: Qwen4-35B-A3B has 256, eight a token. An R of eight or more
+/// drops nothing there (kernels::route_tail_skip), and the prior's pick is written for Flash-Next's counts (route_prior_top10).
+std::optional<int> finish_routing(Options& o) {
+    int experts = kExperts, top_k = kTopK;
+    if (!o.model.empty() && (o.route.prior != 0.0f || o.route.tail_skip != 0)) {
+        core::ModelFile file;
+        std::string err;
+        const core::Json* kv = file.open(o.model, err) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
+        if (const core::Json* n = kv ? kv->get("qwen4exp.expert_count") : nullptr) experts = (int) n->num();
+        if (const core::Json* n = kv ? kv->get("qwen4exp.expert_used_count") : nullptr) top_k = (int) n->num();
+    }
+    if (o.route.prior != 0.0f && (experts != kExperts || top_k != kTopK)) {
+        basalt::log::warn("basalt", "--route-prior is off: its pick is written for %d experts, %d a token, and this model has %d, %d a token",
+                          kExperts, kTopK, experts, top_k);
+        o.route.prior = 0.0f;
+    }
+    return model::finish_route_flags(o, top_k, kRoutePriorBare, "basalt");
+}
 }  // namespace
 
 bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs& args, Options& o, int& code) {
@@ -27,7 +46,6 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     basalt::core::Diag& diag = basalt::core::diagnostics();
     const std::string text = value.text != nullptr ? value.text : "";
     switch (row.id) {
-    case Flag::prompt_cache_every: o.prompt_cache_every = value.number; break;
     case Flag::dump_residual: o.dump_residual = text; break;
     case Flag::dump_mixed: o.dump_mixed = text; break;
     case Flag::dump_routing: o.dump_routing = text; break;
@@ -87,51 +105,11 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::draft_vocab: o.draft_vocab = text; break;
     case Flag::diag_tensor_link: o.tensor_link = text; break;
     case Flag::mtp_max_t: o.mtp_max_t = (int) value.number; break;
-    case Flag::control_vector: o.cvec_files.push_back({text, 1.0f}); break;
-    case Flag::control_vector_scaled: {
-        // FILE:SCALE, comma-separated; the LAST colon splits
-        std::stringstream list(args.next(row.name));
-        std::string item;
-        while (std::getline(list, item, ',')) {
-            const size_t colon = item.rfind(':');
-            char* end = nullptr;
-            const float sc = colon == std::string::npos ? 0.0f : std::strtof(item.c_str() + colon + 1, &end);
-            if (colon == std::string::npos || colon == 0 || end == item.c_str() + colon + 1 || *end != '\0') {
-                basalt::log::error("basalt", "--control-vector-scaled: expected FILE:SCALE, got '%s'", item.c_str());
-                { code = 2; return true; }
-            }
-            o.cvec_files.push_back({item.substr(0, colon), sc});
-        }
-        break;
-    }
-    case Flag::control_vector_layer_range: {
-        model::FlagValue first, last;
-        if (!model::read_number(row.name, args.next(row.name), model::FlagKind::Int, first, code)) return true;
-        if (!model::read_number(row.name, args.next(row.name), model::FlagKind::Int, last, code)) return true;
-        o.cvec_first = (int) first.number;
-        o.cvec_last = (int) last.number;
-        break;
-    }
-    case Flag::cvec_mode: o.cvec_mode = text == "project" ? 0 : 1; break;   // add
-    case Flag::cvec_dir: {
-        const std::string d = args.next(row.name);
-        if (d == "per-layer") o.cvec_single = -1;
-        else if (d.rfind("single:", 0) == 0) {
-            model::FlagValue layer;
-            if (!model::read_number(row.name, d.c_str() + 7, model::FlagKind::Int, layer, code)) return true;
-            o.cvec_single = (int) layer.number;
-        }
-        else { basalt::log::error("basalt", "--cvec-dir: per-layer or single:L, got '%s'", d.c_str()); { code = 2; return true; } }
-        break;
-    }
     case Flag::adapt_swaps: o.adapt_swaps = (int) value.number; o.adapt_swaps_given = true; break;
     case Flag::peer_exclusive: o.peer_exclusive = true; o.peer_exclusive_given = true; break;
     case Flag::no_prompt_split: o.no_prompt_split = true; break;
     case Flag::peer_adapt_swaps: o.peer_adapt_swaps = (int) value.number; break;
-    case Flag::expert_profile_save: o.expert_profile_save = text; break;
-    case Flag::expert_profile_save_every: o.expert_profile_save_min = value.real; break;
     case Flag::gpu_stages: o.gpu_stages = true; break;
-    case Flag::mmap_experts: o.mmap_experts = true; break;
     case Flag::kv_disk: o.kv_disk = text; break;
     case Flag::shared_expert_arena: o.shared_expert_arena = text; break;
     case Flag::resident_cpu_experts: o.resident_cpu_experts = o.resident_cpu_explicit = true; break;
@@ -177,12 +155,11 @@ std::optional<int> finish_flags(Options& o) {
         o.mmap_experts = o.resident_cpu_experts = o.resident_pin = true;
         o.resident_headroom = 0;
     }
-    char effect[128];
-    if (o.relaxed_drafting > 0.0f) {
-        std::snprintf(effect, sizeof effect, "--relaxed-drafting %g accepts draft tokens the model would not pick", (double) o.relaxed_drafting);
-        o.lossy.push_back({"--relaxed-drafting", effect});
-    }
-    return model::finish_route_flags(o, kTopK, kRoutePriorBare, "basalt");
+    // (Lapilli) nothing reads the value since these models run on the shared server, which keeps a draft only when it is the
+    // model's own pick: the run is as exact as one without the flag, so it is not among the lossy ones
+    if (o.relaxed_drafting > 0.0f)
+        basalt::log::warn("basalt", "--relaxed-drafting has no effect: a draft is kept only when it is the model's own pick");
+    return finish_routing(o);
 }
 
 }  // namespace basalt::models::qwen4exp
