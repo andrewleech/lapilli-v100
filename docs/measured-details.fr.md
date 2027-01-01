@@ -312,6 +312,12 @@ le Flash-Next -27 % sur une longue réponse, Tinfield-1 -28 %, le DeepSeek Cod
 structurée) : ils le gardent. Qwen4-35B-A3B et Mistral 5 Nano n'ont pas cette grille non plus : l'option n'y change rien.
 Qwen3.6-35B-A3B l'a, mais nous ne l'avons pas mesuré.
 
+**Des demandes qui commencent pareil** (`--max-running`). Quand plusieurs demandes tenues en même temps commencent par
+les mêmes 2 048 jetons ou plus, l'une les lit, les autres les copient, et chaque texte est coupé là où il quitte
+l'autre. Une réponse peut alors différer dans les derniers bits de celle de la même demande jouée seule, pour la raison
+ci-dessus. Avec `--exact-resume`, les modèles qui ont la grille gardent les coupes d'une demande seule, donc aussi sa
+réponse ; ce que les textes ont en commun après la dernière de ces coupes est alors relu (lu dans le code, pas mesuré).
+
 Depuis la v0.11, le point de reprise d'un tour se pose avant le début de la réponse quand le gabarit du modèle écrit ce
 début autrement une fois la réponse finie (Qwen3.6-35B-A3B laisse la réflexion des réponses passées hors de l'historique,
 Gemma 4 le canal de réflexion vide) : avant, ces deux-là relisaient toute la conversation à chaque tour

@@ -306,6 +306,12 @@ speed depending on the model and the task (measured: the Flash-Next -27 % on a l
 Coder and Hy4-flash -43 % on structured output), so they keep it. Qwen4-35B-A3B and Mistral 5 Nano have no such
 grid either: the flag changes nothing for them. Qwen3.6-35B-A3B has it, but we have not measured it.
 
+**Requests that start alike** (`--max-running`). When several requests held at the same time begin with the same 2,048
+tokens or more, one reads them, the others copy them, and each text is cut where it leaves the other. An answer can then
+differ in the last bits from that of the same request alone, for the reason above. With `--exact-resume`, the models
+that have the grid keep the cuts of a request alone, and so its answer; what the texts share past the last of those cuts
+is then read again (from the code, not measured).
+
 Since v0.11, a turn's checkpoint goes before the start of the answer when the model's template writes that start another way
 once the answer is over (Qwen3.6-35B-A3B leaves the thinking of the earlier answers out of the history, Gemma 4 the empty
 thinking channel): before, those two read the whole conversation again at every turn
