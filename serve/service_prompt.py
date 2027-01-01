@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 
 from serve.engine.errors import EngineStarting, ModelBusy
-from serve.frontend import (EFFORT_TIERS, ToolsWithDeferred, effort_kwargs, images_of, mark_think_literals, media_of,
+from serve.frontend import (EFFORT_TIERS, IMAGE_OPTIONS, ToolsWithDeferred, effort_kwargs, images_of, mark_think_literals, media_of,
                             unmark_think_literals)
 from serve.prompt import CTX_SLACK, PromptText, log_shortening, overflow_error, room_error
 from serve.engine.image_source import POLICY, USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
@@ -22,6 +22,12 @@ from serve.util.text import control_literals
 # what an earlier picture or video that cannot be read becomes in the prompt
 OMITTED_IMAGE = "[image omitted: it could not be read]"
 OMITTED_VIDEO = "[video omitted: it could not be read]"
+
+
+def _sizing_words(item: dict) -> str:
+    """An image item's size as ENC words; "" for the model's own."""
+    return "resize=0" if item.get("do_resize") is False else \
+        " ".join(f"{k}={item[k]}" for k in ("min_pixels", "max_pixels") if k in item)
 
 
 class ServicePrompt:
@@ -415,6 +421,19 @@ class ServicePrompt:
             _refuse_images("a system prompt cannot hold an image")
         if not all(images):
             _refuse_images(IMAGE_USAGE)
+        for item in media_of(messages):
+            if item["type"] != "image":
+                continue
+            lo, hi, resize = (item.get(k) for k in IMAGE_OPTIONS)
+            for name, n in (("min_pixels", lo), ("max_pixels", hi)):
+                if n is not None and (isinstance(n, bool) or not isinstance(n, int) or not 0 < n < 1 << 63):
+                    _refuse_images(f"an image's {name} must be a whole number above 0, not {n!r}")
+            if resize is not None and not isinstance(resize, bool):
+                _refuse_images(f"an image's do_resize must be true or false, not {resize!r}")
+            if lo is not None and hi is not None and lo > hi:
+                _refuse_images(f"an image's min_pixels ({lo}) is above its max_pixels ({hi})")
+            if resize is False and (lo is not None or hi is not None):
+                _refuse_images("an image with do_resize false takes no min_pixels or max_pixels")
 
     def count_media_tokens(self, messages, tools, kwargs, force, image_access, media, continued=None):
         """Count even an over-context prompt. No generation will consume the embeddings."""
@@ -436,6 +455,12 @@ class ServicePrompt:
         videos = [item for item in media if item["type"] == "video"]
         if images:
             self._check_images(messages, images)
+            if getattr(self.vision, "in_engine", False) and any(_sizing_words(item) for item in media if item["type"] == "image"):
+                with self.fifo:
+                    self.ensure_loaded()
+                    sizing_supported = self.engine.info.get("image_sizing")
+                if sizing_supported == 0:
+                    _refuse_images("this model takes no min_pixels, max_pixels or do_resize")
         if videos:
             self._check_videos(videos)
             if getattr(self.vision, "in_engine", False):   # the engine's encoder says whether it reads video
@@ -686,17 +711,18 @@ class ServicePrompt:
                 raise ModelBusy("too many images are waiting to be encoded; try again shortly")
             self.images_waiting += held
         try:
-            # encode under the fifo: the encoder and a running engine must not use the GPU together
+            # serialise the encoder's control commands with other service operations
             with self.fifo:
                 if getattr(self.vision, "in_engine", False) or self._vision_down():
                     self.ensure_loaded()
                 started = time.monotonic()
-                if not videos:
+                sizes = [_sizing_words(item) if item["type"] == "image" else "" for item in media]
+                if not videos and not any(sizes):
                     self.embeddings.path, results = self.vision.encode(datas)
                 else:
-                    jobs = [(item["type"], data, None if item["type"] == "image" else
+                    jobs = [(item["type"], data, words or None if item["type"] == "image" else
                              {"max_tokens": self.video_max_tokens, **{k: item[k] for k in ("fps", "max_frames") if k in item}})
-                            for item, data in zip(media, datas)]
+                            for item, data, words in zip(media, datas, sizes)]
                     self.embeddings.path, results = self.vision.encode_media(jobs)
                 ms = (time.monotonic() - started) * 1000
         finally:

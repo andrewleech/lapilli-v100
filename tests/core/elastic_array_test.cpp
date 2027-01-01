@@ -175,11 +175,21 @@ int main() {
         check(pk.add(gran, 64, err) != nullptr && pk.add(gran, 64, err) != nullptr, "two caches of a granule a position");
         left = 4;
         bool refused = false;
+        shared.pool.set_budget(0);
+        check(!pk.back(4, shared, nullptr, refused, err) && refused && !pk.out_of_memory(),
+              "a pool-budget refusal without a preceding allocation does not report device OOM");
+        shared.pool.set_budget(kBudget);
         check(!pk.back(4, shared, nullptr, refused, err) && refused, "the second cache cannot be mapped");
+        check(pk.out_of_memory(), "a device allocation failure reports out of memory");
+        shared.pool.set_budget(0);
+        check(!pk.back(4, shared, nullptr, refused, err) && refused, "the pool budget refuses the next back");
+        check(!pk.out_of_memory(), "a pool-budget refusal does not inherit a previous device OOM");
+        shared.pool.set_budget(kBudget);
         check(pk.backed() == 0 && pk.backing() == 0, "the first cache gave its pages back");
         check(shared.pool.free() == kBudget && shared.reservoir.owned_pages() == 0, "the pool and the reservoir count nothing");
         left = 1 << 20;
         check(pk.back(4, shared, nullptr, refused, err) && pk.backing() == 8 * gran, "the back succeeds once the pages come");
+        check(!pk.out_of_memory(), "a successful back clears the device OOM indication");
         check(pk.pages_growth(4) == 8 * gran && pk.pages_growth(6) == 12 * gran, "pages_growth counts from nothing");
         check(pk.growth(6) == 4 * gran, "growth counts from what is backed");
         pk.trim(0, shared);
@@ -196,6 +206,7 @@ int main() {
         bool refused = false;
         // a holds 4 cells + 1 fixed + 1 unmapped = 6 granules (4 free)
         check(a.back(4, shared, nullptr, refused, err) && a.pool_held() == 6 * gran, "a backs 6 granules");
+        check(a.device_reclaimable(shared) == 5 * gran, "physical reclaim excludes unmapped budget");
         check(b.pool_held() == 0 && shared.pool.free() == 4 * gran, "b holds nothing, 4 granules free");
         // b needs 2 cells + 1 fixed + 1 unmapped = 4 granules: fits now (-1, not pool-limited)
         check(b.fits_after(2, shared, a) == -1, "b already fits in free room");
@@ -207,6 +218,22 @@ int main() {
         a.trim(0, shared);
         check(a.pool_held() == 0 && shared.pool.free() == 10 * gran, "a leaves pool");
         check(b.back(5, shared, nullptr, refused, err), "b backs after a leaves");
+        b.trim(0, shared);
+    }
+    {   // Physical room counts only pages above the shared floor, regardless of which session mapped them.
+        basalt::core::SharedKvPool shared;
+        shared.pool.set_budget(32 * gran);
+        check(shared.hold_floor(4 * gran, err), "hold four physical pages");
+        basalt::core::PooledKv a, b;
+        check(a.add(gran, 8, err) && b.add(gran, 8, err), "open floor-backed sessions");
+        bool refused = false;
+        check(a.back(3, shared, nullptr, refused, err), "back three pages inside floor");
+        check(a.device_reclaimable(shared) == 0, "floor pages are not device room");
+        check(b.back(3, shared, nullptr, refused, err), "back two pages above floor");
+        check(a.device_reclaimable(shared) == 2 * gran && b.device_reclaimable(shared) == 2 * gran,
+              "either session can release the pages above the floor");
+        a.trim(0, shared);
+        check(b.device_reclaimable(shared) == 0, "the second session now returns pages to the floor");
         b.trim(0, shared);
     }
     {   // ElasticArray::reclaimable(keep) matches what trim(keep) actually releases

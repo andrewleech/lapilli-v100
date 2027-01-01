@@ -293,7 +293,9 @@ Model::~Model() {
         if (e) cudaEventDestroy(e);
 }
 
-bool Model::vision_attach(int tokens, std::string& err) {
+
+bool Model::vision_attach(int tokens, std::string& err, bool& out_of_memory) {
+    out_of_memory = false;
     if (!encoder) {
         err = o.arch + ": started without --vision";
         return false;
@@ -301,10 +303,13 @@ bool Model::vision_attach(int tokens, std::string& err) {
     const size_t need = encoder->arena_bytes(tokens);
     if (enc_arena && enc_bytes >= need) return true;
     vision_detach();
-    if (cudaMalloc(&enc_arena, need) != cudaSuccess) {
+    if (const cudaError_t e = cudaMalloc(&enc_arena, need); e != cudaSuccess) {
         cudaGetLastError();
         enc_arena = nullptr;
-        err = o.arch + ": no device memory for the image encoder (" + std::to_string((unsigned long long) (need >> 20)) + " MiB)";
+        out_of_memory = e == cudaErrorMemoryAllocation;
+        err = out_of_memory
+            ? o.arch + ": no device memory for the image encoder (" + std::to_string((unsigned long long) (need >> 20)) + " MiB)"
+            : o.arch + ": allocating the image encoder failed: " + cudaGetErrorString(e);
         return false;
     }
     enc_bytes = need;

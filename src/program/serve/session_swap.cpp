@@ -42,7 +42,8 @@ bool SessionRuntime::swap_out(int b) {
 basalt::model::Result SessionRuntime::preempt_for(int b, int64_t positions, basalt::model::Result refused) {
     std::vector<RunningSlotCandidate> running;
     for (int i = 0; i < (int) bs.size(); ++i)
-        if (i != b && bs[(size_t) i].active && !bs[(size_t) i].swapped) {
+        if (i != b && bs[(size_t) i].active && !bs[(size_t) i].swapped &&
+            !(encode_in_flight_ && (size_t) i < encoder_wait_.size() && encoder_wait_[(size_t) i])) {
             running.push_back({i, bs[(size_t) i].p, (int64_t) bs[(size_t) i].t0.time_since_epoch().count(),
                                sessions_[(size_t) b]->kv_fits_after(positions, *sessions_[(size_t) i])});
         }
@@ -52,7 +53,7 @@ basalt::model::Result SessionRuntime::preempt_for(int b, int64_t positions, basa
     for (const int y : order) {
         if (!swap_out(y)) continue;
         r = pool_back(b, positions, b != 0);
-        if (r.status != basalt::model::Status::Refused) break;
+        if (r.status != basalt::model::Status::Refused || encoder_blocks_kv(*sessions_[(size_t) b])) break;
     }
     return r;
 }
@@ -64,6 +65,7 @@ bool SessionRuntime::swap_in(int b) {
     const int64_t want = std::min<int64_t>(sl.p + s.max_window(), o.max_context);
     // idle conversations leave VRAM for it first (pool_back), as for any running slot
     if (const basalt::model::Result backed = pool_back(b, want, true, /*force_yield=*/true); backed.status == basalt::model::Status::Refused) {
+        if (encoder_blocks_kv(s)) encoder_wait_[(size_t) b] = 1;
         // the pool could not back it: say why (once a second a slot) so a stall can be told from a spin
         const double now = busy_now();
         double& said = bs[(size_t) b].resume_said;
@@ -150,20 +152,27 @@ bool SessionRuntime::next_batch_window() {
     for (int b = 0; b < (int) bs.size(); ++b)
         if (bs[(size_t) b].active) order.push_back(b);
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return bs[(size_t) a].t0 < bs[(size_t) b].t0; });
+    encoder_wait_.resize(bs.size(), 0);
+    // Flags may outlive the worker; they must not defer slots once the encode has joined.
+    if (!encode_in_flight_) std::fill(encoder_wait_.begin(), encoder_wait_.end(), 0);
     for (const int b : order) {   // preempted slots resume oldest first; a younger one waits behind an older one
         BSlot& sl = bs[(size_t) b];
         if (!sl.swapped) continue;
         if (stopped(b)) {   // a stopped request ends without coming back (end_slot drops its swapped state and cache)
+            encoder_wait_[(size_t) b] = 0;
             end_slot(b, "cancel");
             continue;
         }
+        encoder_wait_[(size_t) b] = 0;
         if (!swap_in(b)) continue;   // a younger (smaller) one may still fit: do not wait behind it
     }
     std::vector<uint8_t> was = std::move(pool_ready_);
     pool_ready_.assign(bs.size(), 1);
     int ready = 0, newest = -1, newest_swapped = -1;
+    bool waiting_for_encoder = false;
     for (const int b : order) {
         if (pipeline_slot_inflight(b)) {   // already backed before stage 0 and currently running on card 1
+            encoder_wait_[(size_t) b] = 0;
             ++ready;
             continue;
         }
@@ -172,26 +181,31 @@ bool SessionRuntime::next_batch_window() {
         if (sl.swapped) {
             pool_ready_[(size_t) b] = 0;
             newest_swapped = b;
+            if (encoder_wait_[(size_t) b]) waiting_for_encoder = true;
             continue;
         }
+        encoder_wait_[(size_t) b] = 0;
         const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_window(), o.max_context);
         basalt::model::Result r = pool_back(b, want, true);
         // swap preemption: the newest running slot (younger than this one) gives its pages back, until this one fits
-        for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && it != order.rend() && *it != b; ++it) {
+        for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused &&
+             !encoder_blocks_kv(*sessions_[(size_t) b]) && it != order.rend() && *it != b; ++it) {
             const BSlot& y = bs[(size_t) *it];
-            if (!y.active || y.swapped) continue;
+            if (!y.active || y.swapped || (encode_in_flight_ && encoder_wait_[(size_t) *it])) continue;
             // a job in flight on the split pipeline lands before a running slot gives its pages up: the job may hold that slot
             bool job_in_flight = false;
             for (int s = 0; s < (int) bs.size() && !job_in_flight; ++s) job_in_flight = pipeline_slot_inflight(s);
             if (!drain_split_pipeline()) return false;
             if (job_in_flight) {   // the landed job may have freed the room: ask again before a running slot is swapped out
                 r = pool_back(b, want, true);
-                if (r.status != basalt::model::Status::Refused) continue;
+                if (r.status != basalt::model::Status::Refused || encoder_blocks_kv(*sessions_[(size_t) b])) continue;
             }
             if (!y.active || !swap_out(*it)) continue;   // the drain may have ended this slot
             r = pool_back(b, want, true);
         }
         const bool waited = (size_t) b < was.size() && !was[(size_t) b];
+        if (r.status == basalt::model::Status::Refused && encoder_blocks_kv(*sessions_[(size_t) b]))
+            encoder_wait_[(size_t) b] = 1;
         if (r.ok()) {
             if (waited) basalt::log::info("basalt serve", "KV pool: slot %d goes on at %lld positions", b, (long long) sl.p);
             ++ready;
@@ -202,10 +216,12 @@ bool SessionRuntime::next_batch_window() {
             return false;
         }
         if (stopped(b)) {   // a stopped request that cannot run its window ends here
+            encoder_wait_[(size_t) b] = 0;
             end_slot(b, "cancel");
             continue;
         }
         pool_ready_[(size_t) b] = 0;
+        if (encoder_wait_[(size_t) b]) waiting_for_encoder = true;
         newest = b;
         if (!waited) basalt::log::info("basalt serve", "KV pool: slot %d waits at %lld positions for room (%s)", b, (long long) sl.p,
                                        r.message.c_str());
@@ -227,6 +243,12 @@ bool SessionRuntime::next_batch_window() {
                 }
             std::fflush(stdout);
         }
+        return true;
+    }
+    if (ready == 0 && waiting_for_encoder) {
+        // Encoder memory is temporary; do not let a prior all-swapped grace expire while it holds the room.
+        swapped_room_since_ = Clock::time_point{};
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
         return true;
     }
     if (ready == 0 && newest >= 0 && reading_) {   // (Lapilli) during a prompt read, whose room is backed already: its end makes room
@@ -264,15 +286,18 @@ bool SessionRuntime::next_batch_window() {
     return ok;
 }
 
-// ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms> [fit=WxH]` per image, or one `ENC ERR
-// <message>`. `fit` is the encoder's pixel canvas, independent of the embedding grid.
+// ENC <image> <out> [sizing] [<image> <out> [sizing] ...]: one `ENC OK <n> <nx> <ny> <ms> [fit=WxH]` per image, or
+// one `ENC ERR <message>`. Sizing is min_pixels=N, max_pixels=N or resize=0 (vision::take_sizing). `fit` is the
+// encoder's pixel canvas, independent of the embedding grid.
 // ENCV <video> <out> [k=v ...] (a model that reads the shared preprocessor's patches): one `ENC OK <groups> <nx> <ny>
 // <ms> <time,time,...>`, the file holding one record per two-frame group.
-void SessionRuntime::enc_command(const std::string& cmd) {
+bool SessionRuntime::enc_command(const std::string& cmd) {
+    bool windows_failed = false;
     const bool video = cmd.rfind("ENCV ", 0) == 0;
     const bool retain = cmd.rfind("ENCM ", 0) == 0;
     std::vector<std::string> replies;
     std::string fail;
+    bool resource_exhausted = false;
     std::vector<basalt::model::ModelSession::ImageKvHold> holds(sessions_.size());
     for (size_t b = 0; b < bs.size() && b < holds.size(); ++b) {
         const BSlot& sl = bs[b];
@@ -316,7 +341,10 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             };
             if (fo) {
                 const basalt::model::Result er = session().encode_video(vpath, vo.fps, vo.max_frames, put, groups, grid, times);
-                if (!er.ok() && fail.empty()) fail = er.message;
+                if (!er.ok() && fail.empty()) {
+                    fail = er.message.empty() ? "video encoding failed" : er.message;
+                    resource_exhausted = er.status == basalt::model::Status::ResourceExhausted;
+                }
                 std::fclose(fo);
             }
             if (fail.empty())
@@ -338,7 +366,10 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                 for (int gi = 0; fail.empty() && gi < groups; ++gi) {
                     const std::vector<float> part(patches.begin() + (ptrdiff_t) (gi * per), patches.begin() + (ptrdiff_t) ((gi + 1) * per));
                     const basalt::model::Result er = session().encode_patches(part, v.canvas.w, v.canvas.h, rows);
-                    if (!er.ok()) fail = er.message.empty() ? "video encoding failed" : er.message;
+                    if (!er.ok()) {
+                        fail = er.message.empty() ? "video encoding failed" : er.message;
+                        resource_exhausted = er.status == basalt::model::Status::ResourceExhausted;
+                    }
                     else if (!write_record(fo, rows, nx * ny, {nx, ny})) fail = "short write to " + opath;
                 }
                 if (fo) std::fclose(fo);
@@ -353,7 +384,8 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         std::string word;
         in >> word;
         std::vector<std::string> words;
-        constexpr const char* usage = "expected: ENC <image> <out> ...";
+        std::vector<basalt::vision::ImageSizing> sizings;   // one per pair
+        constexpr const char* usage = "expected: ENC <image> <out> [min_pixels=N] [max_pixels=N] [resize=0] ...";
         for (;;) {
             in >> std::ws;
             if (in.eof()) break;
@@ -363,10 +395,19 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                 fail = usage;
                 break;
             }
+            if (words.size() % 2 == 0) {
+                if (!sizings.empty() && basalt::vision::take_sizing(word, sizings.back())) continue;
+                sizings.emplace_back();
+            }
             words.push_back(word);
         }
         if (words.empty() || words.size() % 2 != 0) fail = usage;
         for (size_t i = 0; i + 1 < words.size() && fail.empty(); i += 2) {
+            const basalt::vision::ImageSizing& sizing = sizings[i / 2];
+            if (!sizing.standard() && !session().reads_patches()) {
+                fail = "this model takes no min_pixels, max_pixels or do_resize";
+                break;
+            }
             std::vector<uint8_t> bytes;
             if (std::FILE* fi = basalt::platform::open_file_utf8(words[i], "rb")) {
                 uint8_t buf[16384];
@@ -378,9 +419,26 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             int rows_n = 0;
             basalt::model::ImageGrid grid;
             const auto te = Clock::now();
-            const basalt::model::Result er = bytes.empty() ? basalt::model::Result{basalt::model::Status::Error, "cannot read the image " + words[i]}
-                                                           : session().encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
-            if (!er.ok()) { fail = er.message.empty() ? "image encoding failed" : er.message; break; }
+            basalt::model::ModelSession& encoder = session();
+            const auto encode = [&] {
+                return encoder.encode_image(bytes.data(), bytes.size(), sizing, rows, rows_n, grid);
+            };
+            const bool beside = batch_on() && encoder.encodes_beside();
+            basalt::model::Result er = bytes.empty() ? basalt::model::Result{basalt::model::Status::Error, "cannot read the image " + words[i]}
+                                      : beside ? encode_beside(encode, windows_failed) : encode();
+            if (windows_failed) break;
+            bool preempted = false;
+            if (!stop_req.load() && !stdin_lost.load() &&
+                er.status == basalt::model::Status::ResourceExhausted &&
+                reclaim_image_room(encoder, er.resource_bytes, beside, preempted, windows_failed) &&
+                !stop_req.load() && !stdin_lost.load())
+                er = encode();   // the worker has joined; no windows run during this one retry
+            if (preempted) encoder.images_done();   // the swapped slots need that memory back to resume
+            if (!er.ok()) {
+                fail = er.message.empty() ? "image encoding failed" : er.message;
+                resource_exhausted = er.status == basalt::model::Status::ResourceExhausted;
+                break;
+            }
             if (basalt::core::diagnostics().decode_timing)
                 basalt::log::info("basalt serve", "image %zu/%zu: grid %dx%d, %d rows, encoder %d ms",
                                   i / 2 + 1, words.size() / 2, grid.nx, grid.ny, rows_n, ms_since(te));
@@ -405,12 +463,19 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                               std::to_string(ms_since(te)) + fit + (handle.empty() ? "" : " media=" + handle));
         }
     }
-    session().images_done();
+    // beside running slots the encoder keeps its memory for the next picture, whose allocation and weight upload would
+    // otherwise repeat (encoder_idle gives it back)
+    if (!(batch_on() && session().encodes_beside())) session().images_done();
+    if (windows_failed) return false;   // the round's ERR stays the engine's last line: the server reports it as the cause
     // the server raises the refusal to the client; the engine log keeps it beside the cache and KV lines that explain it
-    if (!fail.empty()) basalt::log::info("basalt serve", "the %s could not be read: %s", video ? "video" : "image", fail.c_str());
-    if (!fail.empty()) std::printf("ENC ERR %s\n", fail.c_str());
+    if (!fail.empty()) basalt::log::info("basalt serve", "the %s could not be encoded: %s", video ? "video" : "image", fail.c_str());
+    if (!fail.empty()) {
+        if (resource_exhausted) std::printf("ENC RESOURCE %s\n", fail.c_str());
+        else std::printf("ENC ERR %s\n", fail.c_str());
+    }
     else for (const std::string& r : replies) std::printf("%s\n", r.c_str());
     std::fflush(stdout);
+    return true;
 }
 
 }  // namespace basalt::program::serve

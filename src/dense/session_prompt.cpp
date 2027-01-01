@@ -1,7 +1,32 @@
 // src/dense/session_prompt.cpp - a dense session's prompt: its chunks, an image's encoding and its rows.
 #include "session_internal.hpp"
+#ifdef BASALT_ENCODER_TEST_BARRIER
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
+#endif
 
 namespace basalt::dense {
+
+#ifdef BASALT_ENCODER_TEST_BARRIER
+// the test holds a prepared image while it measures this session's releasable physical KV.
+static void encoder_test_barrier(size_t need, const core::PooledKv& kv, const core::SharedKvPool& pool) {
+    const char* path = std::getenv("BASALT_TEST_ENCODER_BARRIER");
+    if (!path || !*path) return;
+    const std::string ready = std::string(path) + ".ready", temp = ready + ".tmp", go = std::string(path) + ".go";
+    if (std::FILE* f = std::fopen(go.c_str(), "r")) { std::fclose(f); return; }
+    if (std::FILE* f = std::fopen(temp.c_str(), "wx")) {
+        std::fprintf(f, "%zu %llu\n", need, (unsigned long long) kv.device_reclaimable(pool));
+        if (std::fclose(f) != 0 || std::rename(temp.c_str(), ready.c_str()) != 0) return;
+    } else return;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(300);
+    while (std::chrono::steady_clock::now() < until) {
+        if (std::FILE* f = std::fopen(go.c_str(), "r")) { std::fclose(f); return; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+#endif
 
 Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.n_tokens == 0) return {};
@@ -54,18 +79,18 @@ Result Session::prefill_chunk(const model::PrefillRequest& r) {
     return {};
 }
 
-Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
+Result Session::encode_image(const uint8_t* data, size_t bytes, const vision::ImageSizing& sizing, std::vector<float>& rows, int& n_rows,
+                             model::ImageGrid& grid) {
     if (!m_.encoder) return {Status::NotImplemented, m_.o.arch + ": started without --vision"};
-    vision::Image img;
-    std::vector<uint8_t> alpha;
+    const core::OnDevice on(m_.dev);   // the encode may run on a worker thread (beside the slots' windows)
+    vision::Geometry geo;
+    if (g_.n_embd == 1024) geo.max_tokens = 16384;   // OvisOCR (Qwen3.5-0.8B): its processor's 16,777,216 pixels
+    vision::Image canvas;
     std::string err;
-    if (!vision::decode_image(data, bytes, img, err, vision::kMaxImagePixels, &alpha)) return fail(err);
-    vision::over_white(img, alpha);
-    const vision::Geometry geo;
-    const vision::Size sz = vision::fit_size(img.w, img.h, geo);
-    std::vector<float> planar, patches;
-    vision::normalize_planar(vision::to_canvas(img, sz), planar);
-    vision::patchify(planar, sz, geo, patches);
+    if (!vision::read_canvas(data, bytes, geo, sizing, canvas, err)) return fail(err);
+    const vision::Size sz{canvas.w, canvas.h};
+    std::vector<float> patches;
+    vision::patchify(canvas, geo, patches);
     if (Result r = encode_patches(patches, sz.w, sz.h, rows); !r.ok()) return r;
     n_rows = (int) (rows.size() / (size_t) g_.n_embd);
     grid = {sz.w / (geo.patch * geo.merge), sz.h / (geo.patch * geo.merge), sz.w, sz.h};
@@ -75,7 +100,15 @@ Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<floa
 Result Session::encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) {
     if (!m_.encoder) return {Status::NotImplemented, m_.o.arch + ": started without --vision"};
     std::string err;
-    if (!m_.vision_attach((w / 16) * (h / 16) / 4, err)) return fail(err);
+    const int tokens = (w / 16) * (h / 16) / 4;
+#ifdef BASALT_ENCODER_TEST_BARRIER
+    const size_t need = m_.encoder->arena_bytes(tokens);
+    if (!m_.enc_arena || m_.enc_bytes < need) encoder_test_barrier(need, st_.pooled, m_.kv_pool);
+#endif
+    bool out_of_memory = false;
+    if (!m_.vision_attach(tokens, err, out_of_memory))
+        return {out_of_memory ? Status::ResourceExhausted : Status::Error, err,
+                out_of_memory ? m_.encoder->arena_bytes(tokens) : 0};
     if (!m_.encoder->encode(patches, vision::Size{w, h}, rows)) return fail("the vision encoder failed: " + m_.encoder->last_error());
     return {};
 }

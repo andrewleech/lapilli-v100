@@ -155,8 +155,14 @@ size_t sampler_wide_bytes(int n_vocab);
 
 // The greedy pick (no penalties) on a thread-block cluster of 8 CTAs per row (needs thread-block clusters): the same token as
 // sample_tokens' one-block argmax.  False (nothing launched) where it
-// cannot run: a device without thread-block clusters.  Device pointers; capturable.
-bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream);
+// cannot run: a device without thread-block clusters.  Device pointers; capturable.  `rows` (a device array of device
+// pointers, one per row) replaces logits + t * n_vocab when given.
+bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream,
+                           const float* const* rows = nullptr);
+
+// The plain greedy pick (no penalties, bias or mask) of rows that lie apart, one launch: out[t] = the argmax of the
+// n_vocab floats at rows[t], as sample_tokens picks it.  Device pointers, `rows` a device array.
+void sample_greedy_rows(const float* const* rows, int n_rows, int n_vocab, int* out, void* stream);
 
 // The draft head's tail in one launch (MTP_FUSE_TOP): sample_greedy_cluster's pick, its probability summed as
 // row_top_prob sums it (verify_kernels.hpp), then map_ids through `map` (nullptr: none).  Bitwise those three calls;

@@ -112,6 +112,7 @@ def _text_of(content) -> str:
 IMAGE_PARTS = ("image_url", "input_image", "image")
 VIDEO_PARTS = ("video_url", "input_video", "video")
 VIDEO_OPTIONS = ("fps", "max_frames")         # a video part's own sampling, as vLLM takes them
+IMAGE_OPTIONS = ("min_pixels", "max_pixels", "do_resize")     # an image's size, by its processor's names
 
 # client spellings of a thinking level -> minimal, low, medium, high, max or none; a dialect says what its template takes
 # for each (minimal is thinking off for a template with no such level: Service.thinking_kwargs)
@@ -187,6 +188,36 @@ def _image_source(part: dict) -> str:
     return url or ""
 
 
+def _image_item(part: dict) -> dict:
+    """The template's image item: its source and the size the part asks for (on the part or in image_url)."""
+    item = {"type": "image", "source": _image_source(part)}
+    url = part.get("image_url")
+    for h in (url if isinstance(url, dict) else {}, part):
+        item.update((k, h[k]) for k in IMAGE_OPTIONS if h.get(k) is not None)
+    return item
+
+
+def size_images(messages: list[dict], req: dict) -> None:
+    """The request's own image size, vLLM's mm_processor_kwargs, for every image whose part asks for none."""
+    kw = req.get("mm_processor_kwargs")
+    if kw is None:
+        return
+    if not isinstance(kw, dict) or (kw.get("images_kwargs") is not None and not isinstance(kw["images_kwargs"], dict)):
+        raise ValueError("mm_processor_kwargs and its images_kwargs must be objects")
+    for options in (kw, kw.get("images_kwargs") or {}):
+        if options.get("size") is not None and not isinstance(options["size"], dict):
+            raise ValueError("mm_processor_kwargs.size must be an object")
+    kw = {**kw, **(kw.get("images_kwargs") or {})}
+    size = kw.get("size") or {}
+    asked = {"min_pixels": size.get("shortest_edge"), "max_pixels": size.get("longest_edge"),   # areas, whatever their name
+             **{k: kw[k] for k in IMAGE_OPTIONS if kw.get(k) is not None}}
+    asked = {k: v for k, v in asked.items() if v is not None}
+    for m in messages:
+        for item in m["content"] if isinstance(m.get("content"), list) else ():
+            if item.get("type") == "image" and not any(k in item for k in IMAGE_OPTIONS):
+                item.update(asked)
+
+
 def _video_source(part: dict) -> str:
     """A video part's source as a data: URL, http(s) URL or local path: OpenAI's video_url (a string or {"url"}),
     llama.cpp's input_video ({"url"} or {"data", "format"}), the Responses API's input_video with a video_url string,
@@ -238,7 +269,7 @@ def _parts_of(content):
         if not isinstance(part, dict):
             continue
         if part.get("type") in IMAGE_PARTS:
-            items.append({"type": "image", "source": _image_source(part)})
+            items.append(_image_item(part))
         elif part.get("type") in VIDEO_PARTS:
             items.append(_video_item(part))
         elif part.get("type") in ("text", "input_text", None) and "text" in part:
@@ -739,6 +770,7 @@ def openai_to_messages(req: dict, late_system: bool = False) -> tuple[list[dict]
             out["tool_calls"] = calls
         messages.append(out)
     _order_chat_tool_results(messages)
+    size_images(messages, req)
     functions = [t.get("function", t) if t.get("type") == "function" else t
                  for t in _tool_list(req.get("tools"), "function")]
     tools = stable_tool_order(functions, lambda t: t["name"]) or None
@@ -916,4 +948,5 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True,
         # opt-in thinking: short helper calls that ask for none would otherwise spend their tokens thinking
         kwargs["enable_thinking"] = False
     _order_chat_tool_results(messages)
+    size_images(messages, req)
     return place_late_system(messages, late_system), tools, kwargs

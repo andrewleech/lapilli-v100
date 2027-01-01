@@ -52,6 +52,9 @@ namespace basalt::lora {
 struct Model;
 struct Fitted;
 }
+namespace basalt::vision {
+struct ImageSizing;
+}
 
 namespace basalt::model {
 
@@ -89,12 +92,13 @@ struct TokenizerSpec {
 /// Outcome of a model operation.
 /// Refused: the request cannot run (no room for its positions or its prompt's workspaces) and the session holds what it
 /// held before it; the engine serves on: a batch admission beside running slots waits for room (BWAIT), any other request
-/// ends with ERR. Error: the session cannot go on.
-enum class Status { Ok, NotImplemented, Error, Refused };
+/// ends with ERR. Error: the session cannot go on. ResourceExhausted: an operation could not allocate device memory.
+enum class Status { Ok, NotImplemented, Error, Refused, ResourceExhausted };
 
 struct Result {
     Status status = Status::Ok;
     std::string message;
+    uint64_t resource_bytes = 0;   ///< needed device bytes, or 0 if unknown; dense image and patch encodes name their arena
     bool ok() const { return status == Status::Ok; }
 };
 
@@ -584,6 +588,14 @@ public:
     /// Admits a cold prompt read in one piece and its first window: as kv_back, but a model may check that all `positions` fit and
     /// back them as its prompt reads on (prefill_chunk), so a long prompt does not take its whole KV before the first chunk.
     virtual Result kv_admit(int64_t positions) { return kv_back(positions); }
+    /// Whether the last kv_back failed on a device allocation rather than the pool's logical budget.
+    virtual bool kv_device_oom() const { return false; }
+    /// Release a cached image encoder arena, if present. Only call while no encode is in flight.
+    virtual bool reclaim_image_encoder() { return false; }
+    /// Device bytes this session can return to the image encoder's card by trimming its KV.
+    virtual uint64_t image_kv_reclaimable() const { return 0; }
+    /// Free bytes on the image encoder's card, false when not known.
+    virtual bool image_device_free(uint64_t& bytes) const { (void) bytes; return false; }
     /// Gives the pool back the cells past `positions` (0: the conversation left the card).
     virtual void kv_trim(int64_t positions) { (void) positions; }
     /// The pool's figures for the log, empty without a pool: its bytes, what is free and what this session backs.
@@ -620,8 +632,10 @@ public:
     virtual std::string take_vram_line() { return {}; }
     /// An encoded picture: `n_rows` embedding rows of the model's width (the encoder's whole block), and its grid of
     /// merged tokens when the model places rows by it (else {0, 0}). Rows with no vision support leave the default.
-    virtual Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, ImageGrid& grid) {
-        (void) data; (void) bytes; (void) rows; (void) n_rows; (void) grid;
+    /// `sizing` is standard() unless the model reads_patches().
+    virtual Result encode_image(const uint8_t* data, size_t bytes, const vision::ImageSizing& sizing, std::vector<float>& rows, int& n_rows,
+                                ImageGrid& grid) {
+        (void) data; (void) bytes; (void) sizing; (void) rows; (void) n_rows; (void) grid;
         return {Status::NotImplemented, "this model takes no images"};
     }
     /// For a model whose encoder reads the shared preprocessor's patches (basalt/vision/preprocess.hpp and video.hpp):
@@ -647,6 +661,9 @@ public:
     /// backing; active sessions also keep room for their next window.
     struct ImageKvHold { int64_t positions = 0; bool active = false; };
     virtual void images_begin(const std::vector<ImageKvHold>& holds) { (void) holds; }
+    /// encode_image reads and changes nothing that a decode window uses (no memory lent by the model, no session state), so it
+    /// may run on another thread while the batch slots decode.
+    virtual bool encodes_beside() const { return false; }
     /// A request's pictures are encoded: the encoder gives its memory back.
     virtual void images_done() {}
     /// Feeds `n_rows` embedding rows (from encode_image) at positions pos.. instead of token embeddings; `grid` as

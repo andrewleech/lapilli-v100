@@ -82,7 +82,7 @@ class WakeBlocked(RuntimeError):
 
 
 class GpuBusy(RuntimeError):
-    """The model is unloaded and free VRAM is below min_free_vram_mib, so the engine is not started."""
+    """Free VRAM is insufficient for the model's start or its current operation (a 503)."""
 
 
 class ServerPaused(RuntimeError):

@@ -111,7 +111,12 @@ public:
     bool vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) override;
     void sleep_command(bool down, std::string& e, std::string& reply) override;
     Flow run_request() override;
-    void enc_command(const std::string& cmd) override;
+    bool enc_command(const std::string& cmd) override;
+    void encoder_idle() override {
+        if (session().encodes_beside()) session().images_done();
+    }
+    // encode_beside.cpp
+    basalt::model::Result encode_beside(const std::function<basalt::model::Result()>& encode, bool& windows_failed);
     MediaCache<Block> media_cache;
     // The conversations the engine holds go to the disk tier when no stored copy reaches them: the RAM tier's at exit,
     // the solo session's and every idle slot's.
@@ -191,6 +196,10 @@ public:
     bool release_partials(int b);
     basalt::model::Result pool_admit(int b, int64_t positions, bool admit = false);
     basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool force_yield = false, bool admit = false);
+    /// true on a measured free-VRAM increase; need=0 forbids preemption.
+    /// sets preempted on a swap and windows_failed on a failed drain; the caller initializes both.
+    bool reclaim_image_room(basalt::model::ModelSession& encoder, uint64_t need, bool allow_preempt,
+                            bool& preempted, bool& windows_failed);
     bool pool_yield(int b, int64_t positions, bool solo, bool& failed);
     bool expire_idle_conversations() override;
     bool pool_yield_read(int b, int64_t tokens);
@@ -219,14 +228,20 @@ public:
 private:
     bool model_reply(long long reserve, int64_t slots, std::string* reply);
     bool memory_reply(long long reserve, int64_t slots, std::string* reply);
+    bool encoder_blocks_kv(const basalt::model::ModelSession& session) const {
+        return encode_in_flight_ && session.kv_device_oom();
+    }
+
 
     std::optional<basalt::program::grammar::PackVocab> vocab_;
     std::vector<uint8_t> pool_ready_;   // per slot: whether it runs in this round (0: it waits for the KV pool)
     Clock::time_point room_beat_{};     // when the last bounded `WAIT` heartbeat went out while no slot could run
+    std::vector<uint8_t> encoder_wait_; // slots deferred by an in-flight encoder's device OOM
     basalt::model::LoadedModel& model_;
     std::vector<std::unique_ptr<basalt::model::ModelSession>> sessions_;
     int active_ = 0;
     bool in_window_ = false;   ///< next_batch_window runs: a write from a session in it holds every slot (no window nests)
+    bool encode_in_flight_ = false;   // set until the encoder worker has joined
 };
 
 class SessionRequest final : public Request {
