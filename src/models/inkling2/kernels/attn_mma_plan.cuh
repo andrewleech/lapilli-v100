@@ -34,6 +34,7 @@ struct MmaLaunch {
 struct MmaDevice {
     int sms = 0, l2 = 0;
     int slices = kMaxSplits;   // an INT8 row's most slices on this card (slices.hpp), the same for every plan and reader
+    void* slices_device = nullptr;   // this device's address of c_slices
     MmaLaunch plans[3][2];  // narrow, one slab, two slabs; L2-resident/streaming
     MmaLaunch two_stage_ring, three_stage_ring, one_stage_ping_pong;
     MmaLaunch singleton;
@@ -130,6 +131,7 @@ const MmaDevice& mma_device(int dev) {
         std::sort(resident.begin(), resident.end());
         d.slices = slice_count(d.sms, resident, kKvHeads, kWindowMmaSplits, kMaxSplits);
         check_mma_probe(cudaMemcpyToSymbol(c_slices, &d.slices, sizeof(int)));
+        check_mma_probe(cudaGetSymbolAddress(&d.slices_device, c_slices));
         std::string per;
         for (const int r : resident) per += (per.empty() ? "" : "/") + std::to_string(r);
         basalt::log::info("basalt inkling2", "attention slices %d (SMs %d, resident %s)", d.slices, d.sms, per.c_str());
