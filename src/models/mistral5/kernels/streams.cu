@@ -150,7 +150,7 @@ __global__ void BASALT_CLUSTER_DIMS(kSplit, 1, 1) __launch_bounds__(kThreads) st
 
 // step_kernel for many rows: a row a block of kSplit * kThreads threads (no cluster), slice b of it threads b * kThreads ..
 // and the sums in the same order (a slice's warps in order, then the slices in order), so the same bits.
-template <bool MX, bool HALF = false>   // (Lapilli) HALF: a V100's prompt chunk, whose products' inputs are fp16 rows
+template <bool MX, bool HALF = false>   // (Lapilli) HALF: a V100's, the fp16 rows of a prompt chunk's products and the rows of a window
 __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const StepArgs a) {
     __shared__ float2 part[kSplit][kThreads / 32];
     __shared__ float2 slice_sum[kSplit];
@@ -233,12 +233,14 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
             const int i = base + tt + k * kThreads;
             const float y = o[j][k] * inv[j] * rd.norm[i];
             const size_t col = (size_t) r * W + i;
-            if constexpr (HALF)
+            if constexpr (HALF) {
                 if (rd.out_f16) {
                     rd.out_f16[col] = bk::f16_row(y);
-                    continue;
+                } else {
+                    rd.out[col] = y;
+                    if (rd.out_q) q8_1_put(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W / 32), i);
                 }
-            if constexpr (MX) {
+            } else if constexpr (MX) {
                 prefill::mxfp8::put_block(y, rd.out_mx, col, gridDim.x, W);
             } else if (rd.out_bf16) {
                 // Each projection rounds the normed value directly, before it leaves the register.
@@ -513,9 +515,10 @@ void stream_step(float* streams, const float* update, const float* update2, cons
     const bool use_rows = special_out || rows >= kStepRowsFrom;
     const bool mx_only = n_reads == 1 && reads[0].out_mx && !reads[0].out_bf16 && !reads[0].out_bf16_lo && !reads[0].out &&
                          !reads[0].out_q;
-    if ((n_reads > 0 && reads[0].out_f16) || (n_reads > 1 && reads[1].out_f16))   // (Lapilli, V100) a prompt chunk's fp16 rows
+    if ((n_reads > 0 && reads[0].out_f16) || (n_reads > 1 && reads[1].out_f16) ||   // (Lapilli, V100) a prompt chunk's fp16 rows,
+        (basalt::volta::card() && !special_out))   // and every window, as a V100 has no clusters: a block a row, the same sums
         bk::launch_pdl(step_rows_kernel<false, true>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
-    else if (basalt::volta::card() && !mx_only)   // (Lapilli) every window of a V100, which has no clusters: a block a row, the same sums
+    else if (basalt::volta::card() && !mx_only)   // (Lapilli) the formats of a prompt on other cards: the tests alone
         bk::launch_pdl(step_rows_kernel<false>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
     else if (use_rows && aligned_v4 && !any_q) {
         if (width == 3072) {
