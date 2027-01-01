@@ -316,6 +316,7 @@ __global__ void __launch_bounds__(kThreads) query_kernel(const uint8_t* __restri
                                                          const float* __restrict__ kv_norm, MlaArgs a, const int32_t* __restrict__ pos, int n_tok,
                                                          int ring, int ltr, float* __restrict__ qcur, C* __restrict__ cache) {
     extern __shared__ __align__(16) unsigned char sm[];
+    a.block_local = false;   // a draft's rows take prepare_kernel; known here, it is 40 registers and not 46: three blocks on a V100's SM, not two
     const int W = a.rank + a.rope, Q = a.nope + a.rope, tiles = a.rank >> ltr, b = blockIdx.x;
     if (b < a.heads * tiles) {
         const int h = b / tiles, tile = b - h * tiles;
@@ -807,9 +808,8 @@ __global__ void __launch_bounds__(256) attend_mma_v70_kernel(const float* __rest
         }
 }
 
-// (Lapilli) the V100's kernel on a card of compute capability 7 (BASALT_HY4_ATTN_V70=0: the emulated one, to compare);
-// mla_attend_v70_mode: 0 as the environment says, 1 off, 2 on (tests)
-std::atomic<int> v70_mode{0};
+// (Lapilli) the V100's kernel on a card of compute capability 7 (BASALT_HY4_ATTN_V70=0: the emulated one, to compare)
+std::atomic<int> v70_mode{0};   // mla_attend_v70_mode: 0 as the environment says, 1 off, 2 on (tests)
 // (Lapilli, V100) the heads a block of attend_kernel takes: 0 the rule (8 while the launch fits one block per SM, else 16), 8
 // or 16 forced: BASALT_HY4_ATT_HB, mla_attend_heads_per_block (tests). The same bits either way.
 std::atomic<int> att_hb_mode{0};
@@ -969,7 +969,7 @@ void attend_impl(const float* qcur, const C* cache, const RowSpans& r, int n_tok
 template <typename C>
 void query_impl(const void* w_kb, const float* q, const float* kv_raw, const float* kv_norm, const MlaArgs& a, const int32_t* pos, int n_tok,
                 int ring, float* qcur, C* cache, void* stream) {
-    if (n_tok < 1 || n_tok > kAttTok) basalt::throw_invalid("mla_query: 1 to 8 rows");
+    if (n_tok < 1 || n_tok > kAttTok || a.block_local) basalt::throw_invalid("mla_query: 1 to 8 rows, none of a draft (mla_prepare takes those)");
     if (a.nope != 192 || ((uintptr_t) w_kb & 15)) basalt::throw_invalid("mla_query: k_b rows of 192, 16-byte aligned");
     const int nb = a.nope / 32, ltr = gemv_rows_log2(a.rank, nb, n_tok, kQueryTile), tr = 1 << ltr;
     query_kernel<C, 6><<<a.heads * (a.rank / tr) + n_tok, kThreads, gemv_smem(tr, nb, n_tok), (cudaStream_t) stream>>>(
