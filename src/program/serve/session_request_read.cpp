@@ -3,6 +3,7 @@
 #include "err_line.hpp"
 #include "session_runtime.hpp"
 #include "prompt_window.hpp"
+#include "basalt/kernels/volta_card.hpp"
 
 #include <array>
 #include <exception>
@@ -764,7 +765,8 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     auto& need = basalt::model::beside_need();
     auto& unpaced = basalt::model::beside_unpaced();
     const auto share = [&, step = ses.beside_step_tokens()] { return basalt::model::step_tokens(rt_.last_round_rows, step); };
-    basalt::model::beside_rule().store(basalt::model::beside_rule_of(basalt::core::exp_flag("beside_pace", 1)));   // (Lapilli)
+    const double pace = basalt::volta::card() ? basalt::model::kPaceV100 : 1;   // (Lapilli)
+    basalt::model::beside_rule().store(basalt::model::beside_rule_of(basalt::core::exp_flag("beside_pace", pace)));
     const bool paced = ses.prefill_beside_paced();
     const bool ready0 = paced && !failed && rt_.read_window_ready();
     credit.store(basalt::model::beside_initial_credit(share(), ready0), std::memory_order_release);

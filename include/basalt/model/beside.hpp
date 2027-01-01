@@ -44,6 +44,8 @@ inline std::atomic<int64_t>& beside_rule() {
 }
 /// The rule `--exp beside_pace=V` asks: 0 that of 0.18, 1 Basalt's, from 2 on Basalt's with a wait of V milliseconds at most.
 inline int64_t beside_rule_of(double v) { return v <= 0 ? kStepRule : v < 2 ? kTimedRule : (int64_t) (v * 1000); }
+/// The value a V100 takes when none is asked: the rule of 0.18. Other cards take 1.
+constexpr double kPaceV100 = 0;
 
 /// Prefix depth at which global attention KV scans add 1x the base layer-projection cost to a paced slice, and the
 /// maximum depth multiplier applied to extreme contexts.
