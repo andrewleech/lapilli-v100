@@ -175,7 +175,8 @@ the prompt path.
 
 A batch admission reads its prompt one grid chunk at a time on a worker thread while the serving thread runs the other
 slots' rounds. The model's `prefill_chunk` makes its card current itself (`PrefillRequest::beside` says windows run beside
-it) and shares no scratch, stream or session with decode windows. The step policy is vLLM's chunked prefill: after each
+it) and shares no scratch, stream or session with decode windows. (Lapilli) What the session's own last window left to do on their
+scratch goes to `beside_begin`, which runs on the serving thread before the worker starts. The step policy is vLLM's chunked prefill: after each
 round of `rows` rows the chunk may read the model's `beside_step_tokens` (2048 by default; a Muse Glimmer STQ pack asks for
 256) less those rows (with a positive floor so wide batches never stall prefill) of prompt tokens' worth of its layers
 (`model/beside.hpp`), then the next round runs; slice cost scales with prefix depth (`model::beside_slice_cost`), credit
@@ -250,5 +251,6 @@ slot waits for another's turn.
 6. Size the batch windows and every buffer that holds a window's rows from `model::batch_window_rows` over the start's
    sessions (`LoadRequest::sessions`, which is `--max-running`), never from the model's widest window; say whether the slots
    come from the pool (`ModelAdapter::pooled_slots`).
-7. Run `--diag-batch-check` (it runs the mixed-step check too: a prompt read beside rounds, every window bitwise its solo run)
-   and the serve identity with prompts arriving mid-decode.
+7. Run `--diag-batch-check` (it runs the mixed-step check too: a prompt read beside rounds, every window bitwise its solo run;
+   (Lapilli) then twelve short turns that go on from what the slot holds, with the drafts after each) and the serve identity
+   with prompts arriving mid-decode.

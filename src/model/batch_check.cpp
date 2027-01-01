@@ -469,22 +469,129 @@ Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& p
     ++out.compared;
     const bool ok = same(alone, mixed);
     if (!ok) ++out.differ;
-    if (Result r = prime(); !r.ok()) return r;   // the reference: the same rounds from the same start, no read beside them
-    round = 0;
-    while ((int) ref.size() < beside_rounds && failed.ok()) run_round(ref);
-    if (!failed.ok()) return failed;
-    for (int q = 0; q < beside_rounds; ++q) {
-        int bad = 0;
-        for (size_t k = 0; k < got[(size_t) q].size(); ++k) {
-            ++out.compared;
-            if (k >= ref[(size_t) q].size() || !same(got[(size_t) q][k], ref[(size_t) q][k])) ++bad;
+    const auto compare_rounds = [&](const char* what) -> Result {   // the same rounds from the same start, no read beside them
+        if (Result r = prime(); !r.ok()) return r;
+        round = 0;
+        ref.clear();
+        while (ref.size() < got.size() && failed.ok()) run_round(ref);
+        if (!failed.ok()) return failed;
+        for (size_t q = 0; q < got.size(); ++q) {
+            int bad = 0;
+            for (size_t k = 0; k < got[q].size(); ++k) {
+                ++out.compared;
+                if (k >= ref[q].size() || !same(got[q][k], ref[q][k])) ++bad;
+            }
+            out.differ += bad;
+            if (bad) out.report += std::string(what) + " round " + std::to_string(q) + ": " + std::to_string(bad) + " windows DIFFER from the round without the read\n";
         }
-        out.differ += bad;
-        if (bad) out.report += "mixed round " + std::to_string(q) + ": " + std::to_string(bad) + " windows DIFFER from the round without the read\n";
-    }
+        return {};
+    };
+    if (Result r = compare_rounds("mixed"); !r.ok()) return r;
     out.report += "mixed: a prompt of " + std::to_string(lp.size()) + " tokens read beside " + std::to_string(beside_rounds) +
                   " rounds of " + std::to_string(n - 1) + " sessions; its first window " + (ok ? "identical" : "DIFFERS") +
                   " to the read alone\n";
+
+    // (Lapilli) Turns that go on from what ss[0] holds, a few tokens each, beside rounds that start with the read as the server's do. Only such a
+    // read finds work its session's last window left (beside_begin). Against the same turns, read the same way, with no round beside them.
+    constexpr int kTurns = 12, kStart = 64;
+    const int few = std::max(24, ss[0]->prefill_beside_rows());
+    if (kStart + kTurns * (few + 2) >= chunk) {
+        out.report += "resumed: not run (a chunk of " + std::to_string(chunk) + " tokens is too short for the turns)\n";
+        return {};
+    }
+    struct Turn {
+        Win first;
+        std::vector<int32_t> drafts;
+        std::vector<float> chances;
+    };
+    const auto read_turns = [&](bool rounds, std::vector<Turn>& turns) -> Result {
+        ModelSession* s = ss[0];
+        const int one = 1;
+        std::vector<int32_t> ids(lp.begin(), lp.begin() + kStart);
+        const auto window = [&](std::vector<int32_t> tokens, Win& w) -> Result {   // at the last token, its first row kept
+            w.tokens = std::move(tokens);
+            w.picks.assign(w.tokens.size(), -1);
+            w.logits.assign(w.tokens.size() * (size_t) n_vocab, 0.f);
+            DecodeRequest r = w.req();
+            r.pos = (int64_t) ids.size() - 1;
+            if (Result e = s->decode_batch(&s, &r, 1); !e.ok()) return e;
+            if (Result e = s->decode_kept(&s, &one, 1); !e.ok()) return e;
+            ids.push_back(w.picks[0]);
+            return {};
+        };
+        PrefillRequest p;
+        p.tokens = ids.data();
+        p.n_tokens = p.total_tokens = kStart - 1;
+        if (Result r = s->prefill_chunk(p); !r.ok()) return r;
+        s->end_prompt();
+        Win reply;
+        if (Result r = window({ids.back()}, reply); !r.ok()) return r;
+        for (int t = 0; t < kTurns; ++t) {
+            if (Result r = window({ids.back(), lp[(size_t) (kStart + t)]}, reply); !r.ok()) return r;   // the reply's last window
+            const int64_t at = (int64_t) ids.size() - 1;
+            ids.insert(ids.end(), lp.begin() + kStart + t * few, lp.begin() + kStart + (t + 1) * few);
+            PrefillRequest q;
+            q.tokens = ids.data() + at;
+            q.n_tokens = q.total_tokens = few;
+            q.pos = at;
+            q.beside = true;
+            q.others = rounds;
+            if (Result r = s->beside_begin(at); !r.ok()) return r;   // as read_beside: before the worker
+            Result res;
+            std::atomic<bool> done{false};
+            std::thread worker([&] {
+                res = s->prefill_chunk(q);
+                done.store(true);
+            });
+            do {
+                s->beside_service();
+                if (rounds) run_round(got);
+                else std::this_thread::sleep_for(std::chrono::microseconds(50));
+            } while (!done.load());
+            worker.join();
+            if (!res.ok()) return res;
+            if (!failed.ok()) return failed;
+            s->end_prompt();
+            Turn turn;
+            if (Result r = window({ids.back()}, turn.first); !r.ok()) return r;
+            // the drafts after it read the drafter's history of the turn and of the reply before it
+            const int want = std::min(4, s->max_window() - 1);
+            const int32_t anchor = ids.back();
+            const int64_t pos = (int64_t) ids.size() - 1;
+            const Result d = want > 0 ? s->draft_batch(&s, &anchor, &pos, &want, 1) : Result{Status::NotImplemented, ""};
+            if (d.ok()) {
+                int made = 0;
+                turn.drafts.assign((size_t) want, -1);
+                turn.chances.assign((size_t) want, 0.f);
+                if (Result e = s->draft_end(turn.drafts.data(), turn.chances.data(), want, made, {}); !e.ok()) return e;
+                turn.drafts.resize((size_t) made);
+                turn.chances.resize((size_t) made);
+            } else if (d.status != Status::NotImplemented) {
+                return d;
+            }
+            turns.push_back(std::move(turn));
+        }
+        return {};
+    };
+    std::vector<Turn> lone, company;
+    if (Result r = read_turns(false, lone); !r.ok()) return r;
+    if (Result r = prime(); !r.ok()) return r;
+    round = 0;
+    got.clear();
+    if (Result r = read_turns(true, company); !r.ok()) return r;
+    int windows = 0, drafts = 0, drafted = 0;
+    for (size_t t = 0; t < lone.size(); ++t) {
+        out.compared += 2;
+        windows += !same(lone[t].first, company[t].first);
+        drafted += (int) lone[t].drafts.size();
+        drafts += lone[t].drafts != company[t].drafts || std::memcmp(lone[t].chances.data(), company[t].chances.data(), lone[t].chances.size() * sizeof(float)) != 0;
+    }
+    out.differ += windows + drafts;
+    const size_t turn_rounds = got.size();
+    if (Result r = compare_rounds("resumed"); !r.ok()) return r;
+    out.report += "resumed: " + std::to_string(lone.size()) + " turns of " + std::to_string(few) + " tokens read beside " + std::to_string(turn_rounds) +
+                  " rounds; of the same turns with no round beside them " + std::to_string(windows) + " first windows and the drafts after " +
+                  std::to_string(drafts) + " DIFFER (" + std::to_string(drafted) + " drafts made)\n";
     return {};
 }
 
