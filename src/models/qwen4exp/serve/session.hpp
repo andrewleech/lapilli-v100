@@ -38,6 +38,8 @@ public:
     int prefill_beside_rows() const override;
     void prefill_from(int64_t pos, bool pictures) override { read_from_ = pos; read_pictures_ = pictures; }
     bool prefill_beside_paced() const override { return false; }
+    /// (Lapilli) The last round's commit lands before the read takes up the slot's state, as slot_read has it for a read between the rounds.
+    basalt::model::Result beside_begin(int64_t pos) override;
     void beside_service() override { e_.mail_.service(); }
     int64_t prefill_between_min_rows() const override;
     int64_t prompt_checkpoint_rows() const override;

@@ -421,6 +421,12 @@ bool Session::beside_ok(std::string& why) const {
     return e_.read_beside_ok(why, b_, read_from_);
 }
 
+basalt::model::Result Session::beside_begin(int64_t) {
+    std::string err;
+    if (!e_.commit_settle(err)) return {basalt::model::Status::Error, err};
+    return {};
+}
+
 basalt::model::Result Session::prefill_beside(const basalt::model::PrefillRequest& r) {
     const bool first = !reading_;
     reading_ = true;
