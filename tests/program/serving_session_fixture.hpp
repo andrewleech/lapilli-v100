@@ -77,14 +77,14 @@ struct Session final : basalt::model::ModelSession {
     int prefill_window_rows() const override { return window_rows_; }
     int64_t beside_step_tokens() const override { return step_tokens_; }
     bool prefill_beside_paced() const override { return paced; }
-    void settle() {
+    void settle(int waits_ms = 0) {
         if (!pending.exchange(false)) return;
-        const OnScratch here(counts, 50);
+        const OnScratch here(counts, waits_ms);
         counts.settled.fetch_add(1);
     }
     Result beside_begin(int64_t) override { settle(); return {}; }
     Result prefill_chunk(const basalt::model::PrefillRequest& r) override {
-        settle();
+        settle(r.beside ? 50 : 0);   // only on a read's worker can a window come meanwhile
         counts.full_reads += r.pos == 0;
         counts.read_tokens += r.n_tokens;
         const int64_t stop = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);
