@@ -3,6 +3,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/volta_card.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -149,9 +150,10 @@ std::string ExpertTier::peer_main() const {
 
 void ExpertTier::peer_bandwidths(int layer, double& main_gbps, double& peer_gbps) const {
     main_gbps = peer_gbps = 0.0;
-    // (Lapilli) --exp peer_balance=0: the bandwidths stay unknown, for which the start's places, the promotions, the moves between the cards and
-    // the second card's grid each keep the rule they had up to v0.18
-    static const bool balance = exp_flag("peer_balance", 1) != 0;
+    // (Lapilli) On a V100 the bandwidths stay unknown, for which the start's places, the promotions, the moves between the cards and the second
+    // card's grid each keep the rule they had up to v0.18: what the second card computes comes back through the host, and a model that shares its
+    // most used experts evenly writes up to 8% slower. --exp peer_balance=1 reads them, as Basalt does since 0.12.0
+    static const bool balance = exp_flag("peer_balance", volta::card() ? 0 : 1) != 0;
     if (!balance || s_.gpus.cards.empty() || peers_.empty()) return;
     main_gbps = s_.gpus.cards[0].info.mem_gbps;
     auto card_gbps = [&](int pdev) -> double {
