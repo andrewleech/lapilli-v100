@@ -1,6 +1,7 @@
 // src/models/qwen4exp/kernels/qsa_select_topk_v70.cuh - (Lapilli, V100) the register kernel and the wide one of qsa_select_topk.cuh over the
 // complete blocks alone. The unfinished block is always selected and its cells are the last of the row, so it needs no key, no comparison and
-// no weight: what is left is the K best of n_bid blocks of R cells, counted in blocks and in 32 bits. Identical ids.
+// no weight: what is left is the K best of n_bid blocks of R cells, counted in blocks and in 32 bits. Identical ids. (A row's step record is
+// qsa_step_fill's: its width without the unfinished block's cells is a multiple of R.)
 //
 // A V100 gives 1,024 threads 64 registers each. With the unfinished block among the 33 keys a thread holds, the register kernel spills 440 bytes
 // a thread, twice what it did when that block was told by its score alone, and a prompt's batch of 256 queries took twice the time (0.25 ms
