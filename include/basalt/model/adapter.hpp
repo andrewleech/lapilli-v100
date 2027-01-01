@@ -284,6 +284,10 @@ public:
     /// Whether a chunk read beside the windows is paced by the step budget (model/beside.hpp). false: the rounds run as
     /// soon as they are ready and the chunk is never held, the card's stream priorities sharing it between them.
     virtual bool prefill_beside_paced() const { return true; }
+    /// (Lapilli) Called on the serving thread before a chunk at `pos` reads beside the windows, ahead of its worker. What the session's
+    /// last window left to do (its kept rows into the recurrent state, the drafter's history) is the chunk's first step, and some
+    /// models do it on the scratch of the windows: here no window runs yet, and the chunk finds it done. An error ends the read.
+    virtual Result beside_begin(int64_t pos) { (void) pos; return {}; }
     /// Called on the serving thread at every turn of a beside read's loop, between rounds: a model whose chunk posts work
     /// that must not run beside a window (state the windows also use) runs it here.
     virtual void beside_service() {}

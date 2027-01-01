@@ -296,6 +296,31 @@ void serving_session_edges() {
         check(steps == timed && steps[0].size() > 64 && steps[1].size() > 4097, "the prompt and both replies are the same under either rule");
         basalt::core::diagnostic_names().exp.erase("beside_pace");
     }
+    // (Lapilli) A turn that goes on from what its slot holds, read beside another slot's windows: what the slot's last window left is done on the
+    // windows' scratch, so before a window can run beside the read, whatever the pacing. Done by the read's worker, the first window met it there.
+    for (const int pace : {0, 1, 2}) {   // the rule of 0.18, Basalt's, and a model whose reads are not paced
+        check(basalt::core::read_exp("beside_pace=" + std::to_string(pace == 0 ? 0 : 1)), "the rule is asked as on the command line");
+        Fixture fixture(false, 0, 2);
+        for (auto* s : fixture.sessions) {
+            s->window_rows_ = 2048;
+            s->settles = true;
+            s->paced = pace != 2;
+        }
+        check(fixture.admit(1, fixture.hold(std::vector<int32_t>(64, 7)), false, 4) == 0, "slot 1 writes a first answer");
+        fixture.finish();
+        check(fixture.sessions[1]->pending.load(), "its last window leaves work for the next call");
+        check(fixture.admit(0, fixture.hold(std::vector<int32_t>(64, 5)), false, 32) == 0, "slot 0 starts decoding");
+        std::vector<int32_t> turn = fixture.runtime->bs[1].ids;
+        const int64_t held = (int64_t) turn.size();
+        turn.insert(turn.end(), 24, 8);
+        const int settled = fixture.counts.settled.load();
+        check(held > 64 && fixture.admit(1, fixture.hold(turn), false, 4) == held, "slot 1 goes on from what it holds");
+        check(fixture.sessions[1]->beside_calls.load() == 1, "its few new tokens are read beside slot 0's windows");
+        check(fixture.counts.settled.load() > settled && fixture.counts.clashes.load() == 0,
+              "the last window's work is done while no window is on the scratch");
+        fixture.finish();
+        basalt::core::diagnostic_names().exp.erase("beside_pace");
+    }
     {
         // Unpaced drain when the only decoding slot finishes mid-chunk during read_beside.
         Fixture fixture(false, 0, 2);

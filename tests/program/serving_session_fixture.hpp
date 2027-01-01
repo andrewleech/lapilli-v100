@@ -7,6 +7,8 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
+#include <thread>
 
 namespace serving_session_test {
 using namespace basalt::program::serve;
@@ -22,6 +24,18 @@ inline void check(bool value, const char* message) {
 struct Counts {
     int full_reads = 0, copies = 0, restored = 0, captured = 0, host_restores = 0;
     int64_t read_tokens = 0;
+    // (Lapilli) the windows' scratch, one for all the sessions as in a model: who is on it, and how often two were at once
+    std::atomic<int> on_scratch{0}, clashes{0}, settled{0};
+};
+
+/// (Lapilli) A stay on the windows' scratch, long enough for another thread that may come to come: `waits_ms` at most, unless one is there.
+struct OnScratch {
+    Counts& c;
+    OnScratch(Counts& counts, int waits_ms) : c(counts) {
+        if (c.on_scratch.fetch_add(1) > 0) c.clashes.fetch_add(1);
+        for (int i = 0; i < waits_ms * 10 && c.on_scratch.load() < 2; ++i) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    ~OnScratch() { c.on_scratch.fetch_sub(1); }
 };
 
 struct Session final : basalt::model::ModelSession {
@@ -40,6 +54,8 @@ struct Session final : basalt::model::ModelSession {
     static constexpr int64_t kWindow = 128;   // window width including the current row
     bool leaves_rows = false;   // a read's rows are whole only from one window before its stop
     int64_t whole_from = 0;
+    bool settles = false, paced = true;   // (Lapilli) a window leaves work that the next call does on the windows' scratch, as the dense models'
+    std::atomic<bool> pending{false};
 
     Session(const void* owner, Counts& counts, bool copying) : owner(owner), counts(counts), copying(copying) {}
     static uint64_t step(uint64_t h, int32_t token) { return h * 6364136223846793005ULL + uint32_t(token) + 1; }
@@ -60,7 +76,15 @@ struct Session final : basalt::model::ModelSession {
     }
     int prefill_window_rows() const override { return window_rows_; }
     int64_t beside_step_tokens() const override { return step_tokens_; }
+    bool prefill_beside_paced() const override { return paced; }
+    void settle() {
+        if (!pending.exchange(false)) return;
+        const OnScratch here(counts, 50);
+        counts.settled.fetch_add(1);
+    }
+    Result beside_begin(int64_t) override { settle(); return {}; }
     Result prefill_chunk(const basalt::model::PrefillRequest& r) override {
+        settle();
         counts.full_reads += r.pos == 0;
         counts.read_tokens += r.n_tokens;
         const int64_t stop = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);
@@ -79,6 +103,12 @@ struct Session final : basalt::model::ModelSession {
     }
     Result decode_window(const basalt::model::DecodeRequest& r) override {
         if (r.pos > 0 && r.pos < whole_from) return {Status::Error, "the window needs rows left short"};
+        std::optional<OnScratch> here;
+        if (settles) {
+            settle();
+            here.emplace(counts, 0);
+            pending.store(true);
+        }
         for (int i = 0; i < r.n_tokens; ++i) {
             const auto result = feed(r.tokens + i, 1, r.pos + i);
             if (!result.ok()) return result;

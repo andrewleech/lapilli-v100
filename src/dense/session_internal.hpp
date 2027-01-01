@@ -117,6 +117,9 @@ protected:
 
 public:
     int prefill_window_rows() const override { return m_.split || m_.prompt_split ? 0 : kChunk; }
+    /// (Lapilli) settle's commit and the drafter's history run on the windows' scratch (Model::ws), which ws_done hands from one launch to
+    /// the next in the order one thread queues them: never on a read's worker while this thread queues a window.
+    Result beside_begin(int64_t pos) override;
     // (Lapilli) on one card a prompt part is read in chunks of kChunk from its start (prefill_chunk), whatever its length;
     // across the cards a long prompt takes another cut (split_read, prompt_split_read): no grid there
     int64_t prompt_grid() const override { return m_.split || m_.prompt_split ? 0 : kChunk; }
