@@ -113,6 +113,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 return false;
             }
         }
+        // (Lapilli) the launch below writes layer 0's output into the streams before it reads them. A control vector after that
+        // layer has written it already (steer), so nothing is left to write: twice, every adapted row's first block counted double
+        if (steered(0) && cudaMemsetAsync(v_.bo_, 0, (size_t) n * N * sizeof(float), cs) != cudaSuccess) {
+            err = "verify PLE window: the block written before it was not cleared";
+            return false;
+        }
         PleWindowArgs pa;
         pa.R = Rt(0); pa.block_out = v_.bo_; pa.inject = v_.inj2_;
         pa.key = ple_side ? v_.ple_key_ : v_.xn_;

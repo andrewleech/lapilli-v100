@@ -1,6 +1,8 @@
 // tests/models/qwen4exp/kernels/ple_win_parity.cpp - native_ple_window against the verify window's per-row chain (native_gr_post,
 // ple_block_projected, ple_history_advance, the history copy), bitwise, for windows of 1..7 rows; then both forms
 // captured as graphs and timed at T = 1..4.
+// (Lapilli) And on rows that hold layer 0's output already, as a control vector after that layer leaves them: the same bits with
+// the block cleared, which is what the verify window does, and other values with the block left as it was.
 //   ple_win_parity [iters]
 #include "basalt/models/qwen4exp/kernels/native_gr_postops.hpp"
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
@@ -117,6 +119,28 @@ int main(int argc, char** argv) {
                     std::printf("   first diff of %d at %zu: %.9g vs %.9g\n", j, i, out[0][j][i], out[1][j][i]);
                     break;
                 }
+    }
+    // (Lapilli) the block written before the window: cleared, the window adds nothing to it; left, it counts twice
+    for (int T = 1; T <= MT; ++T) {
+        reset();
+        fused(T);
+        ck(cudaStreamSynchronize(st), "sync");
+        const auto once = down(R, (size_t) T * D);
+        size_t differ[2];
+        for (int cleared = 0; cleared < 2; ++cleared) {
+            reset();
+            for (int t = 0; t < T; ++t)
+                k::native_gr_post(R + (size_t) t * D, bo + (size_t) t * N, inj + (size_t) t * H, R + (size_t) t * D, N, H, st);
+            if (cleared) ck(cudaMemsetAsync(bo, 0, (size_t) T * N * 4, st), "memset");
+            fused(T);
+            ck(cudaStreamSynchronize(st), "sync");
+            differ[cleared] = ndiff(once, down(R, (size_t) T * D));
+            up(bo, h_bo);
+        }
+        const bool ok = differ[1] == 0 && differ[0] != 0;
+        std::printf("T=%d  the block written before: %zu differing values with it cleared, %zu with it left%s\n", T, differ[1],
+                    differ[0], ok ? "" : "  FAIL");
+        fail += !ok;
     }
     // segments of different sequences (a batch window): each segment over its own history equals the window of that
     // segment alone; every split of T rows, one-row segments included
