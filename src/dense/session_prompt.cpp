@@ -1,5 +1,6 @@
 // src/dense/session_prompt.cpp - a dense session's prompt: its chunks, an image's encoding and its rows.
 #include "session_internal.hpp"
+#include "basalt/vision/mmproj.hpp"
 
 namespace basalt::dense {
 
@@ -76,7 +77,10 @@ Result Session::encode_image(const uint8_t* data, size_t bytes, const vision::Im
     if (!m_.encoder) return {Status::NotImplemented, m_.o.arch + ": started without --vision"};
     const core::OnDevice on(m_.dev);
     vision::Geometry geo;
-    if (g_.n_embd == 1024) geo.max_tokens = 16384;   // OvisOCR (Qwen3.5-0.8B): its processor's 16,777,216 pixels
+    if (m_.mmproj->hp().max_pixels) {
+        const int unit = geo.patch * geo.merge;
+        geo.max_tokens = m_.mmproj->hp().max_pixels / (unit * unit);
+    }
     vision::Image canvas;
     std::string err;
     if (!vision::read_canvas(data, bytes, geo, sizing, canvas, err)) return fail(err);

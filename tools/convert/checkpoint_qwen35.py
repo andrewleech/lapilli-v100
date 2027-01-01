@@ -627,6 +627,9 @@ def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
                     ("clip.vision.attention.layer_norm_epsilon", 1e-6, "f32"),
                     ("clip.vision.spatial_merge_size", int(vc["spatial_merge_size"]), "u32")):
         w.add(k, v, t)
+    plain = "num_experts" not in ck.text and not any(t[2] in ("U8", "F8_E4M3") for t in ck.t.values())
+    if plain and "longest_edge" in pp.get("size", {}):
+        w.add("clip.vision.image_max_pixels", int(pp["size"]["longest_edge"]), "u32")
     w.add("clip.vision.image_mean", [float(x) for x in pp["image_mean"]], "array:f32")
     w.add("clip.vision.image_std", [float(x) for x in pp["image_std"]], "array:f32")
     if vc.get("hidden_act") != "gelu_pytorch_tanh" or int(vc["temporal_patch_size"]) != 2:
