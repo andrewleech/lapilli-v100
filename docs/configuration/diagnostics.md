@@ -289,6 +289,11 @@ Lapilli 0.18, to compare. The replies do not change, but with `peer_balance`.
   every card for the page tables of the RAM it will pin, one byte in 512. By default a V100 keeps apart only what exceeds 256 MiB: up to 128 GiB of
   pinned RAM the places are those of v0.18, the tables coming out of the room kept for the kernels, or of the second card's reserve. On two V100s
   with 96 GB of RAM the whole room is 109 MiB, and with it Hy4-flash has one expert less in every layer on each card.
+- `--exp beside_pace=0`: on one card with several slots, how a prompt read beside replies being written shares the card with them (Qwen3.8-27B,
+  DaisyRose-27B, Qwen3.6-35B-A3B, Gemma 4, Inkling 2). By default the replies wait for twice the time of their window at most, between 20 and
+  80 ms: they hardly stop, and the prompt is read in the time that is left. With 0 the prompt reads about 2,000 tokens from one window to the
+  next, however long that takes: a long prompt is read sooner, and the replies stop meanwhile. From 2 on, the value is the longest wait in
+  milliseconds.
 - `--exp router_5120=0`: the router of a model 5,120 wide (DeepSeek 4.1) reads its gate in a decode window with the general kernel.
 - `BASALT_HC_STREAM=0`: the hyper-connections of a decode window run on the kernel used up to v0.18.
 - `BASALT_KQ_ROWS=0`: the products of a decode window by Q4_K and Q5_K matrices run on the layout used up to v0.18.

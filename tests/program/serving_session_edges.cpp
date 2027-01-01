@@ -1,4 +1,5 @@
 #include "serving_session_fixture.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
@@ -269,6 +270,31 @@ void serving_session_edges() {
                   !basalt::model::beside_unpaced().load() && !basalt::model::batch_capture_held().load(),
               "read_beside leaves all shared pacing atomics cleanly reset");
         fixture.finish();
+    }
+    {
+        // (Lapilli) The same admission under the rule of 0.18 (--exp beside_pace=0), then under Basalt's: the prompt reads beside the decoding slot
+        // either way, and both conversations end with the same rows.
+        const auto rows_under = [&](int pace) {
+            check(basalt::core::read_exp("beside_pace=" + std::to_string(pace)), "the rule is asked as on the command line");
+            Fixture fixture(false, 0, 2);
+            for (auto* s : fixture.sessions) {
+                s->window_rows_ = 2048;
+                s->step_tokens_ = 256;
+            }
+            std::atomic<int64_t> rule{99};
+            fixture.sessions[1]->on_read = [&] { rule.store(basalt::model::beside_rule().load()); };
+            check(fixture.admit(0, fixture.hold(std::vector<int32_t>(64, 5)), false, 32) == 0, "slot 0 starts decoding under this rule");
+            const int64_t before = fixture.runtime->bs[0].produced;
+            check(fixture.admit(1, fixture.hold(std::vector<int32_t>(4097, 9)), false, 4) == 0, "slot 1 is admitted beside it");
+            check(fixture.sessions[1]->beside_calls.load() == 2 && rule.load() == basalt::model::beside_rule_of(pace),
+                  "both chunks read beside slot 0's rounds, by the rule asked");
+            check(fixture.runtime->bs[0].produced > before, "slot 0 goes on decoding meanwhile");
+            fixture.finish();
+            return std::vector<std::vector<int32_t>>{fixture.sessions[0]->cells, fixture.sessions[1]->cells};
+        };
+        const auto steps = rows_under(0), timed = rows_under(1);
+        check(steps == timed && steps[0].size() > 64 && steps[1].size() > 4097, "the prompt and both replies are the same under either rule");
+        basalt::core::diagnostic_names().exp.erase("beside_pace");
     }
     {
         // Unpaced drain when the only decoding slot finishes mid-chunk during read_beside.

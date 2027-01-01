@@ -31,6 +31,20 @@ inline int64_t step_tokens(int rows, int64_t step) {
     return step - used > floor ? step - used : floor;
 }
 
+/// (Lapilli) The rule by which a chunk and the rounds beside it share the card, set by the serving thread before the chunk's worker starts
+/// (`--exp beside_pace`, beside_rule_of). kTimedRule is Basalt's since 0.12.0: a round runs before the chunk, the rounds then wait for twice
+/// their own time at most, and a slice costs more the deeper its rows lie. kStepRule is the one up to 0.18, by which the step's tokens decide
+/// alone: the chunk starts with a step of its own, a round runs each time no more than a quarter of a step is left, however long that takes,
+/// and a slice costs its rows' part of the layers. Above, it is Basalt's with that many microseconds as the longest wait. None changes a bit:
+/// the chunk's launches are the same in the same order, and the rows of a round do not depend on when it runs.
+constexpr int64_t kTimedRule = -1, kStepRule = 0;
+inline std::atomic<int64_t>& beside_rule() {
+    static std::atomic<int64_t> rule{kTimedRule};
+    return rule;
+}
+/// The rule `--exp beside_pace=V` asks: 0 that of 0.18, 1 Basalt's, from 2 on Basalt's with a wait of V milliseconds at most.
+inline int64_t beside_rule_of(double v) { return v <= 0 ? kStepRule : v < 2 ? kTimedRule : (int64_t) (v * 1000); }
+
 /// Prefix depth at which global attention KV scans add 1x the base layer-projection cost to a paced slice, and the
 /// maximum depth multiplier applied to extreme contexts.
 constexpr int64_t kDepthCostScale = 65536;
@@ -43,7 +57,7 @@ inline int64_t beside_slice_cost(int rows, int slice_layers, int total_layers, i
     if (rows <= 0 || slice_layers <= 0 || total_layers <= 0) return 0;
     const int64_t n = std::min<int64_t>(slice_layers, total_layers);
     const int64_t base = ((int64_t) rows * n + total_layers - 1) / total_layers;
-    if (pos <= 0) return base;
+    if (pos <= 0 || beside_rule().load(std::memory_order_relaxed) == kStepRule) return base;
     const int64_t max_pos = kDepthCostScale * (kMaxDepthMultiplier - 1);
     const int64_t depth = std::min<int64_t>(pos, max_pos);
     return (base * (kDepthCostScale + depth) + kDepthCostScale - 1) / kDepthCostScale;
@@ -54,7 +68,9 @@ inline int64_t beside_slice_cost(int rows, int slice_layers, int total_layers, i
 constexpr int64_t kMinWaitUs = 20000;
 constexpr int64_t kMaxWaitUs = 80000;
 
-inline int64_t beside_initial_credit(int64_t share, bool window_ready) { return window_ready ? 0 : share; }
+inline int64_t beside_initial_credit(int64_t share, bool window_ready) {
+    return window_ready && beside_rule().load(std::memory_order_relaxed) != kStepRule ? 0 : share;
+}
 
 inline int64_t beside_credit_cap(int64_t share, int64_t need) {
     const int64_t s = share > 0 ? share : 0;
@@ -70,6 +86,7 @@ inline int64_t beside_refill(int64_t cur, int64_t share, int64_t need) {
 }
 
 inline int64_t beside_wait_budget_us(int64_t baseline_round_us) {
+    if (const int64_t rule = beside_rule().load(std::memory_order_relaxed); rule != kTimedRule) return rule;   // (Lapilli) 0: none
     if (baseline_round_us <= 0) return kMaxWaitUs;
     const int64_t target = baseline_round_us > kMaxWaitUs / 2 ? kMaxWaitUs : baseline_round_us * 2;
     return std::clamp(target, kMinWaitUs, kMaxWaitUs);

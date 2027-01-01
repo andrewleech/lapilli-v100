@@ -4,12 +4,14 @@
 
 #include "basalt/platform/clock.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -215,6 +217,99 @@ void test_concurrent_pacing_and_yield_isolation() {
     reset_beside_state();
 }
 
+// (Lapilli) What `--exp beside_pace` asks: that of 0.18, Basalt's rule, or Basalt's with another longest wait.
+void test_rules() {
+    using namespace basalt::model;
+    check(beside_rule().load() == kTimedRule, "a process starts with Basalt's rule");
+    check(beside_rule_of(1) == kTimedRule && beside_rule_of(0) == kStepRule && beside_rule_of(300) == 300000,
+          "0 is the rule of 0.18, 1 Basalt's, more Basalt's with that longest wait");
+    check(beside_slice_cost(4096, 2, 64, 8192) == 144, "under Basalt's 8,192 positions before a slice add an eighth to its cost");
+
+    beside_rule().store(kStepRule);
+    check(beside_slice_cost(4096, 2, 64, 8192) == 128, "under that of 0.18 a slice costs its rows' part of the layers at any depth");
+    check(beside_initial_credit(2039, true) == 2039, "the chunk starts with a step of its own, before any round");
+    const int64_t unbound = beside_wait_budget_us(55000);
+    check(!beside_should_run_round(510, 2039, 0, INT64_MAX, unbound), "however long it takes, the rounds wait while more than a quarter of the step is left");
+    check(beside_should_run_round(509, 2039, 0, 0, unbound) && beside_should_run_round(700, 2039, 711, 0, unbound),
+          "a round runs at a quarter, or when the chunk waits for more than is left");
+    bool added = step_tokens(64, kStepTokens) == kStepTokens - 64;
+    for (int64_t left = 0; left <= 2039 / 4; ++left) added = added && beside_refill(left, 2039, 0) == left + 2039;
+    check(added && beside_refill(700, 2039, 711) == 2739, "what a round then gives is never cut: the step less its rows, added, as in 0.18");
+
+    beside_rule().store(beside_rule_of(300));
+    check(beside_wait_budget_us(55000) == 300000 && beside_initial_credit(2039, true) == 0 && beside_slice_cost(4096, 2, 64, 8192) == 144,
+          "with 300 the rule is Basalt's but for a wait of 300 ms at most");
+    beside_rule().store(kTimedRule);
+}
+
+struct Shared {
+    int64_t read_ms = 0;      // the prompt, from its first chunk to the end of its last
+    int64_t longest_ms = 0;   // the longest the other replies went without a window
+    int rounds = 0;
+};
+
+// (Lapilli) A prompt read beside rounds on a virtual clock. Each decision is taken by the functions that the server (read_beside) and the models'
+// chunks call; the card does one thing at a time, a round before anything else, which is the least a chunk can get of it.
+Shared read_beside_rounds(int64_t tokens, int64_t tokens_a_second, int layers, int64_t round_us, int round_rows) {
+    using namespace basalt::model;
+    constexpr int kChunk = 4096, kSlice = 2;   // those of src/dense
+    const int64_t share = step_tokens(round_rows, kStepTokens);
+    Shared r;
+    int64_t now = 0, last_window = 0;
+    for (int64_t at = 0; at < tokens; at += kChunk) {
+        const int rows = (int) std::min<int64_t>(kChunk, tokens - at), slices = (layers + kSlice - 1) / kSlice;
+        int64_t credit = beside_initial_credit(share, true), baseline = 0, last_round = now;
+        int64_t card[2] = {0, 0};   // what is left of the slices the card was given: two at most
+        for (int next = 0; next < slices || card[0] > 0;) {
+            int64_t need = 0;
+            while (next < slices && card[1] == 0) {
+                const int held = std::min(kSlice, layers - next * kSlice);
+                const int64_t cost = beside_slice_cost(rows, held, layers, at);
+                if (credit < cost) { need = cost; break; }
+                credit -= cost;
+                card[card[0] > 0] = rows * 1000000LL * held / (tokens_a_second * layers);
+                ++next;
+            }
+            if (beside_should_run_round(credit, share, need, now - last_round, beside_wait_budget_us(baseline))) {
+                now += round_us;
+                r.longest_ms = std::max(r.longest_ms, (now - last_window) / 1000);
+                last_window = last_round = now;
+                ++r.rounds;
+                baseline = beside_update_round_us(baseline, round_us);
+                credit = beside_refill(credit, share, need);
+                continue;
+            }
+            const int64_t passed = std::min<int64_t>(1000, card[0]);
+            now += passed;
+            card[0] -= passed;
+            if (card[0] == 0) card[0] = std::exchange(card[1], 0);
+        }
+    }
+    r.read_ms = now / 1000;
+    return r;
+}
+
+// (Lapilli) The two rules side by side, and one between them, on Qwen3.8-27B on a V100: 1,290 tokens a second alone, a window of 55 ms for three
+// replies, a prompt of 12,228 tokens.
+void test_rules_side_by_side() {
+    using namespace basalt::model;
+    constexpr int64_t kTokens = 12228, kTokensASecond = 1290, kRoundUs = 55000;
+    const int64_t alone_ms = kTokens * 1000 / kTokensASecond;
+    const auto under = [&](double asked) {
+        beside_rule().store(beside_rule_of(asked));
+        const Shared r = read_beside_rounds(kTokens, kTokensASecond, 64, kRoundUs, 9);
+        beside_rule().store(kTimedRule);
+        std::printf("beside_pace=%-3.0f  read %5lld ms (%+lld%% of %lld alone), longest wait of the others %4lld ms, %3d rounds\n", asked, (long long) r.read_ms,
+                    (long long) (100 * (r.read_ms - alone_ms) / alone_ms), (long long) alone_ms, (long long) r.longest_ms, r.rounds);
+        return r;
+    };
+    const Shared steps = under(0), timed = under(1), between = under(300);
+    check(timed.longest_ms <= 160 && timed.read_ms >= alone_ms * 3 / 2, "Basalt's rule hardly stops the replies, and the prompt takes half as long again");
+    check(steps.read_ms <= alone_ms * 21 / 20 && steps.longest_ms >= 1200, "that of 0.18 reads within 5% of a prompt alone, and stops them for more than a second");
+    check(between.longest_ms <= 400 && between.read_ms > steps.read_ms && between.read_ms < timed.read_ms, "a wait of 300 ms at most lies between the two");
+    check(timed.rounds > 10 * steps.rounds, "the card does the same reading either way: only the number of rounds beside it differs");
+}
+
 }  // namespace
 
 int main() {
@@ -223,6 +318,8 @@ int main() {
     test_credit_refill_and_cap();
     test_wait_budget_and_round_trigger();
     test_concurrent_pacing_and_yield_isolation();
+    test_rules();
+    test_rules_side_by_side();
     std::printf("beside_pace_test: %d checks passed\n", checks);
     return 0;
 }

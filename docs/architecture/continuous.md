@@ -180,6 +180,7 @@ round of `rows` rows the chunk may read the model's `beside_step_tokens` (2048 b
 256) less those rows (with a positive floor so wide batches never stall prefill) of prompt tokens' worth of its layers
 (`model/beside.hpp`), then the next round runs; slice cost scales with prefix depth (`model::beside_slice_cost`), credit
 refills are capped per step, and the serving thread caps its wait between decode rounds relative to its measured round time.
+(Lapilli) `--exp beside_pace=0` leaves the step to decide alone, as up to v0.18 (`model::beside_rule`).
 A read gives way at a chunk boundary to a much shorter waiting
 request when the server asks (`BYIELD`): its slot keeps the part read, and the same request goes on from there. The windows
 run at the greatest stream priority and the chunk at the lowest; the chunk holds its next layers
