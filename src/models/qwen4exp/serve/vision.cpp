@@ -633,7 +633,8 @@ Result Session::encode_image(const uint8_t* data, size_t bytes, const basalt::vi
     } else {
         basalt::vision::Image canvas;
         std::string err;
-        if (!basalt::vision::read_canvas(data, bytes, geo, sizing, canvas, err)) return {Status::Error, err};
+        if (!basalt::vision::read_canvas(data, bytes, image_geometry(geo, e_.vis_cache_limit), sizing, canvas, err))
+            return {Status::Error, err};
         image.size = {canvas.w, canvas.h};
         basalt::vision::patchify(canvas, geo, image.patches);
         image.grid = {canvas.w / (geo.patch * geo.merge), canvas.h / (geo.patch * geo.merge), canvas.w, canvas.h};
