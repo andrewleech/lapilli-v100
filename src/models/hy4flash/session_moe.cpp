@@ -1,5 +1,6 @@
 // src/models/hy4flash/session_moe.cpp - Session FFN and MoE: tier opening, the MoE head and tail, replayed and batched layers, and the fp4 checks.
 #include "models/hy4flash/session_internal.hpp"
+#include "basalt/core/diag.hpp"
 
 namespace basalt::models::hy4flash {
 
@@ -103,7 +104,10 @@ bool Session::ensure_tier(std::string& err) {
     }
     tier_ = shared.tier;
     const auto& layers = m_.pack().experts;
-    warm_routes_ = !split_ && tier_->pool() && tier_->pool()->groups() > 0 &&
+    // (Lapilli) naming the next layer's experts early takes the card a norm, a mix and a router more in every layer, and runs only
+    // with a processor of two L3 caches or more, which our machine has not: never measured on a V100, so off there
+    static const bool warm = core::exp_flag("hy4_warm", basalt::volta::card() ? 0 : 1) != 0;
+    warm_routes_ = warm && !split_ && tier_->pool() && tier_->pool()->groups() > 0 &&
                    !tier_->all_on_main() && tier_->spill().experts == 0 &&
                    std::all_of(layers.begin(), layers.end(), [](const ExpertLayer& e) {
                        return !e.present || (e.gu_type == kTypeNvfp4 && e.d_type == kTypeNvfp4);
