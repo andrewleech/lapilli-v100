@@ -23,8 +23,8 @@ namespace basalt::model {
 ///
 /// A place left to the next window finds its draft again there while the drafter proposes the same for it, since it draws
 /// the draft of a place with that place's own random number. A block that starts further on may propose otherwise, and the
-/// widths look at the chances stated past a draft, which follow from it: on a toy model that leaves the reply 0.004 points
-/// a token from the model's distribution at most, where windows as wide without those tests are 0.05 to 0.4 away.
+/// widths look at the chances stated past a draft, which follow from it: on toy models that leaves the reply 0.013 points
+/// a token from the model's distribution at most, where windows as wide without those tests are up to 1.2 away.
 inline int drawn_rows(const DecodeRequest& r, const int32_t* drafts, int n) {
     const kernels::SamplerParams* sp = r.sampling;
     if (!r.drawn_rows || sp == nullptr || !sp->draw_drafts || sp->greedy || sp->temperature <= 0.0f) return 0;

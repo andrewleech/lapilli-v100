@@ -313,8 +313,8 @@ Five are Lapilli's own:
 - `--exp drawn_rows=0`: a request without a seed, at a temperature above 0, draws the drafts of DSpark and of DFlash 2 at random instead of taking
   the likeliest ones. A row then keeps its draft according to the chances the two models give it, or draws from what the draft leaves of its own
   model's distribution. By default that is done in every row a draft was drawn for, also when a copy of earlier text or the reply's grammar has
-  put other tokens in the window, and in a window of one row: on a toy model, the reply is then 0.004 points a token from the model's
-  distribution at most (up to v0.18, 0.05 to 0.4 where it copies). With 0 it is done in the windows made of those drafts alone. So that the reply
+  put other tokens in the window, and in a window of one row: on toy models, the reply is then 0.013 points a token from the model's
+  distribution at most (up to v0.18, up to 1.2 where it copies). With 0 it is done in the windows made of those drafts alone. So that the reply
   keeps that distribution, every request that samples then gives up the copies and the widths that what its drafts say would choose, as in Basalt
   since 0.12.0: its windows are shorter where the reply copies.
 

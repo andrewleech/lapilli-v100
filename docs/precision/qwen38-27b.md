@@ -144,11 +144,12 @@ min(p, q).
 
 (Lapilli) That test decides every row a draft was drawn for, also where the window holds other tokens than the drafts: a copy of
 earlier text, or what a grammar puts in the place of a draft it refuses. Basalt gives such copies up since 0.12.0 (`--exp
-drawn_rows=0`). Lapilli keeps them, and the widths that the drafts' chances suggest: worked out window by window on a toy model,
-that leaves a reply within 0.004 points a token of p (`drawn_rows_test` counts the tokens of both decode loops on such a model).
+drawn_rows=0`). Lapilli keeps them, and the widths that the drafts' chances suggest: worked out window by window on toy models,
+that leaves a reply within 0.013 points a token of p, the most where its text repeats itself (`drawn_rows_test` counts the tokens of both
+decode loops on such a model).
 Counted on a V100, lists copied at temperature 2: the copied token came out 1.1 points under its probability with one slot (355
 such tokens, z -0.5) and 1.8 under with four (1,002, z -1.3). In v0.18 it was 6.5 over (737 tokens, z +4.2) and 4.7 under (844,
-z -3.2).
+z -3.2). These counts kept the end of the reply among the tokens that could come out, which moves them by about 0.2 points at most.
 
 Which tokens come out depends on the drafts, and so on the windows the draft policy picks from measured round times. With DFlash 2, a request
 with a `seed` keeps the plain rule instead (the drafter's best candidates, kept where the row's own draw is the draft), so its
