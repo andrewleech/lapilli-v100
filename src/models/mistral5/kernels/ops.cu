@@ -576,7 +576,7 @@ void gdp_conv_prompt(float* proj, int64_t ld, const float* w, float* state, int 
     case 2: go(gdp_conv_prep_rows_kernel<2>); break;
     case 3: go(gdp_conv_prep_rows_kernel<3>); break;
     case 4:
-        if ((reinterpret_cast<uintptr_t>(w) & 15u) == 0u) {
+        if ((reinterpret_cast<uintptr_t>(w) & 15u) == 0u && !basalt::volta::card()) {   // (Lapilli) 7 % slower on a V100, the same bits
             const dim3 grid4((unsigned) (((cols / kGdpK) + 3) / 4 + 1), tiles);
             bk::launch_pdl(gdp_conv_prep_rows4_kernel, grid4, dim3(kGdpK), 0, st, proj, ld, w, history, cols, ab, ld_ab,
                            a_log, dt_bias, s.heads, s.n, rows);
