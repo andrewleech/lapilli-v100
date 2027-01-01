@@ -586,6 +586,9 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     if (ok) *h_solo_ = SoloIo{};
     if (!ok || cudaHostAlloc((void**) &h_meta_, (size_t) (4 * RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_ids_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &h_slot_ids_, (size_t) kBatchSlots * (B - 1) * 4, cudaHostAllocMapped | cudaHostAllocPortable) !=
+            cudaSuccess ||
+        cudaHostGetDevicePointer((void**) &slot_ids_, h_slot_ids_, 0) != cudaSuccess ||
         cudaHostAlloc((void**) &h_conf_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_draws_, (size_t) kBatchSlots * sizeof(kernels::CandidateDraw), cudaHostAllocDefault) !=
             cudaSuccess) {

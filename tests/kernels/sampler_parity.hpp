@@ -123,6 +123,7 @@ void bench_sampled();
 int split_parity(bool bench);
 int dist_loop();
 int drawn_parity();
+int drawn_windows();
 void selftest_a(int& bad);
 void selftest_b(int& bad);
 int masked_list_parity();

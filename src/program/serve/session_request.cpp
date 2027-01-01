@@ -44,9 +44,9 @@ int SessionRequest::draft_window() {
     if (n_draft_ > 0 && conf_[0] > 1.5f)
         return (int) std::max<int64_t>(1, std::min<int64_t>(n_draft_ + 1, most_rows()));
     basalt::spec::DraftPolicy& policy = rt_.policy_of(drafts_by_);   // (Lapilli) the drafter's own
-    const bool sampled_req = !(req_sp.greedy || req_temperature <= 0.0f);
-    const int T = sampled_req ? policy.window_with_tail(conf_.data(), n_draft_neural_, n_draft_)
-                              : policy.window(conf_.data(), n_draft_);
+    const bool blind = runtime_.blind(!(req_sp.greedy || req_temperature <= 0.0f));   // (Lapilli)
+    const int T = blind ? policy.window_with_tail(conf_.data(), n_draft_neural_, n_draft_)
+                        : policy.window(conf_.data(), n_draft_);
     return (int) std::max<int64_t>(1, std::min<int64_t>(T, most_rows()));
 }
 
@@ -77,12 +77,11 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     };
     const int most = rows(copy_cap), series_rows = rows(series_cap);
     if (most < 2) return;
-    const bool greedy = req_sp.greedy || req_temperature <= 0.0f;
-    const bool sampled_req = !greedy;
+    const bool blind = runtime_.blind(!(req_sp.greedy || req_temperature <= 0.0f));   // (Lapilli)
     if (series_rows > neural) {
         const bool fields = runtime_.req_imgs.empty() && req_logprobs < 0 && !script_guard.on && !req_bias_present;
         const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, series_rows, sbuf_.data(),
-                                                  sampled_req ? nullptr : drafts_.data(), sampled_req ? 0 : n_draft_, fields);
+                                                  blind ? nullptr : drafts_.data(), blind ? 0 : n_draft_, fields);
         if (series > 0) {
             T = series + 1;
             from_sfx = true;
@@ -94,13 +93,13 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
     const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
     if (k <= 0 || !basalt::spec::SuffixDrafter::lookup_adopt_allowed(
-                      n_draft_, sbuf_[0], n_draft_ > 0 ? drafts_[0] : -1, allow_override, sampled_req)) return;
+                      n_draft_, sbuf_[0], n_draft_ > 0 ? drafts_[0] : -1, allow_override, blind)) return;
     const bool sampled = sampled_copies();
-    const bool parts = !sampled_req && is_tree && !std::equal(sbuf_.begin(), sbuf_.begin() + std::min(k, n_draft_), drafts_.begin());
-    const int neural_n = sampled_req ? std::min(n_draft_neural_, n_draft_) : n_draft_;
+    const bool parts = !blind && is_tree && !std::equal(sbuf_.begin(), sbuf_.begin() + std::min(k, n_draft_), drafts_.begin());
+    const int neural_n = blind ? std::min(n_draft_neural_, n_draft_) : n_draft_;
     basalt::spec::DraftPolicy& policy = rt_.policy_of(drafts_by_);   // (Lapilli) the drafter's own
     const basalt::spec::DraftPolicy::Pick pk = is_tree ? policy.choose(T, k, sfx_match, sampled, parts)
-                                                       : policy.choose_window(conf_.data(), neural_n, k, sfx_match, sampled, sampled_req);
+                                                       : policy.choose_window(conf_.data(), neural_n, k, sfx_match, sampled, blind);
     if (pk.lookup) {
         T = std::min(pk.t, most);
         from_sfx = true;
@@ -165,6 +164,7 @@ bool SessionRequest::run_window(int T, int e0, int&) {
     const bool tail_only = e0 == T - 1 && T > 1 && head_at < 0 && req_logprobs < 0 && (gguard == nullptr || !gguard->on()) &&
                            !script_guard.on && ppl == nullptr;
     d.drawn_drafts = own_drafts_ && e0 == 0 && ppl == nullptr && T > 1;
+    d.drawn_rows = runtime_.drawn_rows && e0 == 0 && ppl == nullptr;
     if (tail_only) d.next_token = &outv[(size_t) e0];
     else (T > 1 ? d.row_tokens : d.next_token) = outv.data();
     d.sampling = &req_sp;

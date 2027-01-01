@@ -1,5 +1,6 @@
 // src/models/inkling2/session_decode.cpp - a session's decode windows, the batch driver's hooks, sampling and the drafter's calls.
 #include "models/inkling2/session_internal.hpp"
+#include "basalt/model/drawn_rows.hpp"
 
 namespace basalt::models::inkling2 {
 
@@ -397,9 +398,13 @@ bool Session::draw_setup(const model::DecodeRequest& r, int t0, int rows, std::s
     }
     sampling_ = sp;
     has_sampling_ = true;
-    const int drawn_n = (r.drawn_drafts && t0 == 0 && rows > 1 && !sp.greedy && sp.temperature > 0.0f && sp.draw_drafts)
-                            ? dspark_.drawn_prefix(r.tokens + 1, rows - 1)
-                            : 0;
+    int drawn_n = (r.drawn_drafts && t0 == 0 && rows > 1 && !sp.greedy && sp.temperature > 0.0f && sp.draw_drafts)
+                      ? dspark_.drawn_prefix(r.tokens + 1, rows - 1)
+                      : 0;
+    if (r.drawn_rows && t0 == 0) {   // (Lapilli) every row a draft was drawn for, a window of one row too
+        const int made = dspark_.take_drawn(r.pos, r.tokens[0]);
+        drawn_n = std::min(rows, model::drawn_rows(r, dspark_.ids_host(), made));
+    }
     if (drawn_n > 0) {
         sampling_.drafts = dspark_.ids_dev();
         sampling_.q_ids = dspark_.q_ids_dev();

@@ -201,7 +201,7 @@ int main(int argc, char** argv) {
     }
     if (dist) return dist_loop();
     if (drawn) {
-        const int bad = drawn_parity();
+        const int bad = drawn_parity() + drawn_windows();
         std::printf(bad ? "DRAWN PARITY FAIL (%d)\n" : "DRAWN PARITY OK\n", bad);
         return bad ? 1 : 0;
     }

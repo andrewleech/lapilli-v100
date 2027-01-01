@@ -67,6 +67,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     for (void* p : allocs_) cudaFree(p);
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_ids_) cudaFreeHost(h_ids_);
+    if (h_slot_ids_) cudaFreeHost(h_slot_ids_);
     if (h_conf_) cudaFreeHost(h_conf_);
     if (h_draws_) cudaFreeHost(h_draws_);
     if (h_solo_) cudaFreeHost(h_solo_);

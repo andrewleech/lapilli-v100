@@ -73,9 +73,9 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     const int most = std::min({s.max_window(), room, (int) std::size(sl.dr) + 1});
     const int own = s.own_window(sl.dprob, sl.n_dr);
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
-    const bool sampled_req = !(sp.greedy || sp.temperature <= 0.0f);
-    const int policy_w = sampled_req ? bpolicy->window_with_tail(sl.dprob, sl.n_dr_neural, sl.n_dr)
-                                     : bpolicy->window(sl.dprob, sl.n_dr);
+    const bool no_look = blind(!(sp.greedy || sp.temperature <= 0.0f));   // (Lapilli)
+    const int policy_w = no_look ? bpolicy->window_with_tail(sl.dprob, sl.n_dr_neural, sl.n_dr)
+                                 : bpolicy->window(sl.dprob, sl.n_dr);
     w.T = std::max(1, std::min(is_tree || w.cost_planned ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : policy_w, most));
     w.from_sfx = false;
     w.from_grammar = false;
@@ -102,7 +102,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         if ((size_t) std::max(rows, lookup) > sl.sbuf.size()) sl.sbuf.resize((size_t) std::max(rows, lookup));
         const bool fields = lone_round && !w.confident && sl.imgs.empty() && sl.lp_top < 0 && !sl.script_guard.on && sl.bias.empty();
         int series = rows > most ? series_window(*sl.sfx, (size_t) sl.produced, rows, sl.sbuf.data(),
-                                                 greedy ? sl.dr : nullptr, greedy ? sl.n_dr : 0, fields) : 0;
+                                                 no_look ? nullptr : sl.dr, no_look ? 0 : sl.n_dr, fields) : 0;
         // Only the full borrowed shape is worth capturing. A partial match leaves the ordinary lookup policy intact.
         if (rows > series_rows && series + 1 != rows) series = 0;
         if (series > 0) {
@@ -113,12 +113,12 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             w.match = sl.sfx->last_match();
             const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
             if (k > 0 && basalt::spec::SuffixDrafter::lookup_adopt_allowed(
-                             sl.n_dr, sl.sbuf[0], sl.n_dr > 0 ? sl.dr[0] : -1, allow_override, !greedy)) {
-                const bool parts = greedy && is_tree && !std::equal(sl.sbuf.begin(), sl.sbuf.begin() + std::min(k, sl.n_dr), sl.dr);
-                const int neural_n = std::min(sampled_req ? std::min(sl.n_dr_neural, sl.n_dr) : sl.n_dr, most - 1);
+                             sl.n_dr, sl.sbuf[0], sl.n_dr > 0 ? sl.dr[0] : -1, allow_override, no_look)) {
+                const bool parts = !no_look && is_tree && !std::equal(sl.sbuf.begin(), sl.sbuf.begin() + std::min(k, sl.n_dr), sl.dr);
+                const int neural_n = std::min(no_look ? std::min(sl.n_dr_neural, sl.n_dr) : sl.n_dr, most - 1);
                 const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree
                     ? bpolicy->choose(w.T, k, w.match, sampled, parts)
-                    : bpolicy->choose_window(sl.dprob, neural_n, k, w.match, sampled, sampled_req);
+                    : bpolicy->choose_window(sl.dprob, neural_n, k, w.match, sampled, no_look);
                 if (pk.lookup && (!(w.cost_planned && own > 0) || pk.t >= w.T)) {
                     w.T = std::min(pk.t, lookup);
                     w.from_sfx = true;
@@ -150,7 +150,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         // Sessions returning copy_drafts() == false are pruning-only under grammars by design (no forced appends).
         const auto gr = sl.guard->refine_drafts(w.win.data() + 1, n_in, cap, s.copy_drafts(), allow_extend, false, max_extend_kept);
         if (gr.pruned || gr.added) {
-            const bool sampled_neural = !(sp.greedy || sp.temperature <= 0.0f) && !w.from_sfx;
+            const bool sampled_neural = no_look && !w.from_sfx;
             T = w.T = basalt::program::grammar::Guard::window_drafts(gr, most - 1, sampled_neural) + 1;
             w.from_grammar = true;
             grammar_added = gr.added;
@@ -169,6 +169,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     if (T > 1 && !w.from_sfx && !w.from_grammar) w.d.tree_accepted = &w.tree_acc;
     w.d.sampling = &sp;
     w.d.drawn_drafts = !w.from_sfx && !grammar_added && T > 1;
+    w.d.drawn_rows = drawn_rows;
     if (sl.pen_n > 0) {
         w.history.resize((size_t) T * sl.pen_n);
         basalt::kernels::penalty_rows(sl.ids.data(), (int64_t) sl.ids.size(), w.win.data(), T, sl.pen_n, w.history.data());
@@ -490,8 +491,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             double joint = 1.0;
             for (int i = 0; i < sl.n_dr; ++i) joint *= (double) sl.dprob[i];
             const basalt::kernels::SamplerParams& ssp = slot_sampling[(size_t) b];
-            const bool sampled_req = !(ssp.greedy || ssp.temperature <= 0.0f);
-            const bool allow_tail = !sampled_req ||
+            const bool allow_tail = !blind(!(ssp.greedy || ssp.temperature <= 0.0f)) ||   // (Lapilli)
                                     bpolicy->window(sl.dprob, sl.n_dr_neural, /*causal=*/true) >=
                                         std::min(sl.n_dr_neural + 1, bpolicy->max_t());
             if (joint >= 0.60 && allow_tail) {

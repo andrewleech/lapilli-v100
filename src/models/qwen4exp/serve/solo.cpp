@@ -7,6 +7,7 @@
 #include "basalt/kernels/volta_card.hpp"   // (Lapilli) basalt::volta::card
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/model/drawn_rows.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
@@ -180,14 +181,15 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     sp.q_p = nullptr;
     sp.q_n = 0;
     const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
-    if (df_on && draw_scale > 0.0f && sp.draw_drafts && !sp.greedy && sp.temperature > 0.0f && r.drawn_drafts &&
-        r.n_tokens > 1 && solo_drawn_slot_ == owner && solo_drawn_pos_ == r.pos && solo_drawn_anchor_ == r.tokens[0] &&
-        r.n_tokens - 1 <= drawn_n) {
-        bool match = true;
-        for (int j = 0; j < r.n_tokens - 1; ++j)
-            if (r.tokens[j + 1] != solo_draft_[j]) { match = false; break; }
-        if (match) {
-            sp.n_drawn = r.n_tokens - 1;
+    if (df_on && draw_scale > 0.0f && sp.draw_drafts && !sp.greedy && sp.temperature > 0.0f &&
+        solo_drawn_slot_ == owner && solo_drawn_pos_ == r.pos && solo_drawn_anchor_ == r.tokens[0]) {
+        int rows = 0;
+        if (r.drawn_rows)   // (Lapilli) every row a draft was drawn for, whatever the window's tokens
+            rows = basalt::model::drawn_rows(r, solo_draft_, drawn_n);
+        else if (r.drawn_drafts && r.n_tokens - 1 <= drawn_n && std::equal(r.tokens + 1, r.tokens + r.n_tokens, solo_draft_))
+            rows = r.n_tokens - 1;
+        if (rows > 0) {
+            sp.n_drawn = rows;
             sp.drafts = dflash2.solo_ids_dev();
             sp.q_ids = dflash2.solo_q_ids_dev();
             sp.q_p = dflash2.solo_q_p_dev();

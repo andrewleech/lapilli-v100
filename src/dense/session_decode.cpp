@@ -2,6 +2,7 @@
 // calls on a window's rows.
 #include "session_internal.hpp"
 #include "basalt/core/diag_names.hpp"
+#include "basalt/model/drawn_rows.hpp"
 
 namespace basalt::dense {
 
@@ -30,7 +31,7 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     model::DecodeRequest r_draw = r;
     std::vector<int32_t> tree_history;
     if (use_tree) {
-        r_draw.drawn_drafts = false;
+        r_draw.drawn_drafts = r_draw.drawn_rows = false;
         if (r.history && r.history_len > 0) {
             const int h = r.history_len;
             tree_history.resize((size_t) T * h);
@@ -210,7 +211,7 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
         for (int t = 1; t < r.n_tokens; ++t) batch_branch_tree_ = batch_branch_tree_ || h_dtree_.parent[t] != t - 1;
     has_tree_ = false;
     model::DecodeRequest r_draw = r;
-    if (batch_use_tree_) r_draw.drawn_drafts = false;
+    if (batch_use_tree_) r_draw.drawn_drafts = r_draw.drawn_rows = false;
     if (!prepare_draw(r_draw, err)) return false;
     if (batch_use_tree_) sampling_.row_offsets = st_.dtree->depth;
     return true;
@@ -613,8 +614,12 @@ bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
     // (Lapilli) The window's rows can go on past the drafts this block drew (copies of the text appended to them, up to 8 on
     // a block of 7): those rows have no draft of their own, and what the buffers hold there is an older, wider block's.
     const bool here = drawn_block_.pos == r.pos && drawn_block_.anchor == r.tokens[0];
-    const int n_drawn = r.drawn_drafts && here ? std::min(r.n_tokens - 1, drawn_block_.n) : 0;
+    const int made = here ? drawn_block_.n : 0;
     drawn_block_.n = 0;   // one window's
+    // every row a draft was drawn for, whatever the window's tokens and in a window of one row too; without drawn_rows, the window's drafts
+    const int n_drawn = r.drawn_rows     ? model::drawn_rows(r, drawn_block_.ids, made)
+                        : r.drawn_drafts ? std::min(r.n_tokens - 1, made)
+                                         : 0;
     if (n_drawn > 0 && st_.dtemp > 0.0f) {
         sampling_.drafts = st_.dids;
         sampling_.q_ids = st_.dq_ids;

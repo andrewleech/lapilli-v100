@@ -144,6 +144,23 @@ void rows() {
                        sp.q_p == p + j * top && sp.q_n == top, "next staged token and segment-local q row");
         }
     }
+    // (Lapilli) --exp drawn_rows=1: a slot that brings its own drafts tests every row it has one for, its last row and a segment
+    // of one row too, whatever tokens the window holds
+    int32_t own[drafts] = {};
+    slot.drafts = own;
+    t = 0;
+    for (int n : {3, 1, 4}) {
+        slot.n_drawn = std::min(n, 3);
+        for (int j = 0; j < n; ++j, ++t) {
+            SamplerParams sp = slot;
+            bind_batch_drawn_row(sp, t, j, n, tokens);
+            if (j >= slot.n_drawn) check(cleared(sp), "a row past the slot's drafts has no proposal");
+            else check(sp.n_drawn == 1 && sp.drafts == own + j && sp.q_ids == ids + j * top && sp.q_p == p + j * top &&
+                       sp.q_n == top, "a slot's own draft and its proposal row");
+        }
+    }
+    slot.drafts = nullptr;
+    slot.n_drawn = drafts;
     const auto disarmed = [&](SamplerParams sp) {
         sp.drafts = tokens;
         bind_batch_drawn_row(sp, 5, 1, 4, tokens);

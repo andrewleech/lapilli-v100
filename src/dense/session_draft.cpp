@@ -417,7 +417,10 @@ Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const Dr
             cudaMemcpyAsync(conf, st_.dconf, (size_t) n * sizeof(float), cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess ||
             cudaStreamSynchronize(st_.stream) != cudaSuccess)
             return fail(m_.o.arch + ": the block drafter failed");
-        if (st_.dtemp > 0.0f) drawn_block_.n = n;
+        if (st_.dtemp > 0.0f) {
+            std::copy(ids, ids + n, drawn_block_.ids);
+            drawn_block_.n = n;
+        }
         return {};
     }
     if (!drafter_) return {Status::NotImplemented, m_.o.arch + ": no drafter is loaded"};

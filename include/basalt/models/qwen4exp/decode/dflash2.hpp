@@ -48,10 +48,13 @@
 namespace basalt::core {
 
 
+/// Row j of a segment of n rows, row t of the window `tokens`: the draft it tests is the token after it. (Lapilli) A slot that
+/// brings its drafts apart (sp.drafts, DecodeRequest::drawn_rows) tests its own, the segment's last row too.
 inline void bind_batch_drawn_row(kernels::SamplerParams& sp, int t, int j, int n, const int32_t* tokens) {
-    if (sp.n_drawn > 0 && j < sp.n_drawn && j + 1 < n && sp.q_ids && sp.q_p && sp.q_n > 0) {
+    const int32_t* draft = sp.drafts != nullptr ? sp.drafts + j : j + 1 < n ? tokens + t + 1 : nullptr;
+    if (sp.n_drawn > 0 && j < sp.n_drawn && draft && sp.q_ids && sp.q_p && sp.q_n > 0) {
         sp.n_drawn = 1;
-        sp.drafts = tokens + t + 1;
+        sp.drafts = draft;
         sp.q_ids += (size_t) j * sp.q_n;
         sp.q_p += (size_t) j * sp.q_n;
     } else {
@@ -205,6 +208,13 @@ public:
     }
     const float* slot_q_p_dev(int sess, int out_bank = 0) const {
         return q_p_bank_[mapped_shared_ ? (out_bank & 1) : 0] + bank_offset(sess, drafts(), c_.top_k);
+    }
+    /// (Lapilli) Slot `sess`'s first `n` drafts, as the host took them, where the sampler reads them: a window's last row can be
+    /// decided by a draft the window does not hold (DecodeRequest::drawn_rows). Written between the slot's windows.
+    const int32_t* keep_slot_drafts(int sess, const int32_t* ids, int n) {
+        const size_t at = (size_t) sess * drafts();
+        std::copy(ids, ids + n, h_slot_ids_ + at);
+        return slot_ids_ + at;
     }
     const int32_t* solo_ids_dev() const { return solo_ids_; }
     const int32_t* solo_q_ids_dev() const { return slot_q_ids_dev(kBatchSlots, 0); }
@@ -383,6 +393,7 @@ private:
     int64_t sel_rows_ = 0;
     float* conf_ = nullptr;
     int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned
+    int32_t *h_slot_ids_ = nullptr, *slot_ids_ = nullptr;   // (Lapilli) pinned [kBatchSlots][block-1], and its device address
     float* h_conf_ = nullptr;
     int64_t att_cells_ = 0;
     int rows_max_ = 0;          // the rows the draft scratch holds (block x batch slots)

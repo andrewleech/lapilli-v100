@@ -163,6 +163,11 @@ struct DecodeRequest {
     /// Rows 1 .. n_tokens-1 are the drafts the session's own drafter left last (draft_end), in order. A sampled window may
     /// then keep each by the drafter's proposal (speculative sampling) instead of comparing it with its own draw.
     bool drawn_drafts = false;
+    /// (Lapilli) The window's first row is the reply's, and each row that the session's drafter drew a draft for is picked by
+    /// that draft's test, whatever the window's other tokens are and however wide it is (model/drawn_rows.hpp). The server sets
+    /// it unless --exp drawn_rows=0. A session whose drafter draws none ignores it; drawn_drafts then says no more than whose
+    /// the drafts are.
+    bool drawn_rows = false;
     /// Optional: if non-null and the session verified a draft tree, written with the accepted draft count (0..n_tokens-1),
     /// and row_tokens[0..*tree_accepted] holds the accepted tokens followed by the bonus token.
     int* tree_accepted = nullptr;

@@ -409,8 +409,8 @@ public:
         if (rt_.sfx && ppl == nullptr && n_draft_ >= 4 && n_draft_ < max_window() - 1) {
             double joint = 1.0;
             for (int i = 0; i < n_draft_; ++i) joint *= (double) conf_[(size_t) i];
-            const bool sampled_req = !(req_sp.greedy || req_temperature <= 0.0f);
-            const bool allow_tail = !sampled_req ||
+            const bool blind = runtime_.blind(!(req_sp.greedy || req_temperature <= 0.0f));   // (Lapilli)
+            const bool allow_tail = !blind ||
                                     rt_.policy_of(drafts_by_).window(conf_.data(), n_draft_neural_, /*causal=*/true) >=
                                         std::min(n_draft_neural_ + 1, rt_.policy_of(drafts_by_).max_t());
             if (joint >= 0.60 && allow_tail) {

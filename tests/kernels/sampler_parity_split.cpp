@@ -745,4 +745,71 @@ int drawn_parity() {
     return bad;
 }
 
+// (Lapilli) A row's token depends on that row alone: whatever the window's width and however many of its rows carry a drawn
+// draft (a window of one row too), row t draws what it draws in the widest window, with its draft or without.
+int drawn_windows() {
+    const int vocab = 248320, rows = 15, Q = 16;
+    std::mt19937 rng(4321);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> l((size_t) rows * vocab), hp((size_t) rows * Q);
+    std::vector<int> hq((size_t) rows * Q);
+    for (float& x : l) x = 0.5f * nd(rng);
+    for (int t = 0; t < rows; ++t) {
+        float mass = 0.0f;
+        for (int j = 0; j < Q; ++j) {
+            const int id = (7919 * (t + 1) + 15013 * j) % vocab;
+            l[(size_t) t * vocab + id] = 6.0f - 0.2f * (float) j;   // the row's own likeliest ids, q flat over them
+            hq[(size_t) t * Q + j] = id;
+            mass += hp[(size_t) t * Q + j] = 1.0f + 0.1f * (float) ((j * 5 + t) % Q);
+        }
+        for (int j = 0; j < Q; ++j) hp[(size_t) t * Q + j] /= mass;
+    }
+    float *dl = nullptr, *dqp = nullptr;
+    int *dq = nullptr, *dd = nullptr, *dout = nullptr;
+    check(cudaMalloc(&dl, l.size() * sizeof(float)), "windows logits");
+    check(cudaMalloc(&dqp, hp.size() * sizeof(float)), "windows q p");
+    check(cudaMalloc(&dq, hq.size() * sizeof(int)), "windows q ids");
+    check(cudaMalloc(&dd, rows * sizeof(int)), "windows drafts");
+    check(cudaMalloc(&dout, rows * sizeof(int)), "windows out");
+    check(cudaMemcpy(dl, l.data(), l.size() * sizeof(float), cudaMemcpyHostToDevice), "windows logits upload");
+    check(cudaMemcpy(dqp, hp.data(), hp.size() * sizeof(float), cudaMemcpyHostToDevice), "windows q p upload");
+    check(cudaMemcpy(dq, hq.data(), hq.size() * sizeof(int), cudaMemcpyHostToDevice), "windows q ids upload");
+    int bad = 0;
+    for (const int split : {0, 1, 2, 3}) {
+        basalt::kernels::SamplerParams p;
+        p.top_k = split == 3 ? 0 : 20; p.top_p = 0.95f; p.temperature = 0.9f; p.seed = 99;
+        p.q_ids = dq; p.q_p = dqp; p.q_n = Q; p.drafts = dd;
+        const auto window = [&](int T, int n_drawn) {
+            std::vector<int> out((size_t) T);
+            p.n_drawn = n_drawn;
+            basalt::kernels::sample_tokens_split(split, dl, T, vocab, nullptr, 0, p, dout, nullptr, 0, nullptr, nullptr);
+            check(cudaMemcpy(out.data(), dout, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost), "windows out read");
+            return out;
+        };
+        long long rows_read = 0, differ = 0, by_draft = 0;
+        for (int c = 0; c < 20; ++c) {
+            std::vector<int> dr((size_t) rows);
+            for (int t = 0; t < rows; ++t) {
+                std::discrete_distribution<int> q(hp.begin() + (ptrdiff_t) t * Q, hp.begin() + (ptrdiff_t) (t + 1) * Q);
+                dr[(size_t) t] = hq[(size_t) t * Q + (size_t) q(rng)];
+            }
+            check(cudaMemcpy(dd, dr.data(), rows * sizeof(int), cudaMemcpyHostToDevice), "windows drafts upload");
+            p.counter = 1000u + (uint64_t) c * rows;
+            const std::vector<int> plain = window(rows, 0), drawn = window(rows, rows);
+            for (int t = 0; t < rows; ++t) by_draft += plain[(size_t) t] != drawn[(size_t) t];
+            for (int T = 1; T <= rows; ++T)
+                for (int n = 0; n <= T; ++n) {
+                    const std::vector<int> out = window(T, n);
+                    for (int t = 0; t < T; ++t, ++rows_read) differ += out[(size_t) t] != (t < n ? drawn : plain)[(size_t) t];
+                }
+        }
+        const bool ok = differ == 0 && by_draft > 0;
+        std::printf("drawn windows: split %d  %lld of %lld rows differ from the widest window's (a draft changes %lld of %d)%s\n",
+                    split, differ, rows_read, by_draft, 20 * rows, ok ? "" : "  FAIL");
+        bad += ok ? 0 : 1;
+    }
+    cudaFree(dl); cudaFree(dqp); cudaFree(dq); cudaFree(dd); cudaFree(dout);
+    return bad;
+}
+
 }  // namespace sampler_parity_test

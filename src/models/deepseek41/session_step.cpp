@@ -535,10 +535,13 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         return true;
     }
     if (next) {
-        if (draw_kernel_)
+        if (draw_kernel_) {
+            if (sampling_.n_drawn > 0)   // (Lapilli) DecodeRequest::drawn_rows
+                DS_CUDA(cudaMemcpyAsync(d_drawn_, h_drawn_, sizeof(DrawnPack), cudaMemcpyHostToDevice, stream_));
             kernels::sample_tokens(logits_, 1, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
-        else
+        } else {
             argmax_index(logits_, g_.n_vocab, am_dev_, am_ws_, st);
+        }
         DS_CUDA(cudaMemcpyAsync(h_next_, am_dev_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
     }
     if (logits_out)

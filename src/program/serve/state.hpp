@@ -672,6 +672,13 @@ public:
     std::vector<basalt::kernels::SamplerParams> slot_sampling{};
     /// Slot `b`'s copies count as sampled ones in the policy (SessionRequest::sampled_copies, for the batch windows).
     bool sampled_copies(int b) const;
+    /// (Lapilli) DecodeRequest::drawn_rows of the windows that write a reply; --exp drawn_rows=0: Basalt's rules (blind)
+    const bool drawn_rows = basalt::core::exp_flag("drawn_rows", 1) != 0;
+    /// (Lapilli) Whether the windows of a request that `samples` are chosen without regard to what its drafts say, as Basalt does
+    /// since 0.12.0 (10f5bbd33, d0be55826): a copy gives way to a draft, the width is settled draft by draft, a draft the grammar
+    /// refuses keeps its row. That is needed where a row loses its draft's test with the draft; under drawn_rows none does, and a
+    /// request that samples gets the windows of a greedy one.
+    bool blind(bool samples) const { return samples && !drawn_rows; }
     void slot_window_begin(int b, SlotWin& w, int limit);
     bool slot_window_finish(int b, SlotWin& w);
     bool slot_window_accept(int b, SlotWin& w);

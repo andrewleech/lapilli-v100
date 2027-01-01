@@ -137,7 +137,7 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
     ToCard hc(*this, head_);   // the sampler reads the head card's logits
     const int h = v.head[i];
     void* st = v.stream;
-    if (h > 1) {
+    if (h > 1 || sampling_.n_drawn > 0) {   // (Lapilli) one row too under a drawn draft (DecodeRequest::drawn_rows)
         if (draw_kernel_) {
             if (sampling_.n_drawn > 0 &&
                 cudaMemcpyAsync(d_drawn_, h_drawn_, sizeof(DrawnPack), cudaMemcpyHostToDevice, (cudaStream_t) st) !=

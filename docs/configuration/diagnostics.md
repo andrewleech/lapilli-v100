@@ -285,7 +285,7 @@ Lapilli 0.18, to compare. The replies do not change, but with the last one.
   0.12.0, the experts alternate between the two cards, and a move weighs what each card computes. A model with few bits a weight can write
   another reply from one to the other, as it does whenever an expert is held elsewhere.
 
-Three are Lapilli's own:
+Four are Lapilli's own:
 
 - `--exp ds_peer_sums=0`: on DeepSeek 4.1 with two cards (`--gpu-mode peer`), the second card sends back an FP32 row for each expert that a
   token of a prompt picked, as Basalt does. By default on a V100 it adds those rows up and sends one FP16 row a token, about six times fewer
@@ -303,6 +303,13 @@ Three are Lapilli's own:
   the main card's lowest priority, as in Basalt: they are turned into bytes 2,048 tokens at a time, and each of those pieces waits for a
   pause in the main card's own products. There is none when that card holds a copy of every expert it computes, which a prompt's loan makes
   frequent. By default on a V100 they leave on its highest: two V100s read a prompt of 7,600 tokens 4% faster, and 12% when one phrase fills it. No value changes.
+- `--exp drawn_rows=0`: a request without a seed, at a temperature above 0, draws the drafts of DSpark and of DFlash 2 at random instead of taking
+  the likeliest ones. A row then keeps its draft according to the chances the two models give it, or draws from what the draft leaves of its own
+  model's distribution. By default that is done in every row a draft was drawn for, also when a copy of earlier text or the reply's grammar has
+  put other tokens in the window, and in a window of one row: on a toy model, the reply is then 0.004 points a token from the model's
+  distribution at most (up to v0.18, 0.05 to 0.4 where it copies). With 0 it is done in the windows made of those drafts alone. So that the reply
+  keeps that distribution, every request that samples then gives up the copies and the widths that what its drafts say would choose, as in Basalt
+  since 0.12.0: its windows are shorter where the reply copies.
 
 On the models of one card (Qwen3.8-27B, DaisyRose-27B, Qwen3.6-35B-A3B), `BASALT_DENSE_DIRECT=0` does the same as
 `--exp prefill_q8_direct=0`: each matrix turned into fp16 first, and short chunks on MMQ.
