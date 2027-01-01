@@ -392,18 +392,17 @@ class EngineSlots:
                     turn = after_epoch is None or self.ctl_epoch > after_epoch or not shorter()
                     if turn and priority is not None and self._outranked(prio):
                         turn = False
+                    if not turn:                        # (Lapilli) in the block that says so: no wake-up falls in between
+                        self.slot_cv.wait(timeout=0.5)
                 if turn and self.ctl.acquire(timeout=0.5):
                     # a higher-priority or much shorter waiting request that may go goes first: a decoder asking again is
                     # not held behind long reads.  A request of a lower priority value may have taken a slot meanwhile.
                     with self.slot_cv:
                         behind = shorter() or gave_way() or (priority is not None and self._outranked(prio))
-                    if self.alive() and not getattr(self, "starting", False) and not behind:
-                        acquired = True
-                        break
-                    self.ctl.release()                  # died or restarting while acquiring, or another goes first
-                    turn = False
-                if not turn:
-                    with self.slot_cv:
+                        if self.alive() and not getattr(self, "starting", False) and not behind:
+                            acquired = True
+                            break
+                        self.ctl.release()              # died or restarting while acquiring, or another goes first
                         self.slot_cv.wait(timeout=0.5)
                 if cancel.is_set():
                     return False

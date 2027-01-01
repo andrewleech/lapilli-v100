@@ -460,3 +460,69 @@ class PriorityControlLines(unittest.TestCase):
     def test_an_image_encode_does_not_wait_for_a_parked_read(self):
         res = self.run_pair(dict(plen=1))
         self.assertEqual((res.get("other"), res.get("parked")), (True, True))
+
+    def test_a_slot_freed_as_a_request_decides_to_wait_wakes_it(self):
+        """A wake-up cannot fall between the decision to wait and the wait: the request goes at once, not at its half-second look."""
+        e, freed = self.engine(), []
+
+        class Freed(threading.Condition):
+            """Once a request has decided to wait, slot 0 ends at the first moment another thread can have the lock."""
+            decided = False
+
+            def let_go(self):
+                self.decided = False
+                with self:
+                    e.slot_busy[0] = False
+                    freed.append(time.monotonic())
+                    self.notify_all()
+
+            def __exit__(self, *a):
+                out = super().__exit__(*a)
+                if self.decided:
+                    self.let_go()
+                return out
+
+            def wait(self, timeout=None):
+                if self.decided:
+                    threading.Thread(target=self.let_go, daemon=True).start()   # it has the lock once the wait gives it up
+                return super().wait(timeout)
+
+        e.slot_cv, outranked = Freed(), e._outranked
+
+        def decides(prio):
+            e.slot_cv.decided = outranked(prio)
+            return e.slot_cv.decided
+        e._outranked = decides
+        list(e._take_control(threading.Event(), 10, priority=0))
+        took = time.monotonic() - freed[0]
+        e._release_control()
+        self.assertEqual(len(freed), 1)
+        self.assertLess(took, 0.4)
+
+    def test_a_restart_that_ends_as_a_request_gives_the_lines_back_wakes_it(self):
+        """The same between giving the control lines back and the wait."""
+        e, ended, done = self.engine(), [], threading.Event()
+        e.slot_busy, e.starting, lines = [False, False], True, threading.Lock()
+
+        class Lines:
+            def acquire(self, **kw):
+                return lines.acquire(**kw)
+
+            def release(self):
+                lines.release()
+                if e.starting and not ended:
+                    threading.Thread(target=self.restarted, daemon=True).start()
+                    done.wait(0.05)                     # time enough to have the lock, when nothing holds it
+
+            def restarted(self):
+                with e.slot_cv:
+                    e.starting = False
+                    ended.append(time.monotonic())
+                    e.slot_cv.notify_all()
+                done.set()
+
+        e.ctl = Lines()
+        list(e._take_control(threading.Event(), 10))
+        took = time.monotonic() - ended[0]
+        e._release_control()
+        self.assertLess(took, 0.4)
