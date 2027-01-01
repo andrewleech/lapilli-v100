@@ -429,7 +429,7 @@ std::string Hy4Model::gpu_report(int card) const {
 }
 
 program::VramReserve Hy4Model::vram_reserve() const {
-    return program::resolve_vram_reserve(flags_.vram_reserve_given, flags_.vram_reserve_mib, models::default_vram_reserve_mib(models::kHy4flashReserve, cards()), 0);
+    return program::resolve_vram_reserve(flags_.vram_reserve_given, flags_.vram_reserve_mib, models::hy4flash_vram_reserve_mib(cards(), basalt::volta::card()), 0);
 }
 
 model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
