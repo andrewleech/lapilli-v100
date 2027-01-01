@@ -269,7 +269,7 @@ key takes the other way (`1` Basalt 0.11.0's, `0` Lapilli 0.17's). The replies d
 - `--exp page_cache_load=1`: a load of 1 GiB or more reads the pack through the system's file cache when 32 GiB of RAM stay free beside it, and
   leaves it there, instead of reading the drive around that cache.
 
-Basalt 0.12.0 brings these. The first four are off on a V100; the others are on, and `0` goes back to the way of
+Basalt 0.12.0 brings these. The first five are off on a V100; the others are on, and `0` goes back to the way of
 Lapilli 0.18, to compare. The replies do not change, but with `peer_balance`.
 
 - `--exp gdn_fold=1`: with two slots or more on one card, the MTP drafter, `--spec` 2 to 8 and no image input, a window leaves the rows it
@@ -285,6 +285,10 @@ Lapilli 0.18, to compare. The replies do not change, but with `peer_balance`.
 - `--exp hy4_warm=1`: on Hy4-flash, with an NVFP4 pack, experts in RAM and a processor of two L3 caches or more, each layer of a decode window
   guesses two experts that the next one will read there, and a request that samples sizes its drafts by their chances. The guess is a norm, a
   mix and a router more in every layer. Never measured here: our machine has one L3 cache.
+- `--exp pin_map_room=1`: before it places the experts, a model whose experts live on the cards and in RAM (DeepSeek 4.1, Hy4-flash) keeps room on
+  every card for the page tables of the RAM it will pin, one byte in 512. By default a V100 keeps apart only what exceeds 256 MiB: up to 128 GiB of
+  pinned RAM the places are those of v0.18, the tables coming out of the room kept for the kernels, or of the second card's reserve. On two V100s
+  with 96 GB of RAM the whole room is 109 MiB, and with it Hy4-flash has one expert less in every layer on each card.
 - `--exp router_5120=0`: the router of a model 5,120 wide (DeepSeek 4.1) reads its gate in a decode window with the general kernel.
 - `BASALT_HC_STREAM=0`: the hyper-connections of a decode window run on the kernel used up to v0.18.
 - `BASALT_KQ_ROWS=0`: the products of a decode window by Q4_K and Q5_K matrices run on the layout used up to v0.18.

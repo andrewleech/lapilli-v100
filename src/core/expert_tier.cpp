@@ -164,7 +164,7 @@ bool ExpertTier::probe_open(const Reserve& reserve, float* h_rows, uint64_t plan
         platform::HostMemory hm0;
         if (s_.diag_tier_ram != 0 && platform::host_available_memory(hm0)) {
             const uint64_t room = core::ram_tier_room(hm0, p.ram_reserve, true, plan_extra);
-            pin_map_reserve = core::pin_map_reserve_bytes(room, s_.resident_budget, p.compact_ram_total);
+            pin_map_reserve = core::tier_pin_map_room(room, s_.resident_budget, p.compact_ram_total, volta::card());
         }
     }
     auto main_room = [&](uint64_t room) { return room > pin_map_reserve ? room - pin_map_reserve : 0; };

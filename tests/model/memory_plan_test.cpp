@@ -5,8 +5,10 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/diag_names.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/tier_policy.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
+#include "basalt/model/peer_hooks.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_split_plan.hpp"
 #include "peer_keep.hpp"
 
@@ -745,6 +747,39 @@ int main() {
         CHECK(basalt::core::tier_plan_extra(10 * kGiB, true) == basalt::core::kPostPlanHostBytes);
         exp.erase("plan_extra");
         CHECK(basalt::core::tier_plan_extra(10 * kGiB, true) == 0);
+
+        // What a start counts there from the cards' free memory, with 66 GiB of RAM free: 23,331 MiB on the first card (856 of reserve, 512 for
+        // the modules) and 31,805 on the second (600 of reserve).  The mapping of the RAM tier, 109 MiB, is taken off neither on a V100
+        // (tier_pin_map_room), so that the start places what the plan above shows; on another card each layer has a place less on both.
+        const uint64_t one_each = 41 * 3981312ull;
+        const uint64_t ram_room = basalt::core::ram_tier_room(66 * kGiB, 10 * kGiB, true);
+        std::vector<CardRoom> rooms;
+        const GpuCards two = gpu_cards(basalt::program::GpuMode::Peer, {32, 32}, rooms);
+        PeerSpec second;
+        second.deal = PeerDeal::Blocks;
+        second.unit = t.blob;
+        second.block_most = t.n_expert;
+        second.reserve = 600 * kMiB;
+        const auto places = [&](bool v100, int first, int other) {
+            const uint64_t map = basalt::core::tier_pin_map_room(ram_room, 0, t.n_expert * one_each, v100);
+            std::string err;
+            return basalt::core::policy::slots_beside(23331 * kMiB - map, (856 + 512) * kMiB, one_each, t.n_expert) == first &&
+                   deal_peers(two, second, {0, 31805 * kMiB - map}, err).homes == other && err.empty();
+        };
+        CHECK(places(true, 141, 200) && places(false, 140, 199));
+        exp["pin_map_room"] = 1;
+        CHECK(places(true, 140, 199));
+        exp["pin_map_room"] = 0;
+        CHECK(places(false, 141, 200));
+        exp.erase("pin_map_room");
+
+        // With more RAM a V100 takes off what exceeds 256 MiB of tables: nothing for 128 GiB pinned, 344 MiB of 600 for 300 GiB, on each card.
+        const auto off = [&](uint64_t pinned_gib, bool v100) {
+            return basalt::core::tier_pin_map_room(pinned_gib * kGiB, 0, 1024 * kGiB, v100);
+        };
+        CHECK(off(128, true) == 0 && off(128, false) == 256 * kMiB);
+        CHECK(off(300, true) == 344 * kMiB && off(300, false) == 600 * kMiB);
+        CHECK(off(129, true) == 2 * kMiB);
     }
     // gpu-mode peer of an expert tier over a main card and three second cards: each holds a block of layers, every layer's
     // homes the same on every second card, and the main card's tier leaves them to the second cards

@@ -181,6 +181,19 @@ inline uint64_t tier_plan_extra(uint64_t reserve, bool v100) {
     return exp_flag("plan_extra", v100 ? 0 : 1) != 0 ? plan_reserve(reserve) - reserve : 0;
 }
 
+/// (Lapilli) What a tier keeps free anyway holds this much of that mapping, the tables of 128 GiB of pinned RAM: the kernel modules' room on
+/// the first card (512 MiB, of which two V100s with 96 GB of RAM leave 371, tables in), the reserve (600) on a second one.
+inline constexpr uint64_t kPinMapAbsorbed = 256ull << 20;
+
+/// (Lapilli) What an expert tier takes off every card's room for the mapping of the RAM it will pin, before it places its experts: all of it,
+/// and on a V100 what exceeds kPinMapAbsorbed, unless `--exp pin_map_room=1`.  Up to 128 GiB a V100 then places the experts as up to 0.18,
+/// which are those its dry run (model::plan_tier) shows; above, a second card's reserve would run out (600 MiB of tables for 300 GiB).
+inline uint64_t tier_pin_map_room(uint64_t ram_room, uint64_t resident_budget, uint64_t compact_total, bool v100) {
+    const uint64_t map = pin_map_reserve_bytes(ram_room, resident_budget, compact_total);
+    if (exp_flag("pin_map_room", v100 ? 0 : 1) != 0) return map;
+    return map > kPinMapAbsorbed ? map - kPinMapAbsorbed : 0;
+}
+
 /// The reserve a RAM top-up is sized against.  Under the Windows driver model (`platform::kBoundHostRegistration`) a
 /// top-up past the pin allowance is locked as ordinary memory and copied through CUDA staging while the start warms
 /// up: leave the plan's reserve plus the guard's line again and the loading watchdog's floor (`platform::kRamHardFloor`;

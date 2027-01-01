@@ -111,7 +111,8 @@ has been tested on V100s.
   plan still charges the vision room, because a request's pictures can open the encoder, while `--vision off` takes it back (see
   **VRAM** below). The tier then leaves `--ram-reserve-mib` free beside the driver's tracking of its
   pinned pages (`RAM floor X GiB of N GiB free`). The tier reserves the VRAM mapping of its pinned pages on every card
-  before it places its slots. In a split each card's tier reads the free RAM less what the tiers
+  before it places its slots ((Lapilli) on a V100 only what exceeds 256 MiB of it, the mapping of 128 GiB, the rest coming out of the
+  other reserves: `--exp pin_map_room=1` sets it all apart). In a split each card's tier reads the free RAM less what the tiers
   before it planned, so the two share one machine's RAM: the second sizes itself against what is left, and what still
   falls short goes to the file. N places short puts N experts of every layer in the file, with a warning naming
   the RAM to free.
