@@ -57,7 +57,7 @@ Only the last one at 75 DPI differs from the server's filter by more than the pa
 
 ## Speed and accuracy
 
-OvisOCR3 on one V100-SXM2-16GB at a 195 W power limit. Lapilli used Q8_0 weights with `--kv fp16 --max-context 16384 --spec 0 --max-running 16`; 1Cat-vLLM used the BF16 checkpoint converted to FP16. All figures are pages per second. The 150 DPI batch figures are a matched comparison of one run per engine, separate from the runs behind the other figures. For those other figures Lapilli used one run and 1Cat-vLLM the median of three. Single-page rates use 10 pages and exclude client gaps; batch rates use 16 concurrent requests, with 256 pages at 150 DPI and 32 at 300 DPI.
+These are historical measurements on Lapilli v0.18 with the separate serving changes, not on this branch. OvisOCR3 ran on one V100-SXM2-16GB at a 195 W power limit. Lapilli used Q8_0 weights with `--kv fp16 --max-context 16384 --spec 0 --max-running 16`; 1Cat-vLLM used the BF16 checkpoint converted to FP16. All figures are pages per second. The 150 DPI batch figures are a matched comparison of one run per engine, separate from the runs behind the other figures. For those other figures Lapilli used one run and 1Cat-vLLM the median of three. Single-page rates use 10 pages and exclude client gaps; batch rates use 16 concurrent requests, with 256 pages at 150 DPI and 32 at 300 DPI.
 
 | Engine | 150 DPI single | 150 DPI batch | 300 DPI single | 300 DPI batch |
 | --- | ---: | ---: | ---: | ---: |
