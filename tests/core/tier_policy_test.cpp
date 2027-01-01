@@ -372,6 +372,86 @@ int main() {
         }
     }
 
+    // (Lapilli) How often the slots beside the prompt workspaces are opened, each time loading every expert of them. `grow` asks as
+    // ExpertTier::grow_start does; an allocation gets at most `holds` a layer.
+    {
+        struct Tier {
+            int64_t planned = 0, open = 0, holds = 1 << 20;
+            int loads = 0;
+            void grow(int64_t fits, bool steady, bool live = false) {
+                if (open >= planned) return;
+                ask_ext_slots(open, planned, fits, steady, live, [&](int64_t n) {
+                    if (n <= open) return true;
+                    open = 0;   // the open ones close first
+                    if (n > holds) return false;
+                    open = n;
+                    ++loads;
+                    return true;
+                });
+            }
+            void long_prompt() { open = 0; }   // it borrows them all
+        };
+        // DeepSeek 4.1 over two V100s on 2027-01-01, `beside` places a layer next to the prompt workspaces and `planned` more at the start. When the
+        // first long prompt ends its kernels have loaded, and the room kept for them still counts: one place less fits. At the next message it does.
+        const auto replay = [](int64_t beside, int64_t planned, bool steady, std::vector<int64_t>& places) {
+            Tier t;
+            t.planned = planned;
+            t.grow(planned, steady);
+            places.push_back(beside + t.open);
+            t.long_prompt();
+            t.grow(planned - 1, steady);
+            places.push_back(beside + t.open);
+            for (int message = 0; message < 3; ++message) t.grow(planned, steady);
+            places.push_back(beside + t.open);
+            return t.loads;
+        };
+        std::vector<int64_t> main_card, other_card;
+        // the count of the moment: the third load of each card is the 3.4 s before the next message is read
+        CHECK(replay(98, 47, false, main_card) == 3 && (main_card == std::vector<int64_t>{145, 144, 145}));
+        CHECK(replay(105, 44, false, other_card) == 3 && (other_card == std::vector<int64_t>{149, 148, 149}));
+        main_card.clear();
+        other_card.clear();
+        CHECK(replay(98, 47, true, main_card) == 2 && (main_card == std::vector<int64_t>{145, 145, 145}));
+        CHECK(replay(105, 44, true, other_card) == 2 && (other_card == std::vector<int64_t>{149, 149, 149}));
+
+        // where the planned count does not go in, a layer still gets what fits, and one place more is not worth opening them all again
+        Tier t;
+        t.planned = 66;
+        t.holds = 60;
+        t.grow(60, true);
+        CHECK(t.open == 60 && t.loads == 1);
+        t.holds = 66;
+        for (const int64_t fits : {61, 64, 67}) t.grow(std::min<int64_t>(fits, t.planned), true);
+        CHECK(t.open == 60 && t.loads == 1);   // an eighth of 66 is 8
+        t.long_prompt();
+        t.grow(66, true);
+        CHECK(t.open == 66 && t.loads == 2);   // closed by a long prompt, they come back at the planned count
+        t.long_prompt();
+        t.holds = 50;
+        t.grow(50, true);
+        t.holds = 66;
+        t.grow(66, true);
+        CHECK(t.open == 66 && t.loads == 4);   // 16 more are worth it
+        // memory in pieces: the free bytes say 66, no allocation of more than 40 goes in. 0.12.0's rule leaves the layers without any
+        t.long_prompt();
+        t.holds = 40;
+        t.grow(66, true);
+        CHECK(t.open > 32 && t.open <= 40);
+        t.long_prompt();
+        t.grow(66, false);
+        CHECK(t.open == 0);
+        // a caller that sizes them by the moment (Mistral 5 Nano on one card) gets that count, and keeps it too
+        Tier nano;
+        nano.planned = 53;
+        nano.grow(49, true, true);
+        nano.grow(51, true, true);
+        CHECK(nano.open == 49 && nano.loads == 1);
+        // a card with few such slots opens them again for one: little to load
+        CHECK(ext_slots_asked(3, 4, 4, true, false) == 4 && ext_slots_asked(3, 4, 3, true, false) == 3);
+        // never below what is open
+        CHECK(ext_slots_asked(46, 47, 20, true, false) == 46);
+    }
+
     // the slot cap and the reserve hold when the tier grows and when it opens again
     {
         constexpr uint64_t one = 100, room = 1000;

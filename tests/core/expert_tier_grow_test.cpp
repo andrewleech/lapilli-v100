@@ -5,6 +5,7 @@
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/device.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/vmm.hpp"
@@ -326,7 +327,11 @@ int main() {
     }
 
     // 2b. A shift in free VRAM leaves a partial extension, closed_wanted reports the remainder, and room returning regrows it.
+    // (Lapilli) That is the count of the moment, which a V100 takes with --exp ext_recount=1 only. By its own rule, tried here on any card, the
+    // places of the start come back uncounted, and open ones are left alone until an eighth more fits: a new backing epoch is one more load.
     {
+        auto& switches = core::diagnostic_names().exp;
+        switches["ext_recount"] = 1;
         auto tier_p = std::make_unique<core::ExpertTier>(make_spec(0, /*keep_homes=*/true, "grow-partial"));
         auto& tier = *tier_p;
         if (!open_with_ext(tier, 0, /*keep_homes=*/true)) return 1;
@@ -353,7 +358,25 @@ int main() {
             int n_res = 0;
             CHECK(verify_all_resident(tier, 0, data, blob, n_res));
             CHECK(n_res == full_slots);
+
+            const auto floor_for = [&](uint64_t room) { return (int64_t) ((free_b - room) >> 20); };
+            tier.shrink();
+            tier.set_free_floor(floor_for(half_room));
+            switches["ext_recount"] = 0;
+            CHECK(tier.grow() && tier.slots() == full_slots);
+            tier.shrink();
+            switches["ext_recount"] = 1;
+            CHECK(tier.grow() && tier.slots() == partial_slots);
+            switches["ext_recount"] = 0;
+            const uint64_t loads = tier.backing_epoch();
+            tier.set_free_floor(floor_for(half_room + 2 * one_each));
+            CHECK(tier.grow() && tier.slots() == partial_slots && tier.backing_epoch() == loads);
+            CHECK(tier.closed_wanted(0) > 0);
+            tier.set_free_floor(-1);
+            CHECK(tier.grow() && tier.slots() == full_slots && tier.backing_epoch() > loads);
+            CHECK(verify_all_resident(tier, 0, data, blob, n_res) && n_res == full_slots);
         }
+        switches.erase("ext_recount");
     }
 
     // 3. Copies-only tier: lend_all -> reclaim(restore=false) -> grow_start -> grow_finish syncs stream-0 base zeroing.

@@ -177,7 +177,9 @@ modes it runs. (Lapilli) Every card must be a V100, and several cards named with
 - A read of more than 2,048 tokens normally gives back the copies the main card holds beside the short-prompt workspaces; from 4,096 tokens,
   a main card without homes gives back all its slots. Afterwards the planned slots reopen, empty, and refill from routing
   order; if the card cannot hold them all beside the prompt workspaces and KV growth, it opens the number that fits and
-  leaves the rest closed until room returns.
+  leaves the rest closed until room returns. (Lapilli) On a V100 they all reopen whenever they go in, without counting the free
+  memory first, and a smaller number stays as it is until an eighth more fits, since reopening reads every one of these experts
+  again ([`--exp ext_recount`](../configuration/diagnostics.md)).
 - On one integrated GPU with all-STQ experts spilling directly to SSD, the read keeps the extra experts that fit beside
   its workspace, KV growth and memory reserve. With virtual memory it can release just the tail of that allocation.
   Returning to decode reuses the weights in compatible slots and reads the remaining experts from disk.

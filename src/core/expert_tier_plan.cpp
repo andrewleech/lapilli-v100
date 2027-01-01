@@ -4,8 +4,10 @@
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "basalt/core/exact_slots.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/kernels/volta_card.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_v70.hpp"
@@ -605,8 +607,11 @@ int64_t ExpertTier::fit_ext_slots(int64_t cap, bool live_fit) const {
 void ExpertTier::grow_start(bool live_fit) {
     if (loan_owner_) return;   // (Lapilli) the room beside the arena is the borrower's too, as reclaim() leaves the loan alone
     if (tier_failed_ || ext_lent_bytes_ || cache_.mapped_bytes() < cache_.full_mapped_bytes()) return;
+    // (Lapilli) a V100 keeps to the count of the start, and to what is open, unless --exp ext_recount=1 asks for Basalt's count of the moment
+    const bool steady = exp_flag("ext_recount", volta::card() ? 0 : 1) == 0;
     if (ext_partial_lend()) {
-        const bool can_widen = ext_per_layer_ < ext_n_ && fit_ext_slots(ext_n_, live_fit) > ext_per_layer_;
+        const bool can_widen = ext_per_layer_ < ext_n_ && core::policy::ext_slots_asked(ext_per_layer_, ext_n_, fit_ext_slots(ext_n_, live_fit),
+                                                                                        steady, live_fit) > ext_per_layer_;
         if (!can_widen) {
             if (ext_.mapped_bytes() < ext_.full_mapped_bytes()) {
                 uint64_t free_b = 0, total_b = 0;
@@ -661,20 +666,24 @@ void ExpertTier::grow_start(bool live_fit) {
     if (ext_per_layer_ >= ext_n_ || ext_n_ < 1 || per_layer_ >= n_expert_ ||
         !cache_.valid() || !base_ready())
         return;
-    const int64_t n = fit_ext_slots(ext_n_, live_fit);
+    core::policy::ask_ext_slots(ext_per_layer_, ext_n_, fit_ext_slots(ext_n_, live_fit), steady, live_fit,
+                                [&](int64_t n) { return open_ext_slots(n, live_fit); });
+}
+
+bool ExpertTier::open_ext_slots(int64_t n, bool live_fit) {
     const std::vector<int64_t> counts = ext_counts_for(n);
     std::vector<int64_t> elo((size_t) n_layers_ + 1, 0);
     for (int l = 0; l < n_layers_; ++l) elo[(size_t) l + 1] = elo[(size_t) l] + counts[(size_t) l];
     const int64_t ne = elo.back();
     if (keeping_for_prompt() && ext_.full_slots() != ne) shrink_ext(0);   // a new stride needs a new arena
-    if (n <= ext_per_layer_ || ne < 1) return;
+    if (n <= ext_per_layer_ || ne < 1) return true;
     if (has_deferred_restore() && !finish_deferred_restore(/*cancel_queued=*/false)) {
         basalt::log::warn(s_.area.c_str(), "VRAM expert tier cannot drain deferred restores before growing");
         bulk_submit_failed_ = true;
-        return;
+        return true;
     }
     if (ext_per_layer_ > 0) shrink_ext(0);
-    if (tier_failed_) return;
+    if (tier_failed_) return true;
     std::vector<int64_t> slot_bytes;
     slot_bytes.reserve((size_t) ne);
     std::vector<uint64_t> caps;
@@ -741,7 +750,7 @@ void ExpertTier::grow_start(bool live_fit) {
     if (!(seg ? ext_.open_sized(slot_bytes, n_layers_, n_expert_, err, copy_stream_) : open_extension(slot_bytes, err))) {
         basalt::log::warn(s_.area.c_str(), "VRAM expert tier cannot take back its %lld slots per layer beside the prompt workspaces: %s",
                           (long long) n, err.c_str());
-        return;
+        return tier_failed_;
     }
     ext_zero_pending_ = true;
     ext_loan_zero_pending_ = false;
@@ -772,6 +781,7 @@ void ExpertTier::grow_start(bool live_fit) {
     else if (recalled() && live_fit && s_.refill_beside_windows && !reads_.is_open()) refill_ = true;
     else if (recalled()) restore_enqueue(true);   // what a shrink or lend took off the card goes back first
     else seed_copies_enqueue(n, /*base_shares=*/false);
+    return true;
 }
 bool ExpertTier::grow_finish() { return finish_bulk(); }
 bool ExpertTier::grow(bool live_fit) {

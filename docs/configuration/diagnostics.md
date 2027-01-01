@@ -298,7 +298,7 @@ Lapilli 0.18, to compare. The replies do not change, but with `peer_balance`.
 - `BASALT_HC_STREAM=0`: the hyper-connections of a decode window run on the kernel used up to v0.18.
 - `BASALT_KQ_ROWS=0`: the products of a decode window by Q4_K and Q5_K matrices run on the layout used up to v0.18.
 
-Five are Lapilli's own:
+Six are Lapilli's own:
 
 - `--exp ds_peer_sums=0`: on DeepSeek 4.1 with two cards (`--gpu-mode peer`), the second card sends back an FP32 row for each expert that a
   token of a prompt picked, as Basalt does. By default on a V100 it adds those rows up and sends one FP16 row a token, about six times fewer
@@ -316,6 +316,11 @@ Five are Lapilli's own:
   the main card's lowest priority, as in Basalt: they are turned into bytes 2,048 tokens at a time, and each of those pieces waits for a
   pause in the main card's own products. There is none when that card holds a copy of every expert it computes, which a prompt's loan makes
   frequent. By default on a V100 they leave on its highest: two V100s read a prompt of 7,600 tokens 4% faster, and 12% when one phrase fills it. No value changes.
+- `--exp ext_recount=1`: a prompt of more than 2,048 tokens borrows the places of some experts (DeepSeek 4.1 over two cards with `--gpu-mode split`,
+  or any model of this tier whose experts do not all find a place on one card). By default a V100 takes back as many as at the start, or as many
+  as the card holds when they do not go in, and keeps them as they are until an eighth more would fit. With 1 it counts the free memory again at
+  every message, as Basalt does since 0.12.0, and takes one place more a layer as soon as one fits: every expert of these places is then read
+  again. On two V100s the Coder took 3.4 s more before it read the first message after a long one: 14.5 GiB, for one place in 192.
 - `--exp qsa_topk_v70=0`: on Qwen4, each query of the sparse attention layers picks its 512 blocks with Basalt's two kernels. By default a V100
   has two of its own, which leave the unfinished block out of the sort, since it is always picked: the same cells in half the time of v0.18,
   and a quarter of Basalt 0.12.0's in a prompt (16,384 cells under a context of 36,864, 256 queries: 0.06 ms, 0.12 and 0.25).

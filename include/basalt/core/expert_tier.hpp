@@ -609,6 +609,9 @@ private:
     int64_t fit_tiered_ext_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap) const;
     /// Extension slots per layer that fit the card's current free memory, bounded by `cap`.
     int64_t fit_ext_slots(int64_t cap, bool live_fit = false) const;
+    /// (Lapilli) grow_start's last step, apart so that it can ask again: opens `n` extension slots a layer if that is more than what is open, closing
+    /// those first, and queues their experts. False: the card could not hold them, and none is open.
+    bool open_ext_slots(int64_t n, bool live_fit);
     /// Least-used idle peer slot in `layer` (global slot index, or -1 if every slot is in use this tick).
     int32_t oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& best_looks) const;
     /// Moves (layer, e) into the second card when peer promotion beats the main card by age, bandwidth, and load.

@@ -526,6 +526,26 @@ inline int64_t grow_slots(uint64_t free_bytes, uint64_t room, uint64_t floor, ui
     return slots_beside(free_bytes, room + floor, one_each, limit - per_layer);
 }
 
+/// The slots a layer beside the prompt workspaces that a tier asks for. `open`: those open now; `planned`: the count of the start; `fits`: what
+/// the free memory holds at this moment; `live`: the caller sizes them by the moment (grow's `live_fit`). Basalt asks for `fits`.
+/// (Lapilli) `steady`, on a V100: closed ones come back at the planned count, as up to v0.18, and open ones stay as they are until an eighth of
+/// that count more fits. Opening them again loads all their experts anew: two V100s read 14.5 GiB, in 3.4 s, for one more a layer.
+inline int64_t ext_slots_asked(int64_t open, int64_t planned, int64_t fits, bool steady, bool live) {
+    if (!steady) return fits;
+    if (open == 0) return live ? fits : planned;
+    return fits - open >= std::max<int64_t>(1, planned / 8) ? fits : open;
+}
+
+/// Asks for them. `ask(n)` opens n a layer if that is more than what is open, closing the open ones first; false: the card could not hold them,
+/// and none is open. Basalt leaves it there. `steady` then asks for what fits, and for an eighth less each time: a layer never stays without the
+/// slots it could have.
+template <class Ask>
+void ask_ext_slots(int64_t open, int64_t planned, int64_t fits, bool steady, bool live, Ask&& ask) {
+    int64_t n = ext_slots_asked(open, planned, fits, steady, live);
+    if (steady && open > 0 && n <= open) return;
+    while (!ask(n) && steady) n = fits < n ? fits : n - std::max<int64_t>(1, n / 8);
+}
+
 /// The bytes of a KV floor held before the tier opens that an arrangement counts free: the floor (`floor_bytes`), at most
 /// one whole-context conversation (`one_conv`) and the caches' share of the room the arrangement leaves (`caches`), never
 /// the kernel modules' part of that room (`beside` less `modules`). Prompt workspaces cannot live in a floor's pages, so
