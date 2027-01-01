@@ -150,6 +150,9 @@ decode loops on such a model).
 Counted on a V100, lists copied at temperature 2: the copied token came out 1.1 points under its probability with one slot (355
 such tokens, z -0.5) and 1.8 under with four (1,002, z -1.3). In v0.18 it was 6.5 over (737 tokens, z +4.2) and 4.7 under (844,
 z -3.2). These counts kept the end of the reply among the tokens that could come out, which moves them by about 0.2 points at most.
+A second count leaves that end out and takes every token of such lists: the likeliest one came out 24.8 times in 100 for a
+probability of 25.0 with one slot (25,684 tokens, z -0.8) and 25.3 for 25.5 with four (24,465, z -0.8), and the 1,740 copied
+tokens 0.1 points under theirs (z -0.1). In v0.18, with one slot, the likeliest came out 28.7 times for 27.2 (22,891 tokens, z +5.5).
 
 Which tokens come out depends on the drafts, and so on the windows the draft policy picks from measured round times. With DFlash 2, a request
 with a `seed` keeps the plain rule instead (the drafter's best candidates, kept where the row's own draw is the draft), so its
